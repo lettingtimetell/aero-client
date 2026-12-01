@@ -1,16 +1,19 @@
-//! Aero Title Screen (id `aero_title`): the custom title screen, **on by default**. Keep the `id`
+//! Aero Title Screen (id `aero_title`): the custom title screen, **always on**. Keep the `id`
 //! stable (it is the settings-file key); the `category` line must name the mod's home in
 //! `crate::menu_layout`, which decides where the menu lists it (a test keeps the two in step).
 //!
-//! On: the "Aero Client" title screen. One of three animated scenes behind it ("Menu scene"): a block greenhouse drawn by the real terrain renderer with vanilla
+//! The "Aero Client" title screen. One of three animated scenes behind it ("Menu scene"): a block greenhouse drawn by the real terrain renderer with vanilla
 //! textures (`mc_render::menu_scene`), or the earlier Glass and Shore scenes
 //! (`mc_render::loading_scene`); the title in Inter, and Multiplayer, Options, Language and Quit
 //! Game as Aero glass buttons that pop in like the Shift+Tab menu's windows. While it shows, the
 //! frame cap is the monitor's refresh rate instead of vanilla's 30 FPS. The loading screen before
 //! it is the logo and a progress bar over a dark backdrop, with no minimum time.
 //!
-//! Off: vanilla's title screen exactly (`mc_ui::screens::menu::MainMenuScreen`: panorama,
-//! splash, every button, the 30 FPS cap).
+//! Always on ([`crate::settings::ALWAYS_ON`]; the user, 2026-11-25: "remove the option of
+//! switching off the title screen"): the menu shows no switch for it, and a settings file or a
+//! profile saved with it off loads it on. Its version slider is where the game version is
+//! picked. Before, off showed vanilla's title screen (`mc_ui::screens::menu::MainMenuScreen`),
+//! which the client now shows only to tests that ask for it.
 //!
 //! UI half: `mc_ui::screens::aero_title`. Client half: `mc-client/src/app/mods/aero_title.rs`.
 
@@ -68,8 +71,7 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     category: Category::Interface,
     description: "The Aero Client title screen: an animated scene (a greenhouse, a plant behind \
                   glass, or a neon night shore), glass buttons and smooth animation at your \
-                  monitor's refresh rate, after a quick loading screen. Off shows the vanilla \
-                  title and loading screens.",
+                  monitor's refresh rate, after a quick loading screen.",
     default_enabled: true,
     options: &[
         // (the earlier loading-screen options were here; their ids are
@@ -84,8 +86,8 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
 
 /// "Accounts": opens the Accounts screen (add, switch or remove
 /// Minecraft accounts). The title screen's account corner opens it too; this button keeps it
-/// reachable with this mod off (vanilla's title screen) and from a world. A button stores
-/// nothing, so the id never appears in the settings file.
+/// reachable from a world. A button stores nothing, so the id never appears in the settings
+/// file.
 pub const ACCOUNTS: OptionDescriptor = OptionDescriptor {
     id: "accounts",
     label: "Accounts",
@@ -205,5 +207,116 @@ mod tests {
             assert!(report.warnings.is_empty() && report.migrated.is_empty());
             assert_eq!(again.to_json(), saved, "{old}: a stable round trip");
         }
+    }
+
+    /// The title screen is always on. A settings file that says it is off (saved by an older
+    /// build, or edited by hand) loads it on with its options, warns about nothing (the log gets
+    /// a migration note), and the next save says on.
+    #[test]
+    fn a_settings_file_that_says_off_loads_it_on_with_its_options() {
+        let old = r#"{"mods":{"aero_title":{"enabled":false,"options":{"logo_style":"Gradient","menu_scene":"Shore","check_for_updates":false}}}}"#;
+        let (settings, report) = ModSettings::from_json_str(old);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.migrated.len(), 1, "{:?}", report.migrated);
+        assert!(report.migrated[0].starts_with("aero_title.enabled"));
+        assert!(settings.enabled("aero_title"), "always on");
+        assert_eq!(settings.choice("aero_title", "logo_style"), 2, "Gradient");
+        assert_eq!(settings.choice("aero_title", "menu_scene"), 3, "Shore");
+        assert!(!settings.bool("aero_title", "check_for_updates"));
+        let saved = settings.to_json();
+        let entry = &saved["mods"]["aero_title"];
+        assert_eq!(entry["enabled"], true);
+        assert_eq!(entry["options"]["logo_style"], "Gradient");
+        assert_eq!(entry["options"]["menu_scene"], "Shore");
+        assert_eq!(entry["options"]["check_for_updates"], false);
+    }
+
+    /// A player's file that says on (every file this mod ever wrote with its default) saves
+    /// exactly as it was read.
+    #[test]
+    fn a_settings_file_that_says_on_saves_unchanged() {
+        let mut settings = ModSettings::new();
+        settings.set_choice("aero_title", "logo_style", 4);
+        let file = settings.to_json_string();
+        assert!(file.contains(r#""aero_title": {"#), "{file}");
+        let (loaded, report) = ModSettings::from_json_str(&file);
+        assert!(report.warnings.is_empty() && report.migrated.is_empty());
+        assert_eq!(loaded.to_json_string(), file);
+    }
+
+    /// No setter switches it off: `set_enabled`, `set_enabled_at` (what the mod menu's switch,
+    /// Space and the arrow keys call) and `toggle` leave it on and change nothing, so the
+    /// client has nothing to save. Every other mod still switches both ways.
+    #[test]
+    fn no_setter_switches_it_off() {
+        // Tries to switch the mod at the index off; returns what the setter reported.
+        type Setter = fn(&mut ModSettings, usize) -> bool;
+        let mut settings = ModSettings::new();
+        let index = settings.index_of("aero_title").expect("in the catalog");
+        let generation = settings.generation();
+        let setters: [(&str, Setter); 3] = [
+            ("set_enabled", |s: &mut ModSettings, _: usize| {
+                s.set_enabled("aero_title", false)
+            }),
+            ("set_enabled_at", |s: &mut ModSettings, i: usize| {
+                s.set_enabled_at(i, false)
+            }),
+            ("toggle", |s: &mut ModSettings, _: usize| {
+                !s.toggle("aero_title")
+            }),
+        ];
+        let mut switched_off = Vec::new();
+        for (name, setter) in setters {
+            let changed = setter(&mut settings, index);
+            if changed || !settings.enabled("aero_title") || !settings.enabled_at(index) {
+                switched_off.push(name);
+                settings.set_enabled_at(index, true);
+            }
+        }
+        assert!(switched_off.is_empty(), "switched it off: {switched_off:?}");
+        assert_eq!(settings.generation(), generation, "nothing changed");
+        assert!(!settings.set_enabled("aero_title", true), "already on");
+        assert!(settings.always_on_at(index));
+        for (m, descriptor) in crate::catalog::all().iter().enumerate() {
+            if descriptor.id == "aero_title" {
+                continue;
+            }
+            assert!(!settings.always_on_at(m), "{}", descriptor.id);
+            let on = settings.enabled(descriptor.id);
+            assert!(
+                settings.set_enabled(descriptor.id, !on),
+                "{}",
+                descriptor.id
+            );
+            assert!(settings.set_enabled(descriptor.id, on), "{}", descriptor.id);
+        }
+    }
+
+    /// Whole-setup profiles load every mod's switch, but never this one's off: a profile saved
+    /// while it was off (by an older build) loads it on, warns about nothing and does not list it
+    /// as a mod the profile turns off. "Fresh install" is the defaults (on). "Reset settings"
+    /// resets its options and leaves it on.
+    #[test]
+    fn profiles_and_reset_never_switch_it_off() {
+        let file = std::path::Path::new("Old.json");
+        let text = r#"{"profile":{"name":"Old"},"mods":{"aero_title":{"enabled":false,"options":{"logo_style":"Classic"}},"fog":{"enabled":false}}}"#;
+        let entry = crate::profiles::ProfileEntry::parse(file, text, crate::catalog::all());
+        assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+        let setup = entry.setup.expect("a readable profile");
+        let mut settings = ModSettings::new();
+        let title = settings.index_of("aero_title").expect("in the catalog");
+        let fog = settings.index_of("fog").expect("in the catalog");
+        let diff = settings.setup_diff(&setup);
+        assert_eq!(diff.turns_off, [fog], "only Fog goes off");
+        assert!(settings.apply_setup(&setup));
+        assert!(settings.enabled("aero_title"), "still on");
+        assert!(!settings.enabled("fog"));
+        assert_eq!(settings.choice("aero_title", "logo_style"), 4, "Classic");
+        assert!(settings.apply_setup(&ModSettings::new()), "Fresh install");
+        assert!(settings.enabled("aero_title"));
+        settings.set_choice("aero_title", "logo_style", 2);
+        assert!(settings.reset_options_at(title));
+        assert!(settings.enabled("aero_title"), "a reset leaves it on");
+        assert_eq!(settings.choice("aero_title", "logo_style"), 0);
     }
 }

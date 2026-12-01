@@ -294,6 +294,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../optimization/scratch/skywars-scene-2026-11-05/captures")
             .join("sw-mega-doubles-mid.mccap");
+        let path = super::super::client_tests::capture_override(path);
         let capture = Capture::read_file(&path).expect("the SkyWars bench capture");
         client.mods.settings.set_enabled("replay", true);
         client.mods.settings.set_key("replay", ids::KEY_CLIP, 88); // F12
@@ -610,6 +611,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../optimization/scratch/skywars-scene-2026-11-05/captures")
             .join("sw-mega-doubles-mid.mccap");
+        let path = super::super::client_tests::capture_override(path);
         let capture = Capture::read_file(&path).expect("the SkyWars bench capture");
         client.mods.settings.set_enabled("replay", true);
         client

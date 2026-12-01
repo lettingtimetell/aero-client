@@ -17,7 +17,8 @@
 //! whose sprint reset a hit decides) of each frame, in order and byte for byte in their
 //! protocol-5 encoding, and the interaction state the Java side records: the crosshair target
 //! (Java's null `objectMouseOver` included), dig in progress, dig damage, the five-tick hit delay,
-//! item in use and its count, held slot, held stack and the scenario's watched blocks. A 1.8.9
+//! item in use and its count, held slot, held stack and the scenario's watched blocks (as the
+//! client stores them, through the protocol-5 block remap: [`java_blocks_as_stored`]). A 1.8.9
 //! packet the protocol-5 conversion refuses fails its frame: it would never reach a 1.7.10
 //! server. Movement, screens and the rest are compared elsewhere.
 //!
@@ -243,6 +244,31 @@ fn same_value(java: &Value, rust: &Value) -> bool {
     }
 }
 
+/// The watched cells as the client stores them: java writes each as the 1.7.10 world holds it,
+/// `id:meta`, and the client stores a 1.7.10 cell through the protocol-5 block remap
+/// ([`mc_data::v5::state_from_v5_id_meta`]), as it stores a 1.7.10 server's block change. A
+/// 1.7.10 torch with metadata 0, which 1.7.10 draws and traces standing, is the standing torch
+/// (metadata 5) there.
+fn java_blocks_as_stored(java: &Value) -> Value {
+    let Some(cells) = java.as_array() else {
+        return java.clone();
+    };
+    let stored = cells.iter().map(|cell| {
+        let parsed = cell
+            .as_str()
+            .and_then(|text| text.split_once(':'))
+            .and_then(|(id, meta)| Some((id.parse::<i32>().ok()?, meta.parse::<i32>().ok()?)));
+        parsed.map_or_else(
+            || cell.clone(),
+            |(id, meta)| {
+                let state = mc_data::v5::state_from_v5_id_meta(id, meta);
+                Value::from(format!("{}:{}", state.block().0, state.meta()))
+            },
+        )
+    });
+    Value::from(stored.collect::<Vec<_>>())
+}
+
 /// What one scenario's replay found: the first frame whose interaction packets differ and the
 /// first frame whose interaction state differs.
 #[derive(Default)]
@@ -376,7 +402,12 @@ fn replay(
                 .into_iter()
                 .filter_map(|(key, rust)| {
                     let java = java_state.get(key)?;
-                    (!same_value(java, &rust)).then(|| format!("{key}: java {java} rust {rust}"))
+                    let java = if key == "blocks" {
+                        java_blocks_as_stored(java)
+                    } else {
+                        java.clone()
+                    };
+                    (!same_value(&java, &rust)).then(|| format!("{key}: java {java} rust {rust}"))
                 })
                 .collect();
             if !differences.is_empty() {
@@ -404,8 +435,9 @@ fn load(name: &str) -> Option<Loaded> {
             }
         }
     };
-    let inbound = read(FIXTURE_DIR, "inbound.json")?;
-    let blobs = inbound["blobs"]
+    let recording = read(FIXTURE_DIR, &format!("{name}.json"))?;
+    // The recording's distinct inbound packets, which its frames name by index.
+    let blobs = recording["blobs"]
         .as_array()
         .expect("blobs")
         .iter()
@@ -428,7 +460,7 @@ fn load(name: &str) -> Option<Loaded> {
             mc_math::BlockPos::new(at(0), at(1), at(2))
         })
         .collect();
-    Some((read(FIXTURE_DIR, &format!("{name}.json"))?, blobs, watch))
+    Some((recording, blobs, watch))
 }
 
 /// Replay the named scenarios; panic with each one's first divergences.
@@ -503,9 +535,31 @@ scenarios! {
     place_sneak_bridge => "place_sneak_bridge",
     use_eat_and_bow => "use_eat_and_bow",
     combat_block_hit => "combat_block_hit",
+    combat_dying_target => "combat_dying_target",
+    combat_dying_target_status3 => "combat_dying_target_status3",
     combat_entity_right_click => "combat_entity_right_click",
     combat_miss_penalty => "combat_miss_penalty",
     combat_pick_before_packets => "combat_pick_before_packets",
     combat_reach_block_behind => "combat_reach_block_behind",
     combat_sprint_hits_wtap => "combat_sprint_hits_wtap",
+    predict_anvil_chest => "predict_anvil_chest",
+    predict_bucket_adventure => "predict_bucket_adventure",
+    predict_cake_bites => "predict_cake_bites",
+    predict_deep_snow_player => "predict_deep_snow_player",
+    predict_door_on_snow => "predict_door_on_snow",
+    predict_door_upper_half => "predict_door_upper_half",
+    predict_hoe_podzol => "predict_hoe_podzol",
+    predict_item_frame_repeater => "predict_item_frame_repeater",
+    predict_ladder_corner => "predict_ladder_corner",
+    predict_snow_side => "predict_snow_side",
+    predict_torch_face => "predict_torch_face",
+    predict_written_book => "predict_written_book",
+    combat_creative_reach => "combat_creative_reach",
+    combat_mob_right_click => "combat_mob_right_click",
+    combat_remote_player_moves => "combat_remote_player_moves",
+    combat_target_choice => "combat_target_choice",
+    combat_while_riding => "combat_while_riding",
+    move_sprint_gates => "move_sprint_gates",
+    move_sprint_timeout => "move_sprint_timeout",
+    use_rod_throwables_potions => "use_rod_throwables_potions",
 }

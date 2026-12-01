@@ -67,7 +67,7 @@ const READ_CHUNK: usize = 8192;
 
 /// Vanilla installs Netty's `ReadTimeoutHandler(30)` on status connections. The deadline is an
 /// idle deadline: every successful transport read starts a fresh thirty-second interval.
-const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A server that keeps sending login packets without finishing is stalling us; give up rather
 /// than spin forever on a hostile peer.
@@ -570,19 +570,17 @@ pub struct ServerStatus {
     /// job — this crate deliberately does not model the schema, exactly as it leaves chat
     /// components as JSON strings elsewhere.
     pub json: String,
-    /// Round-trip time measured across the `Ping`/`Pong` exchange. [`Duration::MAX`] is vanilla's
-    /// `pingToServer = -1` sentinel: a valid status response was received, but the best-effort
-    /// Ping/Pong leg did not complete.
-    pub latency: Duration,
-    /// Monotonic instant at which the client sent the status `Ping`, when its `Pong` completed.
+    /// Round trip of the `Ping`/`Pong` exchange in whole milliseconds: two readings of a
+    /// millisecond clock, one as the `Ping` goes out and one as its `Pong` is decoded.
     ///
-    /// `OldServerPinger` does not commit `pingToServer` on Netty's decode thread. Its game
-    /// thread calls `pingPendingNetworks()` once per client tick and samples the clock there.
-    /// A UI that needs that observable cadence must therefore re-sample this instant when it
-    /// folds the completed result into its row, rather than displaying [`latency`](Self::latency)
-    /// measured on this transport task. `None` is the same post-response Ping/Pong failure that
-    /// gives [`latency`](Self::latency) the `Duration::MAX` sentinel.
-    pub ping_sent_at: Option<Instant>,
+    /// java: `OldServerPinger` puts `Minecraft.getSystemTime()` in `C01PacketPing` as it sends it
+    /// and keeps `pingToServer = j - i`, `j` being read in `handlePong`. In 1.8.9 both handlers
+    /// run on the Netty thread as the packets are decoded (`NetworkManager.channelRead0`; the
+    /// status handler never goes through `PacketThreadUtil`, and `pingPendingNetworks`, called
+    /// from `GuiMultiplayer.updateScreen`, only flushes), so the game thread taking the result
+    /// later adds nothing. [`Duration::MAX`] is vanilla's `pingToServer = -1` sentinel: a valid
+    /// status response was received, but the best-effort Ping/Pong leg did not complete.
+    pub latency: Duration,
 }
 
 /// Which way a frame crossed the wire, for [`login`]'s optional observer hook.
@@ -716,15 +714,43 @@ pub async fn status<S: AsyncRead + AsyncWrite + Unpin>(
     status_with_read_timeout(conn, STATUS_READ_TIMEOUT).await
 }
 
-/// Run the status exchange with an injectable idle-read timeout.
+/// Run the status exchange with an injectable idle-read timeout: [`status_response`], then
+/// [`status_pong`].
 ///
 /// The timeout is applied independently to the `Response` and `Pong` reads. Once `Response` has
 /// decoded, a later timeout/EOF/malformed Pong still returns `Ok(ServerStatus)` with the raw JSON
 /// and [`Duration::MAX`] latency, matching `OldServerPinger`'s already-committed row state.
+///
+/// # Errors
+///
+/// As [`status_response`].
 pub async fn status_with_read_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     conn: &mut Connection<S>,
     read_timeout: Duration,
 ) -> Result<ServerStatus, ProtoError> {
+    let json = status_response(conn, read_timeout).await?;
+    // java: handleServerInfo commits every visible field before sending Ping and sets
+    // `field_147403_d = true`. Any later disconnect/timeout/decode failure is ignored by
+    // onDisconnect, leaving the response intact and `pingToServer == -1`.
+    let latency = status_pong(conn, read_timeout).await;
+    Ok(ServerStatus { json, latency })
+}
+
+/// The first half of the status exchange on an already-handshaked connection: `Request`, then
+/// the server's `Response`, whose JSON this returns. java: `C00PacketServerQuery`, then
+/// `OldServerPinger`'s `handleServerInfo`, which fills the row before the `Ping` goes out.
+///
+/// `read_timeout` is an idle deadline per transport read, as Netty's `ReadTimeoutHandler`.
+///
+/// # Errors
+///
+/// [`ProtoError::IllegalStateTransition`] outside [`State::Status`],
+/// [`ProtoError::UnexpectedPacket`] if the server answers with something else, plus any I/O
+/// (a timeout included) or framing error.
+pub async fn status_response<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut Connection<S>,
+    read_timeout: Duration,
+) -> Result<String, ProtoError> {
     if conn.state() != State::Status {
         return Err(ProtoError::IllegalStateTransition {
             from: conn.state(),
@@ -742,13 +768,22 @@ pub async fn status_with_read_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let response = Response::read(&mut body)?;
     ensure_packet_consumed(id, &body)?;
+    Ok(response.json)
+}
 
+/// The second half of the status exchange, after [`status_response`]: `Ping`, then its `Pong`.
+/// Returns the round trip in whole milliseconds ([`ServerStatus::latency`]), or [`Duration::MAX`]
+/// when no `Pong` comes: a timeout, the connection closing, a malformed or unexpected packet.
+/// java: `OldServerPinger`'s `pingToServer`, which stays `-1` in all of those cases.
+pub async fn status_pong<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut Connection<S>,
+    read_timeout: Duration,
+) -> Duration {
     // java: OldServerPinger sends `Minecraft.getSystemTime()` and measures the round trip
     // itself. The value is opaque to the server, which must echo it verbatim.
-    let pong_latency: Result<(Instant, Duration), ProtoError> = async {
-        let payload = minecraft_system_time();
-        let sent_at = Instant::now();
-        conn.send(&Ping { payload }).await?;
+    let pong_latency: Result<Duration, ProtoError> = async {
+        let sent = minecraft_system_time();
+        conn.send(&Ping { payload: sent }).await?;
         let (id, mut body) = read_status_packet(conn, read_timeout).await?;
         if id != Pong::ID {
             return Err(ProtoError::UnexpectedPacket {
@@ -760,21 +795,15 @@ pub async fn status_with_read_timeout<S: AsyncRead + AsyncWrite + Unpin>(
         let _pong = Pong::read(&mut body)?;
         ensure_packet_consumed(id, &body)?;
         // Vanilla's OldServerPinger.handlePong ignores the packet's echoed value and measures only
-        // the interval between two Minecraft.getSystemTime() calls.
-        Ok((sent_at, sent_at.elapsed()))
+        // the interval between two Minecraft.getSystemTime() calls, there and then: on the Netty
+        // thread, as the Pong is decoded.
+        let received = minecraft_system_time();
+        Ok(Duration::from_millis(
+            u64::try_from(received.saturating_sub(sent)).unwrap_or(0),
+        ))
     }
     .await;
-
-    // java: handleServerInfo commits every visible field before sending Ping and sets
-    // `field_147403_d = true`. Any later disconnect/timeout/decode failure is ignored by
-    // onDisconnect, leaving the response intact and `pingToServer == -1`.
-    Ok(ServerStatus {
-        json: response.json,
-        latency: pong_latency
-            .as_ref()
-            .map_or(Duration::MAX, |(_, latency)| *latency),
-        ping_sent_at: pong_latency.ok().map(|(sent_at, _)| sent_at),
-    })
+    pong_latency.unwrap_or(Duration::MAX)
 }
 
 /// Read one status packet with Netty `ReadTimeoutHandler` semantics. Timing each transport read,
@@ -1880,10 +1909,107 @@ mod tests {
         let got = status(&mut client).await.unwrap();
         assert_eq!(got.json, json);
         assert!(
-            got.ping_sent_at.is_some(),
-            "a completed Pong retains its send instant for the client-tick receipt boundary"
+            got.latency < Duration::MAX,
+            "a completed Pong gives the round trip"
         );
         task.await.unwrap();
+    }
+
+    /// java: `OldServerPinger` reads `Minecraft.getSystemTime()`, a millisecond clock, into
+    /// C01's payload as it sends it and again in `handlePong`, and keeps the difference
+    /// (`pingToServer = j - i`). In 1.8.9 both run on the Netty thread as the packets are
+    /// decoded (`NetworkManager.channelRead0`), so the round trip is the C01-S01 exchange in
+    /// whole milliseconds, the server's own delay before its Pong included.
+    #[tokio::test]
+    async fn status_latency_is_the_ping_exchange_in_whole_milliseconds() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut client = Connection::new(a);
+        let mut server = Connection::new(b);
+
+        let task = tokio::spawn(async move {
+            let (id, _) = server.read_packet().await.unwrap();
+            assert_eq!(id, Handshake::ID);
+            server.set_state(State::Status).unwrap();
+            let (id, _) = server.read_packet().await.unwrap();
+            assert_eq!(id, Request::ID);
+            server
+                .send(&Response {
+                    json: "{}".to_owned(),
+                })
+                .await
+                .unwrap();
+            let (id, mut body) = server.read_packet().await.unwrap();
+            assert_eq!(id, Ping::ID);
+            let ping = Ping::read(&mut body).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            server
+                .send(&Pong {
+                    payload: ping.payload,
+                })
+                .await
+                .unwrap();
+        });
+
+        handshake(&mut client, "example.com", 25565, NextState::Status)
+            .await
+            .unwrap();
+        let got = status(&mut client).await.unwrap();
+        task.await.unwrap();
+        assert!(
+            got.latency >= Duration::from_millis(25),
+            "the server's delay before its Pong is inside the round trip: {:?}",
+            got.latency
+        );
+        assert!(got.latency < Duration::from_secs(10), "{:?}", got.latency);
+        assert_eq!(
+            got.latency.subsec_nanos() % 1_000_000,
+            0,
+            "two readings of a millisecond clock: {:?}",
+            got.latency
+        );
+    }
+
+    /// java: `OldServerPinger` reads the clock for C01 in `handleServerInfo`, after the response
+    /// arrived: resolving, connecting and waiting for the status response are not part of the
+    /// round trip.
+    #[tokio::test]
+    async fn status_latency_leaves_out_the_wait_for_the_response() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut client = Connection::new(a);
+        let mut server = Connection::new(b);
+
+        let task = tokio::spawn(async move {
+            let _ = server.read_packet().await.unwrap();
+            server.set_state(State::Status).unwrap();
+            let _ = server.read_packet().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            server
+                .send(&Response {
+                    json: "{}".to_owned(),
+                })
+                .await
+                .unwrap();
+            let (id, mut body) = server.read_packet().await.unwrap();
+            assert_eq!(id, Ping::ID);
+            let ping = Ping::read(&mut body).unwrap();
+            server
+                .send(&Pong {
+                    payload: ping.payload,
+                })
+                .await
+                .unwrap();
+        });
+
+        handshake(&mut client, "example.com", 25565, NextState::Status)
+            .await
+            .unwrap();
+        let got = status(&mut client).await.unwrap();
+        task.await.unwrap();
+        assert!(
+            got.latency < Duration::from_millis(300),
+            "only the Ping/Pong exchange is timed: {:?}",
+            got.latency
+        );
     }
 
     #[tokio::test]
@@ -1980,7 +2106,6 @@ mod tests {
         assert_eq!(result.json, "{}");
         assert_eq!(result.latency, Duration::MAX);
         assert_eq!(result.latency.as_millis() as i64, -1);
-        assert!(result.ping_sent_at.is_none());
         task.abort();
     }
 

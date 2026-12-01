@@ -692,6 +692,9 @@ impl NameplateCache {
                 FontTexture::UnicodePage(page) => {
                     upload_unicode_page(phase, gpu, assets, page).is_ok()
                 }
+                FontTexture::DefaultUnicodePage(page) => {
+                    upload_default_unicode_page(phase, gpu, assets, page).is_ok()
+                }
             };
             if !loaded {
                 self.failed_sheets.push(texture);
@@ -992,12 +995,19 @@ pub fn font_texture_key(texture: FontTexture) -> String {
 #[must_use]
 pub fn font_texture_key_str(texture: FontTexture) -> &'static str {
     static PAGES: OnceLock<Vec<String>> = OnceLock::new();
+    static DEFAULT_PAGES: OnceLock<Vec<String>> = OnceLock::new();
     match texture {
         FontTexture::Ascii => "mc-ui/nameplate/ascii",
         FontTexture::StandardGalactic => "mc-ui/nameplate/ascii_sga",
         FontTexture::UnicodePage(page) => PAGES.get_or_init(|| {
             (0..=255u16)
                 .map(|page| format!("mc-ui/nameplate/unicode_page_{page:02x}"))
+                .collect()
+        })[usize::from(page)]
+        .as_str(),
+        FontTexture::DefaultUnicodePage(page) => DEFAULT_PAGES.get_or_init(|| {
+            (0..=255u16)
+                .map(|page| format!("mc-ui/nameplate/default_unicode_page_{page:02x}"))
                 .collect()
         })[usize::from(page)]
         .as_str(),
@@ -1041,6 +1051,39 @@ pub fn upload_unicode_page(
     phase.upload_font_texture(
         gpu,
         &font_texture_key(FontTexture::UnicodePage(page)),
+        &img.into_raw(),
+        width,
+        height,
+    );
+    Ok(())
+}
+
+/// Upload the default pack's `unicode_page_XX.png` (the lowest pack that has it), for glyphs a
+/// resource pack's own page leaves blank ([`FontTexture::DefaultUnicodePage`]).
+///
+/// # Errors
+/// [`UiError::FontAsset`] when no pack has the page, [`UiError::FontTexture`] when it will not
+/// decode as a PNG.
+pub fn upload_default_unicode_page(
+    phase: &mut NameplatePhase,
+    gpu: &Gpu,
+    assets: &ResourceManager,
+    page: u8,
+) -> Result<(), UiError> {
+    let texture = FontTexture::DefaultUnicodePage(page);
+    let location = texture.location();
+    let resource = crate::font::font_texture_resource(assets, texture)
+        .map_err(|e| UiError::FontAsset(location.to_string(), e))?;
+    let img = mc_assets::decode_texture_png(&resource.data)
+        .map_err(|e| UiError::FontTexture {
+            location: location.to_string(),
+            reason: e.to_string(),
+        })?
+        .to_rgba8();
+    let (width, height) = (img.width(), img.height());
+    phase.upload_font_texture(
+        gpu,
+        &font_texture_key(texture),
         &img.into_raw(),
         width,
         height,
@@ -1102,6 +1145,11 @@ pub fn ensure_textures(
             }
             FontTexture::UnicodePage(page) => {
                 if upload_unicode_page(phase, gpu, assets, page).is_err() {
+                    missing.push(texture);
+                }
+            }
+            FontTexture::DefaultUnicodePage(page) => {
+                if upload_default_unicode_page(phase, gpu, assets, page).is_err() {
                     missing.push(texture);
                 }
             }

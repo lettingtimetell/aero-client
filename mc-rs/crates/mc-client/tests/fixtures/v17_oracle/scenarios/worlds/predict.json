@@ -1,0 +1,26 @@
+{
+  "about": "Stone floor, top face y = 64, over chunk columns -1..1, with one set-up per local prediction: cakes with four bites at (2, 64, 2) and (26, 64, 2); an upper door half (meta 8) on white wool at (6, 64..65, 2); a ladder corner at (10, 64, 2) with stone north (10, 64, 1) and west (9, 64, 2); glass at (15, 64, 2) with stone at (14, 64, 1) beside the torch cell (14, 64, 2); podzol (dirt meta 2) in the floor at (18, 63, 2); a two-layer snow layer at (22, 64, 2); a stone dig target at (2, 64, 6); still water sources in the floor at (6, 63, 6), (10, 63, 6) and (14, 63, 6); an eight-layer snow layer at (18, 64, 6); a chest (meta 2) at (2, 64, 10); a repeater at (22, 64, 10); a two-layer snow layer at (26, 64, 6) with a stone block east of it at (27, 64, 6).",
+  "chunks": [-1, 1],
+  "boxes": [
+    [-16, 60, -16, 31, 63, 31, 1],
+    [2, 64, 2, 2, 64, 2, 92, 4],
+    [26, 64, 2, 26, 64, 2, 92, 4],
+    [6, 64, 2, 6, 64, 2, 35, 0],
+    [6, 65, 2, 6, 65, 2, 64, 8],
+    [10, 64, 1, 10, 64, 1, 1],
+    [9, 64, 2, 9, 64, 2, 1],
+    [15, 64, 2, 15, 64, 2, 20, 0],
+    [14, 64, 1, 14, 64, 1, 1],
+    [18, 63, 2, 18, 63, 2, 3, 2],
+    [22, 64, 2, 22, 64, 2, 78, 1],
+    [2, 64, 6, 2, 64, 6, 1],
+    [6, 63, 6, 6, 63, 6, 9, 0],
+    [10, 63, 6, 10, 63, 6, 9, 0],
+    [14, 63, 6, 14, 63, 6, 9, 0],
+    [18, 64, 6, 18, 64, 6, 78, 7],
+    [2, 64, 10, 2, 64, 10, 54, 2],
+    [22, 64, 10, 22, 64, 10, 93, 0],
+    [26, 64, 6, 26, 64, 6, 78, 1],
+    [27, 64, 6, 27, 64, 6, 1]
+  ]
+}

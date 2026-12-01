@@ -30,8 +30,19 @@
 //! | `TileEntityBeaconRenderer` | [`super::tile::BeaconPhase`], registered alongside this one |
 //! | `TileEntityMobSpawnerRenderer` | `mc-client`, which owns the `RenderManager` the miniature mob needs |
 //! | `TileEntityPistonRenderer` | [`emit_baked_block_model`] from `mc-client`'s piston branch |
+//!
+//! # The cracks
+//!
+//! `RenderGlobal.renderEntities:708-739` draws the breaking cracks of chests, ender chests, signs
+//! and skulls itself, after every tile entity: the same renderer runs once more per damaged block
+//! under `preRenderDamagedBlocks`' state, with the destroy stage for its texture.
+//! [`TilePhase::push_crack`] queues those draws and [`TileCracks`] records them, at
+//! [`TilePhase::CRACK_ORDER`]: after the tile entities, the beacon beams, the name tags and the
+//! sign text, and before the selection box and the other blocks' cracks.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -41,8 +52,9 @@ use mc_math::{BlockPos, Facing, JavaRandom};
 
 use crate::context::{Gpu, DEPTH_FORMAT};
 use crate::frame::Camera;
-use crate::pipeline::{PassTarget, RenderPhase};
+use crate::pipeline::{PassTarget, PhaseList, PhaseOrder, RenderPhase};
 use crate::sky::lightmap::{Lightmap, LightmapParams};
+use crate::terrain::overlay::CRACK_DEPTH_BIAS;
 
 use super::models::{passive::HorseModel, passive::HorseRenderState, tileent, ModelKind};
 use super::tile::{
@@ -1468,6 +1480,189 @@ pub fn piston_blend_state() -> wgpu::BlendState {
     }
 }
 
+/// The ten destroy stages' textures, as the tile entity renderers bind them: one file each.
+///
+/// java: `TileEntitySpecialRenderer.DESTROY_STAGES`.
+pub const DESTROY_STAGE_TEXTURES: [&str; 10] = [
+    "textures/blocks/destroy_stage_0.png",
+    "textures/blocks/destroy_stage_1.png",
+    "textures/blocks/destroy_stage_2.png",
+    "textures/blocks/destroy_stage_3.png",
+    "textures/blocks/destroy_stage_4.png",
+    "textures/blocks/destroy_stage_5.png",
+    "textures/blocks/destroy_stage_6.png",
+    "textures/blocks/destroy_stage_7.png",
+    "textures/blocks/destroy_stage_8.png",
+    "textures/blocks/destroy_stage_9.png",
+];
+
+/// Which faces of a tile entity's model its crack is drawn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrackFaces {
+    /// The faces turned to the camera.
+    ///
+    /// java: `EntityRenderer.renderWorldPass:1328` enables `GL_CULL_FACE` for the whole world
+    /// pass, and the chest, ender chest and sign renderers leave it on. The opaque draw needs no
+    /// culling (a back face is behind its own box), but the crack does: next to a silhouette the
+    /// polygon offset of a steep back face would pull it in front of the face that hides it.
+    Front,
+    /// Both sides of every face. java: `TileEntitySkullRenderer.renderSkull:102`, `disableCull()`.
+    Both,
+}
+
+/// java: `RenderGlobal.preRenderDamagedBlocks:1799`, `tryBlendFuncSeparate(774, 768, 1, 0)`:
+/// `GL_DST_COLOR, GL_SRC_COLOR` for the colour (what is on screen times twice the crack) and
+/// `GL_ONE, GL_ZERO` for the alpha.
+#[must_use]
+pub fn crack_blend_state() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Dst,
+            dst_factor: wgpu::BlendFactor::Src,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::Zero,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
+/// How many cracks in one plane are told apart ([`TilePhase::push_crack`]'s `level`).
+const CRACK_LEVELS: u8 = 8;
+
+/// The most crack vertices one frame queues, some nine thousand chests' worth: a server can name
+/// any number of breakers, and a vertex buffer has a size limit.
+const MAX_CRACK_VERTICES: usize = 1 << 20;
+
+/// The cracks' depth bias: vanilla's polygon offset at level 0, and a hair more for each level.
+///
+/// The step only has to outdo what separates the interpolated depths of two faces in one plane:
+/// the last bits of the depth (on some GPUs more than two units of them, from forty blocks away),
+/// and the sub-pixel grid the rasteriser moves their corners to (a few thousandths of the depth
+/// one pixel spans). It stays far below the three pixels' worth of depth the offset itself is, so
+/// nothing else can tell the levels apart.
+fn crack_depth_bias(level: u8) -> wgpu::DepthBiasState {
+    wgpu::DepthBiasState {
+        constant: CRACK_DEPTH_BIAS.constant - 4 * i32::from(level),
+        slope_scale: CRACK_DEPTH_BIAS.slope_scale - 0.1 * f32::from(level),
+        clamp: CRACK_DEPTH_BIAS.clamp,
+    }
+}
+
+/// The cracks' pipelines, one per cull state and level; the levels above the first are built when
+/// a chest is first mined, or first mined by two. Each with and without depth writes.
+struct CrackPipelines {
+    shader: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    /// [`CrackFaces::Front`], by level: those that write depth, those that do not.
+    front: [Vec<wgpu::RenderPipeline>; 2],
+    /// [`CrackFaces::Both`], likewise.
+    both: [Vec<wgpu::RenderPipeline>; 2],
+    /// [`TilePhase::set_crack_depth_writes`]: which half is built and drawn with.
+    depth_writes: bool,
+}
+
+impl CrackPipelines {
+    fn new(gpu: &Gpu, shader: wgpu::ShaderModule, layout: wgpu::PipelineLayout) -> Self {
+        let mut pipelines = Self {
+            shader,
+            layout,
+            front: [Vec::new(), Vec::new()],
+            both: [Vec::new(), Vec::new()],
+            depth_writes: true,
+        };
+        pipelines.prepare_first(gpu);
+        pipelines
+    }
+
+    fn list(&self, faces: CrackFaces) -> &Vec<wgpu::RenderPipeline> {
+        let lists = match faces {
+            CrackFaces::Front => &self.front,
+            CrackFaces::Both => &self.both,
+        };
+        &lists[usize::from(!self.depth_writes)]
+    }
+
+    /// Builds what one breaker's cracks draw with, so that the frame a tile entity is first mined
+    /// builds nothing.
+    fn prepare_first(&mut self, gpu: &Gpu) {
+        self.prepare(gpu, CrackFaces::Front, 1);
+        self.prepare(gpu, CrackFaces::Both, 0);
+    }
+
+    /// Builds what is missing up to `level`.
+    fn prepare(&mut self, gpu: &Gpu, faces: CrackFaces, level: u8) {
+        while self.list(faces).len() <= usize::from(level) {
+            let pipeline = self.build(gpu, faces, self.list(faces).len() as u8);
+            let lists = match faces {
+                CrackFaces::Front => &mut self.front,
+                CrackFaces::Both => &mut self.both,
+            };
+            lists[usize::from(!self.depth_writes)].push(pipeline);
+        }
+    }
+
+    /// java: `preRenderDamagedBlocks` around the tile entity renderers: the multiply blend, the
+    /// polygon offset and the depth writes those renderers leave on (`TileEntityChestRenderer:38`
+    /// sets `depthMask(true)` itself). Same shader as the opaque draw: the crack is lit by the
+    /// same two lights and the same lightmap, and the alpha test is the same `> 0.1`.
+    fn build(&self, gpu: &Gpu, faces: CrackFaces, level: u8) -> wgpu::RenderPipeline {
+        gpu.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mc-render tile crack pipeline"),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(TILE_VERTEX_LAYOUT)],
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: match faces {
+                        CrackFaces::Front => Some(wgpu::Face::Back),
+                        CrackFaces::Both => None,
+                    },
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(self.depth_writes),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: crack_depth_bias(level),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: gpu.sample_count(),
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: gpu.config.format,
+                        blend: Some(crack_blend_state()),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+}
+
+/// A contiguous run of crack vertices sharing one destroy stage, cull state and level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CrackBatch {
+    texture: &'static str,
+    faces: CrackFaces,
+    level: u8,
+    start: u32,
+    end: u32,
+}
+
 /// A contiguous run of vertices sharing one texture and one blend state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DrawBatch {
@@ -1489,6 +1684,7 @@ pub struct TilePhase {
     /// [`Self::pipeline`] with back-face culling, for [`TileBlend::OpaqueCulled`].
     culled_pipeline: wgpu::RenderPipeline,
     piston_pipeline: wgpu::RenderPipeline,
+    crack_pipelines: CrackPipelines,
     portal_pipeline_sky: wgpu::RenderPipeline,
     portal_pipeline_additive: wgpu::RenderPipeline,
     texture_layout: wgpu::BindGroupLayout,
@@ -1505,6 +1701,11 @@ pub struct TilePhase {
     buffer: Option<wgpu::Buffer>,
     capacity: u64,
     uploaded: u32,
+    crack_verts: Vec<TileVertex>,
+    crack_batches: Vec<CrackBatch>,
+    crack_buffer: Option<wgpu::Buffer>,
+    crack_capacity: u64,
+    crack_uploaded: u32,
     portal_verts: Vec<EndPortalVertex>,
     portal_batches: Vec<PortalBatch>,
     portal_buffer: Option<wgpu::Buffer>,
@@ -1527,6 +1728,22 @@ struct PortalBatch {
 impl TilePhase {
     /// The texture key used when a tile entity's real texture is not resident yet.
     pub const FALLBACK_TEXTURE: &'static str = "mc-render/tile/fallback";
+
+    /// Where [`TileCracks`] records: after everything `RenderGlobal.renderEntities` draws before
+    /// its damaged-block loop (entities with their name tags, tile entities with their sign text,
+    /// beacon beams), before the selection box and `drawBlockDamageTexture`
+    /// ([`PhaseOrder::BLOCK_OVERLAY`]).
+    pub const CRACK_ORDER: PhaseOrder = PhaseOrder(347);
+
+    /// Registers the cracks of `tiles`' tile entities.
+    pub fn install_cracks(tiles: &Rc<RefCell<TilePhase>>, phases: &mut PhaseList) {
+        phases.insert(
+            Self::CRACK_ORDER,
+            Box::new(TileCracks {
+                tiles: Rc::clone(tiles),
+            }),
+        );
+    }
 
     /// Builds the pipeline with Java's global upload-time anaglyph switch selected.
     ///
@@ -1814,6 +2031,7 @@ impl TilePhase {
             build_portal_pipeline("mc-render end portal/sky", portal_sky_blend);
         let portal_pipeline_additive =
             build_portal_pipeline("mc-render end portal/additive", portal_additive_blend);
+        let crack_pipelines = CrackPipelines::new(gpu, shader.clone(), layout.clone());
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("mc-render tile sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -1865,6 +2083,7 @@ impl TilePhase {
             pipeline,
             culled_pipeline,
             piston_pipeline,
+            crack_pipelines,
             portal_pipeline_sky,
             portal_pipeline_additive,
             texture_layout,
@@ -1880,6 +2099,11 @@ impl TilePhase {
             buffer: None,
             capacity: 0,
             uploaded: 0,
+            crack_verts: Vec::new(),
+            crack_batches: Vec::new(),
+            crack_buffer: None,
+            crack_capacity: 0,
+            crack_uploaded: 0,
             portal_verts: Vec::new(),
             portal_batches: Vec::new(),
             portal_buffer: None,
@@ -1932,6 +2156,26 @@ impl TilePhase {
         height: u32,
         options: &mc_assets::TextureMetadata,
     ) {
+        self.upload_sampled(gpu, key, rgba, width, height, options, false);
+    }
+
+    /// [`Self::upload_texture_with_options`]; `repeat` gives a sheet without sidecar settings
+    /// vanilla's own wrap mode, which only the cracks' texture matrix can tell from a clamp.
+    ///
+    /// java: `SimpleTexture.loadTexture` -> `TextureUtil.uploadTextureImageAllocate(.., blur,
+    /// clamp)`: `GL_REPEAT` unless the sidecar asks for a clamp, `GL_NEAREST` unless it asks for a
+    /// blur, no mipmaps.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_sampled(
+        &mut self,
+        gpu: &Gpu,
+        key: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        options: &mc_assets::TextureMetadata,
+        repeat: bool,
+    ) {
         assert_eq!(
             rgba.len(),
             (width as usize) * (height as usize) * 4,
@@ -1975,7 +2219,7 @@ impl TilePhase {
             },
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let option_sampler = if *options == mc_assets::TextureMetadata::default() {
+        let option_sampler = if !repeat && *options == mc_assets::TextureMetadata::default() {
             None
         } else {
             Some(gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2121,6 +2365,32 @@ impl TilePhase {
         resources: &mc_assets::ResourceManager,
         path: &str,
     ) -> bool {
+        self.load_sampled(gpu, resources, path, false)
+    }
+
+    /// Loads destroy stage `stage`'s texture if it is not resident yet, as the standalone texture
+    /// the tile entity renderers bind (it repeats: the texture matrix runs it past 0..1).
+    ///
+    /// `false` means it could not be read; [`Self::push_crack`] then draws with the missing
+    /// texture, which is what `TextureManager.bindTexture` binds in its place.
+    pub fn load_crack_texture(
+        &mut self,
+        gpu: &Gpu,
+        resources: &mc_assets::ResourceManager,
+        stage: u8,
+    ) -> bool {
+        DESTROY_STAGE_TEXTURES
+            .get(usize::from(stage))
+            .is_some_and(|path| self.load_sampled(gpu, resources, path, true))
+    }
+
+    fn load_sampled(
+        &mut self,
+        gpu: &Gpu,
+        resources: &mc_assets::ResourceManager,
+        path: &str,
+        repeat: bool,
+    ) -> bool {
         if self.has_texture(path) {
             return true;
         }
@@ -2144,7 +2414,15 @@ impl TilePhase {
         else {
             return false;
         };
-        self.upload_texture_with_options(gpu, path, &image.into_raw(), width, height, &options);
+        self.upload_sampled(
+            gpu,
+            path,
+            &image.into_raw(),
+            width,
+            height,
+            &options,
+            repeat,
+        );
         true
     }
 
@@ -2189,6 +2467,8 @@ impl TilePhase {
     pub fn begin(&mut self) {
         self.verts.clear();
         self.batches.clear();
+        self.crack_verts.clear();
+        self.crack_batches.clear();
         self.portal_verts.clear();
         self.portal_batches.clear();
     }
@@ -2221,6 +2501,66 @@ impl TilePhase {
                 end,
             }),
         }
+    }
+
+    /// Queues one tile entity's crack: its model under the destroy stage's texture matrix
+    /// ([`remap_destroy_stage_uvs`]), to be multiplied into what is on screen when
+    /// [`TileCracks`] records. Cracks draw in the order they are queued.
+    ///
+    /// java: one `renderTileEntity(te, partialTicks, stage)` of `RenderGlobal.renderEntities:735`.
+    ///
+    /// Two cracks whose *different* faces share a plane need different levels, the later one the
+    /// higher. A chest's base reaches a sixteenth of a block up into the closed lid, so the base's
+    /// crack lands on the lid's there, which `LEQUAL` lets it because their depths are equal. They
+    /// are equal up to the last bits of two interpolations, and without a level those bits pick
+    /// the pixels the second crack gets (as they do in vanilla: that strip of a chest flickers).
+    pub fn push_crack(&mut self, stage: u8, faces: CrackFaces, level: u8, verts: &[TileVertex]) {
+        let Some(&path) = DESTROY_STAGE_TEXTURES.get(usize::from(stage)) else {
+            return;
+        };
+        let level = level.min(CRACK_LEVELS - 1);
+        if verts.is_empty() || self.crack_verts.len() + verts.len() > MAX_CRACK_VERTICES {
+            return;
+        }
+        let texture = if self.textures.contains_key(path) {
+            path
+        } else {
+            Self::FALLBACK_TEXTURE
+        };
+        let start = self.crack_verts.len() as u32;
+        self.crack_verts.extend_from_slice(verts);
+        let end = self.crack_verts.len() as u32;
+        match self.crack_batches.last_mut() {
+            Some(batch)
+                if batch.texture == texture && batch.faces == faces && batch.level == level =>
+            {
+                batch.end = end;
+            }
+            _ => self.crack_batches.push(CrackBatch {
+                texture,
+                faces,
+                level,
+                start,
+                end,
+            }),
+        }
+    }
+
+    /// Crack vertices and draw calls queued this frame.
+    #[must_use]
+    pub fn crack_counts(&self) -> (usize, usize) {
+        (self.crack_verts.len(), self.crack_batches.len())
+    }
+
+    /// Whether this frame's cracks write their depth. They do (the default) as vanilla's do.
+    ///
+    /// Their polygon offset takes that depth past whatever is drawn a hair in front of a tilted
+    /// face, and cuts a hole into it under every crack texel. Vanilla's one-pixel selection line
+    /// is cut like that. The Block Overlay mod's fill and wide outline
+    /// ([`SelectionStyle`](crate::terrain::styled_outline::SelectionStyle)) lie there as well and
+    /// are to stay whole, so the cracks do not write while it draws them.
+    pub fn set_crack_depth_writes(&mut self, on: bool) {
+        self.crack_pipelines.depth_writes = on;
     }
 
     /// Queues one end portal's sixteen layered quads.
@@ -2270,6 +2610,28 @@ impl TilePhase {
             }
             if let Some(buf) = &self.buffer {
                 gpu.write_buffer_staged(buf, 0, bytemuck::cast_slice(&self.verts));
+            }
+        }
+
+        self.crack_uploaded = self.crack_verts.len() as u32;
+        self.crack_pipelines.prepare_first(gpu);
+        for batch in &self.crack_batches {
+            self.crack_pipelines.prepare(gpu, batch.faces, batch.level);
+        }
+        if !self.crack_verts.is_empty() {
+            let needed = std::mem::size_of_val(&self.crack_verts[..]) as u64;
+            if self.crack_capacity < needed || self.crack_buffer.is_none() {
+                let cap = needed.next_power_of_two().max(4096);
+                self.crack_buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mc-render tile crack vertices"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.crack_capacity = cap;
+            }
+            if let Some(buf) = &self.crack_buffer {
+                gpu.write_buffer_staged(buf, 0, bytemuck::cast_slice(&self.crack_verts));
             }
         }
 
@@ -2417,6 +2779,76 @@ impl TilePhase {
                     pass.draw(batch.start..batch.end, 0..1);
                 }
             }
+        }
+    }
+}
+
+/// The tile entities' breaking cracks, recorded at [`TilePhase::CRACK_ORDER`]
+/// ([`TilePhase::install_cracks`]). Skipped while no tile entity is being broken.
+pub struct TileCracks {
+    tiles: Rc<RefCell<TilePhase>>,
+}
+
+impl RenderPhase for TileCracks {
+    fn name(&self) -> &'static str {
+        "tile entity cracks"
+    }
+
+    fn enabled(&self) -> bool {
+        let tiles = self.tiles.borrow();
+        tiles.enabled && tiles.crack_uploaded > 0
+    }
+
+    fn record(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        _cam: &Camera,
+    ) {
+        self.tiles
+            .borrow()
+            .record_cracks(gpu, PassTarget::Own { enc, view });
+    }
+
+    // One pass, nothing else on the encoder: it joins the world pass.
+    fn shares_world_pass(&self) -> bool {
+        true
+    }
+
+    fn record_into_pass(&mut self, gpu: &Gpu, pass: &mut wgpu::RenderPass<'static>, _cam: &Camera) {
+        self.tiles
+            .borrow()
+            .record_cracks(gpu, PassTarget::Shared(pass));
+    }
+}
+
+impl TilePhase {
+    /// [`TileCracks`]' draws, into a pass of its own or the shared world pass.
+    fn record_cracks(&self, gpu: &Gpu, target: PassTarget<'_>) {
+        let Some(buf) = self
+            .crack_buffer
+            .as_ref()
+            .filter(|_| self.crack_uploaded > 0)
+        else {
+            return;
+        };
+        let mut own = None;
+        let pass = target.begin(gpu, "tile entity cracks", &mut own);
+        pass.set_bind_group(0, gpu.camera_bind_group(), &[]);
+        pass.set_bind_group(2, &self.lightmap_bind_group, &[]);
+        pass.set_vertex_buffer(0, buf.slice(..));
+        for batch in &self.crack_batches {
+            let pipelines = self.crack_pipelines.list(batch.faces);
+            let (Some(tex), Some(pipeline)) = (
+                self.textures.get(batch.texture),
+                pipelines.get(usize::from(batch.level)),
+            ) else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &tex.bind_group, &[]);
+            pass.draw(batch.start..batch.end, 0..1);
         }
     }
 }
@@ -2807,6 +3239,28 @@ impl TileModels {
         variant.texture()
     }
 
+    /// The model a skull's crack is drawn on, whatever the skull's type.
+    ///
+    /// java: `TileEntitySkullRenderer.renderSkull:44-96`: `modelbase` starts as `skeletonHead` and
+    /// only the branch that binds a skin replaces it (zombie and player heads). With a destroy
+    /// stage that branch is skipped, so every skull's crack lies on the 64x32 head: no hat layer,
+    /// and a zombie's or player's crack under the 32-texel sheet height.
+    pub fn emit_skull_crack(
+        &mut self,
+        rel: Vec3,
+        metadata: u8,
+        rotation: u8,
+        out: &mut Vec<EntityVertex>,
+    ) {
+        let mount = SkullMount::from_meta(metadata);
+        let (base, yaw) = skull_transform(rel, mount, skull_rotation_degrees(rotation));
+        let params = AnimParams {
+            net_head_yaw: yaw,
+            ..AnimParams::still()
+        };
+        self.skeleton_head.pose_and_render(&params, base, out);
+    }
+
     /// Emit a placed skull and resolve its texture binding in the same render-side seam.  A
     /// player skull's `BuiltinSkullOwner` is optional because Java uses the legacy Steve texture
     /// when `getPlayerProfile()` is absent; non-player variants ignore the owner and retain their
@@ -2974,6 +3428,24 @@ pub fn project_enchant_book_vertex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// java: `doPolygonOffset(-3.0F, -3.0F)`. A level moves its crack in front of the levels below
+    /// it and no further: all of them stay within a pixel's worth of depth of vanilla's offset, so
+    /// what hides a crack hides its every level.
+    #[test]
+    fn the_crack_bias_is_vanillas_and_each_level_a_hair_nearer() {
+        let bias = crack_depth_bias(0);
+        assert_eq!(
+            (bias.constant, bias.slope_scale, bias.clamp),
+            (-3, -3.0, 0.0)
+        );
+        for level in 1..CRACK_LEVELS {
+            let (below, here) = (crack_depth_bias(level - 1), crack_depth_bias(level));
+            assert!(here.constant < below.constant, "level {level}");
+            assert!(here.slope_scale < below.slope_scale, "level {level}");
+            assert!(here.slope_scale > -4.0, "level {level}");
+        }
+    }
 
     /// 06-entity-batch U2: the object pass now reuses the client's retained `TileModels` (shared
     /// with the TESR pass) instead of building a fresh set every frame. That is only sound if a

@@ -18,7 +18,7 @@ use mc_math::{floor_f64, Aabb, BlockPos};
 use mc_world::World;
 
 use crate::collision::{
-    add_block_boxes_for, append_entity_collision_boxes, EntityCollisionCandidate,
+    add_block_boxes_for, append_entity_collision_boxes, EntityCollisionCandidate, LILY_PAD_ID,
 };
 
 /// java17: the `World.getCollidingBoundingBoxes` coordinate limit, `-30000000 <= x < 30000000`.
@@ -42,6 +42,28 @@ pub fn collision_boxes(
     w: &World,
     mask: &Aabb,
     entities: &[EntityCollisionCandidate],
+    out: &mut Vec<Aabb>,
+) {
+    collision_boxes_impl(w, mask, entities, false, out);
+}
+
+/// [`collision_boxes`] for a moving boat: java17 `BlockLilyPad.addCollisionBoxesToList`
+/// (`block/BlockLilyPad.java:30-36`) adds no box for an `EntityBoat`, so a boat passes over lily
+/// pads.
+pub fn collision_boxes_for_boat(
+    w: &World,
+    mask: &Aabb,
+    entities: &[EntityCollisionCandidate],
+    out: &mut Vec<Aabb>,
+) {
+    collision_boxes_impl(w, mask, entities, true, out);
+}
+
+fn collision_boxes_impl(
+    w: &World,
+    mask: &Aabb,
+    entities: &[EntityCollisionCandidate],
+    boat: bool,
     out: &mut Vec<Aabb>,
 ) {
     let x0 = floor_f64(mask.min.x);
@@ -76,14 +98,14 @@ pub fn collision_boxes(
                         None => w.block_at(pos),
                     }
                 };
-                if state != BlockState::AIR {
+                if state != BlockState::AIR && !(boat && state.block().0 == LILY_PAD_ID) {
                     add_block_boxes(w, pos, state, mask, out);
                 }
             }
         }
     }
 
-    append_entity_collision_boxes(mask, entities, out);
+    append_entity_collision_boxes(mask, &mask.expand_as_given(0.25, 0.25, 0.25), entities, out);
 }
 
 /// One block's collision boxes in 1.7.10: the three shapes that differ, else 1.8.9's.
@@ -266,6 +288,23 @@ mod tests {
                 && b.max.y <= f64::from(pos.y + 2)
         });
         out
+    }
+
+    /// java17 `BlockLilyPad.addCollisionBoxesToList` (`block/BlockLilyPad.java:30-36`): no box
+    /// for a boat, the thin one for anything else.
+    #[test]
+    fn a_boat_meets_no_lily_pad_box() {
+        let mut w = World::new();
+        scene::set_block(&mut w, BlockPos::new(0, 64, 0), state("waterlily", 0));
+        let mask = Aabb::from_bounds(-0.5, 63.5, -0.5, 1.5, 65.5, 1.5);
+        let (mut generic, mut boat) = (Vec::new(), Vec::new());
+        collision_boxes(&w, &mask, &[], &mut generic);
+        collision_boxes_for_boat(&w, &mask, &[], &mut boat);
+        assert_eq!(
+            generic,
+            vec![Aabb::from_bounds(0.0, 64.0, 0.0, 1.0, 64.015625, 1.0)]
+        );
+        assert!(boat.is_empty());
     }
 
     #[test]

@@ -1,0 +1,14 @@
+{
+  "name": "predict_anvil_chest",
+  "about": "An anvil placed facing yaw 0 (1.7.10's BlockAnvil.onBlockPlacedBy: metadata 3; 1.8.9: 1, the same box), then a chest placed south of another chest while facing north along the pair: 1.7.10's BlockChest.onBlockPlacedBy writes nothing, so the chest keeps metadata 0 (stored facing north); 1.8.9 faces it to the player (3).",
+  "world": "predict",
+  "spawn": [22.5, 64.0, 4.5, 0.0, 39.0],
+  "setup": [{"slot": 36, "item": 145}, {"slot": 37, "item": 54}],
+  "watch": [[22, 64, 6], [2, 64, 11], [2, 64, 10]],
+  "steps": [
+    {"hold": 2},
+    {"note": "the anvil", "tap": ["use"], "hold": 4},
+    {"note": "the chest", "tap": ["hotbar2"], "in": [{"posLook": [2.5, 64.0, 13.5, 180.0, 39.0]}], "hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

@@ -24,6 +24,22 @@
 //! none shows. On, it sits one pixel down and right like a letter's, in every text with a
 //! shadow. It applies **whether or not the Chat module is on**; default on by design, off is
 //! vanilla. The client half is `mc-client/src/app/mods/w18_fa.rs`.
+//!
+//! [`UNICODE_SYMBOLS`] ("Unicode font for symbols"): symbols are drawn the way the unicode
+//! font draws them. Vanilla 1.8.9 already takes every character outside `ascii.png`'s 256
+//! (hearts, arrows, `˄ ˅ ˂ ˃ ▲ ▼`) from the unicode pages, but with the default font's
+//! offsets: its shadow a whole pixel off (hidden under it in vanilla, a whole pixel down and
+//! right with Symbol shadows) and a bold copy a whole pixel right, where the unicode font uses
+//! half a pixel, one texel of its 16-pixel cells. On, a symbol takes the unicode font's half
+//! pixel (its shadow only where Symbol shadows shows it), and a character inside the 256
+//! whose cell the resource pack left empty (vanilla draws nothing there, one pixel wide)
+//! comes from the unicode font with its width. A resource pack can also ship its own
+//! `unicode_page_XX.png`; where that page leaves a cell empty that the game's own page draws
+//! (vanilla draws nothing there), the character comes from the game's page with the game's
+//! width, while a cell the pack draws keeps the pack's drawing. Like Symbol shadows it is a
+//! property of the font, so it applies to all text and **whether or not the Chat module is
+//! on**; off (the default) is vanilla. The client half is
+//! `mc-client/src/app/mods/w28_symbols.rs`.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -38,8 +54,10 @@ pub const HISTORY_MIN: f32 = 100.0;
 pub const HISTORY_MAX: f32 = 5000.0;
 /// "Symbol shadows": the option id.
 pub const SYMBOL_SHADOWS: &str = "symbol_shadows";
+/// "Unicode font for symbols": the option id.
+pub const UNICODE_SYMBOLS: &str = "unicode_symbols";
 
-static OPTIONS: [OptionDescriptor; 9] = [
+static OPTIONS: [OptionDescriptor; 10] = [
     OptionDescriptor {
         id: "stack",
         label: "Stack repeated messages",
@@ -122,6 +140,17 @@ static OPTIONS: [OptionDescriptor; 9] = [
                       letters, in chat and everywhere else text has one. Works even with Chat \
                       off. Off is vanilla: a symbol's shadow is hidden under it.",
     },
+    OptionDescriptor {
+        id: UNICODE_SYMBOLS,
+        label: "Unicode font for symbols",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(false),
+        description: "Draws symbols the way the unicode font does, in all text: their shadow \
+                      (with Symbol shadows on) and bold copy sit half a pixel off instead of a \
+                      whole one, and a character your resource pack leaves blank comes from \
+                      the unicode font, the game's own where the pack's is blank too. Works \
+                      even with Chat off. Off is vanilla.",
+    },
 ];
 
 /// The catalog entry.
@@ -158,6 +187,24 @@ mod tests {
             .expect("a heading");
         assert_eq!(group.title, "All text");
         let index = DESCRIPTOR.option_index(SYMBOL_SHADOWS).expect("index");
+        assert!(settings_layout(&DESCRIPTOR).options().any(|i| i == index));
+    }
+
+    /// "Unicode font for symbols" is off by default
+    /// (vanilla), works with the Chat mod off, and sits under "All text" with Symbol shadows.
+    #[test]
+    fn unicode_symbols_is_off_by_default_and_applies_to_all_text_with_chat_off() {
+        let option = DESCRIPTOR.option(UNICODE_SYMBOLS).expect("the option");
+        assert_eq!(option.default, OptionValue::Bool(false));
+        assert!(matches!(option.kind, OptionKind::Toggle));
+        assert_eq!(option.label, "Unicode font for symbols");
+        assert!(applies_while_off(DESCRIPTOR.id, UNICODE_SYMBOLS));
+        let group = groups_for(DESCRIPTOR.id)
+            .find(|group| group.options.contains(&UNICODE_SYMBOLS))
+            .expect("a heading");
+        assert_eq!(group.title, "All text");
+        assert_eq!(group.options, [SYMBOL_SHADOWS, UNICODE_SYMBOLS]);
+        let index = DESCRIPTOR.option_index(UNICODE_SYMBOLS).expect("index");
         assert!(settings_layout(&DESCRIPTOR).options().any(|i| i == index));
     }
 }

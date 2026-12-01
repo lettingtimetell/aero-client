@@ -188,6 +188,12 @@ impl ScrollList {
         self.amount_scrolled
     }
 
+    /// Put the scroll offset back where a list shown again had it. Like any offset it is clamped
+    /// when the list is next drawn (`GuiSlot.drawScreen` calls `bindAmountScrolled`).
+    pub fn set_amount_scrolled(&mut self, amount: f32) {
+        self.amount_scrolled = amount;
+    }
+
     /// Current scroll offset truncated to an integer, which is what all the layout maths uses.
     // java: GuiSlot.java:183 (getAmountScrolled)
     #[must_use]

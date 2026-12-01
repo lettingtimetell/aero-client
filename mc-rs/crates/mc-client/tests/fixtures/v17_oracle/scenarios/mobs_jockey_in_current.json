@@ -1,0 +1,16 @@
+{
+  "name": "mobs_jockey_in_current",
+  "about": "A skeleton riding a spider in the edge world's channel current, on a 1.7.10 client: the rider's motion is zeroed before each of its updates (Entity.updateRidden), which then run in full, so the current's push never builds up on it while the spider carries it along; after the S1B dismount the skeleton stands on the spider's top and falls back into the water with only one tick's motion.",
+  "world": "edge",
+  "spawn": [6.5, 64.0, 5.5, 90.0, 0.0],
+  "setup": [
+    {"spawnMob": [660, 52, 0.5, 63.0, 3.5, 0.0]},
+    {"spawnMob": [661, 51, 0.5, 63.0, 3.5, 0.0]}
+  ],
+  "watchEntities": [660, 661],
+  "steps": [
+    {"hold": 2},
+    {"note": "the skeleton mounts the spider", "in": [{"attach": [661, 660]}], "hold": 40},
+    {"note": "and gets off", "in": [{"attach": [661, -1]}], "hold": 20}
+  ]
+}

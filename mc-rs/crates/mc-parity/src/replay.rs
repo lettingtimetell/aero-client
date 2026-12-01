@@ -24,15 +24,26 @@
 //!
 //! Point 3 is exactly what S06's "golden test against captured vanilla traffic" wanted and
 //! could not have. With a real capture in hand this module answers it in one call.
+//!
+//! # Which protocol
+//!
+//! A capture's header names the protocol it was recorded with, and [`Replayer`] decodes with
+//! that protocol's packets: protocol 5 (1.7.10) through `mc_protocol::v5`, any other number
+//! through the protocol-47 (1.8.9) types. The two share the handshake, the status packets and
+//! the login's start, disconnect and success; protocol 5's encryption packets carry
+//! `i16`-prefixed byte arrays, it has no compression packet, and its Play packets are its own
+//! (java17: `network/EnumConnectionState.java`).
 
 use std::collections::BTreeMap;
 
 use mc_protocol::play::{C2SPlay, S2CPlay};
+use mc_protocol::v5::{self, C2SPlay5, S2CPlay5};
 use mc_protocol::{handshake, login, status, Packet, PacketBuffer, ProtoError, State};
+use mc_version::GameVersion;
 
 use crate::capture::{read_varint, Capture, Direction, Frame};
 
-/// One decoded packet, across every state and both directions.
+/// One decoded packet, across every state, both directions and both protocols.
 ///
 /// Play packets keep `mc-protocol`'s own dispatch enums rather than being flattened into a
 /// hundred variants here; the non-Play states have few enough packets to name individually.
@@ -55,6 +66,14 @@ pub enum Decoded {
     PlayClientbound(Box<S2CPlay>),
     /// Any of the 26 serverbound Play packets.
     PlayServerbound(Box<C2SPlay>),
+    /// Protocol 5's encryption request, whose byte arrays carry an `i16` length.
+    EncryptionRequestV5(v5::login::EncryptionRequest),
+    /// Protocol 5's encryption response, whose byte arrays carry an `i16` length.
+    EncryptionResponseV5(v5::login::EncryptionResponse),
+    /// Any of protocol 5's 65 clientbound Play packets.
+    PlayClientboundV5(Box<S2CPlay5>),
+    /// Any of protocol 5's 24 serverbound Play packets.
+    PlayServerboundV5(Box<C2SPlay5>),
 }
 
 impl Decoded {
@@ -75,6 +94,10 @@ impl Decoded {
             Decoded::SetCompression(_) => login::SetCompression::ID,
             Decoded::PlayClientbound(p) => p.id(),
             Decoded::PlayServerbound(p) => p.id(),
+            Decoded::EncryptionRequestV5(_) => v5::login::EncryptionRequest::ID,
+            Decoded::EncryptionResponseV5(_) => v5::login::EncryptionResponse::ID,
+            Decoded::PlayClientboundV5(p) => p.id(),
+            Decoded::PlayServerboundV5(p) => p.id(),
         }
     }
 
@@ -95,6 +118,10 @@ impl Decoded {
             Decoded::SetCompression(_) => "SetCompression",
             Decoded::PlayClientbound(_) => "PlayClientbound",
             Decoded::PlayServerbound(_) => "PlayServerbound",
+            Decoded::EncryptionRequestV5(_) => "EncryptionRequestV5",
+            Decoded::EncryptionResponseV5(_) => "EncryptionResponseV5",
+            Decoded::PlayClientboundV5(_) => "PlayClientboundV5",
+            Decoded::PlayServerboundV5(_) => "PlayServerboundV5",
         }
     }
 
@@ -118,6 +145,10 @@ impl Decoded {
             Decoded::SetCompression(p) => p.write(&mut body),
             Decoded::PlayClientbound(p) => p.write(&mut body),
             Decoded::PlayServerbound(p) => p.write(&mut body),
+            Decoded::EncryptionRequestV5(p) => p.write(&mut body),
+            Decoded::EncryptionResponseV5(p) => p.write(&mut body),
+            Decoded::PlayClientboundV5(p) => p.write(&mut body),
+            Decoded::PlayServerboundV5(p) => p.write(&mut body),
         }
         let mut out = Vec::with_capacity(body.as_slice().len() + 5);
         crate::capture::write_varint(&mut out, self.id());
@@ -136,24 +167,32 @@ pub struct DecodeOutcome {
     pub unread: usize,
 }
 
-/// Decode one captured frame.
+/// Decode one captured frame of a protocol-47 (1.8.9) capture.
 ///
 /// # Errors
 /// The underlying [`ProtoError`], or [`ProtoError::Eof`] when the frame is too short even to
 /// hold a packet-id varint.
 pub fn decode_frame(frame: &Frame) -> Result<DecodeOutcome, ProtoError> {
+    decode_frame_for(GameVersion::V1_8_9, frame)
+}
+
+/// Decode one captured frame of a capture recorded with `version`'s protocol.
+///
+/// # Errors
+/// As [`decode_frame`].
+pub fn decode_frame_for(version: GameVersion, frame: &Frame) -> Result<DecodeOutcome, ProtoError> {
     let Some((id, used)) = read_varint(&frame.payload) else {
         return Err(ProtoError::Eof("the packet id varint"));
     };
     let mut buf = PacketBuffer::from_slice(&frame.payload[used..]);
-    let packet = decode_body(frame.state, frame.direction, id, &mut buf)?;
+    let packet = decode_body_for(version, frame.state, frame.direction, id, &mut buf)?;
     Ok(DecodeOutcome {
         packet,
         unread: buf.remaining(),
     })
 }
 
-/// Decode a packet body, given its state, direction and id.
+/// Decode a protocol-47 (1.8.9) packet body, given its state, direction and id.
 ///
 /// Exposed separately from [`decode_frame`] so a live recorder — or a fuzz driver that
 /// synthesises `(state, direction, id)` triples directly — can use the same dispatch.
@@ -208,6 +247,60 @@ pub fn decode_body(
             Ok(Decoded::PlayServerbound(Box::new(C2SPlay::read(id, buf)?)))
         }
         _ => Err(unknown()),
+    }
+}
+
+/// [`decode_body`] for a capture recorded with `version`'s protocol.
+///
+/// # Errors
+/// As [`decode_body`].
+pub fn decode_body_for(
+    version: GameVersion,
+    state: State,
+    direction: Direction,
+    id: i32,
+    buf: &mut PacketBuffer,
+) -> Result<Decoded, ProtoError> {
+    match version {
+        GameVersion::V1_8_9 => decode_body(state, direction, id, buf),
+        GameVersion::V1_7_10 => decode_body_v5(state, direction, id, buf),
+    }
+}
+
+/// [`decode_body`] for protocol 5 (1.7.10). The handshake and the status packets are protocol
+/// 47's (java17 `network/EnumConnectionState.java:108-114`, `:210-219`). The login has protocol
+/// 47's packets but no `0x03`, since protocol 5 has no compression (`:220-230`), and its
+/// encryption pair carries `i16`-prefixed byte arrays. Play is protocol 5's own.
+fn decode_body_v5(
+    state: State,
+    direction: Direction,
+    id: i32,
+    buf: &mut PacketBuffer,
+) -> Result<Decoded, ProtoError> {
+    let unknown = || ProtoError::UnknownPacketId { state, id };
+    match (state, direction) {
+        (State::Handshaking | State::Status, _) => decode_body(state, direction, id, buf),
+        (State::Login, Direction::Serverbound) => match id {
+            0x00 => Ok(Decoded::LoginStart(login::LoginStart::read(buf)?)),
+            0x01 => Ok(Decoded::EncryptionResponseV5(
+                v5::login::EncryptionResponse::read(buf)?,
+            )),
+            _ => Err(unknown()),
+        },
+        (State::Login, Direction::Clientbound) => match id {
+            0x00 => Ok(Decoded::LoginDisconnect(login::Disconnect::read(buf)?)),
+            0x01 => Ok(Decoded::EncryptionRequestV5(
+                v5::login::EncryptionRequest::read(buf)?,
+            )),
+            0x02 => Ok(Decoded::LoginSuccess(login::LoginSuccess::read(buf)?)),
+            _ => Err(unknown()),
+        },
+        (State::Play, Direction::Clientbound) => Ok(Decoded::PlayClientboundV5(Box::new(
+            S2CPlay5::read(id, buf)?,
+        ))),
+        (State::Play, Direction::Serverbound) => Ok(Decoded::PlayServerboundV5(Box::new(
+            C2SPlay5::read(id, buf)?,
+        ))),
     }
 }
 
@@ -297,21 +390,31 @@ impl ReplayReport {
     }
 }
 
-/// Replays a capture through `mc-protocol`'s decoders.
+/// Replays a capture through `mc-protocol`'s decoders, those of the protocol it was recorded
+/// with.
 #[derive(Debug)]
 pub struct Replayer<'a> {
     capture: &'a Capture,
     direction: Option<Direction>,
+    version: GameVersion,
 }
 
 impl<'a> Replayer<'a> {
-    /// Replay every frame of `capture`.
+    /// Replay every frame of `capture`, decoded with the packets of the protocol its header
+    /// names: 1.7.10's for protocol 5, 1.8.9's for 47 and for a number neither version uses.
     #[must_use]
     pub fn new(capture: &'a Capture) -> Replayer<'a> {
         Replayer {
             capture,
             direction: None,
+            version: GameVersion::from_protocol(capture.meta.protocol).unwrap_or_default(),
         }
+    }
+
+    /// The version whose packets decode the frames.
+    #[must_use]
+    pub fn version(&self) -> GameVersion {
+        self.version
     }
 
     /// Restrict replay to one direction — useful when only the server's half is interesting.
@@ -348,7 +451,7 @@ impl<'a> Replayer<'a> {
                 ))
                 .or_default() += 1;
 
-            match decode_frame(frame) {
+            match decode_frame_for(self.version, frame) {
                 Ok(outcome) => {
                     report.decoded += 1;
                     let reencoded = outcome.packet.encode();
@@ -488,5 +591,56 @@ mod tests {
         let report = Replayer::new(&capture).run_with(|_, d| kinds.push(d.kind()));
         assert!(report.is_clean(), "{report:?}");
         assert_eq!(kinds, vec!["LoginStart", "PlayServerbound"]);
+    }
+
+    #[test]
+    fn the_header_protocol_selects_the_decoders() {
+        let capture = |protocol| {
+            Capture::new(CaptureMeta {
+                protocol,
+                address: "x".into(),
+                started_at_unix_millis: 0,
+            })
+        };
+        assert_eq!(Replayer::new(&capture(5)).version(), GameVersion::V1_7_10);
+        assert_eq!(Replayer::new(&capture(47)).version(), GameVersion::V1_8_9);
+        // A number neither version uses keeps the protocol-47 decoders.
+        assert_eq!(Replayer::new(&capture(340)).version(), GameVersion::V1_8_9);
+    }
+
+    /// Decode a login frame (a one-byte id, then the body) of `version`, with the bytes it left.
+    fn login_frame(
+        version: GameVersion,
+        direction: Direction,
+        frame: &[u8],
+    ) -> (Result<Decoded, ProtoError>, usize) {
+        let mut body = PacketBuffer::from_slice(&frame[1..]);
+        let id = i32::from(frame[0]);
+        let decoded = decode_body_for(version, State::Login, direction, id, &mut body);
+        (decoded, body.remaining())
+    }
+
+    #[test]
+    fn protocol_5_logs_in_without_compression_and_with_short_prefixed_arrays() {
+        let compression = Decoded::SetCompression(login::SetCompression { threshold: 256 });
+        let frame = compression.encode();
+        let (as_1_8_9, _) = login_frame(GameVersion::V1_8_9, Direction::Clientbound, &frame);
+        assert_eq!(as_1_8_9.unwrap(), compression);
+        let (as_1_7_10, _) = login_frame(GameVersion::V1_7_10, Direction::Clientbound, &frame);
+        assert!(matches!(
+            as_1_7_10,
+            Err(ProtoError::UnknownPacketId { id: 0x03, .. })
+        ));
+
+        // A 128-byte array is prefixed `00 80`, where protocol 47's VarInt writes `80 01`.
+        let response = Decoded::EncryptionResponseV5(v5::login::EncryptionResponse {
+            shared_secret_encrypted: vec![0xAB; 128],
+            verify_token_encrypted: vec![0xCD; 128],
+        });
+        let frame = response.encode();
+        assert_eq!(&frame[..3], &[0x01, 0x00, 0x80]);
+        let (as_1_7_10, unread) = login_frame(GameVersion::V1_7_10, Direction::Serverbound, &frame);
+        assert_eq!(as_1_7_10.unwrap(), response);
+        assert_eq!(unread, 0);
     }
 }

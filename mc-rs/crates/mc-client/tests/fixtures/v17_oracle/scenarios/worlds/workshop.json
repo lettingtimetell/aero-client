@@ -1,0 +1,9 @@
+{
+  "about": "One chunk column (x and z in [0, 15]) with a stone floor whose top face is y = 64, a beacon at (8, 64, 10) and a brewing stand at (11, 64, 10).",
+  "chunks": [0, 0],
+  "boxes": [
+    [0, 60, 0, 15, 63, 15, 1],
+    [8, 64, 10, 8, 64, 10, 138],
+    [11, 64, 10, 11, 64, 10, 117]
+  ]
+}

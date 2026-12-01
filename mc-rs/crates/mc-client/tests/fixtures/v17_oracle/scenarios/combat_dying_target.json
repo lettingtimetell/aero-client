@@ -1,0 +1,18 @@
+{
+  "name": "combat_dying_target",
+  "about": "A target player whose watched health reaches 0 (a vanilla server sends no entity status 3 for a player) dies over 20 ticks and keeps its full box until then: a click on its body attacks it, a sprint-hit stops the sprint, the last click lands at death time 19; once the body is gone a click only swings.",
+  "world": "arena",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}],
+  "steps": [
+    {"in": [{"spawnPlayer": [200, 8.5, 64.0, 10.5, 180.0, 0.0], "name": "Target"}], "hold": 2},
+    {"note": "health 0: the death animation starts", "in": [{"metadata": 200, "values": [[6, 3, 0.0]]}], "hold": 1},
+    {"note": "a click on the body", "tap": ["attack"], "hold": 2},
+    {"keys": ["forward", "sprint"], "hold": 2},
+    {"note": "a sprint-hit on the body", "tap": ["attack"], "keys": ["forward", "sprint"], "hold": 1},
+    {"keys": ["forward", "sprint"], "hold": 1},
+    {"hold": 12},
+    {"note": "death time 19: the body is still there", "tap": ["attack"], "hold": 1},
+    {"note": "the body is gone", "tap": ["attack"], "hold": 3}
+  ]
+}

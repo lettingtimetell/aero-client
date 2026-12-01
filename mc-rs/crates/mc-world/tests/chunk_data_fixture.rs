@@ -166,7 +166,7 @@ fn nether_shaped_fixture_has_no_sky_light_region_and_biomes_still_land_correctly
 }
 
 #[test]
-fn s26_map_chunk_bulk_decodes_multiple_columns_and_sets_dimension_sky_flag() {
+fn s26_map_chunk_bulk_decodes_multiple_columns_with_the_worlds_sky_flag() {
     let stone = BlockState::new(block_by_name("stone").unwrap(), 0);
     let sand = BlockState::new(block_by_name("sand").unwrap(), 0);
 
@@ -199,15 +199,16 @@ fn s26_map_chunk_bulk_decodes_multiple_columns_and_sets_dimension_sky_flag() {
         },
     ];
 
+    // The packet's flag only cut these columns apart; they are read with the world's flag, as
+    // java18's `Chunk.fillChunk` reads them by the provider, and a bulk packet never changes it.
+    // These columns carry sky light, so the world is one with sky.
     let mut world = World::new();
-    // The packet flag describes this payload's byte layout only. The world's dimension/provider
-    // owns whether future chunks carry sky light, so one bulk packet must not overwrite it.
-    world.set_has_sky_light(false);
+    assert!(world.has_sky_light());
     world
-        .apply_chunk_bulk(true, &entries)
+        .apply_chunk_bulk(&entries)
         .expect("bulk fixture must decode");
 
-    assert!(!world.has_sky_light());
+    assert!(world.has_sky_light());
     assert_eq!(world.block_at(BlockPos::new(0, 0, 0)), stone);
     assert_eq!(world.block_at(BlockPos::new(16, 0, 0)), sand);
     assert_eq!(world.chunk(ChunkPos::new(0, 0)).unwrap().biome(0, 0), 3);

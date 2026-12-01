@@ -285,6 +285,11 @@ OVERRIDES = {
     1: (const(0), "every meta is plain stone (java17 BlockStone reads no meta)"),
     # java17 BlockSponge has no meta use; 1.8.9 meta 1 is the wet sponge.
     19: (const(0), "every meta is a dry sponge (java17 BlockSponge reads no meta)"),
+    # java17 BlockDirt.getIcon draws meta 1 with the plain dirt icon (its names are "default",
+    # "default", "podzol"), and getDamageValue and createStackedBlock read 1 as 0
+    # (block/BlockDirt.java:16, 27-75, 82-90, 105-115); 1.8.9 meta 1 is coarse dirt. 1.7.10
+    # terrain writes it (the mega taiga, savanna M and mesa top blocks).
+    3: (table({1: 0}), "1 is plain dirt (java17 BlockDirt.getIcon, getDamageValue)"),
     # java17 BlockSapling.getIcon: `meta &= 7; icons[clamp(meta, 0, 5)]` (block/BlockSapling.java:49-53).
     6: (table({6: 5, 7: 5, 14: 13, 15: 13}), "6/7 draw as type 5 (java17 BlockSapling.getIcon clamp)"),
     # java17 BlockRailBase.setBlockBoundsBasedOnState: flat unless the raw meta is 2-5; the

@@ -64,6 +64,10 @@ use super::stack_ext::{self, ItemStack};
 #[path = "model_v5.rs"]
 mod v5;
 
+// The villager's trade window, both versions: a child module, for this type's private state.
+#[path = "merchant.rs"]
+mod merchant;
+
 /// Whether a network stack names an actual entry of `version`'s item registry. Unknown stacks
 /// remain in the authoritative slot/cursor snapshots so the UI can display and echo them, but
 /// must never enter the local Java container simulation through the fabricated fallback
@@ -294,9 +298,11 @@ fn enchantments_can_apply_together(new_id: u8, old_id: u8) -> bool {
     if matches!(new_id, 0..=4) && matches!(old_id, 0..=4) {
         return new_id == 2 || old_id == 2;
     }
-    // Preserve the tiny directional asymmetry in the 1.8.9 subclasses: LootBonus rejects Silk
-    // Touch, while Silk Touch only rejects Fortune (not Looting).
-    if matches!(new_id, 21 | 35) && old_id == 33 {
+    // Preserve the tiny directional asymmetry in the 1.8.9 subclasses: LootBonus (looting,
+    // fortune and luck of the sea) rejects Silk Touch, while Silk Touch only rejects Fortune (not
+    // Looting). java18: `EnchantmentLootBonus.canApplyTogether:52-55`,
+    // `EnchantmentUntouching.canApplyTogether:42-45`.
+    if matches!(new_id, 21 | 35 | 61) && old_id == 33 {
         return false;
     }
     if new_id == 33 && old_id == 35 {
@@ -495,9 +501,8 @@ pub struct Container {
     drag_mode: i32,
     drag_slots: BTreeSet<u16>,
     transaction_id: i16,
-    /// Which locally evaluated recipe currently owns slot `0`, if any. This lets the local
-    /// predictor retract its own stale result without destroying a server-supplied result for a
-    /// recipe that is not represented locally yet.
+    /// Which locally evaluated recipe produced slot `0`'s result, if any (`None` for a result a
+    /// server wrote); the result pickup reads the recipe's kind for its remaining items.
     predicted_craft: Option<PredictedCraft>,
     /// Client-side `map_<id>` scales made available to the dynamic map-extending recipe.
     /// `RecipesMapExtending.matches` reads `MapData.scale` from the client world; keeping this
@@ -530,10 +535,9 @@ pub struct Container {
     /// the screen resolved it, with the stack it was resolved for. See
     /// [`Self::set_anvil_input_display_name`].
     anvil_input_display_name: Option<(ItemStack, String)>,
-    /// The currently selected merchant offer, if the host has delivered `MC|TrList`.
-    merchant_recipe: Option<MerchantRecipe>,
-    /// A 1.7.10 merchant window's whole offer list and matching state (`model_v5.rs`).
-    merchant_v5: v5::MerchantV5,
+    /// A merchant window's offers, the selected one and the trade the inputs make
+    /// (`merchant.rs`).
+    merchant: merchant::Merchant,
     /// `EntityPlayer.experienceLevel`, or `None` when the host has not supplied it.
     ///
     /// [`Self::can_take_stack`]'s anvil predicate needs it. Treating a missing level as `0`
@@ -582,8 +586,7 @@ impl Container {
             anvil_name: String::new(),
             anvil_creative: false,
             anvil_input_display_name: None,
-            merchant_recipe: None,
-            merchant_v5: v5::MerchantV5::default(),
+            merchant: merchant::Merchant::default(),
             player_experience_level: None,
             listener_mirror,
             version: GameVersion::V1_8_9,
@@ -627,10 +630,7 @@ impl Container {
             return;
         }
         if let Some(slot) = self.slots.get_mut(1) {
-            slot.role = match self.version {
-                GameVersion::V1_8_9 => super::slot::SlotRole::HorseArmor { can_wear },
-                GameVersion::V1_7_10 => super::slot::SlotRole::HorseArmorV5 { can_wear },
-            };
+            slot.role = super::slot::SlotRole::HorseArmor { can_wear };
         }
     }
 
@@ -685,7 +685,8 @@ impl Container {
             self.items[index] = stack;
             if self.is_crafting_result_slot(index) {
                 // A direct result-slot write came from WindowItems/SetSlot (or test setup), not
-                // from our local evaluator. Preserve it until a locally matched recipe wins.
+                // from our local evaluator. It stays until the grid is next written, as in
+                // vanilla (`InventoryCraftResult.markDirty` does nothing).
                 self.predicted_craft = None;
             }
             if self.slot_clamps_to_stack_limit(index) {
@@ -699,7 +700,9 @@ impl Container {
                 self.recompute_craft_result();
             } else if self.kind == ContainerKind::Anvil && index < 2 {
                 self.update_repair_output();
-            } else if self.kind == ContainerKind::Merchant && index < 2 {
+            } else if self.kind == ContainerKind::Merchant && index < 3 {
+                // `Slot.putStack` -> `onSlotChanged` -> `InventoryMerchant.markDirty` resets the
+                // trade for the output slot too (`merchant.rs`).
                 self.recompute_merchant_result();
             }
         }
@@ -829,7 +832,7 @@ impl Container {
             .filter(|tag| tag.contains_type("color", mc_nbt::TagType::Int))
             .and_then(|tag| tag.get_i32("color"))
             .map(|v| v as u32);
-        let book_generation = root.get_i32("generation").unwrap_or(0);
+        let book_generation = Some(root.get_i32("generation").unwrap_or(0));
         let firework_has_explosion = root.get_compound("Explosion").is_some();
         let block_entity = root.get_compound("BlockEntityTag");
         // TileEntityBanner.getBaseColor checks only key presence, then calls getInteger. A
@@ -1043,9 +1046,23 @@ impl Container {
         }
     }
 
-    /// Re-evaluate vanilla's complete `CraftingManager` table. Unsupported or unavailable
-    /// recipes deliberately leave an authoritative server result untouched; only a result
-    /// previously produced here may be retracted.
+    /// A write to grid slot `index` writes the manager's result into slot 0 at once: java
+    /// `InventoryCrafting.setInventorySlotContents` and `decrStackSize` (java18 `:100-137`,
+    /// java17 `:68-104`) end in `onCraftMatrixChanged`. Nothing else does: a stack changed in
+    /// place (a merge into it, a shift-click that moves only part of it) reaches only
+    /// `InventoryCrafting.markDirty`, which is empty (java18 `:151-153`, java17 `:111`), and a
+    /// click elsewhere never reaches the grid. So a result a server wrote stays until the grid
+    /// is written.
+    fn crafting_grid_slot_written(&mut self, index: usize) {
+        if self.is_crafting_grid_slot(index) {
+            self.recompute_craft_result();
+        }
+    }
+
+    /// Re-evaluate vanilla's complete `CraftingManager` table and write its result into slot 0,
+    /// nothing included, as every grid write does (`onCraftMatrixChanged`; java18
+    /// `ContainerWorkbench:54-57`, `ContainerPlayer:75-78`): a result a server wrote stays only
+    /// until the grid is written ([`Self::crafting_grid_slot_written`]).
     fn recompute_craft_result(&mut self) {
         // 1.7.10 has its own recipe list and special recipes (`crafting_v5.rs`).
         if self.version.is_1_7_10() {
@@ -1076,15 +1093,10 @@ impl Container {
                     transform: result.transform,
                 });
             }
-            mc_data::DynamicRecipeEvaluation::Match(None) => {
-                if self.predicted_craft.take().is_some() {
-                    self.items[0] = None;
-                }
-            }
-            mc_data::DynamicRecipeEvaluation::NoMatch => {
-                if self.predicted_craft.take().is_some() {
-                    self.items[0] = None;
-                }
+            mc_data::DynamicRecipeEvaluation::Match(None)
+            | mc_data::DynamicRecipeEvaluation::NoMatch => {
+                self.predicted_craft = None;
+                self.items[0] = None;
             }
         }
     }
@@ -1105,8 +1117,8 @@ impl Container {
     /// populated; those writes deliberately clear provenance so an unsupported authoritative
     /// result is not erased. Vanilla still runs `SlotCrafting.onPickupFromSlot` for that later
     /// pickup, so when provenance is absent we re-evaluate the *current* matrix solely to choose
-    /// its remaining-item adapter. A genuine no-match keeps vanilla's fallback (returning each
-    /// input to the same slot), which is a net no-op and must not consume an authoritative result.
+    /// its remaining-item adapter. A genuine no-match runs vanilla's fallback, which hands each
+    /// grid stack itself back ([`Self::hand_back_unmatched_grid`]).
     fn pickup_craft_result(&mut self, index: usize) {
         if !self.is_crafting_result_slot(index) {
             return;
@@ -1132,7 +1144,7 @@ impl Container {
                 let mc_data::DynamicRecipeEvaluation::Match(Some(result)) =
                     mc_data::find_matching_vanilla_recipe_dynamic(grid, &data)
                 else {
-                    return;
+                    return self.hand_back_unmatched_grid(start, end);
                 };
                 dynamic_kind_for_result(&result.transform, grid)
             }
@@ -1162,11 +1174,14 @@ impl Container {
                 .collect()
         };
 
+        // java: `decrStackSize(i, 1)` takes a stack of one or less whole (a zero-sized one too)
+        // and splits one item off a larger one.
         for item in &mut self.items[start..end] {
             if let Some(stack) = item {
-                stack.count = stack.count.saturating_sub(1);
-                if stack.count == 0 {
+                if stack.count <= 1 {
                     *item = None;
+                } else {
+                    stack.count -= 1;
                 }
             }
         }
@@ -1186,6 +1201,45 @@ impl Container {
             }
         }
         self.recompute_craft_result();
+    }
+
+    /// java18 `SlotCrafting.onPickupFromSlot:134-161` for a grid the manager finds no recipe
+    /// for (a result a server wrote, such as a plugin recipe's): `getRemainingItems` hands back
+    /// each grid stack itself. One item of each is taken (`decrStackSize`, `:146`), then the
+    /// stack is handed back:
+    /// - a stack of one (or a zero-sized one) is out of its slot by then and goes back into it
+    ///   (`:153`), so nothing changes;
+    /// - a larger one is still in its slot, so it goes to the inventory as it is
+    ///   (`addItemStackToInventory`, `:155`). That moves its items and leaves it in the grid
+    ///   holding what did not fit: zero-sized when everything fit.
+    ///
+    /// What does not fit is dropped beside the player (`:157`), a client-local entity this model
+    /// has no use for. A creative player's inventory takes it all (the creative branch of
+    /// `InventoryPlayer.addItemStackToInventory`). The grid writes give the result slot the
+    /// manager's result: none, so what a partial shift-click left there goes.
+    fn hand_back_unmatched_grid(&mut self, start: usize, end: usize) {
+        let mut written = false;
+        for index in start..end {
+            let Some(stack) = self.items[index].clone() else {
+                continue;
+            };
+            written = true;
+            if stack.count <= 1 || !registered_stack(self.version, &stack) {
+                continue;
+            }
+            let rest = ItemStack {
+                count: stack.count - 1,
+                ..stack
+            };
+            let left = self.add_stack_to_player_inventory(rest);
+            let kept = if self.anvil_creative { 0 } else { left.count };
+            if let Some(grid_stack) = self.items[index].as_mut() {
+                grid_stack.count = kept;
+            }
+        }
+        if written {
+            self.recompute_craft_result();
+        }
     }
 
     /// Whether a slot's backing `IInventory` clamps an incoming stack to
@@ -1384,10 +1438,12 @@ impl Container {
     /// Supply or clear the client-world `MapData.scale` for one filled-map metadata id.
     ///
     /// `RecipesMapExtending.matches` runs on the client and therefore needs the map datum that
-    /// vanilla's `ItemMap.getMapData` would resolve. The Java check is only `scale < 4`, so a
-    /// signed negative packet value is still a match. Updating a scale immediately
-    /// re-evaluates a 2x2/3x3 matrix so a map-extending result appears as soon as the map packet
-    /// arrives, rather than waiting for another inventory click.
+    /// vanilla's `ItemMap.getMapData` would resolve (java18 `:46-47`). The Java check is only
+    /// `scale < 4`, so a signed negative packet value is still a match. The recipe reads it when
+    /// the grid is written, so a host supplies a map's scale before a packet puts that map into
+    /// a grid. A new scale itself recomputes nothing: vanilla's map packet touches no container
+    /// (`NetHandlerPlayClient.handleMaps:1433-1439`), so a result that waited on it appears at
+    /// the next grid write, and a result a server wrote stays.
     pub fn set_map_scale(&mut self, map_id: i32, scale: Option<i8>) {
         match scale {
             Some(value) => {
@@ -1396,9 +1452,6 @@ impl Container {
             None => {
                 self.map_scales.remove(&map_id);
             }
-        }
-        if self.crafting_grid_shape().is_some() {
-            self.recompute_craft_result();
         }
     }
 
@@ -1447,63 +1500,6 @@ impl Container {
         }
     }
 
-    fn merchant_recipe_matches_slots(&self, recipe: &MerchantRecipe) -> bool {
-        if recipe.disabled || recipe.uses >= recipe.max_uses {
-            return false;
-        }
-        let first = self.items[0].as_ref();
-        let second = self.items[1].as_ref();
-        let matches = |buy_a: Option<&ItemStack>, buy_b: Option<&ItemStack>| {
-            let Some(buy_a) = buy_a else {
-                return false;
-            };
-            merchant_stack_matches(buy_a, &recipe.buy_a)
-                && match (&recipe.buy_b, buy_b) {
-                    (Some(required), Some(actual)) => merchant_stack_matches(actual, required),
-                    (None, None) => true,
-                    _ => false,
-                }
-        };
-        matches(first, second) || matches(second, first)
-    }
-
-    fn recompute_merchant_result(&mut self) {
-        if self.kind != ContainerKind::Merchant {
-            return;
-        }
-        // 1.7.10 matches against the whole offer list (`model_v5.rs`).
-        if self.version.is_1_7_10() {
-            return self.recompute_merchant_result_v5();
-        }
-        if !all_registered(self.version, &self.items[..2]) {
-            return;
-        }
-        let Some(recipe) = self.merchant_recipe.clone() else {
-            return;
-        };
-        self.items[2] = self
-            .merchant_recipe_matches_slots(&recipe)
-            .then_some(recipe.sell);
-    }
-
-    /// Install the selected offer decoded from `MC|TrList`; input changes then rebuild the
-    /// merchant result using the same item/damage/NBT-subset checks as `MerchantRecipeList`.
-    pub fn set_merchant_recipe(&mut self, recipe: Option<MerchantRecipe>) {
-        if self.kind != ContainerKind::Merchant {
-            return;
-        }
-        // A 1.7.10 window given one offer has a list of that one (`model_v5.rs`).
-        if self.version.is_1_7_10() {
-            return self.set_merchant_offers_v5(recipe.as_slice(), 0);
-        }
-        self.merchant_recipe = recipe;
-        if self.merchant_recipe.is_some() {
-            self.recompute_merchant_result();
-        } else {
-            self.items[2] = None;
-        }
-    }
-
     /// java: `SlotMerchantResult.doTrade` (`:107-123`). Unlike the
     /// `MerchantRecipeList` matcher that chose the offer, it compares **items only** (no
     /// metadata, NBT or counts) and subtracts the offer's counts in the orientation it is called
@@ -1540,40 +1536,6 @@ impl Container {
                 true
             }
             _ => false,
-        }
-    }
-
-    /// Client-side `SlotMerchantResult.onPickupFromSlot`: consume the selected offer's buy
-    /// stacks, including the reversed-input fallback, and immediately expose the next trade.
-    fn pickup_merchant_result(&mut self) {
-        if self.kind != ContainerKind::Merchant {
-            return;
-        }
-        // 1.7.10 pays the offer the output came from (`model_v5.rs`).
-        if self.version.is_1_7_10() {
-            return self.pickup_merchant_result_v5();
-        }
-        let Some(recipe) = self.merchant_recipe.clone() else {
-            return;
-        };
-        if recipe.disabled || recipe.uses >= recipe.max_uses {
-            return;
-        }
-        let traded = self.merchant_do_trade(&recipe, 0, 1) || self.merchant_do_trade(&recipe, 1, 0);
-        if traded {
-            // java: an input whose `stackSize <= 0` is written back as `null`.
-            for index in 0..2 {
-                if self.items[index]
-                    .as_ref()
-                    .is_some_and(|stack| stack.count <= 0)
-                {
-                    self.items[index] = None;
-                }
-            }
-            if let Some(current) = self.merchant_recipe.as_mut() {
-                current.uses = current.uses.saturating_add(1);
-            }
-            self.recompute_merchant_result();
         }
     }
 
@@ -1974,12 +1936,14 @@ impl Container {
             .get(index)
             .is_some_and(|s| s.role.takes_whole_stack());
         let take_all = whole || matches!(&self.items[index], Some(s) if s.count <= amount);
-        if take_all {
+        let taken = if take_all {
             self.items[index].take()
         } else {
             let s = self.items[index].as_mut().unwrap();
             Some(stack_ext::split_stack(s, amount))
-        }
+        };
+        self.crafting_grid_slot_written(index);
+        taken
     }
 
     /// Container slot order is main rows then hotbar, but `InventoryPlayer.mainInventory` is
@@ -2225,6 +2189,7 @@ impl Container {
     /// `ContainerHopper`'s `transferStackInSlot`.
     pub fn transfer_stack_in_slot(&mut self, index: usize) -> Option<ItemStack> {
         let anvil_inputs_before = self.anvil_inputs_snapshot();
+        let merchant_before = self.merchant_slots_snapshot();
         let original = self.items.get(index)?.clone()?;
         if !registered_stack(self.version, &original) || !self.result_inputs_registered(index) {
             return None;
@@ -2486,10 +2451,19 @@ impl Container {
             }
         }
 
+        // java: `if (itemstack1.stackSize == 0) slot.putStack(null); else slot.onSlotChanged();`
+        // -- only the emptied slot is written; the rest of a stack stays as the same object.
         if working.count == 0 {
             self.items[index] = None;
+            self.crafting_grid_slot_written(index);
         } else {
             self.items[index] = Some(working.clone());
+        }
+        // Both reach `InventoryMerchant.markDirty`, which resets the trade before the pickup pays
+        // it (java18 `ContainerMerchant.transferStackInSlot:123-137`, java17 `:113-125`): after a
+        // new offer list, the output's offer is found again in the new list first.
+        if self.kind == ContainerKind::Merchant && index < 3 {
+            self.recompute_merchant_result();
         }
         // java: every `transferStackInSlot` override ends
         // `if (itemstack1.stackSize == itemstack.stackSize) return null;`. It matters on the
@@ -2500,8 +2474,7 @@ impl Container {
             return None;
         }
         self.on_stack_picked_from_slot(index);
-        self.recompute_craft_result();
-        self.recompute_merchant_result();
+        self.recompute_merchant_after_click(merchant_before, false);
         self.recompute_anvil_after_input_change(anvil_inputs_before);
         Some(original)
     }
@@ -2532,7 +2505,8 @@ impl Container {
 
         if stack_ext::is_stackable_in(self.version, stack) {
             for &i in &indices {
-                if stack.count == 0 {
+                // java: `while (stack.stackSize > 0 && ...)`: a negative stack merges nowhere.
+                if stack.count <= 0 {
                     break;
                 }
                 if let Some(existing) = self.items[i].as_mut() {
@@ -2566,6 +2540,7 @@ impl Container {
                     self.items[i] = Some(stack.clone());
                     // java: `slot1.putStack(stack.copy())`.
                     self.renew_item_identity(i);
+                    self.crafting_grid_slot_written(i);
                     stack.count = 0;
                     changed = true;
                     break;
@@ -2622,6 +2597,9 @@ impl Container {
             return (mode == 0).then_some(clicked_stack).flatten();
         }
         let anvil_inputs_before = self.anvil_inputs_snapshot();
+        let merchant_before = self.merchant_slots_snapshot();
+        let clicked_a_merchant_slot =
+            mode == 0 && clicked_button <= 1 && self.drag_event == 0 && (0..=2).contains(&slot_id);
         if self.kind == ContainerKind::Anvil && self.anvil_creative != creative {
             self.anvil_creative = creative;
             if self.items[0].is_some() || self.items[1].is_some() {
@@ -2651,8 +2629,7 @@ impl Container {
         } else {
             None
         };
-        self.recompute_craft_result();
-        self.recompute_merchant_result();
+        self.recompute_merchant_after_click(merchant_before, clicked_a_merchant_slot);
         self.recompute_anvil_after_input_change(anvil_inputs_before);
         result
     }
@@ -2736,6 +2713,7 @@ impl Container {
                     // java: `slot8.putStack(itemstack3.copy())`, a new
                     // object even where the slot already held the same item.
                     self.renew_item_identity(idx);
+                    self.crafting_grid_slot_written(idx);
                 }
                 remaining.count = j.max(0);
                 self.cursor = if j <= 0 { None } else { Some(remaining) };
@@ -2832,6 +2810,7 @@ impl Container {
                         } else {
                             self.renew_item_identity(sid);
                         }
+                        self.crafting_grid_slot_written(sid);
                     }
                     self.cursor = if cursor.count == 0 {
                         None
@@ -2880,6 +2859,7 @@ impl Container {
                         } else {
                             Some(cursor)
                         };
+                        // java: `itemstack9.stackSize += i2`, in place: no grid write.
                         existing.count += amount;
                         self.items[sid] = Some(existing);
                     } else if cursor.count <= slot.item_stack_limit(&cursor) {
@@ -2889,6 +2869,7 @@ impl Container {
                         self.carry_item_identity(sid, self.cursor_identity);
                         self.cursor = Some(existing);
                         self.cursor_identity = slot_identity;
+                        self.crafting_grid_slot_written(sid);
                     }
                 } else if stack_ext::same_item_respecting_subtypes_in(
                     self.version,
@@ -2962,6 +2943,14 @@ impl Container {
                 self.items[sid] = hotbar_stack;
                 self.carry_item_identity(sid, hotbar_identity);
             }
+            // java: `decrStackSize` and `putStack` on the clicked slot. For a merchant slot the
+            // `putStack` resets the trade before the pickup pays it (`Slot.putStack` ->
+            // `InventoryMerchant.markDirty`; java18 `Container.slotClick:416-425`, java17
+            // `:404-412`).
+            self.crafting_grid_slot_written(sid);
+            if self.kind == ContainerKind::Merchant && sid < 3 {
+                self.recompute_merchant_result();
+            }
             self.on_stack_picked_from_slot(sid);
         } else if self.items[sid].is_none() {
             if let Some(s) = hotbar_stack {
@@ -2970,6 +2959,7 @@ impl Container {
                     self.items[sid] = Some(s);
                     // The hotbar's object moves to the clicked slot.
                     self.carry_item_identity(sid, hotbar_identity);
+                    self.crafting_grid_slot_written(sid);
                 }
             }
         }
@@ -3060,10 +3050,9 @@ impl Container {
                     continue;
                 }
                 let room = stack_ext::max_stack_size_in(self.version, &cursor) - cursor.count;
+                // java: `slot8.decrStackSize(Math.min(room, size))` runs even when that is 0, and
+                // takes a zero-sized stack whole: its slot empties (`putStack(null)`).
                 let take = room.min(existing.count);
-                if take == 0 {
-                    continue;
-                }
                 let taken = self.decr_stack_size(i, take);
                 cursor.count += take;
                 if taken.is_some() {
@@ -3459,6 +3448,38 @@ mod tests {
         assert_eq!(c.slot_stack(1), Some(&stack(1, 1)), "unmoved");
     }
 
+    /// java18 `Container.mergeItemStack` merges only while the stack is above zero (`:609`) and
+    /// fills an empty slot only with a stack above zero (`:645`); java17 the same (`:566`,
+    /// `:602`). A negative stack (vanilla leaves -1 on the cursor when a right click adds one
+    /// item of a zero-sized cursor to a stack) therefore moves nowhere, `transferStackInSlot`
+    /// returns null, and so does `slotClick` (`:264-277`): the packet's clicked item is empty.
+    #[test]
+    fn a_negative_stack_shift_click_moves_nothing_and_sends_no_item() {
+        // What the click sends, then the grid stack and the inventory's 6 dirt.
+        let shift = |version, count| {
+            let mut table = layouts::crafting_table_container(1).with_game_version(version);
+            table.set_slot_contents(11, Some(stack(3, 6)));
+            table.set_slot_contents(1, Some(stack(3, count)));
+            let sent = table.slot_click(1, 0, 1, false);
+            (
+                sent,
+                table.slot_stack(1).cloned(),
+                table.slot_stack(11).cloned(),
+            )
+        };
+        let got: Vec<_> = [GameVersion::V1_7_10, GameVersion::V1_8_9]
+            .into_iter()
+            .flat_map(|version| [-1, 0, 1].map(|count| shift(version, count)))
+            .collect();
+        let want = [
+            (None, Some(stack(3, -1)), Some(stack(3, 6))),
+            (None, Some(stack(3, 0)), Some(stack(3, 6))),
+            // Control: a stack of one merges.
+            (Some(stack(3, 1)), None, Some(stack(3, 7))),
+        ];
+        assert_eq!(got, [want.clone(), want].concat(), "1.7.10, then 1.8.9");
+    }
+
     #[test]
     fn unknown_items_remain_authoritative_but_plain_click_simulation_is_inert() {
         let unknown = stack(32_767, 5);
@@ -3722,6 +3743,39 @@ mod tests {
             c.slot_stack(2),
             Some(&stack(2, 99)),
             "different item left alone"
+        );
+    }
+
+    /// java18 `Container.slotClick` mode 6 runs `decrStackSize(min(room, size))` on every stack
+    /// of the cursor's item it visits, even when that is 0 (`:475-484`; java17 `:463-472`): a
+    /// zero-sized stack goes whole (`InventoryCrafting.decrStackSize:104`,
+    /// `InventoryPlayer.decrStackSize:487`) and its slot empties. In the crafting grid that is a
+    /// grid write, which clears a result a server wrote.
+    #[test]
+    fn a_double_click_takes_zero_sized_stacks_of_the_cursors_item_whole() {
+        // What the click sends, the cursor, and the slots still holding a stack.
+        let collect = |version| {
+            let mut table = layouts::crafting_table_container(1).with_game_version(version);
+            table.set_slot_contents(1, Some(stack(3, 0)));
+            table.set_slot_contents(4, Some(stack(3, 0)));
+            table.set_slot_contents(0, Some(stack(264, 1)));
+            table.set_slot_contents(11, Some(stack(3, 0)));
+            table.set_slot_contents(12, Some(stack(3, 5)));
+            table.set_cursor(Some(stack(3, 5)));
+            let sent = table.slot_click(10, 0, 6, false);
+            let held: Vec<usize> = (0..table.slots().len())
+                .filter(|&slot| table.slot_stack(slot).is_some())
+                .collect();
+            (sent, table.cursor().cloned(), held)
+        };
+        // Every slot is empty: the zero-sized stacks went whole, the 5 dirt joined the cursor,
+        // and the grid write cleared the server's result.
+        let want: (Option<ItemStack>, Option<ItemStack>, Vec<usize>) =
+            (None, Some(stack(3, 10)), Vec::new());
+        assert_eq!(
+            [collect(GameVersion::V1_7_10), collect(GameVersion::V1_8_9)],
+            [want.clone(), want],
+            "1.7.10, then 1.8.9"
         );
     }
 
@@ -4447,8 +4501,10 @@ mod tests {
         );
     }
 
+    /// java18 `ContainerWorkbench.onCraftMatrixChanged` (`:54-57`) writes the manager's result
+    /// on every grid change, nothing included: a result the server wrote stays only until then.
     #[test]
-    fn repair_prediction_works_in_the_workbench_shape_and_retracts_only_its_own_result() {
+    fn repair_prediction_works_in_the_workbench_shape_and_a_grid_change_retracts_any_result() {
         let mut c = layouts::crafting_table_container(1);
         fill_repair_recipe(&mut c);
         assert_eq!(c.slot_stack(0), Some(&damaged_stack(257, 138)));
@@ -4461,11 +4517,16 @@ mod tests {
 
         let authoritative = stack(1, 7);
         c.set_slot_contents(0, Some(authoritative.clone()));
-        c.set_slot_contents(2, Some(stack(5, 1)));
         assert_eq!(
             c.slot_stack(0),
             Some(&authoritative),
-            "an unsupported static recipe result received from the server is preserved"
+            "a result the server wrote stays while the grid is unchanged"
+        );
+        c.set_slot_contents(2, Some(stack(5, 1)));
+        assert_eq!(
+            c.slot_stack(0),
+            None,
+            "the next grid change writes the manager's result: none"
         );
     }
 
@@ -4768,17 +4829,18 @@ mod tests {
     /// copying those loops here would delete live server-synchronised contents before a reopen.
     #[test]
     fn client_close_preserves_container_specific_slots_for_player_crafting_anvil_and_enchanting() {
+        // The grids first: a grid write replaces the result with the manager's.
         let mut player = layouts::player_container(0);
-        player.set_slot_contents(0, Some(stack(10, 1)));
         player.set_slot_contents(1, Some(stack(11, 2)));
+        player.set_slot_contents(0, Some(stack(10, 1)));
         player.set_cursor(Some(stack(12, 3)));
         assert_eq!(player.on_container_closed(), Some(stack(12, 3)));
         assert_eq!(player.slot_stack(0), Some(&stack(10, 1)));
         assert_eq!(player.slot_stack(1), Some(&stack(11, 2)));
 
         let mut workbench = layouts::crafting_table_container(4);
-        workbench.set_slot_contents(0, Some(stack(20, 1)));
         workbench.set_slot_contents(9, Some(stack(21, 2)));
+        workbench.set_slot_contents(0, Some(stack(20, 1)));
         let _ = workbench.on_container_closed();
         assert_eq!(workbench.slot_stack(0), Some(&stack(20, 1)));
         assert_eq!(workbench.slot_stack(9), Some(&stack(21, 2)));
@@ -5086,7 +5148,7 @@ mod tests {
     }
 
     #[test]
-    fn map_extending_recomputes_when_the_host_supplies_map_data_scale() {
+    fn map_extending_reads_the_supplied_scale_at_the_next_grid_write() {
         let mut c = layouts::crafting_table_container(1);
         for slot in 1..10 {
             c.set_slot_contents(
@@ -5104,7 +5166,14 @@ mod tests {
             "missing MapData is a vanilla non-match"
         );
 
+        // java: `handleMaps` touches no container; the next grid write reads the map data.
         c.set_map_scale(0, Some(3));
+        assert_eq!(
+            c.slot_stack(0),
+            None,
+            "a new scale alone recomputes nothing"
+        );
+        c.set_slot_contents(1, Some(stack(339, 1)));
         let mut root = NbtCompound::new();
         root.insert("map_is_scaling", Nbt::Byte(1));
         let expected = tagged_stack(358, 1, 0, root);
@@ -5254,10 +5323,11 @@ mod tests {
                 stack(339, 2)
             });
         }
-        c.apply_window_items(&mc_protocol::play::s2c::WindowItems {
+        let window_items = mc_protocol::play::s2c::WindowItems {
             window_id: 11,
             items,
-        });
+        };
+        c.apply_window_items(&window_items);
         assert_eq!(
             c.slot_stack(0),
             None,
@@ -5265,8 +5335,11 @@ mod tests {
         );
 
         // MapData.scale is a signed Java byte. A negative value is unusual but still satisfies
-        // RecipesMapExtending's literal `mapdata.scale < 4` predicate.
+        // RecipesMapExtending's literal `mapdata.scale < 4` predicate. A new scale recomputes
+        // nothing; the server's next WindowItems writes the grid, and that reads it.
         c.set_map_scale(7, Some(-1));
+        assert_eq!(c.slot_stack(0), None, "a map packet touches no container");
+        c.apply_window_items(&window_items);
         let mut expected_root = source_root.clone();
         expected_root.insert("map_is_scaling", Nbt::Byte(1));
         let expected = tagged_stack(358, 1, 7, expected_root);
@@ -5529,6 +5602,9 @@ mod tests {
             "the 1.8.9 LootBonus/SilkTouch overrides are directional"
         );
         assert!(!enchantments_can_apply_together(33, 35));
+        // Luck of the sea is a LootBonus too.
+        assert!(!enchantments_can_apply_together(61, 33));
+        assert!(enchantments_can_apply_together(33, 61));
     }
 
     fn enchantment_list(entries: &[(i16, i16)]) -> Nbt {

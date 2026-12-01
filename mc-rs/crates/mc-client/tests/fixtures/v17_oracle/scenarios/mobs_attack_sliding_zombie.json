@@ -1,0 +1,18 @@
+{
+  "name": "mobs_attack_sliding_zombie",
+  "about": "A zombie knocked back (S12) slides away on a 1.7.10 client between packets: the player's attacks every frame hit it (C02 ATTACK) only while the client's own travel keeps it within reach, then miss.",
+  "world": "field",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"spawnMob": [660, 54, 8.5, 64.0, 11.0, 180.0]}],
+  "watchEntities": [660],
+  "steps": [
+    {"hold": 3},
+    {"note": "in reach", "tap": ["attack"], "hold": 1},
+    {"note": "knocked away", "in": [{"velocity": [0.0, 0.3, 0.45], "entity": 660}], "tap": ["attack"], "hold": 1},
+    {"tap": ["attack"], "hold": 1},
+    {"tap": ["attack"], "hold": 1},
+    {"tap": ["attack"], "hold": 1},
+    {"tap": ["attack"], "hold": 1},
+    {"hold": 12}
+  ]
+}

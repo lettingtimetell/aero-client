@@ -1,0 +1,10 @@
+{
+  "about": "One chunk column (x and z in [0, 15]) with a lit nether portal: a stone floor whose top face is y = 64, an obsidian frame in the plane z = 8 (x 7..10, y 63..67) filled with portal blocks along x (x 8..9, y 64..66), and a standing sign facing north at (8, 64, 10).",
+  "chunks": [0, 0],
+  "boxes": [
+    [0, 60, 0, 15, 63, 15, 1],
+    [7, 63, 8, 10, 67, 8, 49],
+    [8, 64, 8, 9, 66, 8, 90, 1],
+    [8, 64, 10, 8, 64, 10, 63, 8]
+  ]
+}

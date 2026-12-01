@@ -343,14 +343,14 @@ fn existing_hanging_boxes(state: &ClientState, excluding_id: i32) -> Vec<Aabb> {
 
 /// [`apply`] for a full-column chunk packet whose columns were unpacked off the game thread
 /// ([`crate::sync::prebuild`], #15 / NET-1): `columns` holds one column per packet entry, in
-/// packet order, built with the `assumed_sky` payload layout.
+/// packet order, read with the `assumed_sky` flag (the dimension's, as the network task saw it).
 ///
 /// Same world effects and the same events, in the same order, as `apply`'s `ChunkData` (full
 /// column) and `MapChunkBulk` arms, which must stay in step with this: the only difference is
 /// that each column is installed ready-made (`World::install_full_column`) instead of being
 /// unpacked here. Anything that does not fit — another packet shape, a column count that does
-/// not match, or an `S21` built for a sky-light layout the world no longer has — goes through
-/// `apply` unchanged. Pinned by `prebuilt_chunk_packets_apply_exactly_like_plain_ones`.
+/// not match, or a packet unpacked for a sky flag the world no longer has — goes through `apply`
+/// unchanged. Pinned by `prebuilt_chunk_packets_apply_exactly_like_plain_ones`.
 ///
 /// # Errors
 ///
@@ -378,7 +378,8 @@ pub fn apply_prebuilt_chunks(
             Ok(())
         }
         S2CPlay::MapChunkBulk(bulk)
-            if bulk.has_sky_light == assumed_sky && columns.len() == bulk.columns.len() =>
+            if assumed_sky == state.world.has_sky_light()
+                && columns.len() == bulk.columns.len() =>
         {
             for (entry, column) in bulk.columns.iter().zip(columns) {
                 let position = ChunkPos::new(entry.chunk_x, entry.chunk_z);
@@ -486,10 +487,11 @@ pub fn apply(
             }
 
             // `setDimensionAndSpawnPlayer` does these even when `handleRespawn` kept the old
-            // WorldClient: reset its temporary spawn and remove every old remote entity before
-            // constructing the fresh local EntityPlayerSP.
+            // WorldClient: reset its temporary spawn, `removeAllEntities` (which keeps the live
+            // remote entities) and take the old EntityPlayerSP out of the world before
+            // constructing the fresh one.
             state.env.spawn_position = BlockPos::new(8, 64, 8);
-            state.entities.clear();
+            state.entities.remove_local_player();
             state.local.game_mode = game_mode_from_id(i32::from(respawn.game_mode));
             // `setDimensionAndSpawnPlayer` creates a fresh PlayerCapabilities object with Java's
             // defaults. `handleRespawn` then calls `setGameType` once with S07's game mode;
@@ -728,7 +730,7 @@ pub fn apply(
                     // on the packet yaw and made every mob swing round on its first ticks.
                     state
                         .entities
-                        .apply_spawn_head_look(mob.entity_id, mob.head_pitch.to_degrees());
+                        .apply_spawn_head_look(mob.entity_id, mob.head_yaw.to_degrees());
                     events.push(ClientEvent::EntitySpawned {
                         network_id: mob.entity_id,
                         entity,
@@ -1286,9 +1288,11 @@ pub fn apply(
         S2CPlay::EntityAttach(attach) => {
             // Remote entities live in `EntityTracker`; the local player remains session-owned
             // and therefore takes the same event through `Session::react_to` below.
-            state
-                .entities
-                .apply_entity_attach(&mut state.world, &attach);
+            if !is_local_entity(state, attach.entity_id) {
+                state
+                    .entities
+                    .apply_entity_attach(&mut state.world, &attach);
+            }
             events.push(ClientEvent::EntityAttached(attach));
         }
         // java: handleEntityProperties (:2051)
@@ -1374,25 +1378,36 @@ pub fn apply(
                 ClientEvent::ChunkLoaded(position)
             });
         }
-        // java: handleMapChunkBulk (:1337). The packet's own `has_sky_light` flag is
-        // authoritative for the dimension — hazard H6. Twin: `apply_prebuilt_chunks`.
+        // java: handleMapChunkBulk (:1337) loads and fills one column at a time. The packet's
+        // `has_sky_light` flag only cut its columns apart; each is read with the world's own flag
+        // (`World::apply_chunk_bulk`, as `Chunk.fillChunk`). A column the world cannot read
+        // throws out of the handler after `doPreChunk` loaded it, and `Util.runTask` logs it:
+        // that column and the ones before it are loaded, the rest of the packet is not. Twin:
+        // `apply_prebuilt_chunks`.
         S2CPlay::MapChunkBulk(bulk) => {
-            let entries: Vec<BulkChunkEntry<'_>> = bulk
-                .columns
-                .iter()
-                .map(|column| BulkChunkEntry {
+            mc_core::profile_scope!("sync.apply_chunk");
+            let mut loaded = 0;
+            let mut unreadable = None;
+            for column in &bulk.columns {
+                loaded += 1;
+                let entry = BulkChunkEntry {
                     chunk_x: column.chunk_x,
                     chunk_z: column.chunk_z,
                     primary_bitmask: column.primary_bit_mask,
                     data: &column.data,
-                })
-                .collect();
-            mc_core::profile_scope!("sync.apply_chunk");
-            state.world.apply_chunk_bulk(bulk.has_sky_light, &entries)?;
-            for column in &bulk.columns {
+                };
+                if let Err(error) = state.world.apply_chunk_bulk(std::slice::from_ref(&entry)) {
+                    unreadable = Some(error);
+                    break;
+                }
+            }
+            for column in &bulk.columns[..loaded] {
                 let position = ChunkPos::new(column.chunk_x, column.chunk_z);
                 let _ = state.entities.activate_chunk(&state.world, position);
                 events.push(ClientEvent::ChunkLoaded(position));
+            }
+            if let Some(error) = unreadable {
+                return Err(error.into());
             }
         }
         // java: handleBlockChange (:776)
@@ -1985,7 +2000,7 @@ mod tests {
                 z: 0,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -2062,7 +2077,7 @@ mod tests {
             z: 0,
             yaw: Angle(0),
             pitch: Angle(0),
-            head_pitch: Angle(0),
+            head_yaw: Angle(0),
             velocity_x: i16::MAX,
             velocity_y: i16::MIN,
             velocity_z: 1,
@@ -2701,7 +2716,8 @@ mod tests {
     /// `handleRespawn` rebuilds `WorldClient` only when the dimension differs, but always calls
     /// `setDimensionAndSpawnPlayer`.  The deliberately mismatched same-dimension packet is the
     /// negative control: its terrain fields must *not* affect the old world, while its game type,
-    /// remote-entity purge, initial spawn, and capabilities still must.
+    /// initial spawn, and capabilities still must; `removeAllEntities` keeps the live remote
+    /// entities (java18 `WorldClient.java:331-383`), which only the new world drops.
     #[test]
     fn respawn_distinguishes_world_recreation_from_every_spawn_player_reset() {
         let mut state = ClientState::new();
@@ -2748,8 +2764,8 @@ mod tests {
         ));
         assert!(matches!(events[1], ClientEvent::AbilitiesChanged(_)));
         assert!(
-            state.entities.is_empty(),
-            "every respawn removes old entities"
+            state.entities.get(12).is_some(),
+            "a same-dimension respawn keeps the live remote entities"
         );
         assert_eq!(state.env.spawn_position, BlockPos::new(8, 64, 8));
         assert_eq!(state.local.game_mode, s2c::GameMode::Spectator);
@@ -2787,9 +2803,7 @@ mod tests {
             "same-dimension respawn does not reopen GuiDownloadTerrain"
         );
 
-        // Negative control for the always-clear requirement: there is a fresh remote entity to
-        // distinguish the cross-dimension WorldClient replacement from the earlier same-world
-        // tracker purge.
+        // A second remote entity: the cross-dimension WorldClient replacement drops both.
         state.entities.spawn(
             &mut state.world,
             13,
@@ -2849,6 +2863,70 @@ mod tests {
             !state.local.done_loading_terrain,
             "dimension change opens a fresh GuiDownloadTerrain"
         );
+    }
+
+    /// java18 `Minecraft.setDimensionAndSpawnPlayer` (`:2430-2463`) calls
+    /// `WorldClient.removeAllEntities` (`:331-383`), which keeps every live remote entity: after
+    /// a same-dimension S07 with no S13 behind it they are where they were. `World.removeEntity`
+    /// then takes the old player off its vehicle, which stays, empty. java17 is the same
+    /// (`WorldClient.java:298-354`, `Minecraft.java:2202-2232`), and a 1.7.10 session lowers its
+    /// S07 to this handler.
+    #[test]
+    fn a_same_dimension_respawn_keeps_the_remote_entities_and_empties_the_local_vehicle() {
+        for v5 in [false, true] {
+            let mut state = ClientState::new();
+            drain(&mut state, join());
+            state.world.load_empty_chunk(ChunkPos::new(0, 0));
+            for (id, kind) in [(20, EntityType::Zombie), (21, EntityType::Pig)] {
+                state.entities.spawn(
+                    &mut state.world,
+                    id,
+                    TrackedKind::Type(kind),
+                    None,
+                    [64, 64 * 32, 64],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    mc_world::Metadata::new(),
+                );
+            }
+            state.entities.set_local_boat_rider(Some(21));
+            assert!(state.entities.get(21).expect("pig").has_rider());
+
+            if v5 {
+                let respawn = mc_protocol::v5::s2c::Respawn {
+                    dimension: 0,
+                    difficulty: 2,
+                    game_mode: 0,
+                    level_type: "flat".into(),
+                };
+                crate::sync::dispatch_v5::apply_v5(
+                    &mut state,
+                    mc_protocol::v5::S2CPlay5::Respawn(respawn),
+                    &mut Vec::new(),
+                )
+                .expect("1.7.10 respawn");
+            } else {
+                drain(
+                    &mut state,
+                    S2CPlay::Respawn(s2c::Respawn {
+                        dimension: 0,
+                        difficulty: 2,
+                        game_mode: 0,
+                        level_type: "flat".into(),
+                    }),
+                );
+            }
+            for id in [20, 21] {
+                let tracked = state.entities.get_loaded(id).expect("kept in the world");
+                assert_eq!(tracked.position(&state.world), DVec3::new(2.0, 64.0, 2.0));
+            }
+            let pig = state.entities.get(21).expect("pig");
+            assert!(
+                !pig.has_rider(),
+                "the old player left its pig (1.7.10: {v5})"
+            );
+        }
     }
 
     /// Scoreboard packets describe server/session state, while S07 only replaces the
@@ -3518,7 +3596,7 @@ mod tests {
                 z: (chunk.z * 16 + 8) * 32,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -3555,25 +3633,32 @@ mod tests {
                 primary_bit_mask: 0b1001,
                 data: payload(0b1001, world_sky, 3),
             });
-            let s26 = S2CPlay::MapChunkBulk(mc_protocol::chunk::MapChunkBulk {
-                has_sky_light: !world_sky, // layout only: the dimension stays the world's
-                columns: [(b, 0b110u16), (c, 0)]
-                    .into_iter()
-                    .map(|(pos, mask)| mc_protocol::chunk::ChunkBulkColumn {
-                        chunk_x: pos.x,
-                        chunk_z: pos.z,
-                        primary_bit_mask: mask,
-                        data: payload(mask, !world_sky, 5),
-                    })
-                    .collect(),
-            });
-            // (packet, layout the background unpack assumed)
-            let cases = [
+            let s26 = |packet_sky: bool| {
+                S2CPlay::MapChunkBulk(mc_protocol::chunk::MapChunkBulk {
+                    has_sky_light: packet_sky,
+                    columns: [(b, 0b110u16), (c, 0)]
+                        .into_iter()
+                        .map(|(pos, mask)| mc_protocol::chunk::ChunkBulkColumn {
+                            chunk_x: pos.x,
+                            chunk_z: pos.z,
+                            primary_bit_mask: mask,
+                            data: payload(mask, packet_sky, 5),
+                        })
+                        .collect(),
+                })
+            };
+            // (packet, sky flag the background unpack read it with)
+            let mut cases = vec![
                 (s21.clone(), world_sky),
-                (s26.clone(), !world_sky),
-                // An S21 built for the other dimension falls back to `apply`.
+                (s26(world_sky), world_sky),
+                // A packet unpacked for the other dimension falls back to `apply`.
                 (s21.clone(), !world_sky),
+                (s26(world_sky), !world_sky),
             ];
+            if !world_sky {
+                // Sliced with sky light for a dimension without it: read without it either way.
+                cases.push((s26(true), world_sky));
+            }
             for (case, (packet, assumed_sky)) in cases.into_iter().enumerate() {
                 let fresh = || {
                     let mut state = ClientState::new();
@@ -3626,6 +3711,52 @@ mod tests {
         }
     }
 
+    /// java: `handleMapChunkBulk` loads and fills one column at a time (`:1341-1355`). In a
+    /// dimension with sky, a column sliced without sky light makes `fillChunk` throw once it has
+    /// written the blocks and block light, after `doPreChunk` loaded the column; `Util.runTask`
+    /// logs it and the game goes on. That column and the ones before it are loaded, the rest of
+    /// the packet is not.
+    #[test]
+    fn a_bulk_packet_stops_at_a_column_the_world_cannot_read() {
+        let (before, short, after) = (
+            ChunkPos::new(0, 0),
+            ChunkPos::new(1, 0),
+            ChunkPos::new(2, 0),
+        );
+        let mut column = vec![0u8; 8192 + 2048];
+        column.extend(std::iter::repeat_n(4u8, 256));
+        let packet = S2CPlay::MapChunkBulk(mc_protocol::chunk::MapChunkBulk {
+            has_sky_light: false,
+            columns: [(before, 0u16), (short, 1), (after, 1)]
+                .into_iter()
+                .map(|(pos, mask)| mc_protocol::chunk::ChunkBulkColumn {
+                    chunk_x: pos.x,
+                    chunk_z: pos.z,
+                    primary_bit_mask: mask,
+                    data: if mask == 0 {
+                        vec![4u8; 256]
+                    } else {
+                        column.clone()
+                    },
+                })
+                .collect(),
+        });
+        let mut state = ClientState::new();
+        state.world.set_has_sky_light(true);
+        let mut events = Vec::new();
+        assert!(apply(&mut state, packet, &mut events).is_err());
+        let loaded: Vec<ChunkPos> = events
+            .iter()
+            .filter_map(|event| match event {
+                ClientEvent::ChunkLoaded(position) => Some(*position),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loaded, [before, short]);
+        assert!(state.world.is_chunk_loaded(short));
+        assert!(!state.world.is_chunk_loaded(after));
+    }
+
     #[test]
     fn chunk_unload_removes_current_column_entities_in_order_before_the_chunk_event() {
         fn zombie(entity_id: i32, x: i32, z: i32) -> S2CPlay {
@@ -3637,7 +3768,7 @@ mod tests {
                 z: z * 32,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -4007,7 +4138,7 @@ mod tests {
                 z: 0,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -4679,7 +4810,7 @@ mod tests {
                 z: 0,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -4720,7 +4851,7 @@ mod tests {
                 z: 0,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -5109,5 +5240,150 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// java: a watched health of 0 only starts `onDeathUpdate` (`EntityLivingBase.onEntityUpdate`
+    /// `:347-350`, `onDeathUpdate` `:398-426`): through the death animation the player keeps its
+    /// 0.6 x 1.8 box and a chest-high ray picks its body. `EntityPlayer.onDeath`'s 0.2 x 0.2 box
+    /// (`:713-742`) comes with status 3 alone (`handleStatusUpdate`, `:1373-1384`), which a
+    /// vanilla server never sends for a player (`EntityPlayerMP.onDeath`, `:489-540`, skips
+    /// `EntityLivingBase.onDeath`).
+    #[test]
+    fn a_dying_remote_player_keeps_its_box_until_status_3() {
+        use crate::app::interact::{self, CollisionState, HitResult, Pickable};
+
+        let mut state = ClientState::new();
+        drain(&mut state, join());
+        state.world.load_empty_chunk(ChunkPos::new(0, 0));
+        drain(
+            &mut state,
+            S2CPlay::SpawnPlayer(s2c::SpawnPlayer {
+                entity_id: 40,
+                player_uuid: uuid::Uuid::from_u128(40),
+                x: 8 * 32,
+                y: 64 * 32,
+                z: 8 * 32,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                current_item: 0,
+                metadata: Vec::new(),
+            }),
+        );
+        state.entities.tick_interpolation(&mut state.world);
+        // The pick as the client builds it, from an eye two blocks west, 1.62 above y 64.
+        let picked = |state: &ClientState| {
+            let tracked = state.entities.get(40).expect("player");
+            let (width, height) = tracked.dimensions();
+            let dead = tracked.render.death_time >= interact::DEATH_ANIMATION_TICKS;
+            let hit = interact::pick(
+                &state.world,
+                DVec3::new(6.0, 64.0 + 1.62, 8.0),
+                interact::look_vector(-90.0, 0.0),
+                4.5,
+                false,
+                [Pickable {
+                    network_id: 40,
+                    bounds: interact::size_bounding_box(
+                        tracked.position(&state.world),
+                        width,
+                        height,
+                    ),
+                    border_size: interact::collision_border_size(None),
+                    collidable: interact::can_be_collided_with(
+                        None,
+                        CollisionState {
+                            dead,
+                            marker: false,
+                        },
+                    ),
+                }],
+            );
+            matches!(hit, HitResult::Entity(hit) if hit.network_id == 40)
+        };
+        assert!(picked(&state), "alive");
+        drain(
+            &mut state,
+            S2CPlay::EntityMetadata(s2c::EntityMetadata {
+                entity_id: 40,
+                metadata: vec![mc_protocol::MetadataEntry {
+                    index: 6,
+                    value: mc_protocol::MetadataValue::Float(0.0),
+                }],
+            }),
+        );
+        for tick in 1..interact::DEATH_ANIMATION_TICKS {
+            state.entities.tick_interpolation(&mut state.world);
+            let tracked = state.entities.get(40).expect("dying player");
+            assert_eq!(tracked.render.death_time, tick);
+            assert_eq!(tracked.dimensions(), (0.6, 1.8), "death tick {tick}");
+            assert!(picked(&state), "death tick {tick}");
+        }
+        drain(
+            &mut state,
+            S2CPlay::EntityStatus(s2c::EntityStatus {
+                entity_id: 40,
+                opcode: 3,
+            }),
+        );
+        let tracked = state.entities.get(40).expect("dead player");
+        assert_eq!(tracked.dimensions(), (0.2, 0.2), "status 3");
+        assert!(!picked(&state), "the ray passes over the small box");
+    }
+
+    /// java: status 3 is `handleStatusUpdate(3)` (`EntityLivingBase.java:1373-1384`):
+    /// `setHealth(0.0F)` (`:1382`; `:855-858`, watched index 6) before `onDeath`. With no health
+    /// update from the server, the body that still had 20 keeps dying: `EntityPlayer.onDeath`'s
+    /// 0.2 x 0.2 box stays, and `onDeathUpdate` (`:398-426`) removes the body at death time 20.
+    #[test]
+    fn status_3_alone_kills_a_remote_player_with_health_left() {
+        let mut state = ClientState::new();
+        drain(&mut state, join());
+        state.world.load_empty_chunk(ChunkPos::new(0, 0));
+        drain(
+            &mut state,
+            S2CPlay::SpawnPlayer(s2c::SpawnPlayer {
+                entity_id: 40,
+                player_uuid: uuid::Uuid::from_u128(40),
+                x: 8 * 32,
+                y: 64 * 32,
+                z: 8 * 32,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                current_item: 0,
+                metadata: vec![mc_protocol::MetadataEntry {
+                    index: 6,
+                    value: mc_protocol::MetadataValue::Float(20.0),
+                }],
+            }),
+        );
+        state.entities.tick_interpolation(&mut state.world);
+        drain(
+            &mut state,
+            S2CPlay::EntityStatus(s2c::EntityStatus {
+                entity_id: 40,
+                opcode: 3,
+            }),
+        );
+        let health = |state: &ClientState| {
+            let tracked = state.entities.get(40).expect("dying player");
+            let metadata = state
+                .world
+                .ecs
+                .get::<&mc_world::entity::Metadata>(tracked.entity)
+                .expect("a watcher");
+            metadata.get(6).cloned()
+        };
+        for tick in 1..20 {
+            state.entities.tick_interpolation(&mut state.world);
+            let tracked = state.entities.get(40).expect("dying player");
+            assert_eq!(tracked.dimensions(), (0.2, 0.2), "death tick {tick}");
+            assert_eq!(tracked.render.death_time, tick);
+            assert_eq!(
+                health(&state),
+                Some(mc_world::entity::MetadataValue::Float(0.0))
+            );
+        }
+        state.entities.tick_interpolation(&mut state.world);
+        assert!(state.entities.get(40).is_none(), "removed at death time 20");
     }
 }

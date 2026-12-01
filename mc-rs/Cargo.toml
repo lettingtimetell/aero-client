@@ -12,7 +12,7 @@ members = ["crates/*"]
 exclude = ["crates/logs"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 publish = false           # never published to crates.io
 license = "GPL-3.0-or-later"
@@ -40,6 +40,8 @@ mc-video    = { path = "crates/mc-video" }   # replay export encoder (Media Foun
 mc-update   = { path = "crates/mc-update" }  # the portable client's updater
 mc-shell    = { path = "crates/mc-shell" }   # the packaged start's Windows calls; Aero Client.exe
 mc-version  = { path = "crates/mc-version" } # the version played: 1.8.9 (default) or 1.7.10
+mc-zlib     = { path = "crates/mc-zlib" }    # deflate that writes java.util.zip.Deflater's bytes
+mc-discord  = { path = "crates/mc-discord" } # Discord Rich Presence over the Discord app's pipe
 
 # ---- external ----
 thiserror          = "2.0"
@@ -105,6 +107,12 @@ chrono             = { version = "0.4", default-features = false, features = ["c
 # The mod menu rasterises Segoe UI from C:\Windows\Fonts into a glyph
 # atlas. Already in the graph through winit's wayland back-end (0.2.32 in Cargo.lock).
 ab_glyph           = "0.2"
+# zlib's C library, for mc-zlib only: the JDK's Deflater runs zlib, so its deflate writes the bytes
+# vanilla sends (flate2's backends write different, equally valid streams). `static` builds the
+# source this crate bundles instead of linking a system zlib (on Windows libz-sys would still
+# prefer a vcpkg zlib: `.cargo/config.toml` sets VCPKGRS_NO_ZLIB). `stock-zlib` keeps it zlib even
+# if another crate ever enables `zlib-ng`. flate2 does not use it: its backend is unchanged.
+libz-sys           = { version = "1.1.33", default-features = false, features = ["static", "stock-zlib"] }
 
 # The mesher and physics are unusable at opt-level 0, but debuginfo on our own
 # crates is worth keeping. Dependencies are always optimised since we never step into them.

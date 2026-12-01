@@ -756,12 +756,18 @@ mod tests {
         assert_eq!(c.slot_stack(41), None, "swept into the chest");
     }
 
+    /// java: `mouseReleased:539-545` sweeps only `slot2.inventory == slot.inventory`: from the
+    /// 2x2 grid that is `InventoryCrafting`, never the result's `InventoryCraftResult`, even
+    /// when the result slot holds the same item (a result a server wrote after the grid).
     #[test]
     fn the_player_shift_double_click_sweep_excludes_its_separate_craft_result() {
         let mut c = player_container(0);
-        c.set_slot_contents(0, Some(stack(3, 4))); // InventoryCraftResult
-        c.set_slot_contents(1, Some(stack(3, 4))); // InventoryCrafting
-        c.set_slot_contents(2, Some(stack(3, 4))); // InventoryCrafting
+        // InventoryCrafting.
+        c.set_slot_contents(1, Some(stack(3, 4)));
+        c.set_slot_contents(2, Some(stack(3, 4)));
+        // InventoryCraftResult, written after the grid, so it stays until the next grid write.
+        c.set_slot_contents(0, Some(stack(3, 4)));
+        assert_eq!(c.slot_stack(0), Some(&stack(3, 4)), "the server's result");
         let mut m = MouseState::new();
 
         // As in GuiContainer, the first shift-click is the press/release pair that establishes
@@ -777,7 +783,15 @@ mod tests {
             vec![(1, 0, 1), (2, 0, 1)],
             "the matrix sweep must not cross into InventoryCraftResult"
         );
-        assert_eq!(c.slot_stack(0), Some(&stack(3, 4)));
+        // The sweep never took the result: only the grid's 8 dirt reach the inventory. Emptying
+        // the grid writes it (`putStack(null)`), which writes the manager's result into slot 0,
+        // nothing included (java18 `InventoryCrafting.setInventorySlotContents:133-137`).
+        let swept: i32 = (9..45)
+            .filter_map(|slot| c.slot_stack(slot))
+            .map(|stack| stack.count)
+            .sum();
+        assert_eq!(swept, 8, "only the grid's dirt reaches the inventory");
+        assert_eq!(c.slot_stack(0), None);
     }
 
     /// java: `mouseReleased:558-564` -- cancelling a drag with the wrong button clears the drag,

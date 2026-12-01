@@ -1,0 +1,13 @@
+{
+  "name": "mobs_enderman_burning",
+  "about": "A burning enderman (watched fire flag) on a 1.7.10 client tries a random teleport every client tick: after its two portal particles, a spot up to 32 blocks away each way, lowered onto the floor and kept when its box meets no block and no liquid. Both endermen's random sources are re-seeded (\"seed\") before their second tick, before their ambient sound roll can have fired, so the spots are reproducible; the one that does not burn stays.",
+  "world": "field",
+  "spawn": [2.5, 64.0, 2.5, 0.0, 0.0],
+  "watchEntities": [670, 671],
+  "steps": [
+    {"hold": 2},
+    {"note": "two endermen", "in": [{"spawnMob": [670, 58, 8.5, 64.0, 8.5, 0.0]}, {"spawnMob": [671, 58, 14.5, 64.0, 14.5, 0.0]}], "hold": 1},
+    {"note": "seeded, and set burning", "in": [{"metadata": 670, "values": [[0, 0, 1]]}], "seed": [[670, 1174], [671, 2025]], "hold": 30},
+    {"note": "put out", "in": [{"metadata": 670, "values": [[0, 0, 0]]}], "hold": 8}
+  ]
+}

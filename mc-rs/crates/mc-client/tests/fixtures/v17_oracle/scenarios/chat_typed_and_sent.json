@@ -1,0 +1,24 @@
+{
+  "name": "chat_typed_and_sent",
+  "about": "Chat typed and sent: T opens the chat (the T itself is not typed), text with a backspace, Enter sends C01 from the screen phase; the slash key opens the chat with a slash; Tab sends C14 with the text before the cursor and the server's S3A completes it; Enter sends the command; text closed with Escape sends nothing; an empty line sends nothing; a server chat line.",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "steps": [
+    {"hold": 2},
+    {"note": "open the chat", "tap": ["chat"], "hold": 2},
+    {"note": "type", "type": "hello worle", "hold": 1},
+    {"tap": ["backspace"], "hold": 1},
+    {"note": "send", "type": "d", "tap": ["enter"], "hold": 3},
+    {"note": "the slash key opens the chat with a slash", "tap": ["slash"], "hold": 2},
+    {"type": "he", "hold": 1},
+    {"note": "tab: C14 with the text before the cursor", "tap": ["tab"], "hold": 1},
+    {"note": "the server's completions", "in": [{"tabComplete": ["/help"]}], "hold": 2},
+    {"note": "send the command", "tap": ["enter"], "hold": 3},
+    {"note": "typed then closed with Escape: nothing sent", "tap": ["chat"], "hold": 2},
+    {"type": "not sent", "hold": 1},
+    {"tap": ["esc"], "hold": 2},
+    {"note": "an empty line: nothing sent", "tap": ["chat"], "hold": 2},
+    {"type": "   ", "tap": ["enter"], "hold": 2},
+    {"note": "a chat line from the server", "in": [{"chat": "server line"}], "hold": 2}
+  ]
+}

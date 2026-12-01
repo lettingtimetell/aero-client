@@ -160,7 +160,8 @@ pub struct LoadReport {
     /// One line per coerced, clamped or ignored value.
     pub warnings: Vec<String>,
     /// One line per mod entry saved by an older build and rewritten into today's meaning
-    /// ([`MIGRATIONS`]). Not a problem, just worth a log line.
+    /// ([`MIGRATIONS`], or a mod in [`ALWAYS_ON`] saved off). Not a problem, just worth a log
+    /// line.
     pub migrated: Vec<String>,
 }
 
@@ -174,6 +175,11 @@ pub const MIGRATIONS: &[(&str, Migration)] = &[
     // "No Dynamic FOV" became "Dynamic FOV": `enabled` flipped meaning, `keep_bow` became
     // `bow_zoom`.
     ("dynamic_fov", crate::mods::dynamic_fov::migrate_legacy),
+    // The largest size was called "Auto".
+    (
+        "independent_gui",
+        crate::mods::independent_gui::migrate_legacy,
+    ),
 ];
 
 /// Options that hold what a mod is doing rather than how it is set up,
@@ -202,6 +208,21 @@ pub fn is_runtime_state(mod_id: &str, option_id: &str) -> bool {
     RUNTIME_STATE
         .iter()
         .any(|(m, o)| *m == mod_id && *o == option_id)
+}
+
+/// Mods the player cannot switch off, by id. The mod menu draws no switch for them, no setter
+/// turns one off ([`ModSettings::set_enabled_at`]), and a settings file or a whole-setup profile
+/// that says one is off (saved by an older build, or edited by hand) loads it on. Their options
+/// work as any mod's.
+///
+/// The Aero title screen is the one (the user, 2026-11-25: "remove the option of switching off
+/// the title screen"); its version slider is where the game version is picked.
+pub const ALWAYS_ON: &[&str] = &["aero_title"];
+
+/// Whether `mod_id` is in [`ALWAYS_ON`].
+#[must_use]
+pub fn is_always_on(mod_id: &str) -> bool {
+    ALWAYS_ON.contains(&mod_id)
 }
 
 #[derive(Debug, Clone)]
@@ -347,7 +368,7 @@ impl ModSettings {
         self.mods.get(index).is_some_and(|state| state.enabled)
     }
 
-    /// Turn a mod on or off. Returns whether anything changed.
+    /// Turn a mod on or off. Returns whether anything changed. A mod in [`ALWAYS_ON`] stays on.
     pub fn set_enabled(&mut self, mod_id: &str, on: bool) -> bool {
         match self.index_of(mod_id) {
             Some(index) => self.set_enabled_at(index, on),
@@ -357,6 +378,9 @@ impl ModSettings {
 
     /// [`ModSettings::set_enabled`] by catalog index.
     pub fn set_enabled_at(&mut self, index: usize, on: bool) -> bool {
+        if !on && self.always_on_at(index) {
+            return false;
+        }
         match self.mods.get_mut(index) {
             Some(state) if state.enabled != on => {
                 state.enabled = on;
@@ -367,11 +391,20 @@ impl ModSettings {
         }
     }
 
-    /// Flip a mod. Returns its new state.
+    /// Flip a mod. Returns its new state (a mod in [`ALWAYS_ON`] stays on).
     pub fn toggle(&mut self, mod_id: &str) -> bool {
         let on = !self.enabled(mod_id);
         self.set_enabled(mod_id, on);
         self.enabled(mod_id)
+    }
+
+    /// Whether the mod at catalog `index` is always on ([`ALWAYS_ON`]): the player cannot switch
+    /// it off, and the menu draws no switch for it.
+    #[must_use]
+    pub fn always_on_at(&self, index: usize) -> bool {
+        self.catalog
+            .get(index)
+            .is_some_and(|descriptor| is_always_on(descriptor.id))
     }
 
     // ---- option values -------------------------------------------------------------------
@@ -1395,6 +1428,14 @@ impl ModSettings {
             }
             if let Some(enabled) = entry.get("enabled") {
                 match json_bool(enabled) {
+                    // A mod that is always on (`ALWAYS_ON`) saved off, by an older build or a
+                    // hand edit, loads on: a line for the log, not a warning.
+                    Some(false) if is_always_on(mod_id) => {
+                        state.enabled = true;
+                        report.migrated.push(format!(
+                            "{mod_id}.enabled: saved off, but the mod is always on: loaded on"
+                        ));
+                    }
                     Some(on) => state.enabled = on,
                     // The default stays (on for Fog, Sky and the
                     // other default-on mods), so the warning no longer says "left off".

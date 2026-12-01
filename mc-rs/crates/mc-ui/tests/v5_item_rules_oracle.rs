@@ -400,10 +400,11 @@ fn a_1_7_10_horse_takes_the_three_horse_armours_and_nothing_else() {
     assert!(!horse.slots()[1].can_be_hovered());
 }
 
-/// The 1.8.9 control: a 1.8.9 horse window keeps today's 1.8.9 rule (the slot takes an item
-/// with an armour material, see `container/net.rs`'s horse tests), untouched by the 1.7.10 one.
+/// A 1.8.9 horse window has the same slot: java18 `ContainerHorseInventory.<init>` (`:27-37`)
+/// takes exactly `EntityHorse.isArmorItem`'s three horse armours (`:1801-1804`), never player
+/// armour (`tests/horse_armor_oracle.rs` checks every item of both versions).
 #[test]
-fn a_1_8_9_horse_keeps_its_own_armour_rule() {
+fn a_1_8_9_horse_takes_the_same_three_horse_armours() {
     let mut horse = container_for_open_window(&horse_window()).expect("a horse window");
     horse.set_horse_can_wear_armor(true);
     assert_eq!(
@@ -414,7 +415,7 @@ fn a_1_8_9_horse_keeps_its_own_armour_rule() {
         let s = stack(id, 1, 0);
         assert_eq!(
             horse.slots()[1].is_item_valid(&s),
-            stack_ext::props(&s).armor_material.is_some(),
+            (417..=419).contains(&id),
             "item {id}"
         );
     }

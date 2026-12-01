@@ -1,0 +1,29 @@
+{
+  "name": "boat_items",
+  "about": "The other entities the client moves meet the boats' boxes: a dropped item, primed TNT and falling sand land on boats, an item is thrown against one's side, the server's positions put them a little into the boats (the base class's lift), a boat moves, the client moves the boats with things on them, and the boats go.",
+  "world": "boat_shore",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 20.0],
+  "setup": [
+    {"spawnObject": [700, 1, 4.5, 64.0, 5.0, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 8.5, 64.0, 5.0, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 12.5, 63.6, 11.0, 0.0, 0.0, 0]},
+    {"spawnObject": [710, 2, 4.5, 66.0, 5.0, 0.0, 0.0, 1]},
+    {"metadata": 710, "values": [[10, 5, 1, 1, 0]]},
+    {"spawnObject": [711, 50, 8.5, 66.5, 5.0, 0.0, 0.0, 0]},
+    {"velocity": [0.0, 0.0, 0.0], "entity": 711},
+    {"spawnObject": [712, 70, 12.5, 66.0, 11.0, 0.0, 0.0, 12]},
+    {"spawnObject": [713, 2, 4.0, 64.25, 8.0, 0.0, 0.0, 1]},
+    {"metadata": 713, "values": [[10, 5, 1, 1, 0]]},
+    {"spawnMob": [714, 93, 4.5, 64.0, 2.0, 0.0]}
+  ],
+  "watchEntities": [700, 701, 702, 710, 711, 712, 713, 714],
+  "steps": [
+    {"hold": 20},
+    {"note": "the item thrown against the boat's side", "in": [{"velocity": [0.1, 0.1, -0.3], "entity": 713}], "hold": 10},
+    {"note": "the server's positions, half a pixel into the boats: the base class's lift", "in": [{"teleport": [710, 4.5, 64.59, 5.0, 0.0, 0.0]}, {"relMove": [711, 0, 0, 0]}], "hold": 6},
+    {"note": "one of them moves", "in": [{"relMove": [700, 8, 0, 0]}], "hold": 8},
+    {"note": "the client moves them", "in": [{"attach": [77, 700]}, {"attach": [77, 701]}, {"attach": [77, 702]}, {"attach": [77, -1]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 20.0]}], "hold": 8},
+    {"in": [{"velocity": [0.2, 0.0, 0.0], "entity": 700}, {"velocity": [-0.2, 0.0, 0.0], "entity": 701}], "hold": 10},
+    {"note": "gone", "in": [{"destroy": [700, 701, 702]}], "hold": 8}
+  ]
+}

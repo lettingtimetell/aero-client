@@ -13,6 +13,7 @@ thiserror.workspace = true
 
 # The harness reads and replays every wire and simulation format the client uses.
 mc-protocol.workspace = true
+mc-version.workspace  = true          # a capture's protocol selects its decoders
 mc-nbt.workspace      = true
 mc-world.workspace    = true
 mc-physics.workspace  = true

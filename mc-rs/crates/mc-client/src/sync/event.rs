@@ -182,6 +182,12 @@ pub enum ClientEvent {
     Maps(Box<s2c::Maps>),
     /// java: `handleSignEditorOpen` (`:1216`)
     OpenSignEditor(BlockPos),
+    /// java17: `handleSignEditorOpen` naming a command block, which
+    /// `EntityPlayerSP.displayGUIEditSign` opens the command-block editor on
+    /// (`client/entity/EntityPlayerSP.java:334-344`). Only the 1.7.10 dispatch emits it, and only
+    /// a non-vanilla server can cause it: a vanilla 1.7.10 server sends `S36` for signs alone
+    /// (`EntityPlayerMP.displayGUIEditSign`).
+    OpenCommandBlockEditor(BlockPos),
 
     // ---- local player ----
     /// java: `handleUpdateHealth` (`:1042`)

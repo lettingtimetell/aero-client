@@ -22,8 +22,8 @@
 //! Parity: inbound apply order is unchanged (same queue, same slot, installed inside the same
 //! `apply` step); nothing outbound is generated, delayed or reordered — the network task only
 //! adds an `Arc` and a channel send per chunk packet, so the KeepAlive echo is not delayed; the
-//! world is bit-identical (same function, same bytes; an `S21` built with a sky-light layout the
-//! world no longer has, a failed build or a panicking one all fall back to today's path, which
+//! world is bit-identical (same function, same bytes; a packet unpacked for a sky flag the world
+//! no longer has, a failed build or a panicking one all fall back to today's path, which
 //! reproduces today's error or panic exactly).
 
 use std::sync::mpsc::{channel, Sender};
@@ -34,9 +34,9 @@ use mc_world::Chunk;
 
 /// A full-column chunk packet whose columns a background thread may already be unpacking.
 pub struct PrebuildingChunkPacket {
-    /// The sky-light payload layout the unpack used: `S26`'s own flag, or for `S21` the
-    /// dimension the network task last saw in `JoinGame`/`Respawn`. An `S21` is installed only
-    /// if the world agrees when its turn comes.
+    /// The sky flag the unpack read the columns with: the dimension's the network task last saw
+    /// in `JoinGame`/`Respawn`. The columns are installed only if the world agrees when the
+    /// packet's turn comes.
     assumed_sky: bool,
     slot: Mutex<Slot>,
 }
@@ -111,7 +111,7 @@ impl PrebuildingChunkPacket {
     /// `ground_up_continuous` and a non-zero bitmask, or any `S26`); otherwise hand it back.
     ///
     /// `dimension_has_sky` is the sky-light state of the dimension the stream is in, as far as
-    /// the caller has seen (`JoinGame`/`Respawn`); only an `S21` uses it.
+    /// the caller has seen (`JoinGame`/`Respawn`); the columns are read with it.
     ///
     /// # Errors
     ///
@@ -127,7 +127,9 @@ impl PrebuildingChunkPacket {
             {
                 Some(dimension_has_sky)
             }
-            S2CPlay::MapChunkBulk(bulk) => Some(bulk.has_sky_light),
+            // java: `Chunk.fillChunk` reads an `S26` column by the world's sky flag too; the
+            // packet's own flag only cut the columns apart.
+            S2CPlay::MapChunkBulk(_) => Some(dimension_has_sky),
             _ => None,
         };
         let Some(assumed_sky) = assumed_sky else {
@@ -284,8 +286,8 @@ mod tests {
                 .collect(),
         });
         let expected = format!("{packet:?}");
-        let job = PrebuildingChunkPacket::spawn(packet, true).expect("S26 is prebuilt");
-        assert!(!job.assumed_sky(), "S26 uses its own layout flag");
+        let job = PrebuildingChunkPacket::spawn(packet, false).expect("S26 is prebuilt");
+        assert!(!job.assumed_sky(), "the dimension's flag");
         wait_built(&job);
         let (packet, columns) = job.take().expect("first take");
         assert_eq!(format!("{packet:?}"), expected);
@@ -301,6 +303,28 @@ mod tests {
             assert_eq!(format!("{built:?}"), format!("{direct:?}"));
         }
         assert!(job.take().is_none(), "a packet is handed over once");
+    }
+
+    /// An `S26` is unpacked with the dimension's sky flag, as `Chunk.fillChunk` reads it, not
+    /// with the packet's: columns sliced without sky light for a dimension with sky are short, so
+    /// they come back without columns and the game thread applies the packet on its own path.
+    #[test]
+    fn an_s26_is_unpacked_with_the_dimensions_sky_flag() {
+        let column = full_column(1, 0b1, false);
+        let packet = S2CPlay::MapChunkBulk(MapChunkBulk {
+            has_sky_light: false,
+            columns: vec![ChunkBulkColumn {
+                chunk_x: column.chunk_x,
+                chunk_z: column.chunk_z,
+                primary_bit_mask: column.primary_bit_mask,
+                data: column.data,
+            }],
+        });
+        let job = PrebuildingChunkPacket::spawn(packet, true).expect("S26 is prebuilt");
+        assert!(job.assumed_sky(), "the dimension's flag");
+        wait_built(&job);
+        let (_, columns) = job.take().expect("first take");
+        assert!(columns.is_none(), "short of the dimension's sky light");
     }
 
     /// A payload the unpack rejects comes back without columns, so the game thread replays it on

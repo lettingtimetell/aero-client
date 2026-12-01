@@ -1,12 +1,13 @@
 //! The client's 1.7.10 screens and HUD: which container screen a window opens, the rules the
 //! session's own inventory window predicts with, and (further below) the chat, sign, book,
-//! tab-list, sidebar, resource-pack and camera behaviour of a 1.7.10 session.
+//! command-block, tab-list, sidebar, resource-pack and camera behaviour of a 1.7.10 session.
 //!
 //! A child of `app::driver` (declared there), so it reaches `Client`'s private fields. Each hook
 //! is one line at its 1.8.9 site and leaves a 1.8.9 session exactly as before; the 1.7.10 rules
 //! themselves live in `mc-ui` (`screens/container/v5.rs` and its siblings) where they are
 //! UI-only.
 
+use mc_math::BlockPos;
 use mc_protocol::play::s2c;
 use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::screens::chat::ChatLayout;
@@ -72,8 +73,8 @@ impl Client {
     }
 
     /// Where `handleJoinGame` builds the new player's container: window 0 (the player's
-    /// inventory) predicts clicks with the session's version's rules, and the 1.7.10 tab list's
-    /// cells start over.
+    /// inventory) predicts clicks with the session's version's rules, the 1.7.10 tab list's
+    /// cells start over, and the 1.7.10 player asks for its own skin (`app/own_profile_v5.rs`).
     pub(super) fn join_game_ui_v5(&mut self) {
         let version = self
             .session
@@ -81,6 +82,7 @@ impl Client {
             .map_or(GameVersion::V1_8_9, |session| session.version());
         self.player_container.set_game_version(version);
         self.tab_list.clear_v5();
+        self.own_profile_join_v5();
     }
 
     /// java17 `GuiIngame.renderGameOverlay:388-483`: the 1.7.10 player list, while the list
@@ -189,6 +191,21 @@ impl Client {
         }
     }
 
+    /// java17 `EntityPlayerSP.displayGUIEditSign` handed a command block by
+    /// `handleSignEditorOpen` (`client/entity/EntityPlayerSP.java:340-343`): `GuiCommandBlock` on
+    /// the block's logic, the editor a 1.7.10 right click opens (`app/interact_v5.rs`), on the
+    /// tile entity `World.getTileEntity` gives (created for the block on demand).
+    pub(super) fn react_to_open_command_block_editor_v5(&mut self, position: BlockPos) {
+        let state = self
+            .session
+            .as_mut()
+            .and_then(|session| session.state_mut().world.tile_entity_or_create(position))
+            .and_then(|tile| tile.command_block().cloned());
+        if let Some(state) = state {
+            self.open_command_block_screen(position, state);
+        }
+    }
+
     /// A screen about to open, with a 1.7.10 session's rules where its editor has them: the
     /// sign's 15-character lines, the book's 13-line plain pages, the command block's missing
     /// track-output toggle. Every other screen, and every screen of a 1.8.9 session, unchanged.
@@ -208,13 +225,14 @@ impl Client {
 
     /// java17 `GuiIngame.renderGameOverlay:372` + `renderScoreboard`: the sidebar slot's
     /// objective (1.7.10 has no team-colour slots), shown only with at most 15 scores, `#`
-    /// names included ([`Sidebar::from_scores_v5`]). Built when the scoreboard changes, like the
-    /// 1.8.9 snapshot.
+    /// names included ([`Sidebar::from_scores_v5`]), tied scores in the player map's order
+    /// (`Scoreboard::sorted_scores_v5`). Built when the scoreboard changes, like the 1.8.9
+    /// snapshot.
     pub(super) fn sidebar_snapshot_v5(&self) -> Option<Sidebar> {
         let board = &self.session.as_ref()?.state().scoreboard;
         let objective = board.objective_in_display_slot(scoreboard::SLOT_SIDEBAR)?;
         let scores: Vec<(String, i32)> = board
-            .sorted_scores(&objective.name)
+            .sorted_scores_v5(&objective.name)
             .into_iter()
             .map(|(name, points)| (name.to_owned(), points))
             .collect();
@@ -319,29 +337,24 @@ impl Client {
 
     /// java17 `ResourcePackRepository.obtainResourcePack` (`client/resources/
     /// ResourcePackRepository.java:159-203`): only a URL whose file name (before any `?`) ends in
-    /// `.zip` is fetched. The current server pack is dropped without a reload (`func_148529_f`,
-    /// `:205-209`, only forgets it, so it stays drawn until the new one is installed), and the
-    /// pack is requested with no hash and the `X-Minecraft-Version: 1.7.10` header, then
-    /// installed with one reload. The download itself is 1.8.9's (its `legacy` cache slot),
-    /// which reports back through [`AsyncMessage::ResourcePackDownloaded`] like a 1.8.9 one.
-    ///
-    /// One client-local difference: java17 `HttpUtil.downloadResourcePack` (`util/HttpUtil.java:
-    /// 172-186`) keeps a file of the same name whose length equals the response's
-    /// Content-Length instead of reading the body; this client reads the body every time.
+    /// `.zip` is fetched, into a file named after it
+    /// ([`assets::server_resource_pack_file_name_v5`]), which stands for the download here where
+    /// a 1.8.9 session has the S48 hash. The current server pack is dropped without a reload
+    /// (`func_148529_f`, `:205-209`, only forgets it, so it stays drawn until the new one is
+    /// installed), and the pack is requested with the `X-Minecraft-Version: 1.7.10` header
+    /// ([`assets::download_server_resource_pack_v5`]); the result comes back through
+    /// [`AsyncMessage::ResourcePackDownloaded`] ([`Self::finish_resource_pack_download_v5`]).
     fn obtain_resource_pack_v5(&mut self, url: &str) {
-        let name = url.rsplit('/').next().unwrap_or(url);
-        let name = name.split('?').next().unwrap_or(name);
-        if !name.ends_with(".zip") {
+        let Some(name) = assets::server_resource_pack_file_name_v5(url) else {
             return;
-        }
+        };
         let replacing_progress = self.server_pack_progress.is_some();
         self.cancel_server_resource_pack_download();
         if replacing_progress {
             self.finish_server_resource_pack_progress();
         }
         let _ = assets::clear_active_server_resource_pack(&self.config);
-        let hash = String::new();
-        self.pending_server_resource_pack_hash = Some(hash.clone());
+        self.pending_server_resource_pack_hash = Some(name.clone());
         self.begin_server_resource_pack_progress();
         let config = self.config.clone();
         let url = url.to_owned();
@@ -352,21 +365,107 @@ impl Client {
         };
         let tx = self.async_tx.clone();
         let task = self.runtime.handle().spawn(async move {
-            let result = assets::download_server_resource_pack_with_proxy(
+            let outcome = assets::download_server_resource_pack_v5(
                 &config,
                 &url,
-                &hash,
+                &name,
                 &headers,
                 config.proxy.as_ref(),
             )
             .await;
             let _ = tx.send(AsyncMessage::ResourcePackDownloaded {
-                hash,
-                result: Box::new(result),
+                hash: name,
+                outcome: Box::new(outcome),
             });
         });
         self.pending_server_resource_pack_abort = Some(task.abort_handle());
     }
+
+    /// The end of a 1.7.10 session's pack download (`name` its file): java17's listener runs only
+    /// when the download ends with the file in place (`util/HttpUtil.java:178`, `:233`; an error
+    /// is only printed), and makes that file the server pack, with one reload
+    /// (`ResourcePackRepository.java:186-196`). A file that is not a pack then draws nothing, and
+    /// the reload takes away the pack drawn before. No status is sent. `false`, with nothing done,
+    /// in a 1.8.9 session.
+    pub(super) fn finish_resource_pack_download_v5(
+        &mut self,
+        name: &str,
+        outcome: &assets::ServerPackDownload,
+    ) -> bool {
+        if !self.plays_1_7_10() {
+            return false;
+        }
+        if matches!(outcome, assets::ServerPackDownload::Downloaded) {
+            match assets::activate_server_resource_pack_v5(&self.config, name) {
+                Ok(path) => {
+                    tracing::info!(pack = %path.display(), "server resource pack installed")
+                }
+                Err(error) => tracing::warn!(%error, "the server resource pack draws nothing"),
+            }
+            self.pending_pack_reload = true;
+        }
+        true
+    }
+}
+
+/// Whether a living entity's label is lowered by half its height, as java18's
+/// `RendererLivingEntity.renderName` lowers a child's: java17's `passSpecialRender`
+/// (`client/renderer/entity/RendererLivingEntity.java:414-467`) draws every label at `height + 0.5`,
+/// a child's too.
+pub(super) fn label_lowered(child: bool, version: mc_version::GameVersion) -> bool {
+    child && !version.is_1_7_10()
+}
+
+/// java17 `RenderLiving.canRenderName` (`client/renderer/entity/RenderLiving.java:20-23`) and
+/// the label text, for a mob of a 1.7.10 connection (players take the driver's player rule).
+///
+/// `EntityLiving.getAlwaysRenderNameTagForRender` is `getAlwaysRenderNameTag()`, the watched
+/// CustomNameVisible byte (`entity/EntityLiving.java:962-970`; 1.7.10's index 11, kept at 1.8.9's
+/// index 3), so a mob with it set is labelled wherever the gate allows, not only under the
+/// crosshair as in 1.8.9, whose `EntityLivingBase.getAlwaysRenderNameTagForRender` is `false`.
+/// The text is `getCommandSenderName()` (`EntityLiving.java:932-935`): the custom name or,
+/// without one, the translated `entity.<EntityList name>.name` (`entity/Entity.java:1862-1872`).
+/// The gate is `RendererLivingEntity.canRenderName` (`:469-472`): 1.7.10 has no spectators, and a
+/// mob's `isInvisibleToPlayer` is `isInvisible()`. `always_named` is the Nametags option as in
+/// 1.8.9: a mob with a custom name is labelled unpointed. In 1.7.10 only the living renderers and
+/// the item frame draw labels, so no other entity gets one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn living_nameplate_label_v5(
+    network_id: i32,
+    tracked: &crate::sync::entities::TrackedEntity,
+    world: &mc_world::World,
+    pointed_network_id: Option<i32>,
+    gui_enabled: bool,
+    has_rider: bool,
+    language: &mc_assets::Language,
+    always_named: bool,
+) -> Option<String> {
+    if !tracked.kind.is_living() {
+        return None;
+    }
+    tracked
+        .with_watched(world, |watched| {
+            if !super::generic_nameplate_eligible(
+                gui_enabled,
+                watched.is_invisible(),
+                false,
+                has_rider,
+            ) {
+                return None;
+            }
+            let custom = watched.custom_name();
+            let named =
+                custom.is_some() && (always_named || pointed_network_id == Some(network_id));
+            if !watched.custom_name_visible() && !named {
+                return None;
+            }
+            if let Some(name) = custom {
+                return Some(super::display_name_label(name));
+            }
+            let key = format!("entity.{}.name", tracked.kind.entity_type()?.name());
+            Some(super::display_name_label(language.tr(&key)))
+        })
+        .flatten()
 }
 
 #[cfg(test)]

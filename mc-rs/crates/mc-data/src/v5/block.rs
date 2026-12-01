@@ -150,6 +150,7 @@ mod tests {
     fn overridden(block: u16, meta: u8) -> Option<u8> {
         Some(match (block, meta) {
             (1 | 19, _) => 0,
+            (3, 1) => 0,
             (6, 6 | 7) => 5,
             (6, 14 | 15) => 13,
             (27 | 28 | 157, 6 | 7) => 0,
@@ -197,7 +198,7 @@ mod tests {
         }
         // Negative control on the counts: a table that skipped the overrides or the
         // canonicalisation would not reach these.
-        assert_eq!(overrides, 177);
+        assert_eq!(overrides, 178);
         assert_eq!(canonicalised, 1392);
     }
 
@@ -248,6 +249,7 @@ mod tests {
             (145, 14, s(145, 2), false), // anvil 14: undamaged, facing 2
             (1, 3, s(1, 0), true),       // stone 3 is plain stone, not 1.8.9's diorite
             (19, 1, s(19, 0), true),     // sponge 1 is dry, not 1.8.9's wet sponge
+            (3, 1, s(3, 0), true),       // dirt 1 is plain dirt, not 1.8.9's coarse dirt
             (107, 8, s(107, 8), true),   // fence gate 8 keeps its raw meta
             (27, 11, s(27, 11), true),   // powered ascending rail keeps its raw meta
         ] {

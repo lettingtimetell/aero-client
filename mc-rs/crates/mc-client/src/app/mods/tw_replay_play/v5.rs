@@ -7,15 +7,26 @@
 
 use mc_protocol::v5::S2CPlay5;
 use mc_protocol::PacketBuffer;
+use mc_replay::ReplayMeta;
 use mc_version::GameVersion;
 
 use super::super::super::Client;
+use crate::app::own_profile_v5::OwnTextures;
 use crate::net::ToGame;
 
 /// The version a replay was recorded in, from its header: 1.8.9 for any protocol the client
 /// does not play (a file from before the header named the version says 47).
 pub(super) fn recorded_version(protocol: i32) -> GameVersion {
     GameVersion::from_protocol(protocol).unwrap_or_default()
+}
+
+/// The recording player's own textures: only a 1.7.10 replay has them in its metadata (a 1.8.9
+/// one has them in its tab-list packets). `None` for a file from before they were stored.
+pub(super) fn recorded_textures(meta: &ReplayMeta) -> Option<OwnTextures> {
+    recorded_version(meta.protocol)
+        .is_1_7_10()
+        .then(|| OwnTextures::recorded(meta))
+        .flatten()
 }
 
 /// Decode one recorded protocol-5 clientbound packet: id VarInt, then the body, all of it.
@@ -115,6 +126,105 @@ mod tests {
         assert_eq!(recorded_version(5), GameVersion::V1_7_10);
         assert_eq!(recorded_version(47), GameVersion::V1_8_9);
         assert_eq!(recorded_version(0), GameVersion::V1_8_9);
+    }
+
+    fn property() -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(
+            r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/recorded"}}}"#,
+        )
+    }
+
+    /// Only a 1.7.10 file's textures are used: a 1.8.9 replay has them in its tab list.
+    #[test]
+    fn only_a_1_7_10_replay_has_its_players_textures_in_its_metadata() {
+        let mut meta = ReplayMeta::default();
+        OwnTextures::record(&mut meta, &property());
+        for (protocol, used) in [(5, true), (47, false), (0, false), (6, false)] {
+            meta.protocol = protocol;
+            assert_eq!(recorded_textures(&meta).is_some(), used, "{protocol}");
+        }
+        let older = ReplayMeta {
+            protocol: 5,
+            ..ReplayMeta::default()
+        };
+        assert!(recorded_textures(&older).is_none());
+    }
+
+    /// The recorded player of a 1.7.10 replay wears the textures in the file's metadata, again
+    /// after going back to the start, and the default skin in a file from before they were there.
+    /// Watching never asks for a profile, signed in or not. Skipped without the vanilla jar.
+    #[test]
+    fn a_1_7_10_replays_player_wears_its_own_textures() {
+        use crate::app::config::{AccessToken, ClientConfig, LoginMode};
+        use mc_replay::{Record, StreamId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            login: LoginMode::Offline("Dev".to_owned()),
+            ..ClientConfig::default()
+        }
+        .with_discovered_assets();
+        if !config.version_jar.as_ref().is_some_and(|p| p.is_file()) {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        }
+        let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+        let account = uuid::Uuid::from_u128(0x1234_5678_9abc_4def_8123_4567_89ab_cdef);
+        client.config.login = LoginMode::Launcher {
+            username: "Viewer".to_owned(),
+            uuid: account,
+            access_token: AccessToken::new("fake-viewer-token-0123456789"),
+        };
+        client.auth = client.config.login.launcher_session();
+        assert!(client.auth.is_some());
+        let recorded = uuid::Uuid::from_u128(0x55);
+        let join = S2CPlay5::JoinGame(s2c::JoinGame {
+            entity_id: 27,
+            hardcore_mode: false,
+            game_mode: 0,
+            dimension: 0,
+            difficulty: 2,
+            max_players: 20,
+            level_type: "flat".to_owned(),
+        });
+        let chat = S2CPlay5::Chat(s2c::Chat {
+            component: r#"{"text":"hi"}"#.into(),
+        });
+        let worn = |client: &Client| {
+            let state = client.session.as_ref().expect("a session").state();
+            assert_eq!(state.local.uuid, recorded);
+            let (_, profile) = state.players.own_profile(recorded)?;
+            profile.skin_url.clone()
+        };
+        for tagged in [true, false] {
+            let mut meta = ReplayMeta {
+                protocol: GameVersion::V1_7_10.protocol(),
+                duration: 1_000_000,
+                player_uuid: recorded.hyphenated().to_string(),
+                player_name: "Recorded".to_owned(),
+                ..ReplayMeta::default()
+            };
+            if tagged {
+                OwnTextures::record(&mut meta, &property());
+            }
+            let records = [(0, &join), (400_000, &chat)]
+                .map(|(time, packet)| Record {
+                    time,
+                    stream: StreamId::Packet,
+                    payload: bytes(packet),
+                })
+                .to_vec();
+            client.replay_open_records(meta, records).expect("opens");
+            let expected =
+                tagged.then(|| "http://textures.minecraft.net/texture/recorded".to_owned());
+            for time in [500_000, 0, 500_000] {
+                client.replay_render_at(time);
+                assert_eq!(worn(&client), expected, "at {time}");
+            }
+            client.replay_close();
+        }
     }
 
     /// A watched Aero replay recorded on a 1.7.10 connection (protocol 5 in its header, each

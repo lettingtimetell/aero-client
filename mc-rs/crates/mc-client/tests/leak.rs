@@ -210,8 +210,8 @@ fn repeated_connect_disconnect_cycles_leak_nothing() {
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // The title screen every disconnect returns to is the Aero one (the `aero_title` mod is on
-    // by default), so each cycle also leaves and re-enters the greenhouse.
+    // The title screen every disconnect returns to is the Aero one (the `aero_title` mod is
+    // always on), so each cycle also leaves and re-enters the greenhouse.
     let Some(config) = config(dir.path(), "Dev") else {
         eprintln!("skip: no vanilla jar in this checkout");
         return;

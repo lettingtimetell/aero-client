@@ -1,0 +1,9 @@
+{
+  "about": "Stone shore (top y = 64) at z 0..8 and still water five deep (top face y = 64) beyond, chunk columns 0 x 0..1.",
+  "chunks": [0, 0, 0, 1],
+  "boxes": [
+    [0, 57, 0, 15, 58, 31, 1],
+    [0, 59, 0, 15, 63, 31, 9],
+    [0, 59, 0, 15, 63, 8, 1]
+  ]
+}

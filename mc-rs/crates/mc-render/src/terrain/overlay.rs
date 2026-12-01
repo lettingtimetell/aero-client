@@ -189,6 +189,18 @@ impl SelectionBox {
 //       BlockPane.java:129-173; BlockChest.java:66-87; BlockVine.java:81-146; Block.java:679
 #[must_use]
 pub fn selected_bounding_box(world: &World, pos: BlockPos, state: mc_data::BlockState) -> Aabb {
+    cactus_selected_box(pos, state).unwrap_or_else(|| block_bounds(world, pos, state))
+}
+
+/// The six `Block.minX..maxZ` fields as `setBlockBoundsBasedOnState` leaves them for the block at
+/// `pos`, in world space: [`selected_bounding_box`] without the one override that does not read
+/// them (the cactus).
+///
+/// Stairs have their whole block here, as in vanilla until the first ray meets that kind of stairs:
+/// `BlockStairs.hasRaytraced` is never reset, and from then on they are left with the last of its
+/// eighths.
+#[must_use]
+pub(crate) fn block_bounds(world: &World, pos: BlockPos, state: mc_data::BlockState) -> Aabb {
     let class = mc_data::block_info(state.block()).java_class;
     if class.ends_with("BlockDoor") {
         // `collision_boxes_at` applies the same combined lower/upper state as the door's
@@ -211,19 +223,19 @@ pub fn selected_bounding_box(world: &World, pos: BlockPos, state: mc_data::Block
     }
     match class.rsplit('.').next().unwrap_or(class) {
         "BlockWall" => mc_world::collision::wall_selection_bounds_at(world, pos)
-            .unwrap_or_else(|| static_selected_bounding_box(pos, state)),
+            .unwrap_or_else(|| static_block_bounds(pos, state)),
         "BlockPane" | "BlockStainedGlassPane" => {
             // `BlockPane.setBlockBoundsBasedOnState` reads the four live neighbours.  Keep this
             // consumer on the shared world oracle; the outline expands and normalises the
             // returned Java bounds in `from_selected_bounds` below.
             mc_world::collision::pane_selection_bounds_at(world, pos)
-                .unwrap_or_else(|| static_selected_bounding_box(pos, state))
+                .unwrap_or_else(|| static_block_bounds(pos, state))
         }
         "BlockChest" => mc_world::collision::chest_selection_bounds_at(world, pos)
-            .unwrap_or_else(|| static_selected_bounding_box(pos, state)),
+            .unwrap_or_else(|| static_block_bounds(pos, state)),
         "BlockVine" => mc_world::collision::vine_selection_bounds_at(world, pos)
-            .unwrap_or_else(|| static_selected_bounding_box(pos, state)),
-        _ => static_selected_bounding_box(pos, state),
+            .unwrap_or_else(|| static_block_bounds(pos, state)),
+        _ => static_block_bounds(pos, state),
     }
 }
 
@@ -244,31 +256,38 @@ fn bounds_at(pos: BlockPos, min: (f64, f64, f64), max: (f64, f64, f64)) -> Aabb 
 /// State-local selected bounds for preview/test callers which do not have a world.  Live code
 /// must use [`selected_bounding_box`] so doors see their other half.
 fn static_selected_bounding_box(pos: BlockPos, state: mc_data::BlockState) -> Aabb {
-    let base = DVec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+    cactus_selected_box(pos, state).unwrap_or_else(|| static_block_bounds(pos, state))
+}
 
-    // java: `BlockCactus.getSelectedBoundingBox` (`BlockCactus.java:69-73`) —
-    // `(x + 0.0625, y, z + 0.0625) -> (x + 1 - 0.0625, y + 1, z + 1 - 0.0625)`: inset 1/16 in
-    // X and Z but **full height** in Y. `BlockCactus` never overrides
-    // `setBlockBoundsBasedOnState`, so its `blocks.json` bounds are the constructor's plain
-    // `0..1`.  The corner arithmetic is a `float` add on a `float` coordinate in Java.
-    if mc_data::block_info(state.block())
+/// java: `BlockCactus.getSelectedBoundingBox` (`BlockCactus.java:69-73`) —
+/// `(x + 0.0625, y, z + 0.0625) -> (x + 1 - 0.0625, y + 1, z + 1 - 0.0625)`: inset 1/16 in
+/// X and Z but **full height** in Y. `BlockCactus` never overrides
+/// `setBlockBoundsBasedOnState`, so its `blocks.json` bounds are the constructor's plain
+/// `0..1`.  The corner arithmetic is a `float` add on a `float` coordinate in Java.
+fn cactus_selected_box(pos: BlockPos, state: mc_data::BlockState) -> Option<Aabb> {
+    const F: f32 = 0.0625;
+    mc_data::block_info(state.block())
         .java_class
         .ends_with("BlockCactus")
-    {
-        const F: f32 = 0.0625;
-        return Aabb::new(
-            DVec3::new(
-                f64::from(pos.x as f32 + F),
-                f64::from(pos.y),
-                f64::from(pos.z as f32 + F),
-            ),
-            DVec3::new(
-                f64::from((pos.x + 1) as f32 - F),
-                f64::from(pos.y + 1),
-                f64::from((pos.z + 1) as f32 - F),
-            ),
-        );
-    }
+        .then(|| {
+            Aabb::new(
+                DVec3::new(
+                    f64::from(pos.x as f32 + F),
+                    f64::from(pos.y),
+                    f64::from(pos.z as f32 + F),
+                ),
+                DVec3::new(
+                    f64::from((pos.x + 1) as f32 - F),
+                    f64::from(pos.y + 1),
+                    f64::from((pos.z + 1) as f32 - F),
+                ),
+            )
+        })
+}
+
+/// The state-local half of [`block_bounds`].
+fn static_block_bounds(pos: BlockPos, state: mc_data::BlockState) -> Aabb {
+    let base = DVec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
 
     // java: `BlockTorch.collisionRayTrace` sets the torch's bounds just
     // before `getMouseOver`'s pick, and `getSelectedBoundingBox` reads them back for the outline.
@@ -679,7 +698,7 @@ fn crack_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
 /// `glPolygonOffset(factor = -3, units = -3)`; the same pair as `RenderTNTPrimed` and the world
 /// border. The previous `-1` units / `-10` factor pulled a face seen edge-on more than three
 /// times as far towards the camera as vanilla.
-const CRACK_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+pub(crate) const CRACK_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
     constant: -3,
     slope_scale: -3.0,
     clamp: 0.0,

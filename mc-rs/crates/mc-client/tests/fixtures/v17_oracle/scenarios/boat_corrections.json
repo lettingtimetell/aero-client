@@ -1,0 +1,33 @@
+{
+  "name": "boat_corrections",
+  "about": "The server's corrections of a ridden boat: moves within a block ignored, beyond one not (the motion goes back to the last S12's, the target is never eased to), S16, S12, S18 near and far (1.8.9 snaps a ridden boat, 1.7.10 does not), an S08 while seated, hit metadata and the hurt animation, blocks put in its way, knockback of the rider; then of the boat the player left, and of one a remote player rides.",
+  "world": "boat_lake",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 63.6, 5.0, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 200],
+  "steps": [
+    {"hold": 2},
+    {"note": "seated", "in": [{"attach": [77, 700]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "hold": 3},
+    {"note": "row", "look": [0.0, 0.0], "keys": ["forward"], "hold": 10},
+    {"note": "S15 within a block: no move (the ground flag is set)", "keys": ["forward"], "in": [{"relMove": [700, 4, 0, 20]}], "hold": 3},
+    {"note": "S16", "keys": ["forward"], "in": [{"entityLook": [700, 45.0, 0.0]}], "hold": 2},
+    {"note": "S12", "keys": ["forward"], "in": [{"velocity": [0.1, 0.05, 0.25], "entity": 700}], "hold": 3},
+    {"note": "S17 beyond a block: the motion goes back to the last S12's", "keys": ["forward"], "in": [{"entityLookMove": [700, 64, 0, 64, 90.0, 10.0]}], "hold": 4},
+    {"note": "S18 within a block", "keys": ["forward"], "in": [{"teleport": [700, 8.75, 63.7, 8.5, 30.0, 0.0]}], "hold": 3},
+    {"note": "S18 far away", "keys": ["forward"], "in": [{"teleport": [700, 5.5, 63.7, 14.5, 30.0, 5.0]}], "hold": 5},
+    {"note": "S08: the player put elsewhere and reseated at once", "keys": ["forward"], "in": [{"posLook": [12.5, 66.0, 20.5, -30.0, 10.0]}], "hold": 4},
+    {"note": "hit (S1C: time since hit, direction, damage)", "keys": ["forward"], "in": [{"metadata": 700, "values": [[17, 2, 10], [18, 2, -1], [19, 3, 10.0]]}, {"animation": [700, 1]}], "hold": 3},
+    {"note": "a block in front, then gone; ice under the bow", "keys": ["forward"], "in": [{"blockChange": [5, 63, 17, 1, 0]}, {"blockChange": [5, 64, 17, 1, 0]}, {"blockChange": [4, 63, 17, 1, 0]}, {"blockChange": [4, 64, 17, 1, 0]}, {"blockChange": [6, 63, 17, 1, 0]}, {"blockChange": [6, 64, 17, 1, 0]}], "hold": 12},
+    {"keys": ["forward"], "in": [{"blockChange": [5, 63, 17, 79, 0]}, {"blockChange": [5, 64, 17, 0, 0]}, {"blockChange": [4, 63, 17, 9, 0]}, {"blockChange": [4, 64, 17, 0, 0]}, {"blockChange": [6, 63, 17, 9, 0]}, {"blockChange": [6, 64, 17, 0, 0]}], "hold": 12},
+    {"note": "knocked about (S12 on the player)", "keys": ["forward"], "in": [{"velocity": [0.4, 0.4, 0.4]}], "hold": 3},
+    {"note": "dropped off", "keys": ["sneak"], "in": [{"posLook": [6.5, 64.5, 16.5, 0.0, 0.0]}, {"attach": [77, -1]}, {"posLook": [6.5, 64.5, 16.5, 0.0, 0.0]}], "hold": 4},
+    {"note": "corrections of the boat the client still moves", "in": [{"relMove": [700, 0, 0, 40]}], "hold": 3},
+    {"in": [{"teleport": [700, 9.5, 63.7, 12.5, 0.0, 0.0]}], "hold": 4},
+    {"note": "a remote rider: every move eases, an S18 snaps on 1.8.9", "in": [{"spawnPlayer": [200, 9.0, 64.0, 12.0, 0.0, 0.0], "name": "Target"}, {"headLook": [200, 0.0]}, {"attach": [200, 700]}, {"relMove": [700, 12, 0, 12]}], "hold": 4},
+    {"in": [{"teleport": [700, 4.5, 63.8, 9.5, 120.0, 10.0]}], "hold": 5},
+    {"in": [{"velocity": [0.1, 0.0, 0.1], "entity": 700}], "hold": 4},
+    {"in": [{"entityLookMove": [700, 16, 0, -16, 200.0, 0.0]}], "hold": 12}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "mobs_ice_soul_sand_web",
+  "about": "Knocked-back mobs slide by a 1.7.10 client's travel: zombies on the edge world's ice and packed ice keep sliding, one on soul sand keeps 0.4 of its motion a move, one knocked into a web is held to a quarter of its move, and a spider knocked into the same web passes (its setInWeb is empty).",
+  "world": "edge",
+  "spawn": [-3.5, 64.0, 18.5, 180.0, 0.0],
+  "setup": [
+    {"spawnMob": [610, 54, -12.5, 64.0, -8.5, 0.0]},
+    {"spawnMob": [611, 54, -11.5, 64.0, 5.5, 0.0]},
+    {"spawnMob": [612, 54, -7.5, 63.875, -7.5, 0.0]},
+    {"spawnMob": [613, 54, -6.5, 64.0, -1.5, 0.0]},
+    {"spawnMob": [614, 52, -7.5, 64.0, -3.0, 0.0]}
+  ],
+  "watchEntities": [610, 611, 612, 613, 614],
+  "steps": [
+    {"hold": 3},
+    {"note": "the knockbacks", "in": [{"velocity": [0.0, 0.25, 0.6], "entity": 610}, {"velocity": [0.0, 0.25, 0.6], "entity": 611}, {"velocity": [0.0, 0.0, 0.5], "entity": 612}, {"velocity": [0.0, 0.1, 0.5], "entity": 613}, {"velocity": [0.0, 0.1, 0.5], "entity": 614}], "hold": 25}
+  ]
+}

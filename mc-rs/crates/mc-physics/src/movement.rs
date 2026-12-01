@@ -115,6 +115,7 @@ pub fn move_entity_with_entities_full(
         border: None,
         entity_position: DVec3::ZERO,
         outside_border: &mut outside_border,
+        boat: false,
     };
     let r = sweep_inner(
         w,
@@ -125,6 +126,49 @@ pub fn move_entity_with_entities_full(
         on_ground,
         &mut context,
     );
+    MoveResult {
+        applied: r.applied,
+        on_ground: r.on_ground,
+        collided_horizontally: r.collided_horizontally,
+        collided_vertically: r.collided_vertically,
+    }
+}
+
+/// The world border as a moving entity's `World.getCollidingBoundingBoxes` meets it.
+pub struct MoverBorder<'a> {
+    /// The border now.
+    pub border: CollisionBorder,
+    /// The entity's `posX`/`posY`/`posZ` before the move.
+    pub position: DVec3,
+    /// The entity's `isOutsideBorder`, which every query of the move may flip
+    /// ([`CollisionBorder::update_entity_outside`]).
+    pub outside: &'a mut bool,
+}
+
+/// The sweep of a moving boat: [`move_entity_with_entities_full`] with no step height, never
+/// sneaking, lily pads left out of the collision boxes
+/// ([`crate::collision::collision_boxes_in_for_boat`]), and the world border's stone.
+pub fn move_boat_with_entities(
+    w: &World,
+    aabb: &mut Aabb,
+    delta: DVec3,
+    on_ground: bool,
+    entity_collisions: &[EntityCollisionCandidate],
+    border: Option<MoverBorder<'_>>,
+) -> MoveResult {
+    let mut no_latch = false;
+    let (border, entity_position, outside_border) = match border {
+        Some(mover) => (Some(mover.border), mover.position, mover.outside),
+        None => (None, DVec3::ZERO, &mut no_latch),
+    };
+    let mut context = SweepContext {
+        entity_collisions,
+        border,
+        entity_position,
+        outside_border,
+        boat: true,
+    };
+    let r = sweep_inner(w, aabb, delta, 0.0, false, on_ground, &mut context);
     MoveResult {
         applied: r.applied,
         on_ground: r.on_ground,
@@ -222,6 +266,7 @@ pub(crate) fn move_entity_full_with_context(
         border,
         entity_position,
         outside_border,
+        boat: false,
     };
     let r = sweep_inner(
         w,
@@ -405,6 +450,20 @@ pub(crate) fn update_fall_state(
     }
 }
 
+/// java: `EntityPlayer.fall(distance, 1.0F)` as a vehicle that landed calls it on its rider (java18
+/// `Entity.fall:1083-1089`, java17 `:908-914`): the damage the client predicts for him, whatever
+/// the vehicle landed on.
+pub fn fall_with_vehicle(s: &mut PhysicsState, distance: f32) {
+    if s.allow_flying {
+        return;
+    }
+    let jump_boost = s.jump_boost.map_or(0.0, |a| f32::from(a) + 1.0);
+    let damage = fall_damage_with_jump_boost(distance, 1.0, jump_boost);
+    if damage > 0 {
+        s.predicted_fall_damage = Some(damage);
+    }
+}
+
 /// java: `Block.onFallenUpon` (which just calls `Entity.fall(distance, 1.0F)`), plus
 /// `BlockSlime`'s override, which passes a `0.0F` multiplier so slime never hurts.
 fn on_fallen_upon(s: &mut PhysicsState, ground: BlockState) {
@@ -578,6 +637,8 @@ struct SweepContext<'a> {
     border: Option<CollisionBorder>,
     entity_position: DVec3,
     outside_border: &'a mut bool,
+    /// The mover is a boat, which lily pads do not stop ([`move_boat_with_entities`]).
+    boat: bool,
 }
 
 /// Gathers one movement sweep's collision list while preserving the legacy block/entity path.
@@ -591,6 +652,23 @@ fn collision_boxes_for_move(
     context: &mut SweepContext<'_>,
     out: &mut Vec<Aabb>,
 ) {
+    if context.boat {
+        let border = context.border.map(|border| {
+            (
+                border,
+                context.entity_position,
+                &mut *context.outside_border,
+            )
+        });
+        crate::collision::collision_boxes_in_for_boat(
+            w,
+            mask,
+            border,
+            context.entity_collisions,
+            out,
+        );
+        return;
+    }
     if let Some(border) = context.border {
         collision_boxes_in_with_border_and_entities(
             w,
@@ -837,6 +915,25 @@ fn step_up(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `EntityPlayer.fall` and `EntityLivingBase.fall` on a landing vehicle's rider: Jump Boost
+    /// takes its level off, a player who may fly predicts nothing, and neither does a fall it
+    /// leaves nothing of.
+    #[test]
+    fn a_vehicles_fall_is_its_riders() {
+        let fall = |distance: f32, jump_boost: Option<i8>, may_fly: bool| {
+            let mut s = PhysicsState::new_player(DVec3::ZERO);
+            s.jump_boost = jump_boost;
+            s.allow_flying = may_fly;
+            fall_with_vehicle(&mut s, distance);
+            s.predicted_fall_damage
+        };
+        assert_eq!(fall(3.5, None, false), Some(1));
+        assert_eq!(fall(8.0, None, false), Some(5));
+        assert_eq!(fall(8.0, Some(1), false), Some(3));
+        assert_eq!(fall(4.5, Some(1), false), None);
+        assert_eq!(fall(8.0, None, true), None);
+    }
     use mc_data::{block_by_name, BlockState};
     use mc_math::DVec3;
 

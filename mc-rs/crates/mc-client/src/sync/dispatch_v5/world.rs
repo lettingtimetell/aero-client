@@ -221,9 +221,11 @@ pub(super) fn lower_tile_entity(tile: s2c5::UpdateTileEntity) -> Option<S2CPlay>
 
 /// java17 `NHPC.handleSignEditorOpen` (`:1061-1075`): the world's tile entity at the position,
 /// or a detached sign where there is none, handed to `displayGUIEditSign`, which opens the sign
-/// editor for a sign and nothing for any other tile entity (java17
-/// `client/entity/EntityPlayerSP.java:334-344`; its command-block branch opens the command-block
-/// editor, which this client has no event for yet). java18 always opens the sign editor.
+/// editor for a sign, the command-block editor for a command block and nothing for any other
+/// tile entity (java17 `client/entity/EntityPlayerSP.java:334-344`). java18 always opens the
+/// sign editor. A vanilla 1.7.10 server sends `S36` only after placing a sign
+/// (`EntityPlayerMP.displayGUIEditSign` sends it for a `TileEntitySign` alone), so only a
+/// non-vanilla one can name a command block.
 pub(super) fn sign_editor_open(
     state: &ClientState,
     open: &s2c5::SignEditorOpen,
@@ -232,17 +234,21 @@ pub(super) fn sign_editor_open(
     let position = BlockPos::new(open.x, open.y, open.z);
     // java17 `World.getTileEntity` -> `Chunk.func_150806_e`: the stored tile entity, or one the
     // block creates on demand; none for a block without one or an unloaded column.
-    let opens_sign_editor = match state.world.tile_kind_at(position) {
-        None => true,
-        Some(TileKind::StandingSign | TileKind::WallSign) => true,
+    let editor = match state.world.tile_kind_at(position) {
+        None | Some(TileKind::StandingSign | TileKind::WallSign) => {
+            Some(ClientEvent::OpenSignEditor(position))
+        }
+        Some(TileKind::CommandBlock) => Some(ClientEvent::OpenCommandBlockEditor(position)),
         // `BlockPistonMoving.createNewTileEntity` returns null: without a stored one there is
         // no tile entity, so the editor opens on a detached sign.
-        Some(kind) if !kind.created_lazily() => state.world.tile_entity(position).is_none(),
-        Some(_) => false,
+        Some(kind) if !kind.created_lazily() => state
+            .world
+            .tile_entity(position)
+            .is_none()
+            .then_some(ClientEvent::OpenSignEditor(position)),
+        Some(_) => None,
     };
-    if opens_sign_editor {
-        events.push(ClientEvent::OpenSignEditor(position));
-    }
+    events.extend(editor);
 }
 
 /// java17 `NHPC.handleMaps` (`:1260-1265`): `ItemMap.loadMapData` creates `map_<id>` if needed,

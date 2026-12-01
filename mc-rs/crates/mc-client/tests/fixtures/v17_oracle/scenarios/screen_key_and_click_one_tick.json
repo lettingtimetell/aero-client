@@ -1,0 +1,14 @@
+{
+  "name": "screen_key_and_click_one_tick",
+  "about": "A key and a click that reach an open screen in the same tick: the screen takes every queued mouse event before any key (GuiScreen.handleInput), so the click on the arrows goes out before the drop key's packet for the hovered stone even though the key came first.",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 1, "count": 16}, {"slot": 9, "item": 262, "count": 32}],
+  "steps": [
+    {"hold": 2},
+    {"note": "open", "tap": ["inventory"], "hold": 2},
+    {"note": "the drop key over the stone, then a click on the arrows, in one tick", "hover": 36, "tap": ["drop"], "click": [{"slot": 9, "button": 0}], "hold": 6},
+    {"note": "put the arrows back", "click": [{"slot": 9, "button": 0}], "hold": 2},
+    {"note": "close", "tap": ["esc"], "hold": 2}
+  ]
+}

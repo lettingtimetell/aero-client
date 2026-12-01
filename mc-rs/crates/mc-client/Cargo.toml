@@ -41,6 +41,10 @@ mc-update.workspace   = true
 # the Settings > Apps entry, the log handles), which need `unsafe` this crate forbids. It adds no
 # crate to the graph: `windows` 0.62 with features the client already compiles.
 mc-shell.workspace    = true
+# Discord Rich Presence: the activity and its thread, over the Discord app's local pipe (the
+# crate holds the one Windows call that needs `unsafe`). No new crate in the graph: serde_json,
+# tracing, mc-core and windows-link are already in it.
+mc-discord.workspace  = true
 # The video export's progress panel rasterises Segoe UI on the CPU
 # (the window shows it over the live preview while the frame graph renders offscreen). Already in
 # the graph through mc-ui; no new crate.
@@ -127,6 +131,9 @@ sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+# The 1.8.9 oracle's recordings store their large inbound packets zlib-compressed. Already in the
+# graph (mc-protocol), so no new crate.
+flate2.workspace = true
 # The leak harness names allocation sites from the test binary's
 # symbols, which are v0-mangled. Test-only, and already in Cargo.lock (no new crate).
 rustc-demangle = "0.1"

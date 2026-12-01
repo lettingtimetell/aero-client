@@ -373,7 +373,21 @@ impl AeroPainter {
             build_shapes(&mut self.shapes, &key, s);
         }
 
-        d.push_transform(Transform::scale(1.0 / s));
+        // The element's corner goes to a whole screen pixel: at a GUI scale that is not whole it
+        // falls between two, and everything here, laid out in screen pixels, would be off by the
+        // same part of one. At a whole scale it is on one already.
+        let placed = d.transform();
+        let gui_pixel = pixel / placed.determinant().abs().sqrt();
+        let nudge = |at: f32| {
+            let off = (at * gui_pixel).round() - at * gui_pixel;
+            if off.abs() > 0.01 {
+                off / s
+            } else {
+                0.0
+            }
+        };
+        let corner = Transform::translate(nudge(placed.m[0][2]), nudge(placed.m[1][2]));
+        d.push_transform(corner.then_scale(1.0 / s));
         d.append(&self.shapes);
         let shadow = (0.4 * s).round().max(1.0);
         let clip = (x0, x1);
@@ -814,6 +828,52 @@ mod tests {
         }
         assert_eq!(d.transform_depth(), 0, "balanced transforms");
         assert!(d.batches().iter().any(|b| &b.texture == cover_texture()));
+    }
+
+    /// At a GUI scale that is not whole the element's corner falls between two pixels; what it
+    /// draws, laid out in screen pixels, is put on them. At a whole scale nothing moves.
+    #[test]
+    fn at_a_fractional_gui_scale_it_is_drawn_on_whole_pixels() {
+        let settings = aero_settings();
+        let drawn = |scale: f32, x: f32, y: f32| {
+            let (mut element, mut font, data) = (SpotifyElement::default(), uniform_font(), data());
+            element.sync(&settings);
+            let ctx = HudCtx {
+                data: &data,
+                settings: &settings,
+                screen: (640.0, 360.0),
+                pixel_scale: scale,
+                editing: false,
+            };
+            element.layout(&ctx, &font).expect("a track is playing");
+            let mut d = DrawList::new();
+            d.with_transform(Transform::translate(x, y), |d| {
+                element.draw(&ctx, &mut font, d);
+            });
+            d.vertices()
+                .iter()
+                .map(|v| v.pos.map(|at| at * scale))
+                .collect::<Vec<_>>()
+        };
+        let moved_by = |scale: f32, (x, y): (f32, f32), by: [f32; 2]| {
+            // (402, 252) is on a whole pixel at either scale.
+            let on_pixels = drawn(scale, 402.0, 252.0);
+            let there = drawn(scale, x, y);
+            assert_eq!(on_pixels.len(), there.len());
+            for (a, b) in on_pixels.iter().zip(&there) {
+                for axis in [0, 1] {
+                    assert!(
+                        (b[axis] - a[axis] - by[axis]).abs() < 2e-3,
+                        "{a:?} went to {b:?} at {scale}"
+                    );
+                }
+            }
+        };
+        // 402 and 252 are 1072 and 672; 400 is 1066.67 and 250 is 666.67, the nearest 1067 and 667.
+        moved_by(8.0 / 3.0, (400.0, 250.0), [-5.0, -5.0]);
+        moved_by(8.0 / 3.0, (401.0, 251.0), [-3.0, -3.0]);
+        moved_by(3.0, (400.0, 250.0), [-6.0, -6.0]);
+        moved_by(1.0, (401.0, 250.0), [-1.0, -2.0]);
     }
 
     #[test]

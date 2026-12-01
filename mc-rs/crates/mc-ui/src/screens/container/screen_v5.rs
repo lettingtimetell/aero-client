@@ -105,47 +105,6 @@ impl ContainerScreen {
         furnace.total_cook_time = SMELT_TICKS_V5;
         true
     }
-
-    /// A 1.7.10 merchant screen hands its container the whole offer list and the selected
-    /// offer: 1.7.10 matches the inputs against every offer while the first is selected
-    /// (java17 `MerchantRecipeList.canRecipeBeUsed`, `model_v5.rs`). `false` for any other
-    /// screen, which hands over the selected offer itself.
-    pub(super) fn sync_merchant_offers_v5(&mut self) -> bool {
-        if !self.container.game_version().is_1_7_10() {
-            return false;
-        }
-        let ContainerArt::Merchant(merchant) = &self.art else {
-            return false;
-        };
-        self.container
-            .set_merchant_offers_v5(&merchant.recipes, merchant.selected);
-        true
-    }
-
-    /// A new `MC|TrList` on a 1.7.10 screen: java17 only stores the list
-    /// (`NetHandlerPlayClient.handleCustomPayload:1407-1421`), so `GuiMerchant` keeps the page
-    /// `page` (only its arrows change it, `actionPerformed:70-87`) and the container keeps its
-    /// `currentRecipeIndex` and output (`model_v5.rs`). A page past a shorter list becomes the
-    /// first: java17's screen would throw there (`drawGuiContainerBackgroundLayer:117-118` reads
-    /// that index from the list), and the first page matches the same offers
-    /// (`MerchantRecipeList.canRecipeBeUsed:23` scans the whole list for both). `false` for any
-    /// other screen, which starts again at the first page.
-    pub(super) fn apply_merchant_list_v5(&mut self, page: usize) -> bool {
-        if !self.container.game_version().is_1_7_10() {
-            return false;
-        }
-        let ContainerArt::Merchant(merchant) = &mut self.art else {
-            return false;
-        };
-        merchant.selected = if page < merchant.recipes.len() {
-            page
-        } else {
-            0
-        };
-        self.container
-            .receive_merchant_offers_v5(&merchant.recipes, merchant.selected);
-        true
-    }
 }
 
 impl EnchantingArt {

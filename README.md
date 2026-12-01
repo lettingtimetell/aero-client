@@ -1,11 +1,13 @@
 # Aero Client
 
-A Minecraft 1.8.9 PvP client written in Rust: a native, multiplayer-only port of the 1.8.9 client
-(protocol 47) that joins unmodified 1.8.9 servers, with a built-in mod menu. In the code it is
-called **mc-rs**.
+A Minecraft 1.8.9 and 1.7.10 PvP client written in Rust: a native, multiplayer-only port of the
+1.8.9 client (protocol 47) that joins unmodified 1.8.9 servers, with a built-in mod menu and a
+1.7.10 mode (protocol 5, picked on the title screen) for unmodified 1.7.10 servers. In the code it
+is called **mc-rs**.
 
 > **Experimental.** Aero Client aims to behave exactly like the original Minecraft 1.8.9 client,
-> and parity tests check much of it, but we can't guarantee that it matches in every case.
+> and in 1.7.10 mode like the original 1.7.10 client. Parity tests check much of it, but we can't
+> guarantee that it matches in every case.
 > Servers decide which clients and mods they allow, and some check how clients behave: use your
 > own discretion when you play on servers with it. You do so at your own risk, and we are not
 > responsible for bans or any other action a server takes against your account.
@@ -27,8 +29,8 @@ forms:
   `Aero Client`.
 
 You need Windows 10 or 11 (64-bit) and a Microsoft account that owns Minecraft: Java Edition.
-Start version 1.8.9 once from the official Minecraft Launcher, so that its files are on your PC,
-then sign in on Aero Client's Accounts screen.
+Start version 1.8.9 once from the official Minecraft Launcher, so that its files are on your PC
+(1.7.10 mode uses the same ones), then sign in on Aero Client's Accounts screen.
 
 ## Features
 
@@ -36,14 +38,23 @@ then sign in on Aero Client's Accounts screen.
   optimisation (PGO)
 - Behaviour checked against the original client by parity tests: maths, physics, lighting, the
   wire format and rendering
+- A 1.7.10 mode: a "1.7.10 | 1.8.9" switch on the title screen (and in the mod menu) picks the
+  version for the next server you join (1.8.9 is the default); in 1.7.10 mode movement, hits,
+  block placement, screens and packets follow the original 1.7.10 client, checked against
+  recordings of it
 - A mod menu on Right Shift (rebindable) with search, profiles and pins: PvP and HUD mods (FPS,
   keystrokes, zoom, crosshair, hitboxes, nametags, markers and more)
 - Optional graphics, each zero-cost when off: TAA/FXAA anti-aliasing, screen-space ambient
   occlusion, anisotropic filtering, per-pixel motion blur, menu blur, volumetric clouds and
   built-in shader effects
 - Replays: record a session, play it back, export it as an MP4 video; the replay browser shows
-  your recordings by folder and sorts them by date, name, server, length, size and more
+  your recordings by folder and sorts them by date, name, server, length, size and more; a replay
+  shows the recorded player's CPS, keystrokes, FPS, reach and Toggle Sprint, and a clip of a 1.8.9
+  game starts from a saved state of the world
 - Animated title screens, and a now-playing widget for the music playing on your PC
+- Discord Rich Presence, off until you switch it on: through the Discord app on your PC, your
+  profile shows that you play Aero Client, whether you are in the menus, in game or watching a
+  replay (never the server or your player name), and for how long
 - A lower frame rate while the game window is in the background or minimized, to save CPU
 - Its own Microsoft sign-in (see [Signing in](#signing-in))
 - Tells servers that it is Aero Client: when it joins a server it sends the client brand `Aero`
@@ -54,13 +65,15 @@ then sign in on Aero Client's Accounts screen.
 ## Status
 
 - **Experimental** (see the notice above). With a mod off, or a setting at its vanilla default,
-  the client is meant to behave exactly like vanilla 1.8.9. A few client features are on by
-  default and can each be switched off: the Aero title screen, a lower frame rate in the
-  background, Borderless Fullscreen, Raw Mouse Input and Modern Keybinds (the last two change
-  how your input is read), and three chat settings (chat kept between servers, a 1,000-line
-  history, shadows under chat symbols). Two differences have no switch: the client brand above,
-  and chat you type can be up to 256 characters (vanilla allows 100; a server that really runs
-  1.8 disconnects you for a longer message). A new player's server list starts with one entry,
+  the client is meant to behave exactly like vanilla 1.8.9, or in 1.7.10 mode like vanilla 1.7.10
+  (some looks and sounds stay 1.8.9's). A few client features are on by default and can each be
+  switched off: a lower frame rate in the background, Borderless Fullscreen, Raw Mouse Input and
+  Modern Keybinds (the last two change how your input is read), and three chat settings (chat kept
+  between servers, a 1,000-line history, shadows under chat symbols). Five differences have no
+  switch: the client brand above; chat you type can be up to 256 characters (vanilla allows 100; a
+  server that really runs 1.8 or 1.7.10 disconnects you for a longer message); the Aero title
+  screen; the F5 camera passes through cobwebs; and the GUI scale follows your monitor's height,
+  so that a setting looks as it does at 1080p. A new player's server list starts with one entry,
   Mega Skywars (`megaskywars.com`, a server run by the project's publisher), which can be edited
   or removed like any other, and the Aero title screen has a Discord button that opens the
   project's Discord invite in your browser.
@@ -122,7 +135,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `package-aero-client.ps1` | Builds `release/Aero Client.zip`, the portable client for other players |
 | `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, and the generic Windows/Linux/macOS packaging scripts |
 | `mc-rs/optimization/` | The ms/frame benchmark tool (`quick_ab.py`), the PGO training inputs and the benchmark fixtures the tests replay |
-| `parity/wire/` | Serverbound packets as the real 1.8.9 client writes them, read by the `mc-parity` wire tests |
+| `parity/wire/` | Packets as the real 1.8.9 client (serverbound) and the real 1.7.10 client write them, read by the wire tests of `mc-parity`, `mc-protocol` and `mc-client` |
 
 ### Crates
 
@@ -133,7 +146,9 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-ui` | Font rendering, widgets, screens and container UIs |
 | `mc-world` | Client world: chunk storage, block access, lighting, entity arena |
 | `mc-physics` | Player physics, collision and client-side prediction |
-| `mc-protocol` | Protocol 47 packets, codec, encryption and compression |
+| `mc-protocol` | Protocol 47 (1.8.9) and protocol 5 (1.7.10) packets, codec, encryption and compression |
+| `mc-version` | The Minecraft version a connection plays: 1.8.9 (the default) or 1.7.10 |
+| `mc-zlib` | Deflate that writes the same bytes as Java's `Deflater` (zlib, built from source) |
 | `mc-assets` | Asset index, resource packs, block models, blockstates, texture atlas |
 | `mc-audio` | Positional audio and music |
 | `mc-auth` | Microsoft-account authentication and the server-join handshake |
@@ -142,6 +157,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-nbt` | NBT read/write with Java `DataInput` semantics |
 | `mc-mods` | Mod framework: catalog, options, settings store, HUD layout |
 | `mc-media` | Now-playing information and media controls from the Windows media session |
+| `mc-discord` | Discord Rich Presence through the local pipe of the Discord app |
 | `mc-replay` | Replay files: the recording container, its writer and reader, clips and the replay library |
 | `mc-video` | Video and audio encoding for replay exports (H.264/H.265 and AAC in MP4) |
 | `mc-parity` | Vanilla parity harness and the session recorder: capture, replay and diff |
@@ -160,7 +176,7 @@ repository's **Security** tab (GitHub's private vulnerability reporting), and in
 - what happens: a crash or hang, a file written or read outside where it belongs, a program
   started, a token or other secret exposed, or an update accepted that should have been refused.
 
-A client that merely behaves unlike vanilla 1.8.9 is an ordinary bug: open an issue for it.
+A client that merely behaves unlike vanilla is an ordinary bug: open an issue for it.
 
 ## License
 

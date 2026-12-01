@@ -231,6 +231,10 @@ pub(crate) struct SessionRecord {
     /// The enchantment-glint clock at this point, modulo [`GLINT_CLOCK_PERIOD_MS`]; frame
     /// records carry the steps from here.
     pub(crate) glint_ms: u64,
+    /// The HUD records the recording writes
+    /// (`mhud::HUD_RECORDS_VERSION`; 0 in a recording made before them, whose session records end
+    /// after `glint_ms`).
+    pub(crate) hud: u8,
 }
 
 impl SessionRecord {
@@ -255,6 +259,7 @@ impl SessionRecord {
         w.bool(self.view_bobbing);
         w.bool(self.hud_hidden);
         w.varint(self.glint_ms);
+        w.u8(self.hud);
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -271,6 +276,7 @@ impl SessionRecord {
             view_bobbing: r.bool(),
             hud_hidden: r.bool(),
             glint_ms: r.varint(),
+            hud: r.u8(),
         })
     }
 }
@@ -1195,8 +1201,19 @@ mod tests {
             view_bobbing: true,
             hud_hidden: false,
             glint_ms: GLINT_CLOCK_PERIOD_MS - 1,
+            hud: 1,
         };
-        assert_eq!(SessionRecord::decode(&session.encode()), Some(session));
+        assert_eq!(
+            SessionRecord::decode(&session.encode()),
+            Some(session.clone())
+        );
+        // An older build's record ends after the glint clock: no HUD
+        // records.
+        let older = session.encode();
+        assert_eq!(
+            SessionRecord::decode(&older[..older.len() - 1]),
+            Some(SessionRecord { hud: 0, ..session })
+        );
         let event = EventRecord::HudHidden(true);
         assert_eq!(EventRecord::decode(&event.encode()), Some(event));
         assert_eq!(

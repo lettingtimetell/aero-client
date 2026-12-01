@@ -45,7 +45,11 @@ pub(crate) mod frame_scratch;
 pub mod input;
 pub mod interact;
 pub mod loading;
+// 1.7.10 sessions: the local player's own skin and cape.
+pub(crate) mod own_profile_v5;
 pub mod particles;
+// 1.7.10 sessions: the particle range gate (origin and exemptions).
+mod particles_v5;
 pub mod relight;
 pub mod shutdown;
 pub mod stability;

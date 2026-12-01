@@ -1,0 +1,23 @@
+{
+  "name": "window_brewing",
+  "about": "A brewing stand: right-click, S2D/S30/cursor S2F, an S2F per filled slot and the brew-time S31; a water bottle clicked into a bottle slot, another shift-clicked (the client routes potions to the bottle slots), nether wart split and placed into the ingredient slot, then shift-clicked back out; the server's brew progress; closed with Escape.",
+  "world": "workshop",
+  "spawn": [11.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 373}, {"slot": 37, "item": 372, "count": 4}, {"slot": 38, "item": 373}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the brewing stand's base (its ray box depends on which bounds were set last)", "look": [0.0, 46.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [8, 5, 4], "title": "container.brewing"}, {"windowItems": [8, 40], "items": [[31, 373, 1, 0], [32, 372, 4], [33, 373, 1, 0]]}, {"slot": -1, "window": -1}, {"slot": 31, "window": 8, "item": 373}, {"slot": 32, "window": 8, "item": 372, "count": 4}, {"slot": 33, "window": 8, "item": 373}, {"windowProperty": [8, 0, 0]}], "hold": 2},
+    {"note": "a water bottle into the first bottle slot", "click": [{"slot": 31, "button": 0}], "hold": 1},
+    {"click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"note": "shift-click the other bottle", "keys": ["sneak"], "hold": 1},
+    {"keys": ["sneak"], "click": [{"slot": 33, "button": 0}], "hold": 1},
+    {"note": "half the nether wart into the ingredient slot", "click": [{"slot": 32, "button": 1}], "hold": 1},
+    {"click": [{"slot": 3, "button": 0}], "hold": 1},
+    {"note": "shift-click it back out", "keys": ["sneak"], "hold": 1},
+    {"keys": ["sneak"], "click": [{"slot": 3, "button": 0}], "hold": 1},
+    {"note": "the server brews", "in": [{"windowProperty": [8, 0, 399]}], "hold": 2},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 3}
+  ]
+}

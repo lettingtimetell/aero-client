@@ -316,6 +316,14 @@ pub(super) fn spawn_experience_orb(
 /// 1.7.10 hangs a painting from the wall block the packet names, 1.8.9 from the block in front
 /// of it: the 1.8.9 arm gets that block (the same wall, the same fit test), then the painting
 /// sits where `EntityHanging.setDirection` puts it ([`hanging_position_v5`]).
+///
+/// The wall is any three `int`s (java17 `S10PacketSpawnPainting.readPacketData`, `:36-39`), and
+/// java17 never forms the block in front of it: `setDirection` works in `float` from the wall's
+/// `int`s (`entity/EntityHanging.java:60-62`, `(float)x + 0.5F`) and `onValidSurface` steps along
+/// the wall in Java's wrapping `int` sums (`:178`, `:182`). That block is formed with the same
+/// wrapping sums ([`BlockPos::relative`]), so a wall at either end of the `int` range overflows
+/// nothing: the fit test reads the wall back as itself (`anchor.relative(facing.opposite())`),
+/// and the painting still sits at the `float` position.
 pub(super) fn spawn_painting(
     state: &mut ClientState,
     painting: s2c5::SpawnPainting,
@@ -323,7 +331,6 @@ pub(super) fn spawn_painting(
 ) -> Result<(), ClientError> {
     let wall = BlockPos::new(painting.x, painting.y, painting.z);
     let facing = Facing::from_horizontal(painting.direction);
-    let (dx, _, dz) = facing.offset();
     let entity_id = painting.entity_id;
     let before = events.len();
     dispatch::apply(
@@ -331,7 +338,7 @@ pub(super) fn spawn_painting(
         S2CPlay::SpawnPainting(s2c::SpawnPainting {
             entity_id,
             title: painting.title,
-            position: BlockPos::new(wall.x + dx, wall.y, wall.z + dz),
+            position: wall.relative(facing),
             facing,
         }),
         events,
@@ -470,7 +477,8 @@ pub(super) fn entity_metadata(
 /// whose overrides are java18's `handleStatusUpdate` ones for every class 1.7.10 has, except
 /// that 1.7.10 has no opcode 20 (`EntityLiving`'s spawn particles), 21 (the guardian sound,
 /// java18 `:1031-1035`), 22 or 23 (the reduced-debug switch), and its squid has no 19. Those do
-/// nothing; everything else is lowered.
+/// nothing; everything else is lowered, and opcode 3 then ends a remote player's `onDeath` with
+/// its 1.7.10 `yOffset` (`EntityTracker::die_v5`).
 pub(super) fn entity_status(
     state: &mut ClientState,
     status: s2c5::EntityStatus,
@@ -492,7 +500,11 @@ pub(super) fn entity_status(
             opcode: status.opcode,
         }),
         events,
-    )
+    )?;
+    if status.opcode == 3 {
+        state.entities.die_v5(&state.world, status.entity_id);
+    }
+    Ok(())
 }
 
 /// java17 `NHPC.handleEntityEffect` (`:1323-1333`): `new PotionEffect(id, duration,

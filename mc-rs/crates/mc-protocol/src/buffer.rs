@@ -760,6 +760,12 @@ impl PacketBuffer {
     pub fn write_item_stack(&mut self, stack: Option<&ItemStack>) {
         ItemStack::write(stack, self);
     }
+
+    /// Write an optional [`ItemStack`] the client sends, its tag in vanilla's key order:
+    /// [`ItemStack::write_outbound`].
+    pub fn write_item_stack_outbound(&mut self, stack: Option<&ItemStack>) {
+        ItemStack::write_outbound(stack, self);
+    }
 }
 
 #[cfg(test)]

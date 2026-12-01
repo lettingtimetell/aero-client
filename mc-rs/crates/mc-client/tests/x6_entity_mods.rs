@@ -138,10 +138,9 @@ fn stuck_arrows_follow_the_mod_through_the_real_entity_pass() {
     let Some(mut gpu) = gpu(WIDTH, HEIGHT) else {
         return;
     };
-    let base = r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#;
-    let off = r#"{"format":1,"mods":{"aero_title":{"enabled":false},
-        "stuck_arrows":{"enabled":false}}}"#;
-    let invisible_only = r#"{"format":1,"mods":{"aero_title":{"enabled":false},
+    let base = r#"{"format":1,"mods":{}}"#;
+    let off = r#"{"format":1,"mods":{"stuck_arrows":{"enabled":false}}}"#;
+    let invisible_only = r#"{"format":1,"mods":{
         "stuck_arrows":{"enabled":true,"options":{"on_invisible":true}}}}"#;
     let Some(visible_on) = entity_vertices_with_arrows(&mut gpu, &capture, base, false) else {
         eprintln!("SKIP: no vanilla jar in this checkout");
@@ -183,8 +182,8 @@ fn hitboxes_and_nametags_reach_the_frame_through_the_settings_file() {
     let Some(mut gpu) = gpu(WIDTH, HEIGHT) else {
         return;
     };
-    let defaults = r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#;
-    let mods_on = r##"{"format":1,"mods":{"aero_title":{"enabled":false},
+    let defaults = r#"{"format":1,"mods":{}}"#;
+    let mods_on = r##"{"format":1,"mods":{
         "hitboxes":{"enabled":true,"options":{"color":"#FFFF00FF","width":3.0}},
         "nametags":{"enabled":true}}}"##;
     let Some(off) = render(&mut gpu, &capture, defaults) else {

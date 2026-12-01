@@ -43,6 +43,9 @@ use mc_protocol::play::s2c::{
 
 use crate::sync::event::ScoreboardEvent;
 
+// 1.7.10 connections: the sidebar's order of tied scores.
+mod scores_v5;
+
 /// How many display slots vanilla's array has: list, sidebar, belowName, then the 16
 /// `sidebar.team.<colour>` slots. java: `objectiveDisplaySlots = new ScoreObjective[19]`
 pub const DISPLAY_SLOTS: usize = 19;
@@ -83,6 +86,12 @@ pub const CHAT_COLOR_NAMES: [&str; 16] = [
 /// bucket index first, then insertion order within that bucket. Rust's randomized `HashMap`
 /// cannot supply that final tie. Keeping the outer keys separately also preserves Java's
 /// lifecycle distinction between an empty per-player inner map and no outer player entry.
+/// (In a 1.7.10 session, whose comparator has no name tie-break, this order decides every tie.)
+///
+/// Not modelled: `HashMap.putVal`'s `treeifyBin`. A ninth entry in one bin doubles a table of
+/// fewer than 64 buckets at once, and in a larger table turns the bin into a tree whose
+/// iteration starts at its root. Both take nine names in one bucket, which crafted names reach
+/// and ordinary ones practically never do.
 #[derive(Debug, Default, Clone)]
 struct JavaBucketChainRank {
     capacity: usize,

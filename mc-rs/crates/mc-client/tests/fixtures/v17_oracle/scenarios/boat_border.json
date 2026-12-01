@@ -1,0 +1,26 @@
+{
+  "name": "boat_border",
+  "about": "The world border and a boat's own move (1.8.9 only): inside it every cell outside is stone, so the ridden boat stops at the edge and slides along it; a boat outside is let in, and once a block inside the edge is kept in; the border shrinks past the ridden boat.",
+  "only": "1.8.9",
+  "world": "boat_border",
+  "spawn": [8.5, 64.0, 8.5, -90.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 63.6, 8.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 20.5, 63.6, 8.5, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 13.5, 63.6, 20.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702],
+  "steps": [
+    {"hold": 2},
+    {"note": "a border from 4 to 18 on x and z", "in": [{"border": [11.0, 11.0, 14.0]}, {"attach": [77, 701]}, {"attach": [77, 702]}, {"attach": [77, 700]}, {"posLook": [8.5, 64.0, 8.5, -90.0, 0.0]}], "look": [-90.0, 0.0], "keys": ["forward"], "hold": 45},
+    {"note": "along it", "look": [0.0, 0.0], "keys": ["forward"], "hold": 30},
+    {"note": "a boat outside it comes back in", "in": [{"velocity": [-0.35, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, -0.35], "entity": 702}], "hold": 3},
+    {"in": [{"velocity": [-0.35, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, -0.35], "entity": 702}], "hold": 3},
+    {"in": [{"velocity": [-0.35, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, -0.35], "entity": 702}], "hold": 3},
+    {"in": [{"velocity": [-0.35, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, -0.35], "entity": 702}], "hold": 3},
+    {"in": [{"velocity": [-0.35, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, -0.35], "entity": 702}], "hold": 3},
+    {"note": "and is kept in", "in": [{"velocity": [0.4, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, 0.4], "entity": 702}], "hold": 6},
+    {"in": [{"velocity": [0.4, 0.0, 0.0], "entity": 701}, {"velocity": [0.0, 0.0, 0.4], "entity": 702}], "hold": 10},
+    {"note": "the border shrinks past the ridden boat", "in": [{"border": [11.0, 11.0, 6.0]}], "keys": ["forward"], "hold": 12}
+  ]
+}

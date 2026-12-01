@@ -63,6 +63,27 @@ pub struct ServerIcon {
     pub rgba: Vec<u8>,
 }
 
+/// What a return to the list already shown finds as it was: the selected row and how far the
+/// list is scrolled. Vanilla shows the same `GuiMultiplayer` again, whose selector keeps both
+/// (`initGui` only lays it out again); a new list starts with neither.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListView {
+    selected: i32,
+    scrolled: f32,
+}
+
+impl ListView {
+    /// The same view with no row selected, as an added server leaves the list (java18
+    /// `GuiMultiplayer.confirmClicked` calls `setSelectedSlotIndex(-1)`).
+    #[must_use]
+    pub fn without_selection(self) -> Self {
+        Self {
+            selected: -1,
+            ..self
+        }
+    }
+}
+
 /// Button ids, matching vanilla's so the layout table reads the same as the Java.
 mod ids {
     pub const CANCEL: i32 = 0;
@@ -95,9 +116,14 @@ pub struct MultiplayerScreen {
     hovering: Option<String>,
     last_click_ms: u64,
     ping_queue: Vec<usize>,
-    /// Indices handed to the app but not yet completed. Keeping this here makes repeated app
-    /// polls unable to fan out more than vanilla's five status-pinger threads.
+    /// Indices handed to the app whose result has not come back yet. A row moved while it waits
+    /// for one is restarted (`move_row`), since results come back by index.
     active_pings: Vec<usize>,
+    /// Indices handed to the app that have not connected yet: what vanilla's five "Server
+    /// Pinger" threads are busy with. Keeping this here makes repeated app polls unable to fan
+    /// out more than five resolve-and-connect steps; a connected row's status exchange takes no
+    /// slot (vanilla runs it on the Netty thread).
+    connecting: Vec<usize>,
     /// Generation of the status-ping requests represented by this screen.
     ///
     /// Refresh and screen replacement invalidate the previous generation. The app copies this
@@ -156,6 +182,7 @@ impl MultiplayerScreen {
             last_click_ms: 0,
             ping_queue: Vec::new(),
             active_pings: Vec::new(),
+            connecting: Vec::new(),
             ping_generation: 0,
             icons_dirty: !icons.is_empty(),
             icons,
@@ -274,6 +301,23 @@ impl MultiplayerScreen {
         }
     }
 
+    /// The selection and scroll offset, to hand back with [`Self::restore_view`].
+    #[must_use]
+    pub fn view(&self) -> ListView {
+        ListView {
+            selected: self.selected,
+            scrolled: self.list.amount_scrolled(),
+        }
+    }
+
+    /// Show the list as `view` left it. Call it before the screen is first laid out: `init`
+    /// checks the selection against the rows and the first draw clamps the offset.
+    pub fn restore_view(&mut self, view: ListView) {
+        self.selected = view.selected;
+        self.list.selected = view.selected;
+        self.list.set_amount_scrolled(view.scrolled);
+    }
+
     /// Invalidate queued results while keeping this screen instance alive (for example behind a
     /// confirmation dialog).
     pub fn invalidate_ping_generation(&mut self) {
@@ -286,38 +330,48 @@ impl MultiplayerScreen {
     /// and returns transient rows to the lazy-ping state. The driver aborts the matching task
     /// handles and advances its generation separately.
     pub fn cancel_ping_requests(&mut self) {
-        self.ping_queue.clear();
-        self.active_pings.clear();
-        for entry in self.servers.entries_mut() {
-            if matches!(
-                entry.state,
-                server_data::PingState::Pinging | server_data::PingState::AwaitingStatus
-            ) {
+        // Every row still waiting for a reply starts over: the ones that already show their status
+        // and wait for the Pong as well. Like a refresh, it keeps nothing of that status, its
+        // version label included, while the next request is pending.
+        let waiting: Vec<usize> = self
+            .active_pings
+            .drain(..)
+            .chain(self.ping_queue.drain(..))
+            .collect();
+        self.connecting.clear();
+        for (index, entry) in self.servers.entries_mut().iter_mut().enumerate() {
+            if waiting.contains(&index)
+                || matches!(
+                    entry.state,
+                    server_data::PingState::Pinging | server_data::PingState::AwaitingStatus
+                )
+            {
                 entry.state = server_data::PingState::Unqueried;
                 entry.motd.clear();
                 entry.population.clear();
                 entry.player_list.clear();
                 entry.ping_ms = 0;
+                entry.protocol = entry.client_version.protocol();
+                entry.game_version = entry.client_version.name().to_owned();
             }
         }
     }
 
-    /// Invalidate all pending work for a Refresh action and queue the newly visible rows.
+    /// Invalidate all pending work for a Refresh action and queue every row again.
     pub fn refresh_pings(&mut self) {
         self.invalidate_ping_generation();
         self.ping_queue.clear();
         self.active_pings.clear();
+        self.connecting.clear();
         // java: GuiMultiplayer.refreshServerList constructs a fresh ServerList and
         // ServerSelectionList.  The saved NBT contains no ping/runtime fields, so a refresh
         // must not let the previous visit's status, population, sample list, or version label
         // leak into the new selector while the next status request is pending.
-        for entry in self.servers.entries_mut() {
-            entry.forget_ping();
-        }
+        self.servers.forget_pings();
         self.lan_servers.clear();
         self.select(-1);
         self.rebuild_selector();
-        self.queue_visible_pings();
+        self.queue_pings();
     }
 
     /// Rebuild the selector state after vanilla replaces its entry-wrapper list.
@@ -430,17 +484,15 @@ impl MultiplayerScreen {
             ),
         ];
         self.select(self.selected);
-        self.queue_visible_pings();
+        self.queue_pings();
     }
 
-    /// Queue status pings for the server rows that this frame can actually draw.
-    // java: ServerListEntryNormal.java:50 — `drawEntry`'s lazy `field_78841_f` gate.  The LAN
-    // scan slot is part of `visible_slots`, but has no saved-server entry and is skipped here.
-    pub fn queue_visible_pings(&mut self) {
-        for i in self.list.visible_slots() {
-            let Some(e) = self.servers.get_mut(i) else {
-                continue;
-            };
+    /// Queue a status ping for every saved row that has none yet, in row order.
+    // java: ServerListEntryNormal.java:50 — `drawEntry`'s lazy `field_78841_f` gate. GuiSlot's
+    // `drawSelectionBox` calls `drawSlot` for every row each frame, the ones scrolled out of the
+    // viewport too (the dirt overlays hide them), so the list's first frame submits them all.
+    pub fn queue_pings(&mut self) {
+        for (i, e) in self.servers.entries_mut().iter_mut().enumerate() {
             if e.state == server_data::PingState::Unqueried {
                 e.state = server_data::PingState::Pinging;
                 e.motd = String::new();
@@ -452,19 +504,20 @@ impl MultiplayerScreen {
         }
     }
 
-    /// Take the pending ping requests. The app resolves these off-thread.
+    /// Take the pending ping requests. The app resolves and connects these off-thread, at most
+    /// five at a time, and reports each stage back: [`Self::ping_connected`],
+    /// [`Self::ping_status`], then [`Self::apply_ping`] or [`Self::fail_ping`].
     ///
-    /// Handing a request off is the UI-side boundary corresponding to
-    /// `OldServerPinger.ping` installing its status handler. From this point vanilla writes the
-    /// literal MOTD `Pinging...` and exposes the `pingToServer == -1` sprite, rather than keeping
-    /// the initial animated `-2` sprite through the entire status exchange.
-    // java: OldServerPinger.java:57-59; ServerListEntryNormal.java:103-151
+    /// A row handed off keeps vanilla's `pingToServer == -2` state (the animated bars, an empty
+    /// MOTD) while its address is resolved and connected: `OldServerPinger.ping` writes
+    /// "Pinging..." and `-1` only once `createNetworkManagerAndConnect` has returned.
+    // java: ServerListEntryNormal.java:52-76 (the five-thread executor); OldServerPinger.java:52-59
     pub fn take_ping_queue(&mut self) -> Vec<(usize, String)> {
-        let room = MAX_CONCURRENT_PINGS.saturating_sub(self.active_pings.len());
+        let room = MAX_CONCURRENT_PINGS.saturating_sub(self.connecting.len());
         let mut out = Vec::with_capacity(room);
         while out.len() < room && !self.ping_queue.is_empty() {
             let index = self.ping_queue.remove(0);
-            let Some(e) = self.servers.get_mut(index) else {
+            let Some(e) = self.servers.get(index) else {
                 continue;
             };
             // A refresh or another UI transition can make an already-staged item obsolete
@@ -472,13 +525,35 @@ impl MultiplayerScreen {
             if e.state != server_data::PingState::Pinging {
                 continue;
             }
-            e.state = server_data::PingState::AwaitingStatus;
-            e.motd = "Pinging...".to_owned();
-            e.ping_ms = -1;
             self.active_pings.push(index);
+            self.connecting.push(index);
             out.push((index, e.address.clone()));
         }
         out
+    }
+
+    /// Row `index`'s ping has connected: its pinger slot is free for the next row, and the row
+    /// shows the literal MOTD "Pinging..." beside the `pingToServer == -1` (no connection) sprite
+    /// until the status response arrives.
+    // java: OldServerPinger.java:55-59
+    pub fn ping_connected(&mut self, index: usize) {
+        self.connecting.retain(|connecting| *connecting != index);
+        if let Some(e) = self.servers.get_mut(index) {
+            if e.state == server_data::PingState::Pinging {
+                e.state = server_data::PingState::AwaitingStatus;
+                e.motd = "Pinging...".to_owned();
+                e.ping_ms = -1;
+                e.player_list.clear();
+            }
+        }
+    }
+
+    /// Row `index`'s status response arrived; its Pong is still to come. The row shows all the
+    /// response holds, with `pingToServer` still `-1` (the no-connection sprite) until
+    /// [`Self::apply_ping`] brings the round trip. Returns whether the saved icon changed.
+    // java: OldServerPinger.java:65-153 (handleServerInfo)
+    pub fn ping_status(&mut self, index: usize, status: &StatusResponse, lang: &Language) -> bool {
+        self.apply_status(index, status, -1, lang)
     }
 
     /// Fold a successful ping back into the list.
@@ -490,6 +565,21 @@ impl MultiplayerScreen {
         lang: &Language,
     ) -> bool {
         self.finish_ping(index);
+        let icon_changed = self.apply_status(index, status, latency_ms, lang);
+        // A result opens one executor permit.  Vanilla reaches the next row on a later draw;
+        // this queues that row now, but the driver still starts it only after the UI boundary.
+        self.queue_pings();
+        icon_changed
+    }
+
+    /// Write a status response and a latency into row `index`, keeping the icon cache in step.
+    fn apply_status(
+        &mut self,
+        index: usize,
+        status: &StatusResponse,
+        latency_ms: i64,
+        lang: &Language,
+    ) -> bool {
         let Some(e) = self.servers.get_mut(index) else {
             return false;
         };
@@ -525,9 +615,6 @@ impl MultiplayerScreen {
             self.icons_dirty = true;
         }
         self.servers_dirty |= icon_changed;
-        // A result opens one executor permit.  Vanilla reaches the next row on a later draw;
-        // this queues that row now, but the driver still starts it only after the UI boundary.
-        self.queue_visible_pings();
         icon_changed
     }
 
@@ -565,13 +652,15 @@ impl MultiplayerScreen {
         if let Some(e) = self.servers.get_mut(index) {
             status::mark_failed(e, unresolved_host);
         }
-        self.queue_visible_pings();
+        self.queue_pings();
     }
 
-    /// Return an executor slot when the app reports a status-ping result. The app may receive a
-    /// stale result after a row was removed, so this deliberately runs before the row lookup.
+    /// Forget a request when the app reports its result, and free its executor slot if it never
+    /// connected. The app may receive a stale result after a row was removed, so this
+    /// deliberately runs before the row lookup.
     fn finish_ping(&mut self, index: usize) {
         self.active_pings.retain(|active| *active != index);
+        self.connecting.retain(|connecting| *connecting != index);
     }
 
     /// The selected row, or `None`.
@@ -648,7 +737,7 @@ impl MultiplayerScreen {
         if waiting(index) || waiting(target) {
             self.cancel_ping_requests();
             self.invalidate_ping_generation();
-            self.queue_visible_pings();
+            self.queue_pings();
         }
         if self.selected == index as i32 {
             self.select(target as i32);
@@ -875,12 +964,10 @@ impl MultiplayerScreen {
     /// here so the live driver cannot scroll the server list from a button or the title area.
     pub fn mouse_wheel(&mut self, x: i32, y: i32, delta: f32) {
         self.list.mouse_wheel_at(x, y, delta);
-        self.queue_visible_pings();
     }
     /// Continue a scrollbar drag.
     pub fn mouse_dragged(&mut self, y: i32) {
         self.list.mouse_dragged(y);
-        self.queue_visible_pings();
     }
     /// End a scrollbar drag.
     pub fn mouse_released(&mut self) {
@@ -1085,13 +1172,13 @@ mod tests {
     }
 
     #[test]
-    fn every_visible_entry_is_queued_for_a_ping_exactly_once() {
+    fn every_entry_is_queued_for_a_ping_exactly_once() {
         let mut s = screen(3);
         let q = s.take_ping_queue();
         assert_eq!(q.len(), 3);
         assert_eq!(q[0], (0, "host0".to_owned()));
         assert!(s.take_ping_queue().is_empty(), "not queued twice");
-        s.queue_visible_pings();
+        s.queue_pings();
         assert!(
             s.take_ping_queue().is_empty(),
             "still pinging, not requeued"
@@ -1176,6 +1263,49 @@ mod tests {
         );
     }
 
+    /// A list shown again over the same rows takes back the selection and scroll offset it had;
+    /// laying it out drops a selection its rows no longer have, and drawing clamps the offset.
+    #[test]
+    fn a_list_shown_again_takes_back_its_selection_and_scroll() {
+        let mut s = screen(40);
+        s.mouse_wheel(427, 100, -1.0);
+        s.mouse_wheel(427, 100, -1.0);
+        s.select(5);
+        let view = s.view();
+        let scrolled = s.list.amount_scrolled();
+        assert!(scrolled > 0.0);
+
+        let mut again = MultiplayerScreen::new(std::mem::take(&mut s.servers));
+        again.restore_view(view);
+        again.init(&ctx(), &lang());
+        assert_eq!(again.selected(), Some(5));
+        assert_eq!(again.list.amount_scrolled(), scrolled);
+        let enabled = |s: &MultiplayerScreen, id: i32| {
+            s.buttons
+                .iter()
+                .find(|b| b.id == id)
+                .is_some_and(|b| b.enabled)
+        };
+        assert!(
+            enabled(&again, ids::EDIT),
+            "the selection enables Edit again"
+        );
+
+        let mut added = MultiplayerScreen::new(std::mem::take(&mut again.servers));
+        added.restore_view(view.without_selection());
+        added.init(&ctx(), &lang());
+        assert_eq!(added.selected(), None);
+        assert_eq!(added.list.amount_scrolled(), scrolled);
+
+        let mut shorter = MultiplayerScreen::new(ServerList::new());
+        shorter.restore_view(view);
+        shorter.init(&ctx(), &lang());
+        assert_eq!(shorter.selected(), None, "no row 5 any more");
+        let mut font = uniform_font();
+        shorter.draw(&mut DrawList::new(), &mut font, &ctx(), (0, 0), &lang(), 0);
+        assert_eq!(shorter.list.amount_scrolled(), 0.0, "clamped by the draw");
+    }
+
     #[test]
     fn beginning_a_reping_clears_the_previous_row_state() {
         let mut s = screen(1);
@@ -1185,7 +1315,7 @@ mod tests {
         entry.motd = "stale MOTD".to_owned();
         entry.population = "1/20".to_owned();
         entry.player_list = "stale player".to_owned();
-        s.queue_visible_pings();
+        s.queue_pings();
         let entry = s.servers.get(0).unwrap();
         assert_eq!(entry.state, server_data::PingState::Pinging);
         assert!(entry.motd.is_empty());
@@ -1193,50 +1323,141 @@ mod tests {
         assert!(entry.player_list.is_empty());
     }
 
+    /// java: `GuiSlot.drawSelectionBox` calls `drawSlot` for every row, the ones scrolled out of
+    /// the viewport too (it only repositions those first, and the dirt overlays hide them), so
+    /// `ServerListEntryNormal.drawEntry` submits every saved server's ping on the list's first
+    /// frame, in row order, to its five-thread executor.
     #[test]
-    fn only_rows_in_the_viewport_are_staged_for_ping() {
+    fn every_saved_row_is_pinged_on_the_first_frame_not_only_the_visible_ones() {
         let mut s = screen(40);
-        let initially_visible = s.list.visible_slots();
-        assert!(initially_visible.iter().all(|&index| {
-            s.servers.get(index).unwrap().state == server_data::PingState::Pinging
-        }));
-        assert_eq!(
-            s.servers.get(39).unwrap().state,
-            server_data::PingState::Unqueried,
-            "opening the screen must not touch rows outside GuiSlot's viewport"
-        );
-
-        s.mouse_wheel(427, 100, -1_000.0);
-        let scrolled_visible = s.list.visible_slots();
-        assert!(scrolled_visible.iter().all(|&index| {
-            s.servers.get(index).unwrap().state == server_data::PingState::Pinging
-        }));
-        assert!(
-            scrolled_visible
-                .iter()
-                .any(|index| !initially_visible.contains(index)),
-            "the scroll changes which rows Java's drawEntry can stage"
-        );
+        assert!(s.list.visible_slots().len() < 40, "the fixture scrolls");
+        assert!(s
+            .servers
+            .entries()
+            .iter()
+            .all(|entry| entry.state == server_data::PingState::Pinging));
+        let first: Vec<usize> = s
+            .take_ping_queue()
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(first, [0, 1, 2, 3, 4], "row order, five at a time");
     }
 
-    /// Java's initial `pingToServer = -2` state has the animated icon. Once the task begins,
-    /// `OldServerPinger.ping` changes that sentinel to `-1` and supplies this literal MOTD before
-    /// its first status reply. Keeping the two stages separate is what makes the result observable
-    /// and stops a stale population line from surviving into the second one.
+    /// java: `ServerListEntryNormal.drawEntry` leaves the row at `pingToServer = -2` (the
+    /// animated bars) with an empty MOTD while its executor thread resolves the address and
+    /// connects; `OldServerPinger.ping` writes "Pinging..." and `-1` only once
+    /// `NetworkManager.createNetworkManagerAndConnect` has returned, `handleServerInfo` fills the
+    /// row as S00 arrives (the ping still `-1`), and `handlePong` brings the round trip.
     #[test]
-    fn taking_a_ping_request_enters_vanillas_pinging_motd_phase() {
+    fn a_row_keeps_its_animated_bars_until_its_connection_is_made() {
         let mut s = screen(1);
-        assert_eq!(
-            s.servers.get(0).unwrap().state,
-            server_data::PingState::Pinging
-        );
-        assert!(s.servers.get(0).unwrap().motd.is_empty());
-
         assert_eq!(s.take_ping_queue(), [(0, "host0".to_owned())]);
+        let entry = s.servers.get(0).unwrap();
+        assert_eq!(entry.state, server_data::PingState::Pinging);
+        assert!(entry.motd.is_empty());
+        assert_eq!(row::ping_tooltip(entry), "Pinging...");
+
+        s.ping_connected(0);
         let entry = s.servers.get(0).unwrap();
         assert_eq!(entry.state, server_data::PingState::AwaitingStatus);
         assert_eq!(entry.motd, "Pinging...");
         assert_eq!(entry.ping_ms, -1);
+        assert_eq!(row::ping_tooltip(entry), "(no connection)");
+
+        let status = StatusResponse::parse(
+            r#"{"description":"up","version":{"name":"1.8.9","protocol":47},"players":{"online":3,"max":9}}"#,
+        )
+        .expect("status response");
+        s.ping_status(0, &status, &lang());
+        let entry = s.servers.get(0).unwrap();
+        assert_eq!(entry.motd, "up\u{a7}r");
+        assert_eq!(entry.ping_ms, -1);
+        assert_eq!(entry.ping_bars(), 5);
+        assert_eq!(row::ping_tooltip(entry), "(no connection)");
+
+        s.apply_ping(0, &status, 42, &lang());
+        let entry = s.servers.get(0).unwrap();
+        assert_eq!(entry.ping_ms, 42);
+        assert_eq!(row::ping_tooltip(entry), "42ms");
+    }
+
+    /// A row moved while its Pong is still to come is asked again, like every row whose reply is on
+    /// its way (replies come back by index): it must not keep its status beside the
+    /// no-connection sprite for good.
+    #[test]
+    fn a_row_moved_while_its_pong_is_on_its_way_is_asked_again() {
+        use crate::widget::keys;
+        let mut s = screen(2);
+        assert_eq!(s.take_ping_queue().len(), 2);
+        s.ping_connected(0);
+        let status = StatusResponse::parse(
+            r#"{"description":"up","version":{"name":"1.8.9","protocol":47}}"#,
+        )
+        .expect("status response");
+        s.ping_status(0, &status, &lang());
+        assert_eq!(s.servers.get(0).unwrap().ping_ms, -1);
+
+        s.select(0);
+        assert_eq!(s.key_typed(keys::DOWN, true), Action::SaveServers);
+        let moved = s.servers.get(1).unwrap();
+        assert_eq!(moved.address, "host0");
+        assert_eq!(moved.state, server_data::PingState::Pinging);
+        let asked: Vec<String> = s
+            .take_ping_queue()
+            .into_iter()
+            .map(|(_, address)| address)
+            .collect();
+        assert!(asked.contains(&"host0".to_owned()), "{asked:?}");
+    }
+
+    /// A row asked again after its status came but before its Pong does not keep that status's
+    /// version: until the next status it is a row that has not answered, with the animated bars,
+    /// not a version mismatch with the no-connection sprite.
+    #[test]
+    fn a_restarted_row_does_not_keep_the_interrupted_status_version() {
+        use crate::widget::keys;
+        let mut s = screen(2);
+        assert_eq!(s.take_ping_queue().len(), 2);
+        s.ping_connected(0);
+        let status = StatusResponse::parse(
+            r#"{"description":"newer","version":{"name":"1.12.2","protocol":340}}"#,
+        )
+        .expect("status response");
+        s.ping_status(0, &status, &lang());
+        s.select(0);
+        assert_eq!(s.key_typed(keys::DOWN, true), Action::SaveServers);
+        let moved = s.servers.get(1).unwrap();
+        assert_eq!(moved.state, server_data::PingState::Pinging);
+        assert_eq!(
+            (moved.protocol, moved.game_version.as_str()),
+            (CLIENT_PROTOCOL, "1.8.9")
+        );
+        assert_eq!(row::ping_tooltip(moved), "Pinging...");
+        assert_eq!(row::ping_icon_uv(moved, 1, 0).0, 10.0, "the animated bars");
+    }
+
+    /// java: a "Server Pinger" thread is done with a row once it has connected (the exchange
+    /// goes on on the Netty thread), so the next row starts while the connected one still waits
+    /// for its reply.
+    #[test]
+    fn a_connected_row_frees_its_pinger_slot() {
+        let mut s = screen(7);
+        let first: Vec<usize> = s
+            .take_ping_queue()
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(first, [0, 1, 2, 3, 4]);
+        assert!(
+            s.take_ping_queue().is_empty(),
+            "five resolve-and-connect steps at once"
+        );
+        s.ping_connected(3);
+        assert_eq!(s.take_ping_queue(), [(5, "host5".to_owned())]);
+        assert!(s.take_ping_queue().is_empty());
+        // Its reply is still awaited, so a move of that row asks again.
+        assert!(s.active_pings.contains(&3));
     }
 
     #[test]
@@ -1300,7 +1521,7 @@ mod tests {
             .all(|entry| entry.state == server_data::PingState::Unqueried));
         s.invalidate_ping_generation();
         assert_ne!(s.ping_generation(), before);
-        s.queue_visible_pings();
+        s.queue_pings();
         assert_eq!(s.take_ping_queue().len(), 2);
     }
 
@@ -1918,7 +2139,7 @@ mod tests {
             assert!(entry.motd.is_empty() && entry.population.is_empty());
             assert_eq!(entry.client_version, GameVersion::V1_7_10);
         }
-        s.queue_visible_pings();
+        s.queue_pings();
         assert_eq!(s.take_ping_queue().len(), 2);
     }
 

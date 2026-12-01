@@ -69,8 +69,7 @@ fn the_disconnect_question_is_drawn_over_the_game_and_arms_with_the_clients_tick
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"aero_title":{"enabled":false},
-            "smart_disconnect":{"enabled":true}}}"#,
+        r#"{"format":1,"mods":{"smart_disconnect":{"enabled":true}}}"#,
     )
     .expect("write the scratch mod settings");
     let Some(mut config) = config(dir.path(), "FbViewer") else {

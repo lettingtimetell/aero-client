@@ -13,7 +13,7 @@
 //!
 //! # What happens
 //!
-//! With the Aero Title Screen mod on (its default), a deferred start (the game binary):
+//! The Aero Title Screen mod is always on. A deferred start (the game binary):
 //!
 //! 1. **Boot** ([`Client::tw_loading_boot`], from `Client::new_deferred`): plan the screen.
 //! 2. **First frame** ([`Client::tw_loading_install`], from `install_loading_ui`): build the
@@ -33,8 +33,9 @@
 //!
 //! The moment a world is on screen (a `--server` join straight from the load, a replay opened,
 //! an export rendering one), it is cut short: off on the world's first frame, out of the phase
-//! list on the next (the ghost-logo fix). The mod off, `--replay`
-//! and diagnostic runs never build anything: vanilla's loading screen is drawn exactly as before.
+//! list on the next (the ghost-logo fix). `--replay` and diagnostic
+//! runs (and tests that ask for vanilla's title screen) never build anything: vanilla's loading
+//! screen is drawn exactly as before.
 //!
 //! # Hooks in `driver.rs` (one line each)
 //! * `fields` / `init`: [`TwLoadingState`] in `Client::tw_loading`.
@@ -60,7 +61,7 @@ use mc_ui::screens::modmenu::paint::{Fill, Painter, Rect};
 
 use super::super::{Client, Shared};
 
-/// The Aero Title Screen mod (on: this loading screen; off: vanilla's).
+/// The Aero Title Screen mod (always on: this loading screen).
 pub(crate) const MOD_ID: &str = "aero_title";
 
 /// The fade into the title screen (the earlier was 0.7 s; quicker now that nothing holds
@@ -225,6 +226,12 @@ impl Client {
         }
         tracing::info!("loading screen planned");
         self.tw_loading.planned = true;
+    }
+
+    /// Tests only ([`Client::vanilla_title_screen_for_tests`]): drop the boot's plan, so a
+    /// deferred start shows vanilla's loading screen. Nothing once the overlay is built.
+    pub(crate) fn tw_loading_unplan(&mut self) {
+        self.tw_loading.planned = false;
     }
 
     /// Put the overlay into `phases`, building it the first time (the first
@@ -464,7 +471,7 @@ mod tests {
     }
 
     /// No loading-screen options any more (no scene choice,
-    /// no minimum time): the mod on is this quick screen, off is vanilla's.
+    /// no minimum time): the mod, always on, is this quick screen.
     #[test]
     fn the_loading_screen_has_no_options_left() {
         let aero = mc_mods::catalog::find(MOD_ID).expect("the Aero Title Screen mod");
@@ -753,14 +760,42 @@ mod client_tests {
         }
     }
 
-    /// The Aero Title Screen mod off keeps vanilla's dirt loading screen exactly: nothing is
-    /// planned, built or registered, and no hook does anything.
+    /// The Aero Title Screen mod is always on: a settings file that says it is off (saved by an
+    /// older build) still gets this loading screen planned at boot.
     #[test]
-    fn the_mod_off_builds_nothing() {
+    fn a_settings_file_that_says_off_still_plans_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(mc_mods::SETTINGS_FILE_NAME),
+            r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#,
+        )
+        .expect("write the mod settings");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            login: LoginMode::Offline("Dev".to_owned()),
+            ..ClientConfig::default()
+        }
+        .with_discovered_assets();
+        if !config.version_jar.as_ref().is_some_and(|p| p.is_file()) {
+            eprintln!("skip: no vanilla jar in this checkout (set MC_JARS_DIR)");
+            return;
+        }
+        let client = Client::new_deferred(config).expect("a deferred client");
+        assert!(client.mods.settings.enabled(MOD_ID), "always on");
+        assert!(
+            client.tw_loading.planned,
+            "the Aero loading screen is planned"
+        );
+    }
+
+    /// A `--replay` start keeps vanilla's dirt loading screen exactly: nothing is planned, built
+    /// or registered, and no hook does anything.
+    #[test]
+    fn a_replay_start_builds_nothing() {
         let Some((mut client, _dir)) = deferred_client() else {
             return;
         };
-        client.mods.settings.set_enabled(MOD_ID, false);
+        client.config.replay = Some(std::path::PathBuf::from("unused.mccap"));
         client.tw_loading = super::TwLoadingState::default();
         client.tw_loading_boot();
         assert!(!client.tw_loading.planned);

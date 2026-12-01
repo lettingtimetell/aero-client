@@ -1,5 +1,5 @@
-//! Shared by the protocol-5 integration tests: byte comparison that allows only the deflate body
-//! of a gzip NBT blob to differ.
+//! Shared by the protocol-5 integration tests: byte comparison of frames that says, for a
+//! difference inside a gzip NBT blob, whether only the deflate data differs.
 
 #![allow(dead_code)]
 
@@ -29,55 +29,52 @@ pub fn gzip_blob_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
     bytes.get(at + 2..at + 2 + len as usize)
 }
 
-/// The inflated content of a single-member gzip blob with a ten-byte header.
-pub fn inflate_member(blob: &[u8]) -> Vec<u8> {
+/// The inflated content of a single-member gzip blob with a ten-byte header, if it is one.
+pub fn inflate_member(blob: &[u8]) -> Option<Vec<u8>> {
+    let body = blob.get(10..blob.len().checked_sub(8)?)?;
     let mut out = Vec::new();
-    DeflateDecoder::new(&blob[10..blob.len() - 8])
-        .read_to_end(&mut out)
-        .expect("deflate body");
-    out
+    DeflateDecoder::new(body).read_to_end(&mut out).ok()?;
+    Some(out)
 }
 
-/// Byte equality, except that the deflate body of each gzip NBT blob may differ: its header,
-/// trailer and inflated bytes must match. Returns how many blobs differed only in the body.
-pub fn assert_wire_eq(name: &str, ours: &[u8], java: &[u8]) -> usize {
-    let (mut i, mut j) = (0, 0);
-    let mut relaxed = 0;
-    while i < ours.len() && j < java.len() {
-        if let (Some(a), Some(b)) = (gzip_blob_at(ours, i), gzip_blob_at(java, j)) {
-            assert_eq!(&a[..10], &b[..10], "{name}: gzip header at byte {j}");
-            assert_eq!(
-                &a[a.len() - 8..],
-                &b[b.len() - 8..],
-                "{name}: gzip trailer at byte {j}"
-            );
-            assert_eq!(
-                inflate_member(a),
-                inflate_member(b),
-                "{name}: inflated NBT at byte {j}"
-            );
-            if a != b {
-                relaxed += 1;
+/// Byte equality, gzip NBT blobs included: their deflate data is the JDK's too. A failure names
+/// the first differing byte and, when it lies inside a gzip blob both frames hold at the same
+/// place, whether that blob's inflated NBT still matches (only the deflate data differs).
+pub fn assert_wire_eq(name: &str, ours: &[u8], java: &[u8]) {
+    if ours == java {
+        return;
+    }
+    let first = ours
+        .iter()
+        .zip(java)
+        .position(|(a, b)| a != b)
+        .unwrap_or(ours.len().min(java.len()));
+    let mut detail = String::new();
+    let mut at = 0;
+    // `<=`: a blob whose deflate data has another length differs first in its length prefix.
+    while at <= first {
+        if let (Some(a), Some(b)) = (gzip_blob_at(ours, at), gzip_blob_at(java, at)) {
+            if first < at + 2 + a.len().max(b.len()) {
+                let ours_nbt = inflate_member(a);
+                let same_nbt = ours_nbt.is_some() && ours_nbt == inflate_member(b);
+                detail = format!(
+                    " (inside the gzip blob at byte {at}; its inflated NBT {})",
+                    if same_nbt {
+                        "matches: only the deflate data differs"
+                    } else {
+                        "differs"
+                    }
+                );
+                break;
             }
-            i += 2 + a.len();
-            j += 2 + b.len();
+            at += 2 + a.len();
             continue;
         }
-        assert_eq!(
-            ours[i],
-            java[j],
-            "{name}: first difference at byte {j}\n  vanilla: {}\n  ours:    {}",
-            hex(java),
-            hex(ours)
-        );
-        i += 1;
-        j += 1;
+        at += 1;
     }
-    assert!(
-        i == ours.len() && j == java.len(),
-        "{name}: length differs\n  vanilla: {}\n  ours:    {}",
+    panic!(
+        "{name}: first difference at byte {first}{detail}\n  vanilla: {}\n  ours:    {}",
         hex(java),
         hex(ours)
     );
-    relaxed
 }

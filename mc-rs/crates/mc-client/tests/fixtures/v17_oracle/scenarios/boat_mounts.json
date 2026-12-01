@@ -1,0 +1,37 @@
+{
+  "name": "boat_mounts",
+  "about": "Getting in and out: a remote player and a zombie ride a boat and get off (no vanilla client puts a player, or on 1.8.9 any living rider, on the boat's top: only the server's next move places it; a 1.7.10 mob goes to the top), a rider the client does not know makes a boat empty again, the local player takes a boat another player left, goes from boat to boat, into a minecart, onto an unknown vehicle (off), loses a boat under it, and the remote player's boat goes with its rider aboard.",
+  "world": "boat_lake",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 4.5, 63.6, 5.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 8.5, 63.6, 5.5, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 12.5, 63.6, 5.5, 0.0, 0.0, 0]},
+    {"spawnPlayer": [200, 4.5, 64.0, 2.0, 0.0, 0.0], "name": "Target"},
+    {"headLook": [200, 0.0]},
+    {"spawnMob": [210, 54, 8.5, 64.0, 1.5, 0.0]},
+    {"spawnObject": [720, 10, 13.5, 64.35, 1.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702, 200, 210],
+  "steps": [
+    {"hold": 2},
+    {"note": "a remote player gets into 700; the server moves the boat", "in": [{"attach": [200, 700]}], "hold": 2},
+    {"in": [{"relMove": [700, 0, 0, 8]}], "hold": 3},
+    {"in": [{"relMove": [700, 0, 0, 10]}], "hold": 3},
+    {"note": "and gets off: it stays where its seat was until the server moves it", "in": [{"attach": [200, -1]}], "hold": 4},
+    {"in": [{"teleport": [200, 5.5, 64.2, 6.5, 0.0, 0.0]}], "hold": 5},
+    {"note": "a zombie gets into 701 and off again", "in": [{"attach": [210, 701]}], "hold": 4},
+    {"in": [{"attach": [210, -1]}], "hold": 4},
+    {"note": "a rider the client does not know gets into 702, which the client moved until then", "in": [{"attach": [77, 702]}, {"attach": [77, -1]}], "hold": 3},
+    {"in": [{"attach": [999, 702]}, {"velocity": [0.0, 0.0, 0.2], "entity": 702}], "hold": 6},
+    {"note": "the local player gets into 700 after the remote one", "in": [{"attach": [77, 700]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "keys": ["forward"], "hold": 12},
+    {"note": "straight into 701", "in": [{"attach": [77, 701]}], "keys": ["forward"], "look": [90.0, 10.0], "hold": 8},
+    {"note": "into the minecart", "in": [{"attach": [77, 720]}], "hold": 4},
+    {"note": "a vehicle the client does not know: off", "in": [{"attach": [77, 998]}], "hold": 3},
+    {"note": "back in 701, which the server takes away under the player", "in": [{"attach": [77, 701]}], "keys": ["forward"], "hold": 4},
+    {"in": [{"destroy": [701]}], "keys": ["forward"], "hold": 5},
+    {"note": "the remote player gets into 700 again: empty for the client", "in": [{"attach": [200, 700]}, {"velocity": [0.0, 0.0, 0.2], "entity": 700}], "hold": 4},
+    {"in": [{"relMove": [700, 8, 0, 0]}], "hold": 4},
+    {"note": "gone with its rider aboard", "in": [{"destroy": [700]}], "hold": 4}
+  ]
+}

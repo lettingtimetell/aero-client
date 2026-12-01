@@ -52,7 +52,11 @@ pub(super) fn rider_seat_v5(
 ) -> Option<DVec3> {
     let vehicle_type = tracked.kind.entity_type()?;
     let geometry = mc_world::v5::geometry_v5(EntityKind::Type(vehicle_type))?;
-    let pos_y = position.y + f64::from(geometry.y_offset);
+    // A vehicle in its own place has its own `posY`; a boat's need not be the sum.
+    let pos_y = match vehicle_type {
+        EntityType::Boat => super::simulated_v5::pos_y(tracked, position.y),
+        _ => position.y + f64::from(geometry.y_offset),
+    };
     let mounted = match vehicle_type {
         EntityType::Boat
         | EntityType::MinecartCommandBlock

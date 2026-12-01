@@ -2155,6 +2155,220 @@ mod tests {
         // object is unavailable; the event/path/position above are the client-local sink contract.
     }
 
+    /// java18 `NetHandlerPlayClient.handleEntityAttach:974-1003` (java17 `:783-812`): an S1B that
+    /// seats the player on something while he rides nothing puts "Press <sneak> to dismount" into
+    /// the action bar, with the name of the key as it is bound. Another seat, a dismount, an
+    /// unknown vehicle and another entity's S1B do not.
+    #[test]
+    fn getting_on_tells_the_player_how_to_get_off() {
+        let Some((_dir, mut client)) = real_client() else {
+            return;
+        };
+        let (handle, to_game, _to_net) = crate::net::channel::NetHandle::new_pair();
+        client.session = Some(Session::new(
+            handle,
+            crate::session::JoinSettings::default(),
+        ));
+        let deliver = |client: &mut Client, packet: mc_protocol::play::S2CPlay| {
+            to_game
+                .try_send(crate::net::ToGame::Packet(packet))
+                .expect("the packet must reach Session::poll");
+            let events = client.session.as_mut().expect("session").poll(16);
+            for event in &events {
+                client.react(event);
+            }
+            std::mem::take(&mut client.hud.record_playing)
+        };
+        deliver(
+            &mut client,
+            mc_protocol::play::S2CPlay::JoinGame(s2c::JoinGame {
+                entity_id: 1,
+                hardcore_mode: false,
+                game_mode: 0,
+                dimension: 0,
+                difficulty: 2,
+                max_players: 20,
+                level_type: "default".to_owned(),
+                reduced_debug_info: false,
+            }),
+        );
+        let state = client.session.as_mut().expect("session").state_mut();
+        for (id, kind) in [
+            (40, mc_data::EntityType::Boat),
+            (41, mc_data::EntityType::MinecartRideable),
+            (42, mc_data::EntityType::Zombie),
+        ] {
+            state.entities.spawn(
+                &mut state.world,
+                id,
+                TrackedKind::Type(kind),
+                None,
+                [0, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+        }
+        let attach = |rider: i32, vehicle: i32, kind: s2c::AttachType| {
+            mc_protocol::play::S2CPlay::EntityAttach(s2c::EntityAttach {
+                entity_id: rider,
+                vehicle_entity_id: vehicle,
+                attach_type: kind,
+            })
+        };
+        let ride = |rider: i32, vehicle: i32| attach(rider, vehicle, s2c::AttachType::Vehicle);
+        let none = "";
+        assert_eq!(deliver(&mut client, ride(42, 40)), none, "another entity");
+        assert_eq!(deliver(&mut client, ride(1, 77)), none, "unknown vehicle");
+        assert_eq!(
+            deliver(&mut client, ride(1, 40)),
+            "Press LSHIFT to dismount"
+        );
+        assert!(!client.hud.record_is_playing);
+        assert_eq!(client.hud.record_ticks, 60);
+        assert_eq!(deliver(&mut client, ride(1, 40)), none, "already riding");
+        assert_eq!(deliver(&mut client, ride(1, 41)), none, "from one to one");
+        assert_eq!(deliver(&mut client, ride(1, -1)), none, "dismount");
+        let leash = attach(1, 40, s2c::AttachType::Leash);
+        assert_eq!(deliver(&mut client, leash), none, "a leash");
+        client.settings.keys.set_binding(
+            mc_render::input::keys::SNEAK,
+            mc_render::input::Input::Mouse(1),
+        );
+        assert_eq!(
+            deliver(&mut client, ride(1, 41)),
+            "Press Button 2 to dismount"
+        );
+    }
+
+    /// java18 `EntityBoat.java:388-397` (java17 `:340-349`): a boat the client moves clears snow
+    /// with `setBlockToAir` and lily pads with `World.destroyBlock`, which plays the break effect
+    /// (`playAuxSFX(2001, ..)`: the sound and the particles) on this client at once.
+    #[test]
+    fn a_boat_breaks_lily_pads_aloud() {
+        for (block, aloud) in [("waterlily", true), ("snow_layer", false)] {
+            let Some((_dir, mut client)) = real_client() else {
+                return;
+            };
+            let (handle, to_game, _to_net) = crate::net::channel::NetHandle::new_pair();
+            let mut session = Session::new(handle, crate::session::JoinSettings::default());
+            let send = |session: &mut Session, packet: mc_protocol::play::S2CPlay| {
+                to_game
+                    .try_send(crate::net::ToGame::Packet(packet))
+                    .expect("the packet must reach Session::poll");
+                session.poll(16);
+            };
+            send(
+                &mut session,
+                mc_protocol::play::S2CPlay::JoinGame(s2c::JoinGame {
+                    entity_id: 1,
+                    hardcore_mode: false,
+                    game_mode: 0,
+                    dimension: 0,
+                    difficulty: 2,
+                    max_players: 20,
+                    level_type: "default".to_owned(),
+                    reduced_debug_info: false,
+                }),
+            );
+            let pos = mc_math::BlockPos::new(8, 64, 8);
+            let state = session.state_mut();
+            state.world = mc_render::terrain::fixture::blank_world(1);
+            mc_render::terrain::fixture::place(&mut state.world, pos, block);
+            let placed = state.world.block_at(pos);
+            assert_ne!(placed, mc_data::BlockState::AIR);
+            state.entities.spawn(
+                &mut state.world,
+                40,
+                TrackedKind::Type(mc_data::EntityType::Boat),
+                None,
+                [8 * 32 + 16, 64 * 32 + 8, 8 * 32 + 16],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            send(
+                &mut session,
+                mc_protocol::play::S2CPlay::EntityAttach(s2c::EntityAttach {
+                    entity_id: 1,
+                    vehicle_entity_id: 40,
+                    attach_type: s2c::AttachType::Vehicle,
+                }),
+            );
+            client.session = Some(session);
+            client.listener =
+                listener_for(&PhysicsState::new_player(DVec3::new(8.5, 64.0, 8.5)), 1.0);
+            client.audio.clear_recent();
+            client.particles.clear();
+            client.tick(&mc_physics::state::MoveInput::default());
+
+            let session = client.session.as_ref().expect("session");
+            assert_eq!(
+                session.state().world.block_at(pos),
+                mc_data::BlockState::AIR,
+                "{block}"
+            );
+            let dug = client
+                .audio
+                .last_play()
+                .filter(|play| play.request.event.path == "dig.grass")
+                .and_then(|play| play.request.position);
+            let centre = DVec3::new(8.5, 64.5, 8.5);
+            assert_eq!(dug, aloud.then_some(centre), "{block}");
+            assert_eq!(client.particles.len() >= 64, aloud, "{block}");
+        }
+    }
+
+    /// `EntityLivingBase.fall` (java18 `:1160-1171`, java17 `:988-999`): a fall that hurts plays the
+    /// fall sound and then the sound of the ground, at half the block's own volume and three
+    /// quarters of its pitch (a footstep's volume is 0.15 of it).
+    #[test]
+    fn a_hard_landing_thumps_at_half_the_grounds_volume() {
+        let Some((_dir, mut client)) = real_client() else {
+            return;
+        };
+        let (handle, to_game, _to_net) = crate::net::channel::NetHandle::new_pair();
+        let mut session = Session::new(handle, crate::session::JoinSettings::default());
+        to_game
+            .try_send(crate::net::ToGame::Packet(
+                mc_protocol::play::S2CPlay::JoinGame(s2c::JoinGame {
+                    entity_id: 1,
+                    hardcore_mode: false,
+                    game_mode: 0,
+                    dimension: 0,
+                    difficulty: 2,
+                    max_players: 20,
+                    level_type: "default".to_owned(),
+                    reduced_debug_info: false,
+                }),
+            ))
+            .expect("the synthetic join must reach Session::poll");
+        session.poll(16);
+        session.state_mut().world = mc_render::terrain::fixture::blank_world(1);
+        client.session = Some(session);
+        for (block, volume) in [("stone", 0.5), ("anvil", 0.3_f32 * 0.5)] {
+            let session = client.session.as_mut().expect("session");
+            let mut state = PhysicsState::new_player(DVec3::new(8.5, 65.0, 8.5));
+            state.predicted_fall_damage = Some(3);
+            session.predictor_mut().expect("joined predictor").state = state;
+            let ground = mc_math::BlockPos::new(8, 64, 8);
+            mc_render::terrain::fixture::place(&mut session.state_mut().world, ground, block);
+            client.listener = listener_for(&state, 1.0);
+            client.audio.clear_recent();
+            client.consume_physics_signals();
+            let thump = client.audio.last_play().expect("the ground's sound");
+            assert!(
+                thump.request.event.path.starts_with("step."),
+                "{}",
+                thump.request.event.path
+            );
+            assert_eq!(thump.request.volume, volume, "{block}");
+            assert_eq!(thump.request.pitch, 0.75, "{block}");
+        }
+    }
+
     /// `EntityFirework.StarterFX` is the one current client callback that passes
     /// `distanceDelay = true` to `WorldClient.playSound`. This crosses the client adapter rather
     /// than only testing its arithmetic: the exact ten-block source plays immediately, while the
@@ -3187,8 +3401,8 @@ mod tests {
             return;
         };
         // vanilla's button at vanilla's coordinates: the vanilla title screen
-        // (the Aero one, on by default, has its own click-sound test in `app/mods/aero_title.rs`).
-        client.mods.settings.set_enabled("aero_title", false);
+        // (the Aero one, always on, has its own click-sound test in `app/mods/aero_title.rs`).
+        client.vanilla_title_screen_for_tests();
         let mut phases = mc_render::PhaseList::new();
         client.install(&gpu, &mut phases, WIDTH, HEIGHT);
         let mut camera = crate::app::driver::menu_camera();

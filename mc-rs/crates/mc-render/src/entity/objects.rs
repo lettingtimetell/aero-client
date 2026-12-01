@@ -1179,14 +1179,14 @@ fn painting_surface_valid(
 
     let support = anchor.relative(facing.opposite());
     let across = facing.rotate_y_ccw();
-    let (across_x, _, across_z) = across.offset();
     for horizontal in 0..(art.size_x / 16).max(1) {
         for vertical in 0..(art.size_y / 16).max(1) {
-            let position = BlockPos::new(
-                support.x + across_x * horizontal,
-                support.y + vertical,
-                support.z + across_z * horizontal,
-            );
+            // java: `blockpos.offset(enumfacing, k).up(l)` (`EntityHanging.java:138`) in Java's
+            // wrapping `int` sums (`BlockPos.offset`, `BlockPos.java:184-187`): a 1.7.10 S10's
+            // wall, three plain `int`s, can sit at the end of the `int` range.
+            let position = support
+                .offset(across, horizontal)
+                .offset(Facing::Up, vertical);
             let state = world.block_at(position);
             if !state.props().material.is_solid() && !matches!(state.block().0, 93 | 94 | 149 | 150)
             {

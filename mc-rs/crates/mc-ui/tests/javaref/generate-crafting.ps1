@@ -10,7 +10,9 @@
 # then each version runs its own recipes and the other version's laid into grids, plus the
 # special recipes and random grids (see the Java file). The output is
 # crates/mc-ui/tests/fixtures/crafting/crafting_1_7_10.txt and crafting_1_8_9.txt, which
-# tests/crafting_oracle.rs reads.
+# tests/crafting_oracle.rs reads. Then CraftingResultRef.java drives the real `ContainerWorkbench`
+# and `ContainerPlayer` through slot writes and clicks, into crafting_results_1_7_10.txt and
+# crafting_results_1_8_9.txt.
 #
 #   -Classes17, -Classes18      the deobfuscated client classes of 1.7.10 and 1.8.9 (javac output
 #                               of each version's client sources). Defaults: $env:V17_CLASSES,
@@ -62,9 +64,9 @@ foreach ($required in @($Classes17, $Libraries17, $Jar17, $Classes18, $Libraries
 $javac = Find-Tool 'javac'
 $java = Find-Tool 'java'
 $versions = @(
-    @{ Name = '1.7.10'; Key = '17'; Out = 'crafting_1_7_10.txt'
+    @{ Name = '1.7.10'; Key = '17'; Out = 'crafting_1_7_10.txt'; Results = 'crafting_results_1_7_10.txt'
         Classpath = @($Classes17, (Get-Content -Raw $Libraries17).Trim(), $Jar17) -join ';' },
-    @{ Name = '1.8.9'; Key = '18'; Out = 'crafting_1_8_9.txt'
+    @{ Name = '1.8.9'; Key = '18'; Out = 'crafting_1_8_9.txt'; Results = 'crafting_results_1_8_9.txt'
         Classpath = @($Classes18, (Get-Content -Raw $Libraries18).Trim(), $Jar18) -join ';' }
 )
 New-Item -ItemType Directory -Force -Path $Work, $fixtures | Out-Null
@@ -72,7 +74,8 @@ New-Item -ItemType Directory -Force -Path $Work, $fixtures | Out-Null
 foreach ($v in $versions) {
     $classes = Join-Path $Work "classes$($v.Key)"
     New-Item -ItemType Directory -Force -Path $classes | Out-Null
-    & $javac -nowarn -encoding UTF-8 -d $classes -cp $v.Classpath (Join-Path $here 'CraftingRef.java')
+    & $javac -nowarn -encoding UTF-8 -d $classes -cp $v.Classpath (Join-Path $here 'CraftingRef.java') `
+        (Join-Path $here 'CraftingResultRef.java')
     if ($LASTEXITCODE -ne 0) { throw "javac failed for $($v.Name) ($LASTEXITCODE)" }
     $v.RunClasspath = "$classes;$($v.Classpath)"
     $v.Recipes = Join-Path $Work "recipes$($v.Key).tsv"
@@ -88,6 +91,8 @@ try {
         $other = ($versions | Where-Object { $_.Key -ne $v.Key }).Recipes
         & $java -cp $v.RunClasspath CraftingRef cases $Seed $other (Join-Path $fixtures $v.Out)
         if ($LASTEXITCODE -ne 0) { throw "CraftingRef cases failed for $($v.Name) ($LASTEXITCODE)" }
+        & $java -cp $v.RunClasspath CraftingResultRef (Join-Path $fixtures $v.Results)
+        if ($LASTEXITCODE -ne 0) { throw "CraftingResultRef failed for $($v.Name) ($LASTEXITCODE)" }
     }
 } finally {
     Pop-Location

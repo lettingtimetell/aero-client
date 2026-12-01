@@ -208,6 +208,12 @@ fn main() -> ExitCode {
     if config.version_jar.as_ref().is_none_or(|jar| !jar.is_file()) {
         tracing::warn!("no Minecraft 1.8.9 jar: pass --versionJar or set MC_JARS_DIR");
     }
+    // Discord Rich Presence is for a game a person plays, and this is the one place that allows
+    // it. Tests, examples and benchmarks build a `Client` without passing here, so they never
+    // reach the Discord app of the machine they run on.
+    if !config.is_unattended() {
+        mc_discord::allow_in_this_process();
+    }
     let game_dir = config.game_dir.clone();
 
     let code: u8 = match run(config) {

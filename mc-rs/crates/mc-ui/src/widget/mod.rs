@@ -22,6 +22,7 @@
 pub mod button;
 pub mod checkbox;
 pub mod draw;
+mod fractional;
 pub mod gpu;
 pub mod keys;
 pub mod list;

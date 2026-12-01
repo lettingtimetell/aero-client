@@ -647,7 +647,7 @@ mod client_tests {
         /// The rows the next draw pings.
         fn next_pings(client: &mut Client) -> Vec<usize> {
             let screen = list(client);
-            screen.queue_visible_pings();
+            screen.queue_pings();
             let queue = screen.take_ping_queue();
             queue.into_iter().map(|(index, _)| index).collect()
         }
@@ -664,7 +664,7 @@ mod client_tests {
             };
             screen.apply_ping(0, &status, 30, &client.assets.language);
             assert_eq!(screen.servers.entries()[0].protocol, version.protocol());
-            assert_eq!(screen.servers.entries()[1].state, PingState::AwaitingStatus);
+            assert_eq!(screen.servers.entries()[1].state, PingState::Pinging);
         }
         fn assert_restamped(client: &mut Client, version: GameVersion, generation: u64) {
             let screen = list(client);
@@ -723,7 +723,7 @@ mod client_tests {
             .iter()
             .map(|entry| entry.state)
             .collect();
-        assert_eq!(states, [PingState::AwaitingStatus; 2]);
+        assert_eq!(states, [PingState::Pinging; 2]);
 
         // From the mod menu's row, the list behind the menu.
         answer_first_row(&mut client, GameVersion::V1_7_10);

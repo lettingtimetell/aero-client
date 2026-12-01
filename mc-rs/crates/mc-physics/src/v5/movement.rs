@@ -9,13 +9,16 @@
 //! * the walked-on block is looked up from the eye `posY`, falls back to a fence, wall or gate
 //!   below even when the first block is solid, and its walking callback fires only with a
 //!   footstep;
-//! * collisions come from [`super::collision::collision_boxes`] (no world border; 1.7.10 shapes).
+//! * collisions come from [`super::collision::collision_boxes`] (no world border; 1.7.10 shapes);
+//! * no box is re-ordered (java17 `AxisAlignedBB`), so one of negative size meets nothing.
+
+use std::cell::RefCell;
 
 use mc_data::{block_info, block_props, BlockState, Material};
 use mc_math::{floor_f64, Aabb, BlockPos, DVec3};
 use mc_world::World;
 
-use super::collision::{collision_boxes, is_any_liquid};
+use super::collision::{collision_boxes, collision_boxes_for_boat, is_any_liquid};
 use super::{PlayerV5, STEP_GATE_Y_SIZE};
 use crate::collision::EntityCollisionCandidate;
 use crate::movement::{do_block_collisions, update_fall_state};
@@ -26,6 +29,13 @@ const SNEAK_PROBE_STEP: f64 = 0.05;
 
 /// java17: `0.20000000298023224D`, the walked-on block's depth below the feet.
 const GROUND_PROBE: f64 = 0.200_000_002_980_232_24;
+
+std::thread_local! {
+    /// The collision boxes of one [`sweep`], kept from sweep to sweep so that one allocates only
+    /// while the list grows: a 1.7.10 client sweeps every entity it moves, each remote mob
+    /// included, every tick.
+    static SWEEP_BOXES: RefCell<Vec<Aabb>> = const { RefCell::new(Vec::new()) };
+}
 
 /// java17 class names of render types 11 (fence), 32 (wall) and 21 (fence gate), the blocks
 /// `moveEntity` and `updateFallState` look through to (`entity/Entity.java:729-734`).
@@ -46,7 +56,7 @@ pub(crate) fn move_entity(
 ) -> DVec3 {
     // java17 `:459-465`: a `noClip` entity offsets its box and re-derives its position.
     if s.no_clip {
-        let bb = s.aabb().offset(delta.x, delta.y, delta.z);
+        let bb = s.aabb().offset_as_given(delta.x, delta.y, delta.z);
         s.set_from_aabb(&bb);
         v5.derive_pos_y(bb.min.y);
         return delta;
@@ -80,6 +90,7 @@ pub(crate) fn move_entity(
         s.on_ground,
         v5.y_size(),
         entities,
+        false,
     );
 
     // java17 `:695-701`.
@@ -216,7 +227,7 @@ pub(crate) fn is_offset_position_in_liquid(
     offset: DVec3,
     entities: &[EntityCollisionCandidate],
 ) -> bool {
-    let bb = s.aabb().offset(offset.x, offset.y, offset.z);
+    let bb = s.aabb().offset_as_given(offset.x, offset.y, offset.z);
     let mut boxes = Vec::new();
     collision_boxes(w, &bb, entities, &mut boxes);
     boxes.is_empty() && !is_any_liquid(w, &bb)
@@ -231,7 +242,8 @@ struct Sweep {
     collided_vertically: bool,
 }
 
-/// java17 `:485-691`: the sneak edge probes, the Y/X/Z sweep and the single-path step-up.
+/// java17 `:485-691`: the sneak edge probes, the Y/X/Z sweep and the single-path step-up. A
+/// `boat` sweeps without lily pads ([`collision_boxes_for_boat`]).
 #[allow(clippy::too_many_arguments)]
 fn sweep(
     w: &World,
@@ -242,7 +254,13 @@ fn sweep(
     was_on_ground: bool,
     y_size: f32,
     entities: &[EntityCollisionCandidate],
+    boat: bool,
 ) -> Sweep {
+    let collision_boxes: fn(&World, &Aabb, &[EntityCollisionCandidate], &mut Vec<Aabb>) = if boat {
+        collision_boxes_for_boat
+    } else {
+        collision_boxes
+    };
     let mut x = delta.x;
     let mut y = delta.y;
     let mut z = delta.z;
@@ -257,7 +275,7 @@ fn sweep(
         let d = SNEAK_PROBE_STEP;
         while x != 0.0 && {
             scratch.clear();
-            collision_boxes(w, &bb.offset(x, -1.0, 0.0), entities, &mut scratch);
+            collision_boxes(w, &bb.offset_as_given(x, -1.0, 0.0), entities, &mut scratch);
             scratch.is_empty()
         } {
             x = probe_step(x, d);
@@ -265,7 +283,7 @@ fn sweep(
         }
         while z != 0.0 && {
             scratch.clear();
-            collision_boxes(w, &bb.offset(0.0, -1.0, z), entities, &mut scratch);
+            collision_boxes(w, &bb.offset_as_given(0.0, -1.0, z), entities, &mut scratch);
             scratch.is_empty()
         } {
             z = probe_step(z, d);
@@ -273,7 +291,7 @@ fn sweep(
         }
         while x != 0.0 && z != 0.0 && {
             scratch.clear();
-            collision_boxes(w, &bb.offset(x, -1.0, z), entities, &mut scratch);
+            collision_boxes(w, &bb.offset_as_given(x, -1.0, z), entities, &mut scratch);
             scratch.is_empty()
         } {
             x = probe_step(x, d);
@@ -284,22 +302,23 @@ fn sweep(
     }
 
     // java17 `:560`: one list from the swept box, used for all three axes.
-    let mut list: Vec<Aabb> = Vec::new();
-    collision_boxes(w, &bb.add_coord(x, y, z), entities, &mut list);
+    let mut list = SWEEP_BOXES.with(|boxes| std::mem::take(&mut *boxes.borrow_mut()));
+    list.clear();
+    collision_boxes(w, &bb.add_coord_as_given(x, y, z), entities, &mut list);
     for b in &list {
         y = b.calculate_y_offset(bb, y);
     }
-    *bb = bb.offset(0.0, y, 0.0);
+    *bb = bb.offset_as_given(0.0, y, 0.0);
     // java17 `:576`: `var37 = onGround || var15 != y && var15 < 0.0D`.
     let var37 = was_on_ground || (var15 != y && var15 < 0.0);
     for b in &list {
         x = b.calculate_x_offset(bb, x);
     }
-    *bb = bb.offset(x, 0.0, 0.0);
+    *bb = bb.offset_as_given(x, 0.0, 0.0);
     for b in &list {
         z = b.calculate_z_offset(bb, z);
     }
-    *bb = bb.offset(0.0, 0.0, z);
+    *bb = bb.offset_as_given(0.0, 0.0, z);
 
     // java17 `:612-691`. The `field_70135_K` tests in between are dead: the field is set
     // `true` in `Entity.<init>` (`:130`) and never written again.
@@ -317,25 +336,30 @@ fn sweep(
         let var29 = *bb;
         *bb = var19;
         list.clear();
-        collision_boxes(w, &bb.add_coord(var13, y, var17), entities, &mut list);
+        collision_boxes(
+            w,
+            &bb.add_coord_as_given(var13, y, var17),
+            entities,
+            &mut list,
+        );
         for b in &list {
             y = b.calculate_y_offset(bb, y);
         }
-        *bb = bb.offset(0.0, y, 0.0);
+        *bb = bb.offset_as_given(0.0, y, 0.0);
         for b in &list {
             x = b.calculate_x_offset(bb, x);
         }
-        *bb = bb.offset(x, 0.0, 0.0);
+        *bb = bb.offset_as_given(x, 0.0, 0.0);
         for b in &list {
             z = b.calculate_z_offset(bb, z);
         }
-        *bb = bb.offset(0.0, 0.0, z);
+        *bb = bb.offset_as_given(0.0, 0.0, z);
         // java17 `:674`: down by the full step height, not by the height climbed.
         y = f64::from(-step_height);
         for b in &list {
             y = b.calculate_y_offset(bb, y);
         }
-        *bb = bb.offset(0.0, y, 0.0);
+        *bb = bb.offset_as_given(0.0, y, 0.0);
 
         if var38 * var38 + var27 * var27 >= x * x + z * z {
             x = var38;
@@ -344,6 +368,7 @@ fn sweep(
             *bb = var29;
         }
     }
+    SWEEP_BOXES.with(|boxes| *boxes.borrow_mut() = list);
 
     Sweep {
         requested: DVec3::new(var13, var15, var17),
@@ -362,6 +387,58 @@ fn probe_step(v: f64, d: f64) -> f64 {
         v - d
     } else {
         v + d
+    }
+}
+
+/// java17: the sweep of `Entity.moveEntity` for an entity other than the local player, as the
+/// client moves dropped items, boats and the other entities it simulates: the 1.7.10 collision
+/// boxes ([`collision_boxes`], blocks, then `entities`), no sneak edge guard (`EntityPlayer`
+/// only), and no `yOffset2` (only the player has one), so the single-path step-up is gated by
+/// the ground alone. `step_height` is the entity's own: 0 for every non-living entity,
+/// [`super::STEP_HEIGHT`] for a living one. The box moves in place; the result has the 1.8.9
+/// sweep's form.
+pub fn move_entity_box(
+    w: &World,
+    bb: &mut Aabb,
+    delta: DVec3,
+    step_height: f32,
+    on_ground: bool,
+    entities: &[EntityCollisionCandidate],
+) -> crate::MoveResult {
+    let r = sweep(
+        w,
+        bb,
+        delta,
+        step_height,
+        false,
+        on_ground,
+        0.0,
+        entities,
+        false,
+    );
+    crate::MoveResult {
+        applied: r.applied,
+        on_ground: r.on_ground,
+        collided_horizontally: r.collided_horizontally,
+        collided_vertically: r.collided_vertically,
+    }
+}
+
+/// [`move_entity_box`] for a moving boat: no step height, and lily pads left out of the
+/// collision boxes ([`collision_boxes_for_boat`]).
+pub fn move_boat_box(
+    w: &World,
+    bb: &mut Aabb,
+    delta: DVec3,
+    on_ground: bool,
+    entities: &[EntityCollisionCandidate],
+) -> crate::MoveResult {
+    let r = sweep(w, bb, delta, 0.0, false, on_ground, 0.0, entities, true);
+    crate::MoveResult {
+        applied: r.applied,
+        on_ground: r.on_ground,
+        collided_horizontally: r.collided_horizontally,
+        collided_vertically: r.collided_vertically,
     }
 }
 
@@ -464,6 +541,34 @@ mod tests {
         assert_ne!(before, v5.pos_y());
     }
 
+    /// The sweep for entities other than the player: 1.7.10's shapes (a carpet's box has no
+    /// height) and, for a living entity, the 0.5 single-path step.
+    #[test]
+    fn an_entity_box_sweeps_1_7_10_shapes_and_steps() {
+        let mut w = floor_world();
+        scene::set_block(&mut w, BlockPos::new(0, 64, 0), state("carpet", 0));
+        let item = Aabb::from_bounds(0.375, 64.5, 0.375, 0.625, 64.75, 0.625);
+        let mut bb = item;
+        let r = move_entity_box(&w, &mut bb, DVec3::new(0.0, -1.0, 0.0), 0.0, false, &[]);
+        assert_eq!(bb.min.y, 64.0);
+        assert!(r.on_ground && r.collided_vertically && !r.collided_horizontally);
+        // Negative control: the 1.8.9 sweep stops on the carpet's sixteenth.
+        let mut bb = item;
+        crate::move_entity_with(&w, &mut bb, DVec3::new(0.0, -1.0, 0.0), 0.0, false, false);
+        assert_eq!(bb.min.y, 64.0625);
+
+        let walk = |block: &str, step: f32| {
+            let mut w = floor_world();
+            scene::set_block(&mut w, BlockPos::new(0, 64, 1), state(block, 0));
+            let mut bb = Aabb::from_bounds(0.2, 64.0, 0.2, 0.8, 65.8, 0.8);
+            move_entity_box(&w, &mut bb, DVec3::new(0.0, -0.08, 0.3), step, true, &[]);
+            bb.min.y
+        };
+        assert_eq!(walk("stone_slab", super::super::STEP_HEIGHT), 64.5);
+        assert_eq!(walk("bed", super::super::STEP_HEIGHT), 64.0);
+        assert_eq!(walk("stone_slab", 0.0), 64.0, "no step height, no step");
+    }
+
     /// A fence below replaces a solid walked-on block too, and the footstep keeps the original
     /// position.
     #[test]
@@ -476,5 +581,33 @@ mod tests {
         let sound = s.step_sound.expect("a footstep");
         assert_eq!(sound.pos, BlockPos::new(0, 63, 0));
         assert_eq!(sound.state, state("fence", 0));
+    }
+
+    /// The box of a foal of age -1700000 (the floating text of servers) is inside out, 48 blocks
+    /// wide and 55 high: java17's scans over it visit no block, so it moves freely through the
+    /// floor. The same box put in order, as 1.8.9 would have it, rests on that floor.
+    #[test]
+    fn a_box_of_negative_size_moves_through_everything() {
+        let w = floor_world();
+        let at = DVec3::new(0.5, 119.3, 0.5);
+        let (half, height) = (f64::from(-48.183_334_f32 / 2.0), f64::from(-55.066_67_f32));
+        let inside_out = Aabb::from_bounds_as_given(
+            at.x - half,
+            at.y,
+            at.z - half,
+            at.x + half,
+            at.y + height,
+            at.z + half,
+        );
+        let delta = DVec3::new(0.3, -0.5, -0.2);
+        let mut bb = inside_out;
+        let moved = move_entity_box(&w, &mut bb, delta, super::super::STEP_HEIGHT, true, &[]);
+        assert_eq!(moved.applied, delta);
+        assert!(!moved.on_ground && !moved.collided_horizontally && !moved.collided_vertically);
+        assert_eq!(bb, inside_out.offset_as_given(delta.x, delta.y, delta.z));
+
+        let mut sorted = Aabb::new(inside_out.min, inside_out.max);
+        let moved = move_entity_box(&w, &mut sorted, delta, 0.0, true, &[]);
+        assert_ne!(moved.applied, delta, "the re-ordered box meets the floor");
     }
 }

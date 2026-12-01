@@ -1,0 +1,14 @@
+{
+  "name": "focus_server_window_mid_dig",
+  "about": "Digging the floor when the server opens a chest: runTick skips sendClickBlockToController while a screen without allowUserInput is open, so the ABORT leaves only when the chest closes (after its C0D).",
+  "world": "arena",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 60.0],
+  "steps": [
+    {"hold": 2},
+    {"note": "dig the floor", "keys": ["attack"], "hold": 4},
+    {"note": "the server opens a chest while the attack is held", "keys": ["attack"], "in": [{"openWindow": [1, 0, 27], "title": "container.chest"}, {"windowItems": [1, 63]}], "hold": 3},
+    {"note": "release", "hold": 2},
+    {"note": "close the chest", "tap": ["esc"], "hold": 3},
+    {"hold": 2}
+  ]
+}

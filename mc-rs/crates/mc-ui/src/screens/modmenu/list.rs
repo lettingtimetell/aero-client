@@ -601,7 +601,7 @@ impl ModMenuScreen {
     }
 
     /// A mod's row in window 2: the changed dot, the name (and pin), `second` under it, the
-    /// switch. Returns the y below it.
+    /// switch (none for a mod that is always on). Returns the y below it.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn draw_mod_row(
         &mut self,
@@ -659,8 +659,16 @@ impl ModMenuScreen {
             34.0 * s,
             18.0 * s,
         );
+        // A mod the player cannot switch off (`mc_mods::settings::ALWAYS_ON`) has no switch: its
+        // text runs to where the switch would end.
+        let has_switch = !settings.always_on_at(m);
         let name_x = row.x + 25.0 * s;
-        let room = (sw.x - 10.0 * s - name_x).max(1.0);
+        let text_right = if has_switch {
+            sw.x - 10.0 * s
+        } else {
+            sw.right()
+        };
+        let room = (text_right - name_x).max(1.0);
         let pinned = settings.pinned_at(m);
         let pin_w = if pinned { 16.0 * s } else { 0.0 };
         let mut name_style = TextStyle::new(13.5 * s).weight(if selected {
@@ -713,15 +721,19 @@ impl ModMenuScreen {
             s,
         );
         painter.set_clip(saved);
-        let t = self.switch_anim.get(m).copied().unwrap_or(0.0);
-        draw_switch(painter, sw, t, hover);
+        if has_switch {
+            let t = self.switch_anim.get(m).copied().unwrap_or(0.0);
+            draw_switch(painter, sw, t, hover);
+        }
         if let Some(r) = hit {
             self.hits.push((r, Target::ModRow(m)));
-            if let Some(sw_hit) = area.hit(painter, sw.inset(-4.0 * s)) {
+            let sw_hit = area.hit(painter, sw.inset(-4.0 * s)).filter(|_| has_switch);
+            if let Some(sw_hit) = sw_hit {
                 self.hits.push((sw_hit.intersect(&r), Target::Switch(m)));
             }
         }
         let span = area.span(row.y, row.bottom());
+        // Space flips the row's switch; a mod that is always on stays on (the settings refuse).
         self.nav[list].push(NavRow {
             enter: Target::ModRow(m),
             space: Some(Target::Switch(m)),

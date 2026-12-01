@@ -1,0 +1,17 @@
+{
+  "name": "mobs_ride_pig",
+  "about": "The local player rides a saddled pig that a 1.7.10 client moves itself between packets: mounted (C02, then the server's S1B and S08), the pig is knocked along (S12) and hops, slides with its own travel and is eased by an S15 move, and the rider sits on it all the way (C05 and C0C every tick, the player's position following the pig's).",
+  "world": "field",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"spawnLiving": [690, 90, 8.5, 64.0, 10.5, 0.0], "meta": [[16, 0, 1]]}],
+  "watchEntities": [690],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the pig", "look": [0.0, 30.0], "hold": 2},
+    {"note": "mount", "tap": ["use"], "hold": 1},
+    {"note": "the server seats the player (S1B, then S08 where it holds the player)", "in": [{"attach": [77, 690]}, {"posLook": [8.5, 64.0, 8.5, 0.0, 30.0]}], "hold": 3},
+    {"note": "the pig knocked along", "in": [{"velocity": [0.3, 0.0, 0.1], "entity": 690}], "hold": 8},
+    {"note": "a hop", "in": [{"velocity": [0.0, 0.42, 0.2], "entity": 690}], "hold": 12},
+    {"note": "an S15 move", "in": [{"relMove": [690, 16, 0, 8]}], "hold": 6}
+  ]
+}

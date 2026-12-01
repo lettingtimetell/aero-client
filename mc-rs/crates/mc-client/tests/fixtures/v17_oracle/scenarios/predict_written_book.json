@@ -1,0 +1,14 @@
+{
+  "name": "predict_written_book",
+  "about": "Digging stone with a written book in hand, then a right click: 1.7.10's ItemEditableBook.onItemRightClick opens the book on the client (EntityPlayerSP.displayGUIBook), so the same tick's sendClickBlockToController(false) aborts the dig (C07 face -1); 1.8.9 waits for the server's MC|BOpen. Escape closes the book.",
+  "world": "predict",
+  "spawn": [2.5, 64.0, 4.5, 0.0, 36.7],
+  "setup": [{"slot": 36, "item": 387}],
+  "steps": [
+    {"hold": 2},
+    {"note": "dig", "keys": ["attack"], "hold": 4},
+    {"note": "open the book mid-dig", "keys": ["attack"], "tap": ["use"], "hold": 1},
+    {"keys": [], "hold": 3},
+    {"tap": ["esc"], "hold": 3}
+  ]
+}

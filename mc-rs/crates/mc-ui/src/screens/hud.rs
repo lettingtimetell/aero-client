@@ -477,6 +477,11 @@ pub struct Hud {
     /// "1.7 Animations"' `old_health`: skip the white "ghost" hearts that
     /// show the health a hit took. The container still flashes. `false` (vanilla) by default.
     pub hide_lost_health_hearts: bool,
+    /// The "Held Item Name" mod is off: the name of the item just selected is
+    /// not drawn above the hotbar. Like vanilla's own `heldItemTooltips` (`renderGameOverlay`
+    /// skips `renderSelectedItem`), only the drawing stops: [`Hud::highlight_ticks`] runs on.
+    /// `false` (vanilla) by default.
+    pub hide_held_item_name: bool,
     /// The name of the item just selected, shown above the hotbar for 40 ticks.
     ///
     /// Already formatted: [`Hud::update_held_item`]'s caller resolves the display name and
@@ -531,6 +536,10 @@ pub struct Hud {
     /// The `crosshair` mod: drawn instead of the vanilla sprite when `Some`. The client
     /// sets it from the mod settings; `None` (the default) is vanilla's draw, untouched.
     pub custom_crosshair: Option<crate::modvisual::CustomCrosshair>,
+    /// The `crosshair` mod's custom image: the PNG the player picked, decoded,
+    /// while the Image style is chosen and the file is usable. Without it that style draws the
+    /// Cross.
+    pub custom_crosshair_image: Option<std::sync::Arc<crate::modvisual::CrosshairImage>>,
     /// The `action_bar` mod: the overlay message is painted by a mod HUD element,
     /// so [`Hud::draw_with_spectator_and_crosshair`] skips it. Its lifetime still runs in
     /// [`Hud::tick`]. `false` (the default) is vanilla.
@@ -557,6 +566,7 @@ impl Default for Hud {
             health_update_counter: 0,
             health_flash_active: false,
             hide_lost_health_hearts: false,
+            hide_held_item_name: false,
             held_item_name: String::new(),
             highlight_ticks: 0,
             highlighting: None,
@@ -575,6 +585,7 @@ impl Default for Hud {
             boss_has_color_modifier: false,
             boss_bar_detached: false,
             custom_crosshair: None,
+            custom_crosshair_image: None,
             action_bar_detached: false,
             titles_detached: false,
             hotbar_resolution: None,
@@ -936,7 +947,7 @@ impl Hud {
         // `showCrosshair` gate, plus its own third-person switch.
         if let Some(custom) = &self.custom_crosshair {
             if custom.show_in_f5 || !state.third_person {
-                custom.draw(d, ctx);
+                custom.draw(d, ctx, self.custom_crosshair_image.as_deref());
             }
             return;
         }
@@ -1537,7 +1548,11 @@ impl Hud {
         if !spectator {
             self.draw_experience_or_horse(d, font, &hotbar_ctx, state);
         }
-        if !spectator && self.highlight_ticks > 0 && !self.held_item_name.is_empty() {
+        if !spectator
+            && !self.hide_held_item_name
+            && self.highlight_ticks > 0
+            && !self.held_item_name.is_empty()
+        {
             let alpha = ((self.highlight_ticks as f32 * 256.0 / 10.0) as i32).min(255);
             if alpha > 0 {
                 let name = &self.held_item_name;
@@ -3129,6 +3144,28 @@ mod tests {
             18,
             "the one occupied slot adds exactly its three durability rects"
         );
+    }
+
+    /// With the "Held Item Name" mod off the name above the hotbar is not
+    /// drawn, and nothing else changes; its timer is left running.
+    #[test]
+    fn a_hidden_held_item_name_draws_nothing_else_changes() {
+        let c = ctx();
+        let state = PlayerHud::default();
+        let draw = |hud: &Hud| {
+            let mut list = DrawList::new();
+            hud.draw(&mut list, &mut uniform_font(), None, &c, &state);
+            list
+        };
+        let mut hud = Hud::new();
+        hud.held_item_name = "Diamond Sword".into();
+        hud.highlight_ticks = 40;
+        let mut no_name = hud.clone();
+        no_name.highlight_ticks = 0;
+        assert!(draw(&hud) != draw(&no_name), "shown: the name is drawn");
+        hud.hide_held_item_name = true;
+        assert!(draw(&hud) == draw(&no_name), "hidden: only the name goes");
+        assert_eq!(hud.highlight_ticks, 40);
     }
 
     #[test]

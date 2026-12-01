@@ -3,8 +3,9 @@
 //! `mc-client/tests/fixtures/v17_oracle/` holds recordings of the real 1.7.10 client
 //! (`Minecraft.runTick` run headless over the real 1.7.10 network stack): the input scripts in
 //! `scenarios/`, and in `java17/` the player state and outbound packets after every frame plus
-//! `inbound.json`, the protocol-5 packets the frames delivered. This test replays the movement
-//! scenarios through a 1.7.10 [`Predictor`] and compares, after every frame and bit for bit:
+//! each recording's `blobs`, the protocol-5 packets its frames delivered. This test replays the
+//! movement scenarios through a 1.7.10 [`Predictor`] and compares, after every frame and bit for
+//! bit:
 //!
 //! * the player: `x`, the box bottom `y`, `z`, the eye `posY`, motion, rotation, `onGround`,
 //!   the sprint, sneak and flight flags, `isCollidedHorizontally`, `fallDistance`,
@@ -418,10 +419,28 @@ impl Replay {
                 Ok(())
             }
             0x27 => {
-                // java17: `handleExplosion` adds the packet's player motion.
-                let _centre = (r.f32(), r.f32(), r.f32(), r.f32());
+                // java17: `handleExplosion`: `doExplosionB(true)` turns every recorded block to
+                // air on the client itself, then the packet's player motion is added. A record is
+                // three signed bytes from the centre truncated to ints
+                // (`S27PacketExplosion.readPacketData`).
+                let (x, y, z, _strength) = (r.f32(), r.f32(), r.f32(), r.f32());
+                let origin = (
+                    f64::from(x) as i32,
+                    f64::from(y) as i32,
+                    f64::from(z) as i32,
+                );
                 let records = usize::try_from(r.i32()).expect("records");
-                r.at += records * 3;
+                for _ in 0..records {
+                    let pos = BlockPos::new(
+                        origin.0 + i32::from(r.i8()),
+                        origin.1 + i32::from(r.i8()),
+                        origin.2 + i32::from(r.i8()),
+                    );
+                    if self.world.is_chunk_loaded(pos.chunk_pos()) {
+                        self.world
+                            .set_block(pos, mc_data::v5::state_from_v5_id_meta(0, 0));
+                    }
+                }
                 let s = &mut self.p.state;
                 s.vel.x += f64::from(r.f32());
                 s.vel.y += f64::from(r.f32());
@@ -700,13 +719,13 @@ fn replay(name: &str) -> Outcome {
 /// [`replay`] with `mutate` applied to the predictor before the first tick (negative controls).
 fn replay_with(name: &str, mutate: impl Fn(&mut Predictor)) -> Outcome {
     let dir = fixtures().join("java17");
-    let blobs: Vec<Vec<u8>> = read_json(&dir.join("inbound.json"))["blobs"]
+    let recording = read_json(&dir.join(format!("{name}.json")));
+    let blobs: Vec<Vec<u8>> = recording["blobs"]
         .as_array()
         .expect("blobs")
         .iter()
         .map(|b| hex(b.as_str().expect("hex blob")))
         .collect();
-    let recording = read_json(&dir.join(format!("{name}.json")));
     let sites: Vec<String> = recording["sites"]
         .as_array()
         .expect("sites")
@@ -797,6 +816,23 @@ fn replay_with(name: &str, mutate: impl Fn(&mut Predictor)) -> Outcome {
                     .collect()
             })
             .unwrap_or_default();
+        // A right-click on an entity that turns the player on the client (a horse turns its rider
+        // to its own yaw, java17 `EntityHorse.func_110237_h`): a rotation without a look event,
+        // which this replay does not model; the client-level oracle replays it through the real
+        // client.
+        let turned = frame.get("look").is_none()
+            && (frame["player"].get("yaw").is_some() || frame["player"].get("pitch").is_some());
+        if turned
+            && recorded
+                .iter()
+                .any(|(_, p)| p["kind"] == "C02PacketUseEntity" && p["action"] == "INTERACT")
+        {
+            return Outcome::Unsupported(fail(
+                "an entity interaction turned the player (checked by \
+                 app::driver::v17_movement_oracle)"
+                    .into(),
+            ));
+        }
         // The client predicts the blocks it places and breaks (the interaction half). This
         // replay's world does not, so a divergence after such an edit is reported as that.
         if world_edit.is_none() {
@@ -898,12 +934,109 @@ fn replay_with(name: &str, mutate: impl Fn(&mut Predictor)) -> Outcome {
 }
 
 /// The recordings this physics-level replay cannot carry: the frame where each must stop and the
-/// reason it reports there (screens, a respawn, and the blocks the client places itself, which are
-/// the client-level replay's). The frame is pinned so that a movement regression earlier in one
-/// of these recordings fails instead of hiding behind the reason: in `place_blocks` the first
-/// edit is frame 8, but the frames up to 59 still match; java lands on the block the player
-/// placed under itself at frame 60.
+/// reason it reports there (screens, a respawn, riding, a right-click that turns the player, boats
+/// and minecarts, and the blocks the client places itself). The client-level oracle,
+/// `app::driver::v17_movement_oracle` in mc-client, replays them through the real client; the
+/// ones it leaves out it pins there in the same way, at the frame where the client diverges. The
+/// frame is pinned so that a movement regression earlier in one of these recordings fails instead
+/// of hiding behind the reason: in `place_blocks` the first edit is frame 8, but the frames up to
+/// 59 still match; java lands on the block the player placed under itself at frame 60.
 const UNSUPPORTED: &[(&str, usize, &str)] = &[
+    (
+        "boat_corrections",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_dead",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_destroyed",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_drops",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_edge_chunk",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_entities",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_hits",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_items",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_mounts",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_pistons",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_rider",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_riders",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_slides",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_stand",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_void",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_waters",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    (
+        "boat_webs",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    ("book_write_and_sign", 10, "screen \"GuiScreenBook\""),
+    ("chat_typed_and_sent", 6, "screen \"GuiChat\""),
+    // The server seats the player on the pig (S1B).
+    ("combat_while_riding", 8, "riding"),
+    (
+        "creative_pick_and_drop",
+        18,
+        "screen \"GuiContainerCreative\"",
+    ),
+    ("focus_server_window_mid_dig", 10, "screen \"GuiChest\""),
     ("inventory_clicks_drags", 8, "screen \"GuiInventory\""),
     ("inventory_middle_drag", 8, "screen \"GuiInventory\""),
     (
@@ -911,13 +1044,52 @@ const UNSUPPORTED: &[(&str, usize, &str)] = &[
         8,
         "screen \"GuiInventory\"",
     ),
+    ("mobs_floating_text", 65, "after the client-side block edit"),
+    // The server seats the player on the pig (S1B).
+    ("mobs_ride_pig", 11, "riding"),
+    // The server's flags for the local player (S1C): its sprint flag, which isSprinting reads.
+    (
+        "move_sprint_gates",
+        188,
+        "packet 0x1c moves or rewrites the local player",
+    ),
     ("net_respawn_and_death", 10, "a respawn"),
     ("place_blocks", 60, "after the client-side block edit"),
     ("place_sneak_bridge", 30, "after the client-side block edit"),
+    ("portal_closes_screens", 8, "binding `esc` opens a screen"),
+    // The book this right click opens: the client-level interaction oracle
+    // (`app::driver::v17_interaction_oracle`) replays this recording.
+    ("predict_written_book", 12, "screen \"GuiScreenBook\""),
+    (
+        "ride_boat",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    ("ride_horse", 10, "an entity interaction turned the player"),
+    (
+        "ride_minecart",
+        4,
+        "a boat or minecart (an entity collision box)",
+    ),
+    ("screen_inventory_hover_keys", 8, "screen \"GuiInventory\""),
+    (
+        "screen_key_and_click_one_tick",
+        8,
+        "screen \"GuiInventory\"",
+    ),
+    ("sign_place_and_write", 12, "screen \"GuiEditSign\""),
+    ("window_anvil", 12, "screen \"GuiRepair\""),
+    ("window_beacon", 12, "screen \"GuiBeacon\""),
+    ("window_brewing", 12, "screen \"GuiBrewingStand\""),
+    ("window_chest", 12, "screen \"GuiChest\""),
+    ("window_crafting_table", 12, "screen \"GuiCrafting\""),
+    ("window_enchanting", 12, "screen \"GuiEnchantment\""),
+    ("window_furnace", 12, "screen \"GuiFurnace\""),
+    ("window_merchant", 12, "screen \"GuiMerchant\""),
 ];
 
 fn fixtures_present() -> bool {
-    let present = fixtures().join("java17/inbound.json").is_file();
+    let present = fixtures().join("java17").is_dir();
     if !present {
         println!(
             "skip: no 1.7.10 oracle fixtures at {}",
@@ -954,11 +1126,18 @@ macro_rules! matched_recordings {
 
 matched_recordings!(
     combat_block_hit,
+    combat_click_order,
+    combat_creative_reach,
+    combat_dying_target,
+    combat_dying_target_status3,
     combat_entity_right_click,
     combat_miss_penalty,
+    combat_mob_right_click,
     combat_pick_before_packets,
     combat_reach_block_behind,
+    combat_remote_player_moves,
     combat_sprint_hits_wtap,
+    combat_target_choice,
     dig_adventure_mode,
     dig_fatigue_and_tools,
     dig_start_abort_finish,
@@ -988,6 +1167,19 @@ matched_recordings!(
     focus_water_dig_eye,
     focus_yaw_head_lag,
     hotbar_keys_wheel_server,
+    item_frame_edge_pick,
+    item_frame_place_fill_rotate,
+    mobs_attack_sliding_zombie,
+    mobs_bed_step,
+    mobs_current_channel,
+    mobs_enderman_burning,
+    mobs_falling_kinds,
+    mobs_ice_soul_sand_web,
+    mobs_jockey_in_current,
+    mobs_knockback_into_water,
+    mobs_ladder_vine_spider,
+    mobs_resize_keeps_corner,
+    mobs_snow_golem_snow,
     move_creative_flight,
     move_falls,
     move_fences_walls_panes,
@@ -996,6 +1188,7 @@ matched_recordings!(
     move_ladder_vines,
     move_sneak_release_double_tap,
     move_sneak_stance_edge,
+    move_sprint_timeout,
     move_stairs_slabs_carpet_snow,
     move_step_heights,
     move_swim_bank_boost,
@@ -1005,7 +1198,19 @@ matched_recordings!(
     net_join_terrain_screen,
     net_keepalive_transactions_zero_tick,
     place_far_coordinates,
+    predict_anvil_chest,
+    predict_bucket_adventure,
+    predict_cake_bites,
+    predict_deep_snow_player,
+    predict_door_on_snow,
+    predict_door_upper_half,
+    predict_hoe_podzol,
+    predict_item_frame_repeater,
+    predict_ladder_corner,
+    predict_snow_side,
+    predict_torch_face,
     use_eat_and_bow,
+    use_rod_throwables_potions,
 );
 
 /// Every recording is either carried (and matches) or listed as unsupported with the reason the

@@ -10,6 +10,7 @@
 //! | C0B sprint and sneak edges | action ids 4/5 and 1/2, before the movement packet |
 //! | C04, C06 | the feet `y` and the eye `stance` (`posY`) |
 //! | C07 drop | status 4 (3 with Ctrl) at `(0, 0, 0)`, face 0 |
+//! | C0A swing | the player's entity id when it is sent, then type 1 |
 //! | C12 | four plain lines |
 //! | C14 | the text alone, no looked-at block |
 //! | C15 | the client's difficulty option and show-cape, where 1.8.9 has skin parts |
@@ -160,6 +161,18 @@ pub fn drop_item(whole_stack: bool) -> C2SPlay5 {
         y: 0,
         z: 0,
         face: 0,
+    })
+}
+
+/// The swing: `EntityClientPlayerMP.swingItem` sends `C0APacketAnimation(this, 1)`, whose
+/// constructor reads the player's entity id at that moment (java17
+/// `client/entity/EntityClientPlayerMP.java:183-187`,
+/// `network/play/client/C0APacketAnimation.java:18-22`).
+#[must_use]
+pub fn swing(entity_id: i32) -> C2SPlay5 {
+    C2SPlay5::Animation(c2s::Animation {
+        entity_id,
+        animation_type: 1,
     })
 }
 
@@ -558,6 +571,20 @@ mod tests {
         let wire = wire_fixtures();
         assert_wire(&wire, "c07_drop", &drop_item(false));
         assert_wire(&wire, "c07_drop_all", &drop_item(true));
+    }
+
+    #[test]
+    fn the_swing_carries_the_entity_id_then_type_1() {
+        let wire = wire_fixtures();
+        // The fixture's player has entity id 12345.
+        assert_wire(&wire, "c0a_swing", &swing(12345));
+        assert_ne!(hex(&frame(&swing(12346))), wire["c0a_swing"]);
+        // Negative control: 1.8.9's C0A has no body at all.
+        let v47 = mc_protocol::play::C2SPlay::Animation(v47::Animation);
+        let mut buf = PacketBuffer::new();
+        buf.write_varint(v47.id());
+        v47.write(&mut buf);
+        assert_ne!(&hex(buf.as_slice()), &wire["c0a_swing"]);
     }
 
     #[test]

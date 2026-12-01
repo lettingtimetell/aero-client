@@ -128,14 +128,22 @@ mod interact_v5;
 // poll's private seams.
 #[path = "net_v5.rs"]
 mod net_v5;
-// The 1.7.10 send sites: the screens' packet phase and the packets whose 1.7.10 form differs. A
-// child of this module like `mods`, for `Client`'s private fields.
+// The 1.7.10 send sites: the hold on a 1.7.10 frame's screen packets and the packets whose 1.7.10
+// form differs. A child of this module like `mods`, for `Client`'s private fields.
 #[path = "send_sites_v5.rs"]
 mod send_sites_v5;
+// When a screen's mouse and key events are handled: vanilla's screens inside the tick, the
+// client's own UI in the frame. A child of this module like `mods`, for `Client`'s private fields.
+#[path = "screen_phase.rs"]
+mod screen_phase;
 // The 1.7.10 screens and HUD (containers, chat, sign, book, tab list, sidebar, resource-pack
 // prompt, camera): a child of this module like `mods`, for `Client`'s private fields.
 #[path = "ui_v5.rs"]
 mod ui_v5;
+// The 1.7.10 player's eye-level checks (head in water, air) and the portal's screen rule: a child
+// of this module like `mods`, for `Client`'s private fields.
+#[path = "eye_v5.rs"]
+mod eye_v5;
 // The replay playback API's types, nameable outside the crate (tools, tests).
 pub use mods::tw_replay_play::{PlaybackStats, ReplayCameraMode, ReplayCameraPose, ReplaySound};
 
@@ -159,11 +167,33 @@ mod v17_interaction_oracle;
 #[cfg(test)]
 #[path = "v17_movement_oracle.rs"]
 mod v17_movement_oracle;
+// The 1.8.9 differential oracle over the same scenarios, recorded on the real 1.8.9 client (test
+// only), driven through the same seams as the oracles above.
+#[cfg(test)]
+#[path = "cross189_oracle.rs"]
+mod cross189_oracle;
 // Hostile packet sequences through the live
 // client (test only), a child of this module for the same reason as the oracles above.
 #[cfg(test)]
 #[path = "w22_seq_hostile.rs"]
 mod w22_seq_hostile;
+// Which ways into the server list ping its rows again (test only), a child for the same reason.
+#[cfg(test)]
+#[path = "server_list_visits.rs"]
+mod server_list_visits;
+// What a server pack's download answers and installs, class by class (test only), likewise.
+#[cfg(test)]
+#[path = "server_pack_downloads.rs"]
+mod server_pack_downloads;
+// The breaking cracks of chests, ender chests, signs and skulls, pixel for pixel (test only), a
+// child of this module for the same reason.
+#[cfg(test)]
+#[path = "tile_crack_tests.rs"]
+mod tile_crack_tests;
+// Mining those blocks: particles, sounds, swings, progress (test only).
+#[cfg(test)]
+#[path = "tile_mining_tests.rs"]
+mod tile_mining_tests;
 
 /// Legacy count used by old deterministic callers; the live client uses the Java-shaped
 /// nanosecond deadline in [`MeshQueue::drain_for_frame`].
@@ -648,6 +678,8 @@ fn pointed_item_frame_label(
 /// zero-row side effect lives only in `below_name_line`, which is not cached here.
 #[derive(Debug)]
 struct PlayerLabelInputs {
+    /// The target has a team and its name-tag rule decides alone: java18 `canRenderName`'s team
+    /// switch. Never in a 1.7.10 session ([`team_rule_decides_nameplate`]).
     has_team: bool,
     name_tag_visible: bool,
     sees_friendly_invisible: bool,
@@ -655,6 +687,22 @@ struct PlayerLabelInputs {
     /// `ScorePlayerTeam.formatPlayerName` (team prefix + name + suffix) and the trailing `§r`.
     /// See [`display_name_label`].
     display: String,
+}
+
+/// Whether `username`'s team rule alone decides its nameplate in a `version` session: java18
+/// `RendererLivingEntity.canRenderName`'s team switch (`:547-581`), for a player with a team.
+///
+/// java17's `canRenderName` (`client/renderer/entity/RendererLivingEntity.java:469-472`) has no
+/// such switch, so in a 1.7.10 session every player takes the GUI, invisibility
+/// (`EntityPlayer.isInvisibleToPlayer`'s friendly invisibles) and rider tests. Asked once per
+/// board revision ([`PlayerLabelCache`]); each join replaces the board, so a revision never spans
+/// two connections.
+fn team_rule_decides_nameplate(
+    board: &scoreboard::Scoreboard,
+    username: &str,
+    version: mc_version::GameVersion,
+) -> bool {
+    !version.is_1_7_10() && board.player_team(username).is_some()
 }
 
 /// `getDisplayName().getFormattedText()` for the one-component name `renderName` labels with.
@@ -1614,6 +1662,16 @@ impl Ui {
         }
     }
 
+    /// Whether this is one of the client's own screens, which have no vanilla counterpart: the
+    /// mod menu, the replay browser, the accounts screen and the join question.
+    #[must_use]
+    pub fn is_clients_own(&self) -> bool {
+        matches!(
+            self,
+            Ui::ModMenu(_) | Ui::ReplayBrowser(_) | Ui::Accounts(_) | Ui::ConfirmLeaveServer(..)
+        )
+    }
+
     /// Whether vanilla enables LWJGL keyboard-repeat delivery for this screen.
     #[must_use]
     fn accepts_key_repeat(&self) -> bool {
@@ -1754,6 +1812,16 @@ enum AsyncMessage {
         address: String,
         result: Box<Result<(String, u16), ClientError>>,
     },
+    /// A server-list ping connected: its pinger slot is free, and the row shows "Pinging..."
+    /// until the status response. java: `OldServerPinger.ping` after its connect.
+    PingConnected { generation: u64, index: usize },
+    /// A server-list ping's status response arrived (its latency still `Duration::MAX`); the
+    /// Pong is still to come. java: `OldServerPinger`'s `handleServerInfo`.
+    PingStatus {
+        generation: u64,
+        index: usize,
+        ping: Box<ServerPing>,
+    },
     /// A server-list ping finished. `Err` carries whether the host itself failed to resolve.
     Ping {
         generation: u64,
@@ -1775,8 +1843,8 @@ enum AsyncMessage {
         /// The S48 hash that owns this result; stale responses are ignored after a disconnect or
         /// a newer pack push.
         hash: String,
-        /// The validated cache path, or the terminal download error.
-        result: Box<Result<std::path::PathBuf, ClientError>>,
+        /// How the download ended, as java18's download future would.
+        outcome: Box<crate::app::assets::ServerPackDownload>,
     },
 }
 
@@ -1861,9 +1929,10 @@ fn row_latency_millis(latency: Duration) -> i64 {
     }
 }
 
-/// Convert the typed network status into the UI's saved-row shape at the game-thread receipt
-/// boundary. `ServerPing` has already parsed and validated the response on the network runtime;
-/// keeping this as a field copy prevents the weaker raw-JSON parser from discarding its favicon.
+/// Convert the typed network status into the UI's saved-row shape. `ServerPing` has already
+/// parsed and validated the response on the network runtime, and measured its latency there as
+/// the Pong arrived (vanilla's status handler runs on the Netty thread); keeping this as a field
+/// copy prevents the weaker raw-JSON parser from discarding its favicon.
 fn status_response_from_ping(ping: &ServerPing) -> StatusResponse {
     let formatting_language = mc_assets::Language::new("en_US");
     StatusResponse {
@@ -1881,16 +1950,6 @@ fn status_response_from_ping(ping: &ServerPing) -> StatusResponse {
         favicon_rgba: ping.favicon.as_ref().map(|icon| icon.rgba.clone()),
         favicon_present: ping.favicon_present,
     }
-}
-
-/// The status-Pong receipt boundary on the game thread.
-///
-/// `OldServerPinger` only commits `ServerData.pingToServer` when
-/// `GuiMultiplayer.updateScreen` drains the pending status connection. The network parser owns
-/// all JSON/PNG work; this method only samples the receipt-time latency before copying fields.
-fn status_from_ping_on_client_tick(ping: &mut ServerPing, tick_now: Instant) -> StatusResponse {
-    ping.sample_latency_on_client_tick(tick_now);
-    status_response_from_ping(ping)
 }
 
 /// Select the descriptor from the same watched variant the live texture path uses.
@@ -2098,6 +2157,9 @@ pub struct Client {
     /// overwritten with the new values the moment `AcceptServer` fires, before this can read
     /// them back. `None` while adding a new entry (or while `Ui::AddServer` isn't open at all).
     editing_server_name: Option<String>,
+    /// The server list's selection and scroll offset while another screen is shown over it, for
+    /// the return to the same list ([`Self::open_multiplayer_screen`]); a new list drops it.
+    server_list_view: Option<mc_ui::screens::multiplayer::ListView>,
     /// java: `GuiNewChat`'s two line lists.
     pub chat: ChatLog,
     /// java: `GuiIngame`'s HUD clock.
@@ -2124,8 +2186,8 @@ pub struct Client {
     pub hit: HitResult,
     /// 1.7.10 support: what the tick's 1.7.10 pick knew beyond `hit` (`app/interact_v5.rs`).
     pick_v5: interact_v5::PickV5,
-    /// 1.7.10 support: the screen input the frames queue for the tick (`app/send_sites_v5.rs`).
-    screen_input_v5: send_sites_v5::ScreenInputV5,
+    /// The screen input a live session's frames queue for the tick (`app/screen_phase.rs`).
+    screen_input: screen_phase::ScreenInput,
     /// java: `Minecraft.playerController`'s block-breaking half.
     pub controller: PlayerController,
     /// The player's own inventory, window `0`. java: `EntityPlayerSP.inventoryContainer`.
@@ -2663,6 +2725,11 @@ pub struct Client {
     /// menu. See [`mods`].
     pub(crate) mods: mods::ModRuntime,
     gui_scaling: std::cell::Cell<mods::independent_gui::GuiScaleSnapshot>,
+    /// The height the GUI's sizes follow: the monitor's the window is on
+    /// (`ShellApp::monitor_size_changed`), 1080 until the shell reported one.
+    pub(crate) gui_monitor: u32,
+    /// The shell reported a monitor since the last frame.
+    gui_monitor_changed: bool,
     // One field per lane, holding a state struct defined in the lane's own `app/mods/` file.
     pub(crate) m1: mods::m1_hud::M1State,
     pub(crate) m2: mods::m2_interface::M2State,
@@ -2671,6 +2738,9 @@ pub struct Client {
     pub(crate) m3: mods::m3_controls::M3State,
     /// Visual mods (fullbright, time changer, fire height, block overlay, crosshair, shiny pots).
     pub(crate) m4: mods::m4_visual::M4State,
+    // The Crosshair mod's custom image: the picked PNG, decoded, and the
+    // crosshairs folder's listing. See `app/mods/w28_crosshair.rs`.
+    pub(crate) w28_crosshair: mods::w28_crosshair::CrosshairImages,
     pub(crate) m5: mods::m5_animations::M5State,
     pub(crate) m6: mods::m6_particles::M6State,
     pub(crate) m7: mods::m7_postfx::M7State,
@@ -2690,6 +2760,9 @@ pub struct Client {
     /// The Spotify widget's media hub, cover and input.
     /// See `app/mods/w9_spotify.rs`.
     pub(crate) w9: mods::w9_spotify::W9State,
+    /// Discord Rich Presence: the presence thread's handle and the status it was given. See
+    /// `app/mods/discord_presence.rs`.
+    pub(crate) discord_presence: mods::discord_presence::DiscordState,
     /// The Tall Grass switch the mesher and the F5 camera follow.
     /// See `app/mods/w5_grass.rs`.
     pub(crate) w5: mods::w5_grass::W5State,
@@ -2746,6 +2819,9 @@ pub struct Client {
     pub(crate) nw_f3: mods::nw_f3::F3State,
     // Symbol shadows. See `app/mods/w18_fa.rs`.
     pub(crate) w18_fa: mods::w18_fa::FaState,
+    // The Chat mod's "Unicode font for symbols", as last read. See
+    // `app/mods/w28_symbols.rs`.
+    pub(crate) w28_symbols: mods::w28_symbols::SymbolsState,
     // Per-frame scratch. See `app/mods/w18_oa.rs`.
     pub(crate) w18_oa: mods::w18_oa::OaScratch,
     /// The replay browser and the replay controls. See
@@ -3389,7 +3465,7 @@ pub(crate) struct DamagedBlock {
     /// `setCloudUpdateTick` is called on *every* update (`RenderGlobal:2372`), so it is a
     /// last-touched stamp, and `cleanupDamagedBlocks` (`:1124`) expires the entry 400 ticks
     /// after the breaker last made progress rather than 400 ticks after they started.
-    updated_tick: u64,
+    pub(crate) updated_tick: u64,
 }
 
 /// Whether vanilla routes this block's destroy stage through a tile-entity renderer instead of
@@ -4379,6 +4455,7 @@ impl Client {
             connection_parent: ConnectionParent::MainMenu,
             servers,
             editing_server_name: None,
+            server_list_view: None,
             chat: ChatLog::new(),
             hud: Hud::new(),
             player_label_cache: PlayerLabelCache::default(),
@@ -4394,7 +4471,7 @@ impl Client {
             last_events: Vec::new(),
             hit: HitResult::Miss,
             pick_v5: interact_v5::PickV5::default(),
-            screen_input_v5: send_sites_v5::ScreenInputV5::default(),
+            screen_input: screen_phase::ScreenInput::default(),
             controller: PlayerController::new(),
             player_container: mc_ui::screens::container::player_container(PLAYER_WINDOW_ID),
             pending_local_item_drops: Vec::new(),
@@ -4575,10 +4652,13 @@ impl Client {
             pickup_effects: Vec::new(),
             mods: mods_runtime,
             gui_scaling: Default::default(),
+            gui_monitor: mc_ui::widget::scaled::REFERENCE_MONITOR_HEIGHT,
+            gui_monitor_changed: false,
             m1: Default::default(),
             m2: Default::default(),
             m3: m3_state,
             m4: Default::default(),
+            w28_crosshair: Default::default(),
             m5: Default::default(),
             m6: Default::default(),
             m7: Default::default(),
@@ -4589,6 +4669,7 @@ impl Client {
             x6: Default::default(),
             w3: Default::default(),
             w9: Default::default(),
+            discord_presence: Default::default(),
             w5: Default::default(),
             x5: Default::default(),
             w4: Default::default(),
@@ -4610,6 +4691,7 @@ impl Client {
             nw_re_voice: Default::default(),
             nw_f3: Default::default(),
             w18_fa: Default::default(),
+            w28_symbols: Default::default(),
             w18_oa: Default::default(),
             tw_view: Default::default(),
             tw_shaders: Default::default(),
@@ -4636,6 +4718,11 @@ impl Client {
                 .map(crate::app::assets::AssetLoader::message)
         );
         let stack = RenderStack::install(gpu, &self.assets, &self.settings, width, height, phases);
+        // The pipelines of the GUI's fractional scales, on a monitor that has some. `reinstall` (a
+        // resource reload) routes through here too.
+        stack
+            .ui
+            .with(|ui| mods::w19_o2::prewarm_gui_scales(ui, gpu, self.gui_monitor));
         // java: `RenderGlobal.makeEntityOutlineShader` installs the post chain alongside the
         // entity renderer. Keep the mask/chain optional: a resource-pack without the vanilla
         // descriptor must leave ordinary entity rendering fully operational.
@@ -4661,6 +4748,8 @@ impl Client {
             self.settings.anaglyph,
         ));
         phases.insert(PhaseOrder::ENTITIES, Box::new(tiles.clone()));
+        // java: the damaged-block loop at the end of `renderEntities`, after the sign text above.
+        mc_render::entity::tilepass::TilePhase::install_cracks(&tiles.0, phases);
         let beacons = Shared::new(mc_render::entity::tile::BeaconPhase::new(gpu));
         phases.insert(PhaseOrder::ENTITIES, Box::new(beacons.clone()));
         self.tiles = Some(tiles);
@@ -5171,7 +5260,7 @@ impl Client {
         if let Ok(effects) = self.machine.apply(transition) {
             self.run_effects(&effects);
             if to_server_list {
-                self.open_multiplayer_screen();
+                self.open_new_multiplayer_screen();
             } else {
                 self.show_main_menu();
             }
@@ -5671,15 +5760,24 @@ impl Client {
         self.ui = Ui::Disconnected(Box::new(screen));
     }
 
-    /// The GUI scale in use. java: `new ScaledResolution(mc)`.
+    /// The GUI scale in use. java: `new ScaledResolution(mc)`, with the sizes following the
+    /// monitor ([`ScaledResolution::on_monitor`]).
     #[must_use]
     pub fn resolution(&self, width: u32, height: u32) -> ScaledResolution {
-        ScaledResolution::from_settings(
+        ScaledResolution::from_settings_on_monitor(
             width,
             height,
             &self.settings,
             self.assets.language.is_unicode() || self.settings.force_unicode_font,
+            self.gui_monitor_height(width, height),
         )
+    }
+
+    /// The monitor height a `width` x `height` frame's GUI follows: the monitor's the window is
+    /// on, or a video export's own ([`Client::tw_export_gui_monitor`]).
+    pub(crate) fn gui_monitor_height(&self, width: u32, height: u32) -> u32 {
+        self.tw_export_gui_monitor((width, height))
+            .unwrap_or(self.gui_monitor)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -5991,12 +6089,20 @@ impl Client {
                 // render/HUD mirror and the session-owned movement-effect mirror in lockstep.
                 self.active_effects.clear();
                 self.active_effect_order.clear();
-                self.wither_heads.clear();
-                self.wither_max_health.clear();
+                if *changed_world {
+                    self.wither_heads.clear();
+                    self.wither_max_health.clear();
+                    self.max_health_attributes.clear();
+                } else if let Some(session) = &self.session {
+                    // `WorldClient.removeAllEntities` keeps the remote entities, with their
+                    // attributes and a wither's heads; only the replaced player's attributes go.
+                    let local = session.state().local.entity_id;
+                    self.wither_max_health.remove(&local);
+                    self.max_health_attributes.remove(&local);
+                }
                 self.hud.clear_boss_status();
                 self.boss_color_modifier = BossColorModifier::default();
                 self.boss_color_modifier_requested = false;
-                self.max_health_attributes.clear();
                 self.controller.stop_using_item();
                 // java: the replacement EntityPlayerSP has a new `InventoryPlayer`, whose
                 // `currentItem` is 0; `Session::reset_player_after_respawn` resets the session's
@@ -6197,9 +6303,15 @@ impl Client {
                         &attr.modifiers,
                     ) {
                         Ok(snapshot) => {
-                            // `SharedMonsterAttributes.maxHealth` is ranged 0.0..=1024.0;
-                            // clamping happens after Java's UUID-ordered operation fold.
-                            let value = snapshot.resolved_value().clamp(0.0, 1024.0) as f32;
+                            // `SharedMonsterAttributes.maxHealth` is ranged 0.0..=1024.0 (1.7.10:
+                            // no upper cap); clamping happens after Java's UUID-ordered operation
+                            // fold.
+                            let limit = crate::session::v5::max_health_limit(
+                                self.session
+                                    .as_ref()
+                                    .map_or(mc_version::GameVersion::V1_8_9, Session::version),
+                            );
+                            let value = snapshot.resolved_value().clamp(0.0, limit) as f32;
                             // S20 replaces the complete modifier map. Retaining it makes omitted
                             // UUIDs removals and lets a malformed duplicate leave prior state
                             // untouched rather than partially updating the scalar consumer.
@@ -6289,6 +6401,10 @@ impl Client {
             // they are disjoint borrows of `Client`'s fields — see [`crate::app::particles`]'s
             // module docs. Everything else is in that module.
             ClientEvent::Particles(packet) => {
+                // A 1.7.10 session's gate differs (`app/particles_v5.rs`).
+                if self.react_to_particles_v5(packet) {
+                    return;
+                }
                 if let Some(session) = self.session.as_ref() {
                     // java: `RenderGlobal.spawnParticle` measures its 16-block cull from
                     // `getRenderViewEntity()`'s *feet*, not from the camera eye.
@@ -6440,6 +6556,10 @@ impl Client {
             // java: `handleSignEditorOpen` (`:1216`). The tile entity is
             // fabricated as vanilla does; the screen itself is still absent.
             ClientEvent::OpenSignEditor(position) => self.react_to_open_sign_editor(*position),
+            // java17: `displayGUIEditSign`'s command-block branch, from a 1.7.10 server's S36.
+            ClientEvent::OpenCommandBlockEditor(position) => {
+                self.react_to_open_command_block_editor_v5(*position);
+            }
             // java: `handleBlockAction` (`:1322`) → `World.addBlockEvent`. Chest
             // lids, note blocks and pistons all arrive here and had no reader.
             ClientEvent::BlockAction(action) => {
@@ -6635,11 +6755,12 @@ impl Client {
                 reason: mc_protocol::play::s2c::GameStateReason::ArrowHittingPlayer,
                 ..
             } => {
+                // 1.7.10: 0.12 above the eye (`mc_physics::v5::eye`).
                 let eye = self
                     .session
                     .as_ref()
                     .and_then(Session::predictor)
-                    .map(|predictor| predictor.state.eye_pos());
+                    .map(|predictor| predictor.eye_level_position());
                 if let Some(eye) = eye {
                     self.play_sound_with_distance_delay(
                         eye,
@@ -6748,11 +6869,16 @@ impl Client {
                     source.position,
                 );
                 if let Some((target_previous, target_current)) = self.pickup_target(*collector) {
-                    self.pickup_effects.push(crate::app::entrender::PickupEffect::new(
+                    let mut effect = crate::app::entrender::PickupEffect::new(
                         source,
                         target_previous,
                         target_current,
-                    ));
+                    );
+                    // A 1.7.10 session's pickup flies elsewhere (`app/particles_v5.rs`).
+                    if let Some(lift) = self.pickup_lift_v5(*collector) {
+                        effect.lift = lift;
+                    }
+                    self.pickup_effects.push(effect);
                 }
             }
             // java: `handleMaps` updates `MapItemRenderer` immediately after the world-backed
@@ -6768,7 +6894,9 @@ impl Client {
                 }
                 // `handleMaps` has already updated the keyed `map_<id>` record in dispatch.
                 // Feed that exact record to both the persistent window-0 container and the open
-                // crafting screen so a matrix that was waiting on S34 recomputes immediately.
+                // crafting screen for their next grid write. Like `handleMaps` (java18
+                // `:1433-1439`), this recomputes no result: a matrix that waited on S34 shows it
+                // at the next grid write, and a result a server wrote stays.
                 // The sidecar remains an `Option<i8>`: a missing record must keep vanilla's
                 // client-side map-extending non-match, while negative Java-byte scales still
                 // satisfy `RecipesMapExtending.matches`' literal `< 4` predicate.
@@ -6851,8 +6979,10 @@ impl Client {
                 // java: `handleExplosion` constructs the client-side Explosion, then calls
                 // `doExplosionB(true)` before adding the packet knockback. S27 carries the
                 // affected offsets but never carries these origin/fireball, smoke, or debris
-                // particles separately, so this event is their one live consumer.
-                if let Some(session) = self.session.as_ref() {
+                // particles separately, so this event is their one live consumer. A 1.7.10
+                // session's gate differs (`app/particles_v5.rs`).
+                let particles_v5 = self.explosion_particles_v5(explosion);
+                if let Some(session) = self.session.as_ref().filter(|_| !particles_v5) {
                     let view_pos = session
                         .predictor()
                         .map_or(DVec3::ZERO, |predictor| predictor.state.pos);
@@ -6879,8 +7009,25 @@ impl Client {
                     );
                 }
             }
-            ClientEvent::EntityAttached(_)
-            | ClientEvent::EntityNbt { .. }
+            // java: `NetHandlerPlayClient.handleEntityAttach` tells a player who got on how to get
+            // off, in the action bar: `setRecordPlaying(I18n.format("mount.onboard",
+            // GameSettings.getKeyDisplayString(keyBindSneak)), false)`.
+            ClientEvent::EntityAttached(_) => {
+                if self.session.as_mut().is_some_and(Session::take_mount_notice) {
+                    let sneak_key = self
+                        .settings
+                        .keys
+                        .get(mc_render::input::keys::SNEAK)
+                        .map(|binding| binding.binding().display_name())
+                        .unwrap_or_default();
+                    let message = self
+                        .assets
+                        .language
+                        .format("mount.onboard", &[sneak_key.as_str()]);
+                    self.hud.set_record_playing(message, false);
+                }
+            }
+            ClientEvent::EntityNbt { .. }
             | ClientEvent::PlayerListHeaderFooter
             | ClientEvent::CombatEvent(_)
             | ClientEvent::SpawnPositionChanged(_)
@@ -7055,6 +7202,21 @@ impl Client {
                     if leaving_chat {
                         self.chat.reset_scroll();
                     }
+                    // java: a container's player slots are window 0's `InventoryPlayer` itself,
+                    // so a window shows the player's items the moment it opens, whatever its own
+                    // S30 does: a villager's S30 comes before its S2D (java18
+                    // `EntityPlayerMP.displayVillagerTradeGui:808`, `:811`; java17
+                    // `displayGUIMerchant:699`, `:701`) and `handleWindowItems` drops it.
+                    self.player_container
+                        .sync_player_section_into(&mut screen.container);
+                    // The carried stack is `InventoryPlayer.itemStack`, shared the same way, so
+                    // the new window carries what window 0 carries. A window this one replaced
+                    // has just emptied it (`finish_container_close`), so it holds a stack only
+                    // when a cursor S2F came with no window open, as a villager's early S2F does
+                    // (java18 `EntityPlayerMP.updateCraftingInventory:873-877`, sent at `:808`).
+                    screen
+                        .container
+                        .set_cursor(self.player_container.cursor().cloned());
                     self.ui = Ui::Container(Box::new(screen));
                 } else {
                     tracing::warn!(
@@ -7098,6 +7260,10 @@ impl Client {
                 self.show_screen(None);
             }
             W::SetSlot { .. } | W::Items { .. } | W::Property { .. } => {
+                // java: `RecipesMapExtending.matches` reads the world's `MapData` at the grid
+                // write itself, so a map this packet writes into a grid needs its scale in the
+                // containers first.
+                self.sync_map_recipe_scales_for_packet(event);
                 self.apply_player_inventory(event);
                 self.apply_container_packet(event);
             }
@@ -7143,9 +7309,9 @@ impl Client {
                 }
             }
         }
-        // Window snapshots are the other boundary that can make a map recipe newly
-        // evaluable. Run after the screen has consumed the packet, so both 2x2 player and 3x3
-        // workbench matrices see the current keyed S34 scale before the next click.
+        // Window snapshots are the other boundary where a map enters a container. Run after the
+        // screen has consumed the packet, so both 2x2 player and 3x3 workbench matrices hold
+        // the current keyed S34 scale for their next grid write.
         if matches!(event, W::Open(_) | W::SetSlot { .. } | W::Items { .. }) {
             self.sync_map_recipe_scales_from_snapshots();
         }
@@ -7495,6 +7661,10 @@ impl Client {
             return CameraMedium::Air;
         };
         let world = &session.state().world;
+        // 1.7.10 tests 0.12 above its eye `posY` (`app/eye_v5.rs`).
+        if let Some(medium) = eye_v5::eye_medium_v5(world, predictor) {
+            return medium;
+        }
         let state = &predictor.state;
         // java: GuiIngame and EntityLivingBase ask about the local entity's eye, not the F5 orbit
         // camera. Keep this player-eye lookup separate from frame fog below.
@@ -7534,6 +7704,8 @@ impl Client {
 
         // java: dead players skip the whole block — air is left exactly where it was, not reset.
         if self.player_is_dead() {
+            // 1.7.10 resets it (`app/eye_v5.rs`).
+            self.reset_dead_player_air_v5();
             return;
         }
 
@@ -7566,7 +7738,8 @@ impl Client {
                 .session
                 .as_ref()
                 .and_then(Session::predictor)
-                .map(|predictor| (predictor.state.pos, predictor.state.vel))
+                // 1.7.10: from the eye, its `posY` (`mc_physics::v5::eye`).
+                .map(|predictor| (predictor.entity_position(), predictor.state.vel))
             {
                 for _ in 0..8 {
                     let x = self.respiration_rng.next_f32() - self.respiration_rng.next_f32();
@@ -7615,9 +7788,9 @@ impl Client {
     /// the world registry's `i32` key; no texture/cache lookup is involved here.
     ///
     /// `S34 Maps` dispatch has already performed the world write when this is called from
-    /// [`Client::react`]. The snapshot path calls the same method after `OpenWindow`,
-    /// `WindowItems`, or `SetSlot`, covering packets that arrived before the map update as well
-    /// as a map item entering a matrix after its record was cached. Clearing a missing record is
+    /// [`Client::react`]. The snapshot path calls the same method before a `WindowItems` or
+    /// `SetSlot` writes a map (its grid write reads the scale), and after `OpenWindow`,
+    /// `WindowItems`, or `SetSlot` for every map the windows hold. Clearing a missing record is
     /// important on dimension changes because vanilla's new `WorldClient` has a fresh map store.
     fn sync_map_recipe_scale(&mut self, map_id: i32) {
         let scale = self
@@ -7628,6 +7801,28 @@ impl Client {
         self.player_container.set_map_scale(map_id, scale);
         if let Ui::Container(screen) = &mut self.ui {
             screen.set_map_scale(map_id, scale);
+        }
+    }
+
+    /// Supply the scales of the filled maps a window packet is about to write, before it writes
+    /// them: the grid write it makes reads them, as vanilla's recipe reads the world's
+    /// `MapData` there.
+    fn sync_map_recipe_scales_for_packet(&mut self, event: &crate::sync::WindowEvent) {
+        use crate::sync::WindowEvent as W;
+        let stacks: Vec<&mc_protocol::ItemStack> = match event {
+            W::SetSlot { item, .. } => item.iter().collect(),
+            W::Items { items, .. } => items.iter().flatten().collect(),
+            _ => return,
+        };
+        let mut map_ids: Vec<i32> = stacks
+            .into_iter()
+            .filter(|stack| stack.item_id == 358)
+            .map(|stack| i32::from(stack.damage))
+            .collect();
+        map_ids.sort_unstable();
+        map_ids.dedup();
+        for map_id in map_ids {
+            self.sync_map_recipe_scale(map_id);
         }
     }
 
@@ -8036,8 +8231,8 @@ impl Client {
         .with_world_loaded(self.session.is_some());
         self.prepare_modal_input();
         self.ui = Ui::ConfirmServerResourcePack(Box::new(dialog), Box::new(parent), pending);
-        // `displayGuiScreen` releases all held keys and the active dig just like every other
-        // modal screen. This is observable while the player considers the pack.
+        // `displayGuiScreen` releases all held keys just like every other modal screen. This is
+        // observable while the player considers the pack.
     }
 
     /// Cancel the worker Java cancels through `ResourcePackRepository.clearResourcePack`.
@@ -8101,13 +8296,20 @@ impl Client {
     ///
     /// A verified cache hit can be installed immediately. A miss starts a bounded HTTP worker and
     /// leaves the terminal C19 for [`Self::finish_server_resource_pack_download`], matching Java's
-    /// `ACCEPTED`-then-callback ordering. Unsupported URLs still get an honest failed terminal
-    /// response; they never masquerade as a successful pack.
+    /// `ACCEPTED`-then-callback ordering; that terminal follows java18's download future
+    /// ([`crate::app::assets::ServerPackDownload`]).
     fn accept_server_resource_pack(&mut self, url: &str, hash: &str) {
         use mc_protocol::play::c2s::ResourcePackStatusResult as Result;
         self.send_server_resource_pack_status(hash, Result::Accepted);
-        // java: `downloadResourcePack` starts with `clearResourcePack`, so a failed replacement
-        // must not leave the previous server pack visible while the new request is in flight.
+        // java: `downloadResourcePack` starts with `clearResourcePack`, which cancels a download
+        // still running (`ResourcePackRepository.java:193`, `:290-293`); the cancelled future's
+        // callback answers FAILED_DOWNLOAD for that pack at once (`NetHandlerPlayClient.java:
+        // 1743-1746`).
+        if let Some(previous) = self.pending_server_resource_pack_hash.clone() {
+            self.send_server_resource_pack_status(&previous, Result::FailedDownload);
+        }
+        // `clearResourcePack` also means a failed replacement must not leave the previous server
+        // pack visible while the new request is in flight.
         let replacing_progress = self.server_pack_progress.is_some();
         self.cancel_server_resource_pack_download();
         if replacing_progress {
@@ -8122,10 +8324,13 @@ impl Client {
                 return;
             }
             Ok(None) => {}
+            // java: a cache file that cannot be read is deleted and the pack downloaded
+            // (`ResourcePackRepository.java:210-214`).
             Err(error) => {
                 tracing::warn!(%url, %hash, %error, "server resource-pack cache check failed");
-                self.send_server_resource_pack_status(hash, Result::FailedDownload);
-                return;
+                let cached =
+                    crate::app::assets::server_resource_pack_cache_path(&self.config, hash);
+                let _ = std::fs::remove_file(cached);
             }
         }
 
@@ -8141,7 +8346,7 @@ impl Client {
         };
         let tx = self.async_tx.clone();
         let task = self.runtime.handle().spawn(async move {
-            let result = crate::app::assets::download_server_resource_pack_with_proxy(
+            let outcome = crate::app::assets::download_server_resource_pack_with_proxy(
                 &config,
                 &url,
                 &hash,
@@ -8151,7 +8356,7 @@ impl Client {
             .await;
             let _ = tx.send(AsyncMessage::ResourcePackDownloaded {
                 hash,
-                result: Box::new(result),
+                outcome: Box::new(outcome),
             });
         });
         self.pending_server_resource_pack_abort = Some(task.abort_handle());
@@ -8193,21 +8398,31 @@ impl Client {
         }
     }
 
+    /// java18 installs a cache hit in memory (`setResourcePackInstance`, which cannot fail) and
+    /// answers SUCCESSFULLY_LOADED, so this client does too even if it cannot draw the file.
     fn finish_cached_server_resource_pack(&mut self, hash: &str) {
         use mc_protocol::play::c2s::ResourcePackStatusResult as Result;
+        self.pending_server_resource_pack_hash = None;
+        self.pending_server_resource_pack_abort = None;
+        self.install_server_resource_pack(hash);
+        self.send_server_resource_pack_status(hash, Result::SuccessfullyLoaded);
+    }
+
+    /// java18's `setResourcePackInstance(file)` for the pack's cache file: it becomes the server
+    /// pack as it is. A file that is not a pack draws nothing there (its domains are empty), so
+    /// here such a file is simply not activated.
+    fn install_server_resource_pack(&mut self, hash: &str) {
+        if !crate::app::assets::cached_server_resource_pack_is_usable(&self.config, hash) {
+            tracing::warn!(%hash, "the server resource pack is not a readable pack; none is drawn");
+            return;
+        }
         match crate::app::assets::activate_server_resource_pack(&self.config, hash) {
             Ok(path) => {
-                self.pending_server_resource_pack_hash = None;
-                self.pending_server_resource_pack_abort = None;
                 self.pending_pack_reload = true;
-                self.send_server_resource_pack_status(hash, Result::SuccessfullyLoaded);
-                tracing::info!(pack = %path.display(), "server resource pack loaded from cache");
+                tracing::info!(pack = %path.display(), "server resource pack installed");
             }
             Err(error) => {
-                self.pending_server_resource_pack_hash = None;
-                self.pending_server_resource_pack_abort = None;
-                self.send_server_resource_pack_status(hash, Result::FailedDownload);
-                tracing::warn!(%hash, %error, "cached server resource pack could not be activated");
+                tracing::warn!(%hash, %error, "server resource pack could not be activated");
             }
         }
     }
@@ -8215,8 +8430,9 @@ impl Client {
     fn finish_server_resource_pack_download(
         &mut self,
         hash: &str,
-        result: Result<std::path::PathBuf, ClientError>,
+        outcome: crate::app::assets::ServerPackDownload,
     ) {
+        use crate::app::assets::ServerPackDownload;
         use mc_protocol::play::c2s::ResourcePackStatusResult as Status;
         if self.pending_server_resource_pack_hash.as_deref() != Some(hash) {
             tracing::debug!(%hash, "ignoring stale server resource-pack download");
@@ -8225,25 +8441,27 @@ impl Client {
         self.pending_server_resource_pack_hash = None;
         self.pending_server_resource_pack_abort = None;
         self.finish_server_resource_pack_progress();
-        match result {
-            Ok(path) => match crate::app::assets::activate_server_resource_pack(&self.config, hash)
-            {
-                Ok(active) => {
-                    debug_assert_eq!(active, path);
-                    self.pending_pack_reload = true;
-                    self.send_server_resource_pack_status(hash, Status::SuccessfullyLoaded);
-                    tracing::info!(pack = %path.display(), "server resource pack downloaded");
-                }
-                Err(error) => {
-                    self.send_server_resource_pack_status(hash, Status::FailedDownload);
-                    tracing::warn!(%hash, %error, "downloaded server resource pack could not be activated");
-                }
-            },
-            Err(error) => {
-                self.send_server_resource_pack_status(hash, Status::FailedDownload);
-                tracing::warn!(%hash, %error, "server resource-pack download failed");
-            }
+        // A 1.7.10 session's download ends its own way (`app/ui_v5.rs`).
+        if self.finish_resource_pack_download_v5(hash, &outcome) {
+            return;
         }
+        // java18 answers with the download future (`ResourcePackRepository.java:229-243`): when it
+        // succeeds the repository installs the pack's cache file as it is then,
+        // SUCCESSFULLY_LOADED; when it fails nothing is installed, FAILED_DOWNLOAD (see
+        // `ServerPackDownload`).
+        let (install, status) = match outcome {
+            ServerPackDownload::Downloaded | ServerPackDownload::NotDownloaded => {
+                (true, Status::SuccessfullyLoaded)
+            }
+            ServerPackDownload::Failed(error) => {
+                tracing::warn!(%hash, %error, "server resource-pack download failed");
+                (false, Status::FailedDownload)
+            }
+        };
+        if install {
+            self.install_server_resource_pack(hash);
+        }
+        self.send_server_resource_pack_status(hash, status);
     }
 
     fn drain_server_resource_pack_choice(&mut self) {
@@ -8467,6 +8685,11 @@ impl Client {
     /// `GuiDownloadTerrain` also returns `false`, but its slot here is the shared no-input loading
     /// screen and the first S08 dismisses it; that combination is left alone.
     pub(super) fn close_non_pausing_screen_for_portal(&mut self) {
+        // 1.7.10 closes every vanilla screen (`app/eye_v5.rs`). While a replay plays back the
+        // screens are the viewer's, not the recorded player's, and keep 1.8.9's rule.
+        if self.plays_1_7_10() && !self.tw_rb_blocks_screens() {
+            return self.close_screen_for_portal_v5();
+        }
         match &self.ui {
             Ui::Container(_) | Ui::Creative(_) => self.close_container_without_packet(),
             Ui::Chat(_) | Ui::Sleep(_) | Ui::GameOver(_) => self.show_screen(None),
@@ -8510,6 +8733,14 @@ impl Client {
     /// `closeScreenAndDropStack`, which clears `InventoryPlayer.itemStack` first.  A direct
     /// `Minecraft.displayGuiScreen(replacement)` does not, so its outgoing container may return
     /// a stack for the short-lived client-local `EntityItem` visual.
+    ///
+    /// Either way the carried stack is empty afterwards, and it is window 0's too: java's cursor
+    /// is the one `InventoryPlayer.itemStack` (java18 `EntityPlayerSP.closeScreenAndDropStack:
+    /// 336-341`, `GuiContainer.onGuiClosed:738-744` -> `Container.onContainerClosed:516-525`;
+    /// java17 `EntityClientPlayerMP.closeScreenNoPacket:208-212`, `GuiContainer.onGuiClosed:
+    /// 669-675` -> `Container.onContainerClosed:495-504`). Window 0's copy takes every window -1
+    /// S2F whatever window is open, so it is cleared here as well, or the next inventory screen
+    /// would show a stack the player put down in the closed window.
     fn finish_container_close(
         &mut self,
         clear_cursor_first: bool,
@@ -8522,7 +8753,9 @@ impl Client {
         if clear_cursor_first {
             container.set_cursor(None);
         }
-        container.on_container_closed()
+        let dropped = container.on_container_closed();
+        self.player_container.set_cursor(None);
+        dropped
     }
 
     /// Keep the player-inventory GUI on the same side of vanilla's creative-mode split as the
@@ -8563,8 +8796,7 @@ impl Client {
         let _local_drop = self.finish_container_close(false);
 
         // `Minecraft.displayGuiScreen` calls `setIngameNotInFocus` for the replacement too. Route
-        // through the shared modal seam so an in-flight dig emits its one ABORT before the new
-        // screen captures input.
+        // through the shared modal seam.
         self.prepare_modal_input();
 
         self.ui = if target_creative {
@@ -8617,6 +8849,38 @@ impl Client {
                         }
                     }
                 }
+                AsyncMessage::PingConnected { generation, index } => {
+                    if let Ui::Multiplayer(screen) = &mut self.ui {
+                        if screen.ping_generation() == generation {
+                            screen.ping_connected(index);
+                            // Its pinger slot is free: the next queued row may start.
+                            ping_completed = true;
+                        }
+                    }
+                }
+                AsyncMessage::PingStatus {
+                    generation,
+                    index,
+                    ping,
+                } => {
+                    let mut save_icon_change = false;
+                    if let Ui::Multiplayer(screen) = &mut self.ui {
+                        if screen.ping_generation() == generation {
+                            save_icon_change = screen.ping_status(
+                                index,
+                                &status_response_from_ping(&ping),
+                                &self.assets.language,
+                            );
+                        }
+                    }
+                    // java: `ServerListEntryNormal.drawEntry` saves the list as soon as the
+                    // status brought a new icon.
+                    if save_icon_change {
+                        if let Err(error) = self.save_open_multiplayer_server_list() {
+                            tracing::warn!(%error, "server favicon change was not persisted");
+                        }
+                    }
+                }
                 AsyncMessage::Ping {
                     generation,
                     index,
@@ -8635,10 +8899,8 @@ impl Client {
                     ping_completed = true;
                     let mut save_icon_change = false;
                     match *result {
-                        Ok(mut ping) => {
-                            // This is the actual client-thread receipt, not the Tokio worker's
-                            // decoder return. It must happen before `StatusResponse::parse`.
-                            let status = status_from_ping_on_client_tick(&mut ping, Instant::now());
+                        Ok(ping) => {
+                            let status = status_response_from_ping(&ping);
                             if let Ui::Multiplayer(screen) = &mut self.ui {
                                 save_icon_change = screen.apply_ping(
                                     index,
@@ -8692,13 +8954,13 @@ impl Client {
                         tracing::warn!(%error, "sign-in failed");
                     }
                 },
-                AsyncMessage::ResourcePackDownloaded { hash, result } => {
-                    self.finish_server_resource_pack_download(&hash, *result);
+                AsyncMessage::ResourcePackDownloaded { hash, outcome } => {
+                    self.finish_server_resource_pack_download(&hash, *outcome);
                 }
             }
         }
-        // A completed visible-row ping may have staged another visible row after freeing one of
-        // Java's five executor slots.  Start only that newly drained work after the UI mutation.
+        // A ping that connected or finished frees one of Java's five executor slots for the next
+        // queued row. Start only that newly drained work after the UI mutation.
         if ping_completed {
             self.drive_pings();
         }
@@ -8748,15 +9010,31 @@ impl Client {
         for (index, address) in queue {
             let tx = self.async_tx.clone();
             let task = self.runtime.handle().spawn(async move {
-                let message = match crate::net::ping::ping_with_timeout(
+                // java: `OldServerPinger` shows each stage on the row as it happens.
+                let stage_tx = tx.clone();
+                let report = move |stage: crate::net::ping::PingProgress<'_>| {
+                    let message = match stage {
+                        crate::net::ping::PingProgress::Connected => {
+                            AsyncMessage::PingConnected { generation, index }
+                        }
+                        crate::net::ping::PingProgress::Status(ping) => AsyncMessage::PingStatus {
+                            generation,
+                            index,
+                            ping: Box::new(ping.clone()),
+                        },
+                    };
+                    let _ = stage_tx.send(message);
+                };
+                let message = match crate::net::ping::ping_with_progress(
                     &address,
                     crate::net::ping::PING_TIMEOUT,
                     version,
+                    report,
                 )
                 .await
                 {
-                    // `ServerPing` carries the Pong send instant. Do not parse it here: the
-                    // game thread samples latency when it receives this message, before parsing.
+                    // The latency was taken as the Pong arrived, as vanilla's Netty-thread
+                    // handler takes it: the game thread receiving this later adds nothing.
                     Ok(ping) => AsyncMessage::Ping {
                         generation,
                         index,
@@ -9124,20 +9402,29 @@ impl Client {
     }
 
     fn prepare_modal_input(&mut self) {
+        // The screen input queued for the tick, before `self.ui` changes (`app/screen_phase.rs`).
+        self.note_screen_opening();
         // Any explicit/modal screen supersedes the delayed lost-focus pause. Otherwise closing
         // that screen while still unfocused can consume an old timestamp and reopen Pause.
         self.focus_lost_at = None;
         self.pending_unpress = true;
         self.input_epoch = self.input_epoch.wrapping_add(1);
-        self.keyboard.clear();
-        self.debug_f3_held = false;
+        // A key still down stays down, as LWJGL's do across `displayGuiScreen` in both
+        // versions: a Shift held as a window opens shift-clicks in it, and an F3 held through
+        // a screen still makes the F3 chords after it (`isKeyDown(61)`, java18
+        // `client/Minecraft.java:1951-2012`, java17 `:1756-1790`); a focus loss releases them.
+        // The presses not yet handed out go, the client's own rule (`RawKeyboard::drop_queued`).
+        self.keyboard.drop_queued();
         self.event_button = None;
         self.touch_value = 0;
-        // 1.7.10 support: the session's version picks the reset (`app/interact_v5.rs`).
-        self.reset_block_removing_for_version();
-        // java: the raw-key loop opens the modal, then the same `runTick` still reaches
-        // `sendClickBlockToController(false)`, whose reset emits ABORT before the tick ends.
-        // Packet-driven modal routes must cross this same seam.
+        // java: `runTick` sets `leftClickCounter = 10000` while a screen is open (java18
+        // `Minecraft.java:1789`, java17 `:1597`). A dig in progress is left to the tick's
+        // `sendClickBlockToController(false)` in `handle_game_input`: in the same tick for a
+        // screen its input opens, and in the first tick without one (or with an inventory) for a
+        // screen opened before it, as `runTick` skips its input block while such a screen is
+        // open (`if (currentScreen == null || currentScreen.allowUserInput)`, java18 `:1834`,
+        // `:2168`; java17 `:1647`, `:1930`): its ABORT follows the screen's C0D. The client's
+        // own screens end the dig as they open instead (`show_screen`).
         self.controller.lock_out();
     }
 
@@ -9207,10 +9494,13 @@ impl Client {
             // on the shell's `GameSettings`, so the request is recorded and drained by
             // `handle_game_input`, which is the one place that holds them mutably.
             self.prepare_modal_input();
-            // java: the raw-key loop opens the modal, then the same `runTick` still reaches
-            // `sendClickBlockToController(false)`, whose reset emits ABORT before the tick ends.
-            // Rust's modal makes `handle_game_input` return early, so close that same-tick seam
-            // centrally here. `prepare_modal_input` is inert unless a dig is actually active.
+            // A vanilla screen leaves a dig in progress to the tick's input
+            // (`prepare_modal_input`); the client's own screens, which have no vanilla
+            // counterpart, end it as they open, as they always have (1.7.10 support: the
+            // session's version picks the reset, `app/interact_v5.rs`).
+            if screen.is_clients_own() {
+                self.reset_block_removing_for_version();
+            }
         }
         // java: every client-initiated way out of a `GuiContainer` runs through
         // `EntityPlayerSP.closeScreen()`, which sends `C0DPacketCloseWindow` *before*
@@ -9494,10 +9784,16 @@ impl Client {
         height: f32,
     ) -> mc_math::Aabb {
         let fallback = || interact::size_bounding_box(pos, width, height);
+        if tracked.lost_box {
+            return tracked.bounding_box(world);
+        }
         match kind {
             // java: `EntityLeashKnot`'s empty `updateFacingWithBoundingBox` override leaves the
             // constructor's own box in place -- it is a hanging entity that is not hung.
             Some(mc_data::EntityType::LeashKnot) => interact::leash_knot_bounding_box(pos),
+            // A boat the client moves keeps the box its last `moveEntity` left, which is not
+            // quite the one its position gives.
+            Some(mc_data::EntityType::Boat) => tracked.bounding_box(world),
             Some(mc_data::EntityType::ItemFrame) => world
                 .ecs
                 .get::<&crate::app::entrender::ObjectData>(tracked.entity)
@@ -9703,9 +9999,9 @@ impl Client {
                     }
                 },
             }
-            // 1.7.10: a key's container click joins this pass's packets in event order
-            // (`app/send_sites_v5.rs`); a 1.8.9 session drains it at the tick, as before.
-            self.drain_key_clicks_v5();
+            // In a live session a key's container click joins the pass's packets in event order,
+            // as vanilla's `handleInput` sends it (`app/screen_phase.rs`).
+            self.drain_key_clicks();
             // Opening a modal clears LWJGL's buffered input. The queues above were already moved
             // into this local batch, so stop explicitly when that transition occurs rather than
             // leaking its tail into the newly installed screen.
@@ -9748,6 +10044,24 @@ impl Client {
             return;
         }
         self.keyboard.push(code, pressed, repeat, typed);
+    }
+
+    /// The window's key event once unpacked from winit's `KeyEvent` (which only winit can
+    /// build, so tests call this). While a video export runs, keys are its own
+    /// (Esc cancels); a key-up still reaches the raw keyboard, where it queues nothing, so a
+    /// modifier let go during the export is up after it.
+    fn shell_key_event(
+        &mut self,
+        code: winit::keyboard::KeyCode,
+        pressed: bool,
+        repeat: bool,
+        typed: Option<char>,
+        sequence: u64,
+    ) {
+        if self.tw_export_key(code, pressed) && pressed {
+            return;
+        }
+        self.handle_raw_key_with_sequence(code, pressed, repeat, typed, sequence);
     }
 
     /// Shell ingress variant carrying the sequence shared with mouse events.
@@ -10519,8 +10833,8 @@ impl Client {
         }
         self.drain_option_list_events();
         self.drain_sound_options_events(false);
-        // The server list's `drawEntry` gate observes the new scrollbar position before it can
-        // hand the driver another of its at-most-five pings.
+        // Start whatever pings the server list has queued. A scroll queues none: every row is
+        // queued when the list is first laid out.
         self.drive_pings();
     }
 
@@ -10852,6 +11166,11 @@ impl Client {
             }
             self.select_hotbar_slot(slot);
         }
+        // java: the keyboard loop (`:1904`) runs after the mouse loop and before the hotbar keys:
+        // the in-game keys queued since the last tick (`app/screen_phase.rs`). A screen one opens
+        // (Escape) unpresses the bindings at once, as `displayGuiScreen` does; the keys after it
+        // keep their presses.
+        self.tick_game_keys(keys);
         if self.session.is_none() {
             return;
         }
@@ -12433,10 +12752,12 @@ impl Client {
                             villager_trading: Some(false),
                             animal_breeding_ready: tracked.animal_breeding_ready(&state.world),
                             horse_hurt,
-                            horse_temper: tracked.horse_temper(),
+                            growing_age_zero: tracked.growing_age_zero(&state.world),
                             furnace_minecart_cart_position,
                             furnace_minecart_player_position,
                             furnace_minecart_creative: Some(state.local.abilities.creative_mode),
+                            zombie_villager_weakened: tracked
+                                .zombie_villager_weakened(&state.world),
                         };
                         // `EntityLiving.interactFirst` runs before the ItemStack override. A
                         // leash held by this player, the adult-live Villager trading branch, and
@@ -13583,6 +13904,15 @@ impl Client {
             if !prevents {
                 continue;
             }
+            // Flush against a wall, a boat's kept box touches the cell beside it; the one its
+            // position gives can reach into it by the last bit.
+            // A 1.7.10 mob has the box its moves and resizes left, inside out for a negative size.
+            let keeps_box = kind == Some(mc_data::EntityType::Boat)
+                || tracked.v5.is_some() && kind.is_some_and(|kind| kind.info().living);
+            if keeps_box {
+                boxes.push(tracked.bounding_box(world));
+                continue;
+            }
             // `World.checkNoEntityCollision` walks each entity's current Java bounding box.  Use
             // the tracker's live pair so placement agrees with picking and with client resize
             // callbacks; the local player remains the physics-owned fallback below.
@@ -14014,15 +14344,14 @@ impl Client {
                     .with(|phase| phase.render_state.reset_equipped_progress2());
             }
         }
-        if let Some(stack) = held {
+        // java: the use runs on `inventory.getCurrentItem()`. Every writer of window 0 refreshes
+        // the hotbar mirror `held` comes from, so a held stack has an identity; were the two ever
+        // to disagree, the empty slot wins and no use starts.
+        if let (Some(stack), Some(identity)) = (held, held_identity) {
             let guards = self.use_guards();
             if let Some(duration) = interact::item_use_duration(&stack, guards) {
-                self.controller.set_item_in_use_at_slot(
-                    stack,
-                    duration,
-                    slot,
-                    held_identity.expect("a held stack has an inventory identity"),
-                );
+                self.controller
+                    .set_item_in_use_at_slot(stack, duration, slot, identity);
             }
         }
         // java: `ItemEditableBook.onItemRightClick` opens `GuiScreenBook` after the controller
@@ -14157,7 +14486,13 @@ impl Client {
             .and_then(Session::predictor)
             .map(|predictor| {
                 let state = &predictor.state;
-                (state.pos, state.eye_pos(), state.yaw, state.pitch)
+                // 1.7.10: 0.12 above the eye (`mc_physics::v5::eye`).
+                (
+                    state.pos,
+                    predictor.eye_level_position(),
+                    state.yaw,
+                    state.pitch,
+                )
             })
         else {
             return;
@@ -14248,8 +14583,13 @@ impl Client {
         }
         self.controller.stop_using_item();
 
-        let food =
-            interact::finished_food_stats(&stack, self.player_hud.food, self.player_hud.saturation);
+        // 1.7.10 support: a 1.7.10 session reads 1.7.10's item table (`interact::v5`).
+        let finished_food_stats = if self.plays_1_7_10() {
+            interact::v5::finished_food_stats
+        } else {
+            interact::finished_food_stats
+        };
+        let food = finished_food_stats(&stack, self.player_hud.food, self.player_hud.saturation);
         // java: `ItemPotion.onItemUseFinish` skips both `--stack.stackSize` and the returned
         // bottle/inventory-add branch when `capabilities.isCreativeMode` is set. Keep this
         // item-specific: ordinary food, soup, and milk retain their existing finish semantics.
@@ -14485,23 +14825,6 @@ impl Client {
                 hit_sound: None,
             },
         };
-        // java: `sendClickBlockToController` calls `EffectRenderer.addBlockHitEffects` for every
-        // successful `onPlayerDamageBlock` tick, including cooldown and partial-progress ticks.
-        // Keep this before the local destroy transition and before the swing/packet tail so the
-        // shard observes the struck block's live bounds and the same success gate as vanilla.
-        if tick.progressed {
-            if let HitResult::Block(hit) = self.hit {
-                if let Some(session) = self.session.as_ref() {
-                    mc_render::particle::packet::add_block_hit_effects(
-                        &mut self.particles,
-                        &session.state().world,
-                        hit.pos,
-                        hit.face,
-                        &crate::app::particles::AtlasIcons,
-                    );
-                }
-            }
-        }
         // java: `PlayerControllerMP.onPlayerDamageBlock` plays the mining hit before its later
         // STOP_DESTROY_BLOCK branch.  Keep this before `apply_dig_step` so a finishing beat has
         // the same local-audio/C07 order, then swing exactly as before.
@@ -14516,6 +14839,21 @@ impl Client {
         self.apply_local_block_click();
         if let Some((pos, face)) = destroy {
             self.apply_local_block_destroy(pos, face);
+        }
+        // java: `sendClickBlockToController` calls `EffectRenderer.addBlockHitEffects` for every
+        // successful `onPlayerDamageBlock` tick, including cooldown and partial-progress ticks,
+        // once that method has returned: on the tick that breaks the block the cell is already
+        // air (`onPlayerDestroyBlock`), so that tick adds the break's particles and no shard.
+        if tick.progressed {
+            if let (HitResult::Block(hit), Some(session)) = (self.hit, self.session.as_ref()) {
+                mc_render::particle::packet::add_block_hit_effects(
+                    &mut self.particles,
+                    &session.state().world,
+                    hit.pos,
+                    hit.face,
+                    &crate::app::particles::AtlasIcons,
+                );
+            }
         }
         if tick.progressed {
             self.start_first_person_swing();
@@ -15282,11 +15620,7 @@ impl Client {
                 // Keep the signed profile URL alongside the cache key. `player_cape_for_player`
                 // uploads the same resident texture to the entity phase, then the second cache
                 // lookup below clones its pixels for the GUI phase's separate registry.
-                let cape_url = state
-                    .players
-                    .get(&local_uuid)
-                    .and_then(|info| info.trusted_textures.try_profile(&info.properties))
-                    .and_then(|(_, profile)| profile.cape_url.clone());
+                let cape_url = crate::app::appearance::player_cape_url(&state.players, local_uuid);
                 let cape_key = if displayed_skin_parts(&self.settings) & 1 != 0 {
                     self.render.as_ref().and_then(|render| {
                         crate::app::appearance::player_cape_for_player(
@@ -15725,7 +16059,9 @@ impl Client {
                 let bob = pose
                     .filter(|_| self.settings.view_bobbing && session.riding().is_none())
                     .map_or(mc_render::entity::Mat4::IDENTITY, |state| {
-                        view_bobbing_transform(state, partial_ticks)
+                        let vanilla = view_bobbing_transform(state, partial_ticks);
+                        // View Bobbing Strength (vanilla's matrix at 100%)
+                        self.view_bob(vanilla, state, partial_ticks)
                     });
                 (
                     local.sleeping,
@@ -15963,7 +16299,13 @@ impl Client {
             .and_then(Session::predictor)
             .map(|predictor| {
                 let state = &predictor.state;
-                (state.pos, state.eye_pos(), state.yaw, state.pitch)
+                // 1.7.10: 0.12 above the eye (`mc_physics::v5::eye`).
+                (
+                    state.pos,
+                    predictor.eye_level_position(),
+                    state.yaw,
+                    state.pitch,
+                )
             })
         else {
             return;
@@ -16079,10 +16421,19 @@ impl Client {
     /// `naturalRegeneration=true`; no 1.8.9 play packet updates that rule on this client, so the
     /// local branch is genuinely reachable in the live seam. Health remains server-owned; only
     /// the ten-tick food field and its HUD mirror are predicted here.
+    ///
+    /// 1.7.10 has no such refill: java17 `EntityPlayer.onLivingUpdate`
+    /// (`entity/player/EntityPlayer.java:488-491`) only heals on Peaceful, which the local player
+    /// ignores (`EntityClientPlayerMP.heal` is empty,
+    /// `client/entity/EntityClientPlayerMP.java:56`), so a 1.7.10 session keeps the server's food
+    /// level on Peaceful.
     fn tick_peaceful_food_regeneration(&mut self, simulated: bool) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
+        if session.version().is_1_7_10() {
+            return;
+        }
         // The caller samples `player_is_simulated()` before the player tick, which is the gate
         // `World.updateEntities` applied to this tick's `onUpdate` (the death tick still runs).
         if !simulated {
@@ -16556,6 +16907,15 @@ impl Client {
                 }
             }
         }
+        // java: a lily pad under a boat the client moves goes with `World.destroyBlock`'s effect.
+        let broken_blocks = self
+            .session
+            .as_mut()
+            .map(|session| session.state_mut().entities.take_broken_blocks())
+            .unwrap_or_default();
+        for (pos, state) in broken_blocks {
+            self.play_aux_sfx(2001, pos, state.to_java_state_id());
+        }
         // java: `EntityLiving.onEntityUpdate` calls `playLivingSound` → `Entity.playSound` →
         // `World.playSoundAtEntity`, which `WorldClient` does not override, so a mob's idle
         // sound reaches the empty `RenderGlobal.playSound` (see `render_global_play_sound`).
@@ -16701,6 +17061,8 @@ impl Client {
                     predictor.state.height,
                 )
             }) {
+                // A 1.7.10 session culls from the eye (`app/particles_v5.rs`).
+                let cull_origin = session.particle_origin_v5().unwrap_or(view_pos);
                 let state = session.state_mut();
                 // EntityPlayerSP lives outside EntityTracker, but its activePotionsMap runs the
                 // same EntityLivingBase particle tail. Invisibility remains an active gameplay
@@ -16719,7 +17081,7 @@ impl Client {
                 .is_potion_ambient();
                 crate::sync::watched::tick_potion_swirl(
                     &state.world,
-                    view_pos,
+                    cull_origin,
                     view_pos,
                     width,
                     height,
@@ -16731,7 +17093,7 @@ impl Client {
                 crate::sync::watched::tick_entity_particles(
                     &mut state.entities,
                     &state.world,
-                    view_pos,
+                    cull_origin,
                     &mut self.particles,
                 );
             }
@@ -16943,8 +17305,9 @@ impl Client {
     /// incrementing `rendererUpdateCount` and before `WorldClient.updateEntities`. Keep this
     /// before `Session::tick_with_held` below; the particle and audio requests then enter the
     /// same `RenderGlobal.spawnParticle`/`SoundManager.playSound` funnels as every other client
-    /// effect. A source-level guard in the driver tests intentionally catches a future edit that
-    /// leaves the helper present but removes this live caller.
+    /// effect (a 1.7.10 session's drops skip the particle one: `app/particles_v5.rs`). A
+    /// source-level guard in the driver tests intentionally catches a future edit that leaves
+    /// the helper present but removes this live caller.
     fn tick_rain_particles(&mut self) {
         mc_core::profile_scope!("client.tick_rain_particles");
         let Some((camera_pos, rain_strength)) = self.session.as_ref().and_then(|session| {
@@ -16952,7 +17315,9 @@ impl Client {
                 return None;
             }
             let predictor = session.predictor()?;
-            Some((predictor.state.pos, session.state().env.rain_strength))
+            // A 1.7.10 pass centres on the eye's block (`app/particles_v5.rs`).
+            let centre = session.particle_origin_v5().unwrap_or(predictor.state.pos);
+            Some((centre, session.state().env.rain_strength))
         }) else {
             return;
         };
@@ -16974,8 +17339,13 @@ impl Client {
             )
         };
         self.rain_sound_counter = pass.rain_sound_counter;
+        let ungated = self.plays_1_7_10();
         for effect in pass.effects {
             match effect {
+                // 1.7.10 adds its drops to the renderer ungated (`app/particles_v5.rs`).
+                mc_world::world::AmbientEffect::Particle(particle) if ungated => {
+                    self.add_rain_particle_v5(&particle);
+                }
                 mc_world::world::AmbientEffect::Particle(particle) => {
                     self.spawn_effect_particle(
                         particle.particle_id,
@@ -17076,6 +17446,8 @@ impl Client {
         let view_feet = session
             .predictor()
             .map_or(DVec3::ZERO, |predictor| predictor.state.pos);
+        // A 1.7.10 session culls from the eye (`app/particles_v5.rs`).
+        let view_feet = session.particle_origin_v5().unwrap_or(view_feet);
         let state = session.state_mut();
         let (world, entities) = (&state.world, &mut state.entities);
         let observations = wither_particle_observations(world, entities, max_health);
@@ -17128,6 +17500,8 @@ impl Client {
         // java: `ActiveRenderInfo.getBlockAtEntityViewpoint(...).getMaterial() == Material.water`
         // — the 60/70 underwater squeeze. The lookup is at the actual render camera, which
         // may be the interpolated eye or an F5 orbit point.
+        // 1.7.10 samples 0.12 above the camera (`app/eye_v5.rs`).
+        let camera_pos = self.fog_medium_point(camera_pos);
         let medium = self.session.as_ref().map_or(CameraMedium::Air, |session| {
             camera_medium_at(&session.state().world, camera_pos)
         });
@@ -17161,6 +17535,8 @@ impl Client {
             // (the held item's death zoom, as the world camera's)
             f = self.dying_fov(f, vanilla, death_time, partial_ticks);
         }
+        // 1.7.10 samples 0.12 above the camera (`app/eye_v5.rs`).
+        let camera_pos = self.fog_medium_point(camera_pos);
         let medium = self.session.as_ref().map_or(CameraMedium::Air, |session| {
             camera_medium_at(&session.state().world, camera_pos)
         });
@@ -17272,7 +17648,11 @@ impl Client {
             return;
         };
         if let Some((pos, progress)) = self.controller.take_break_progress() {
-            send_block_break_progress(&mut self.damaged_blocks, self.tick, local, pos, progress);
+            // java: the controller runs before `updateClouds` advances `cloudTickCounter` in the
+            // same `runTick`, so its call carries the same count as this tick's `S25` packets
+            // (applied before `Client::tick` advanced `self.tick`).
+            let cloud_tick = self.tick.saturating_sub(1);
+            send_block_break_progress(&mut self.damaged_blocks, cloud_tick, local, pos, progress);
         }
     }
 
@@ -17390,10 +17770,9 @@ impl Client {
                     if state.props().is_air() {
                         return None;
                     }
-                    // java: `:1840` — chests, ender chests, signs and skulls are excluded,
-                    // because vanilla draws those through a `TileEntitySpecialRenderer` that the
-                    // damage pass has no hook into. `mc-render` has no tile-entity renderer at
-                    // all, so here the effect is simply that those four never crack.
+                    // java: `:1843` — chests, ender chests, signs and skulls are excluded: their
+                    // cracks are drawn by their `TileEntitySpecialRenderer`s, in the damaged-block
+                    // loop of `RenderGlobal.renderEntities` (`upload_tile_entities`).
                     if block_damage_uses_tile_entity_path(state) {
                         return None;
                     }
@@ -17425,6 +17804,12 @@ impl Client {
                 phase.update_breaking_neighbors(&session.state().world);
             }
         });
+        // The mod's fill and outline come after the cracks of chests, signs and skulls, whose
+        // depth would cut holes into them as it cuts vanilla's line.
+        if let Some(tiles) = &self.tiles {
+            let styled = selection.is_some() && selection_style.is_some();
+            tiles.with(|phase| phase.set_crack_depth_writes(!styled));
+        }
     }
 
     /// Copy the connection's environment into the renderer's. java: `WorldClient`'s fields are
@@ -18008,6 +18393,9 @@ impl Client {
         self.volumetric_clouds_frame(gpu, camera, partial_ticks);
         // (Spotify widget: one u64 compare and two `bool`s while off)
         self.w9_frame();
+        // Discord Rich Presence: one u64 compare, two `bool`s and a status compare; a message to
+        // its thread only when the status changes.
+        self.discord_frame();
         self.auto_gg_frame();
         // (Hitboxes: one `bool` while off)
         self.x6_frame(gpu, camera, partial_ticks);
@@ -18270,7 +18658,8 @@ impl Client {
             let (ray_yaw, ray_pitch) = session
                 .render_view_ray_rotation()
                 .unwrap_or((camera.yaw, camera.pitch));
-            // With the Tall Grass mod off the rays pass through hidden grass.
+            // The rays pass through cobwebs (not vanilla's), and with the Tall
+            // Grass mod off through hidden grass.
             let distance = mods::w5_grass::third_person_camera_distance(
                 &session.state().world,
                 eye,
@@ -18357,7 +18746,9 @@ impl Client {
             local_state
                 .as_ref()
                 .map_or(mc_render::entity::Mat4::IDENTITY, |state| {
-                    view_bobbing_transform(state, partial_ticks)
+                    let vanilla = view_bobbing_transform(state, partial_ticks);
+                    // View Bobbing Strength (vanilla's matrix at 100%)
+                    self.view_bob(vanilla, state, partial_ticks)
                 })
         } else {
             mc_render::entity::Mat4::IDENTITY
@@ -18774,6 +19165,13 @@ impl Client {
                         tracked,
                         viewer_is_spectator,
                     )
+                {
+                    continue;
+                }
+                // The same for a 1.7.10 line of floating text: a horse drawn out of sight and the
+                // invisible squid it rides.
+                if mods::nw_f1_entities::hologram_skip_enabled()
+                    && mods::nw_f1_entities::floating_text_part(world, tracked)
                 {
                     continue;
                 }
@@ -20444,6 +20842,8 @@ impl Client {
             if always_mob_names {
                 self.x6.mob_labels.begin();
             }
+            // A 1.7.10 connection's mobs take java17's label rule (`ui_v5`).
+            let mob_labels_v5 = session.version().is_1_7_10();
             // The render-view entity's label: none in first person (the
             // entity is not rendered at all), and in third person `canRenderName`'s
             // `entity != renderManager.livingPlayer` hides it unless a team rule decides first.
@@ -20565,7 +20965,11 @@ impl Client {
                             &viewer_name,
                             username,
                             || PlayerLabelInputs {
-                                has_team: board.player_team(username).is_some(),
+                                has_team: team_rule_decides_nameplate(
+                                    board,
+                                    username,
+                                    session.version(),
+                                ),
                                 name_tag_visible: board.name_tag_visible(&viewer_name, username),
                                 sees_friendly_invisible: board
                                     .sees_friendly_invisible(&viewer_name, username),
@@ -20608,6 +21012,21 @@ impl Client {
                     None if non_living_label.is_some() => {
                         (non_living_label.take().unwrap_or_default(), None)
                     }
+                    None if mob_labels_v5 => {
+                        match ui_v5::living_nameplate_label_v5(
+                            network_id,
+                            tracked,
+                            world,
+                            pointed_network_id,
+                            !self.hide_gui,
+                            tracked.has_rider(),
+                            &self.assets.language,
+                            always_mob_names,
+                        ) {
+                            Some(name) => (name, None),
+                            None => continue,
+                        }
+                    }
                     None => {
                         match living_nameplate_label(
                             network_id,
@@ -20641,7 +21060,10 @@ impl Client {
                 let (child, sneaking) = if takes_render_name {
                     (false, false)
                 } else {
-                    (anim.child, anim.sneaking)
+                    (
+                        ui_v5::label_lowered(anim.child, session.version()),
+                        anim.sneaking,
+                    )
                 };
                 let item_frame_facing = (tracked.kind.entity_type()
                     == Some(mc_data::EntityType::ItemFrame))
@@ -20759,7 +21181,7 @@ impl Client {
         // `RendererLivingEntity.renderName` billboard with `RenderManager.playerViewY/X`, whose
         // pitch `cacheActiveRenderInfo` (`:258-267`) never negates. The F5 front-view camera's
         // pitch is negated, so the labels take vanilla's pair, not the camera's angles.
-        let (label_view_yaw, label_view_pitch) =
+        let vanilla_label_view =
             crate::app::entrender::render_manager_view(camera, self.third_person_view);
         // One `bool` per frame while TAA and Camera + objects are off.
         let note_labels = self.x9.wants_labels();
@@ -20773,6 +21195,10 @@ impl Client {
                 child,
                 sneaking,
             };
+            // Your own F5 label (vanilla never draws one) faces the camera;
+            // every other label keeps vanilla's pair.
+            let (label_view_yaw, label_view_pitch) =
+                mods::x6_entities::label_view(vanilla_label_view, camera, key);
             let request = mc_ui::nameplate::NameplateRequest {
                 plate: &plate,
                 view_yaw: label_view_yaw,
@@ -20948,8 +21374,9 @@ impl Client {
 
             // `setupFog`, `updateFogColor`, and `getFOVModifier` all consume the active camera
             // block. `place_camera` has already applied interpolation, third-person shortening,
-            // and front-view orientation by the time this frame-only driver runs.
-            medium = camera_medium_at(&session.state().world, camera.pos);
+            // and front-view orientation by the time this frame-only driver runs. 1.7.10 samples
+            // 0.12 above the camera (`app/eye_v5.rs`).
+            medium = camera_medium_at(&session.state().world, self.fog_medium_point(camera.pos));
 
             if let Some(view_feet) = session.render_view_position(1.0) {
                 // `updateFogColor` uses the interpolated entity Y (feet), not the camera block
@@ -21691,6 +22118,8 @@ impl Client {
         self.nw_text_closed_chat_scroll(chat_open);
         // The Chat mod's "Symbol shadows" (on with Chat off too).
         self.w18_fa_symbol_shadows();
+        // And its "Unicode font for symbols".
+        self.w28_unicode_symbols();
         let win_game = matches!(&self.ui, Ui::GameOver(screen) if screen.is_win_game());
         let draw_world_overlay = world_overlay_allowed(
             self.session.is_some(),
@@ -21730,6 +22159,10 @@ impl Client {
         if independent_screen {
             list.push_transform(ctx.resolution.transform_to(resolution));
         }
+        // A container or a hotbar at a scale that is not whole, in a GUI whose own is.
+        let hotbar = self.hud.hotbar_resolution.filter(|_| draw_world_overlay);
+        let mixed_scales =
+            ctx.resolution.is_fractional() || hotbar.is_some_and(|hotbar| hotbar.is_fractional());
         match &mut self.ui {
             Ui::Loading if server_pack_loading => {
                 self.draw_server_pack_progress(&mut list, &ctx);
@@ -22015,7 +22448,7 @@ impl Client {
             // Drawn by its own phase in `build_mod_menu`, below.
             Ui::ModMenu(_) => {}
             // Drawn by its own phase in `build_replay_ui`, below: over the title
-            // screen's greenhouse, the game, or (the Aero title screen off) this plain backdrop.
+            // screen's greenhouse, the game, or (no Aero title screen drawn) this plain backdrop.
             Ui::ReplayBrowser(_) => {
                 if self.session.is_none() && !aero_title_drawn {
                     mc_ui::screens::aero_title::draw_stand_in_backdrop(
@@ -22205,8 +22638,8 @@ impl Client {
             }
         }
 
-        // `MultiplayerScreen::init` and `draw` above have established this frame's visible
-        // rows.  Only now may their queued status requests leave the UI and open sockets.
+        // `MultiplayerScreen::init` above has queued every row not pinged yet. Only now may those
+        // status requests leave the UI and open sockets.
         self.drive_pings();
         let force_multiplayer_icon_upload = match &mut self.ui {
             Ui::Multiplayer(screen) => screen.take_icon_upload_dirty(),
@@ -22241,6 +22674,7 @@ impl Client {
                 self.settings.gui_scale,
                 self.assets.language.is_unicode() || self.settings.force_unicode_font,
             );
+            phase.set_mixed_scales(mixed_scales);
             if let Ui::Multiplayer(screen) = &self.ui {
                 for icon in screen.icons() {
                     let key = UiTexture::Resource(
@@ -23125,7 +23559,7 @@ impl Client {
             // From the pause menu the list opens over the live game.
             Action::OpenMultiplayer => {
                 self.x3_note_multiplayer_open();
-                self.open_multiplayer_screen();
+                self.open_new_multiplayer_screen();
             }
             // The "Mods" buttons (pause menu, Aero title screen).
             Action::OpenModMenu => self.open_mod_menu_over(Instant::now()),
@@ -23173,7 +23607,13 @@ impl Client {
                             None => self.servers.add(*entry),
                         }
                     }
-                    None => self.servers.add(*entry),
+                    None => {
+                        self.servers.add(*entry);
+                        // java: `confirmClicked` clears the selection after an add.
+                        if let Some(view) = &mut self.server_list_view {
+                            *view = view.without_selection();
+                        }
+                    }
                 }
                 if let Err(error) = self.write_server_list(&self.servers) {
                     tracing::warn!(%error, "added/edited server was not persisted");
@@ -23868,13 +24308,15 @@ impl Client {
         self.save_settings_quietly();
     }
 
-    /// The multiplayer screen owns the server list while it is open; take it back.
+    /// The multiplayer screen owns the server list while it is open; take it back, with the
+    /// screen's selection and scroll offset for a return to the same list.
     fn stash_servers(&mut self) {
         if matches!(self.ui, Ui::Multiplayer(_)) {
             self.cancel_server_pings();
         }
         if let Ui::Multiplayer(screen) = &mut self.ui {
             self.servers = std::mem::take(&mut screen.servers);
+            self.server_list_view = Some(screen.view());
         }
     }
 
@@ -23906,9 +24348,8 @@ impl Client {
     }
 
     /// (Re)build `Ui::Multiplayer` over whatever `self.servers` currently holds. Its first
-    /// rendered frame establishes the viewport and then starts only its visible pings. This is
-    /// the common tail of opening the server list fresh and returning from `Ui::DirectConnect`/
-    /// `Ui::AddServer`.
+    /// rendered frame queues a ping for every row not pinged yet. This is the common tail of
+    /// opening the server list fresh and returning from `Ui::DirectConnect`/`Ui::AddServer`.
     fn open_multiplayer_screen(&mut self) {
         // Re-read servers.dat if a dropped list screen took the list.
         self.x3_reload_servers_if_lost();
@@ -23916,9 +24357,23 @@ impl Client {
         let generation = self.allocate_server_ping_generation();
         let mut screen = MultiplayerScreen::new(std::mem::take(&mut self.servers));
         screen.set_ping_generation(generation);
+        if let Some(view) = self.server_list_view.take() {
+            screen.restore_view(view);
+        }
         // Rows are compared with, and pinged for, the version the next connection plays.
         screen.set_client_version(self.selected_game_version());
         self.ui = Ui::Multiplayer(Box::new(screen));
+    }
+
+    /// Show a new server list: java18's `new GuiMultiplayer` from the title screen's Multiplayer
+    /// button (`GuiMainMenu.actionPerformed`) or the pause menu's Disconnect
+    /// (`GuiIngameMenu.actionPerformed`). A new screen loads its list afresh (`initGui`), so no
+    /// row keeps what an earlier visit's ping learned, and each is pinged once when first drawn;
+    /// nothing is selected and the list is at the top.
+    fn open_new_multiplayer_screen(&mut self) {
+        self.servers.forget_pings();
+        self.server_list_view = None;
+        self.open_multiplayer_screen();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -24084,6 +24539,9 @@ impl Client {
             // A running recording is saved, and clips still being written
             // land (up to 5 s; nothing to wait for unless something was recording).
             self.rec_shutdown();
+            // Discord Rich Presence clears the activity (up to 500 ms; nothing to wait for while
+            // it has never been on or Discord is not running).
+            self.discord_shutdown();
             let report = shutdown::run(self);
             self.shutdown_report = Some(report);
         }
@@ -25955,8 +26413,13 @@ impl Client {
             self.input_epoch = self.input_epoch.wrapping_add(1);
             self.keyboard.clear();
             self.debug_f3_held = false;
-            self.event_button = None;
-            self.touch_value = 0;
+            // A press the screen phase still holds gets its release queued, as LWJGL queues one
+            // when it loses the mouse capture; that release ends the held button
+            // (`app/screen_phase.rs`).
+            if !self.release_queued_presses_on_focus_loss() {
+                self.event_button = None;
+                self.touch_value = 0;
+            }
             // 1.7.10 support: the session's version picks the reset (`app/interact_v5.rs`).
             self.reset_block_removing_for_version();
         }
@@ -26201,6 +26664,13 @@ impl mc_render::ShellApp for Client {
         self.aero.set_monitor_refresh(refresh_millihertz);
     }
 
+    /// The GUI's sizes follow the monitor (`mc_ui::widget::scaled`): every resolution after this
+    /// is the new monitor's.
+    fn monitor_size_changed(&mut self, size: Option<(u32, u32)>) {
+        self.gui_monitor = mc_ui::widget::scaled::gui_monitor_height(size);
+        self.gui_monitor_changed = true;
+    }
+
     // The replay viewer draws the recorded pointer as big as the desktop's.
     fn window_scale_changed(&mut self, scale_factor: f64) {
         self.tw_play.pointer.set_window_scale(scale_factor);
@@ -26215,11 +26685,7 @@ impl mc_render::ShellApp for Client {
         let winit::keyboard::PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
-        // While a video export runs, keys are its own (Esc cancels).
-        if self.tw_export_key(code, event.state.is_pressed()) {
-            return;
-        }
-        self.handle_raw_key_with_sequence(
+        self.shell_key_event(
             code,
             event.state.is_pressed(),
             event.repeat,
@@ -26293,10 +26759,9 @@ impl mc_render::ShellApp for Client {
         // `death_and_respawn`). The call there stays for direct `Client::tick` callers; here it
         // makes that one a no-op.
         self.tick_death_and_sleep_screens();
-        // 1.7.10: the screen's queued mouse and key events are handled here, at
-        // `currentScreen.handleInput()` (`app/send_sites_v5.rs`); a 1.8.9 session handled them
-        // in the frame.
-        self.tick_screen_input_v5(ctx.input);
+        // java: `runTick:1796` `currentScreen.handleInput()`: the open screen's queued mouse and
+        // key events (`app/screen_phase.rs`).
+        self.tick_screen_input(ctx.input);
         // Before its world exists, a 1.7.10 session applies its queued packets at the
         // screen-update step (`app/net_v5.rs`); a 1.8.9 one does nothing here.
         self.drain_v5_before_world(ctx.camera);
@@ -26364,6 +26829,16 @@ impl mc_render::ShellApp for Client {
         // Video export: a finished encode, the clip queue, `MC_RD_EXPORT`.
         self.tw_export_frame(ctx.gpu, ctx.input);
         self.diagnostic_frame_loading = self.is_loading();
+        // The shell reported a monitor since the last frame (a `bool` test otherwise): build its
+        // fractional GUI scales' pipelines now. A load still running ends with `install`, which
+        // does the same.
+        if std::mem::take(&mut self.gui_monitor_changed) {
+            if let Some(render) = &self.render {
+                render
+                    .ui
+                    .with(|ui| mods::w19_o2::prewarm_gui_scales(ui, ctx.gpu, self.gui_monitor));
+            }
+        }
         // The barrier advances after this frame's simulation and render preparation. Snapshot
         // its state first so the
         // boundary draw remains warmup-labeled and uses the warmup clock; Frozen begins next draw.
@@ -26389,16 +26864,16 @@ impl mc_render::ShellApp for Client {
             self.build_ui(ctx.gpu, ctx.partial_ticks);
             return;
         }
-        // java: the screen half of `runTick`'s event pump. It runs at frame rate rather than at
-        // 20 Hz because a keystroke pressed and released inside one tick would otherwise be lost.
+        // java: the screen half of `runTick`'s event pump. In a live session vanilla's screens get
+        // their events in the tick (`app/screen_phase.rs`): the frame queues every one of them, so
+        // a keystroke pressed and released between two ticks still arrives.
         let (width, height) = (ctx.gpu.config.width, ctx.gpu.config.height);
         // A screen this iteration's ticks or event pump opened releases (and re-centres) the
         // cursor before its first input pass, so that pass already reads the centre.
         self.reconcile_cursor_grab(ctx.input, width, height);
-        // 1.7.10: the frame queues the events for the next tick's screen phase and runs only the
-        // pointer half here (`app/send_sites_v5.rs`); a 1.8.9 session handles them now.
-        if self.diagnostic_progress.is_none()
-            && !self.queue_screen_input_v5(ctx.input, width, height)
+        // In a live session the frame queues vanilla's screen events for the next tick and runs
+        // only the pointer half here (`app/screen_phase.rs`); otherwise it handles them now.
+        if self.diagnostic_progress.is_none() && !self.queue_screen_input(ctx.input, width, height)
         {
             self.handle_screen_input(ctx.input, width, height);
         }
@@ -29656,30 +30131,44 @@ mod tests {
         );
     }
 
-    /// The status worker retains the Pong send time, but only the game's queue-drain is the
-    /// vanilla receipt boundary. Sampling must precede copying the already-typed status fields,
-    /// otherwise a delayed game tick could leave `pingToServer` at the worker's decode-time RTT.
+    /// java18 `WorldClient.removeAllEntities` (`:331-383`) keeps the remote entities across a
+    /// same-dimension respawn, and with them a wither's head aim and their S20 max health; the
+    /// replaced player's own goes (the new `EntityPlayerSP` has fresh attributes). A respawn
+    /// into another dimension's new world drops them all.
     #[test]
-    fn live_status_receipt_samples_latency_before_ui_field_copy() {
-        let sent_at = Instant::now();
-        let receipt_at = sent_at + Duration::from_millis(137);
-        let mut ping = crate::net::ping::parse_status_for_client_tick_test(
-            "{}",
-            Duration::from_millis(11),
-            sent_at,
-        )
-        .expect("minimal transport status");
-
-        let status = status_from_ping_on_client_tick(&mut ping, receipt_at);
-        assert_eq!(ping.latency, Duration::from_millis(137));
-        assert_eq!(status.version_name, "Old");
-        assert!(status.online.is_none());
-        assert!(!status.favicon_present);
-
-        // The first client-tick receipt is the committed vanilla value; an unrelated later
-        // frame must not inflate an already-applied multiplayer row.
-        let _ = status_from_ping_on_client_tick(&mut ping, receipt_at + Duration::from_secs(1));
-        assert_eq!(ping.latency, Duration::from_millis(137));
+    fn a_same_dimension_respawn_keeps_the_remote_entities_client_state() {
+        const LOCAL: i32 = 27;
+        for changed_world in [false, true] {
+            let Some((mut client, _dir)) = offline_client() else {
+                return;
+            };
+            let (mut session, _to_game, _to_net) = offline_session(mc_world::World::new());
+            session.state_mut().local.entity_id = LOCAL;
+            client.session = Some(session);
+            let snapshot = crate::session::AttributeSnapshot::from_wire(40.0, &[]).expect("S20");
+            client.wither_heads.insert(7, WitherHeadState::default());
+            for id in [7, LOCAL] {
+                client.wither_max_health.insert(id, 40.0);
+                client.max_health_attributes.insert(id, snapshot.clone());
+            }
+            client.react(&ClientEvent::Respawned {
+                dimension: 0,
+                changed_world,
+            });
+            let kept = !changed_world;
+            assert_eq!(
+                client.wither_heads.contains_key(&7),
+                kept,
+                "{changed_world}"
+            );
+            assert_eq!(client.wither_max_health.contains_key(&7), kept);
+            assert_eq!(client.max_health_attributes.contains_key(&7), kept);
+            assert!(
+                !client.wither_max_health.contains_key(&LOCAL),
+                "the replaced player's, {changed_world}"
+            );
+            assert!(!client.max_health_attributes.contains_key(&LOCAL));
+        }
     }
 
     /// F-P1-entity.monster-12-1's live seam: the watched zombie-villager flag must select the
@@ -34051,13 +34540,15 @@ mod tests {
             ..GameSettings::default()
         };
 
-        // Java's fixed cap belongs to the vanilla title screen; the Aero
-        // one (on by default) runs at the monitor's rate (`app/mods/aero_title.rs`).
-        client.mods.settings.set_enabled("aero_title", false);
+        // Java's fixed cap belongs to the worldless screens; the title
+        // screen is the Aero one (always on), which runs at the monitor's rate
+        // (`app/mods/aero_title.rs`), so this is checked on the title screen's Options.
+        client.handle_action(mc_ui::screens::Action::OpenOptions);
+        assert!(matches!(client.ui, Ui::Options(_)));
         assert_eq!(
             <Client as mc_render::ShellApp>::effective_frame_cap(&client, &startup, true),
             Some(30),
-            "the worldless main-menu screen uses Java's fixed cap"
+            "a worldless screen uses Java's fixed cap"
         );
         client.ui = Ui::InGame;
         assert_eq!(
@@ -35393,9 +35884,9 @@ mod tests {
 
         let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
         assert!(matches!(client.ui, Ui::MainMenu(_)));
-        // <<AERO-U:tests>> the vanilla title screen draws the panorama; the Aero one (its mod is
-        // on by default) draws the greenhouse instead.
-        client.mods.settings.set_enabled("aero_title", false);
+        // <<AERO-U:tests>> the vanilla title screen draws the panorama; the Aero one (always on)
+        // draws its scene instead, so this asks for vanilla's.
+        client.vanilla_title_screen_for_tests();
         let mut phases = PhaseList::new();
         client.install(&gpu, &mut phases, 64, 64);
         client.build_ui(&gpu, 0.0);
@@ -35927,6 +36418,67 @@ mod tests {
         client.started -= std::time::Duration::from_millis(3_100);
         client.build_ui(&gpu, 0.0);
         assert!(!has_achievement_background(&client));
+    }
+
+    /// A container or the hotbar at a GUI scale of its own that is not a whole number of pixels, in
+    /// a GUI whose scale is: the UI phase is told, for as long as it shows.
+    #[test]
+    fn the_ui_phase_is_told_of_surfaces_at_fractional_scales() {
+        use mc_render::ShellApp;
+
+        // Two thirds of a 1440-line monitor: Large is 4 pixels a GUI pixel there, Normal 8/3.
+        let (width, height) = (1280, 960);
+        let Ok(gpu) = mc_render::Gpu::headless(
+            width,
+            height,
+            mc_render::GpuOptions {
+                vsync: false,
+                sample_count: 1,
+                low_power: false,
+            },
+        ) else {
+            eprintln!("skip: no wgpu adapter available on this machine");
+            return;
+        };
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (session, _to_game, _to_net) = offline_session(mc_world::World::new());
+        client.session = Some(session);
+        client.ui = Ui::InGame;
+        client.settings.show_inventory_achievement_hint = false;
+        client.settings.gui_scale = 3;
+        client.monitor_size_changed(Some((2560, 1440)));
+        assert!(!client.resolution(width, height).is_fractional());
+        client.mods.settings.set_enabled("independent_gui", true);
+        let mut phases = PhaseList::new();
+        client.install(&gpu, &mut phases, width, height);
+        let mixed = |client: &mut Client, inventory: usize, hotbar: usize, open: bool| {
+            let settings = &mut client.mods.settings;
+            settings.set_choice("independent_gui", "inventory_scale", inventory);
+            settings.set_choice("independent_gui", "hotbar_scale", hotbar);
+            client.ui = if open {
+                Ui::Container(Box::new(mc_ui::screens::container::ContainerScreen::chest(
+                    1, 3, "Chest",
+                )))
+            } else {
+                Ui::InGame
+            };
+            client.build_ui(&gpu, 0.0);
+            let render = client.render.as_ref().expect("installed");
+            render.ui.with(|phase| phase.mixed_scales())
+        };
+        // 0 is the GUI's own scale, 2 is Normal, 3 is Large.
+        assert!(!mixed(&mut client, 0, 0, false));
+        assert!(!mixed(&mut client, 2, 0, false), "no container shows");
+        assert!(mixed(&mut client, 2, 0, true));
+        assert!(!mixed(&mut client, 3, 0, true));
+        assert!(mixed(&mut client, 0, 2, false), "the hotbar");
+        assert!(!mixed(&mut client, 0, 3, false));
+        // With no world there is no hotbar.
+        assert!(mixed(&mut client, 0, 2, true));
+        client.session = None;
+        assert!(!mixed(&mut client, 0, 2, true));
     }
 
     #[test]
@@ -36914,8 +37466,8 @@ mod tests {
     }
 
     // The F5 rays' asymmetric end point (Java adds the corner's Z offset to the end's X too)
-    // moved with the rest of the ray into `mods::w5_grass::third_person_camera_distance`, whose
-    // tests compare it bit for bit with the real 1.8.9 classes (`javaref/CameraRayRef.java`).
+    // moved with the rest of the ray into `mods::w5_grass::orient_camera_distance`, whose tests
+    // compare it bit for bit with the real 1.8.9 classes (`javaref/CameraRayRef.java`).
 
     #[test]
     fn particle_upload_handoff_tracks_local_angles_and_every_f5_mode() {
@@ -38118,7 +38670,9 @@ mod tests {
             .split_once("fn upload_particles(")
             .expect("the atmosphere producer ends before particle upload");
         assert!(
-            atmosphere.contains("medium = camera_medium_at(&session.state().world, camera.pos);"),
+            atmosphere.contains(
+                "camera_medium_at(&session.state().world, self.fog_medium_point(camera.pos))"
+            ),
             "fog medium must come from the frame camera after place_camera"
         );
         let (_, fov) = source
@@ -40110,8 +40664,8 @@ mod tests {
         let language = client.assets.language.clone();
         if let Ui::Multiplayer(screen) = &mut client.ui {
             screen.init(&ctx, &language);
-            // The init pass stages the five visible pings; drain them so the input assertion
-            // cannot be obscured by the normal at-most-five ping handoff.
+            // The init pass stages every row's ping; drain the first five so the input
+            // assertion cannot be obscured by the normal at-most-five ping handoff.
             let _ = screen.take_ping_queue();
         } else {
             panic!("the fixture must install Ui::Multiplayer");
@@ -42714,7 +43268,7 @@ mod tests {
                     z: 0,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -43364,6 +43918,74 @@ mod tests {
             derived, 1,
             "a name is still derived once after a start-over"
         );
+    }
+
+    /// java17 `RendererLivingEntity.canRenderName` (`client/renderer/entity/
+    /// RendererLivingEntity.java:469-472`) has no team switch: in a 1.7.10 session an invisible
+    /// player on a team, any player while F1 hides the GUI and a ridden player get no tag, and an
+    /// invisible teammate does when the team sees friendly invisibles (`EntityPlayer.
+    /// isInvisibleToPlayer`, `entity/player/EntityPlayer.java:1909-1920`). A 1.8.9 session keeps
+    /// java18's switch (`:547-581`), whose "always" returns before those tests.
+    #[test]
+    fn a_1_7_10_nameplate_has_no_team_switch() {
+        use mc_protocol::v5::{s2c as s2c5, S2CPlay5};
+        use mc_version::GameVersion;
+
+        let mut state = crate::sync::state::ClientState::new();
+        let mut events = Vec::new();
+        for (team, flags, players) in [
+            ("red", 0, ["Target", "Other"]),
+            ("blue", 2, ["Viewer", "Mate"]),
+        ] {
+            let teams = S2CPlay5::Teams(s2c5::Teams {
+                team_name: team.to_owned(),
+                mode: 0,
+                display_name: team.to_owned(),
+                prefix: String::new(),
+                suffix: String::new(),
+                friendly_flags: flags,
+                players: players.iter().map(|name| (*name).to_owned()).collect(),
+            });
+            crate::sync::dispatch_v5::apply_v5(&mut state, teams, &mut events)
+                .expect("a 1.7.10 team");
+        }
+        for event in &events {
+            if let ClientEvent::Scoreboard(event) = event {
+                state.scoreboard.apply(event);
+            }
+        }
+        // (target, GUI shown, invisible, ridden, drawn in 1.7.10, drawn in 1.8.9)
+        let cases = [
+            ("Target", true, true, false, false, true),
+            ("Target", false, false, false, false, true),
+            ("Target", true, false, true, false, true),
+            ("Mate", true, true, false, true, true),
+            ("Target", true, false, false, true, true),
+            ("Nobody", true, true, false, false, false),
+        ];
+        let board = &state.scoreboard;
+        for (target, gui, invisible, ridden, drawn_1_7_10, drawn_1_8_9) in cases {
+            for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+                // The inputs as the nameplate pass derives them for its label cache.
+                let drawn = player_nameplate_eligible(
+                    team_rule_decides_nameplate(board, target, version),
+                    board.name_tag_visible("Viewer", target),
+                    gui,
+                    invisible,
+                    board.sees_friendly_invisible("Viewer", target),
+                    ridden,
+                );
+                let expected = if version.is_1_7_10() {
+                    drawn_1_7_10
+                } else {
+                    drawn_1_8_9
+                };
+                assert_eq!(
+                    drawn, expected,
+                    "{target}: GUI {gui}, invisible {invisible}, ridden {ridden}, {version}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -44895,15 +45517,17 @@ mod tests {
         );
     }
 
+    /// A download whose future fails (here: no response) answers FAILED_DOWNLOAD after ACCEPTED
+    /// and installs nothing; every class is in `server_pack_downloads`.
     #[test]
-    fn an_enabled_server_pack_reports_accepted_before_the_honest_failed_terminal() {
+    fn an_enabled_server_pack_reports_accepted_before_a_failed_download() {
         let Some((mut client, _dir, mut to_net)) = resource_pack_client(ResourceMode::Enabled)
         else {
             return;
         };
         let hash = "0123456789abcdef0123456789abcdef01234567";
         client.react(&ClientEvent::ResourcePack {
-            url: "https://packs.example/two.zip".to_owned(),
+            url: "http://127.0.0.1:9/two.zip".to_owned(),
             hash: hash.to_owned(),
         });
         assert_eq!(
@@ -44917,7 +45541,7 @@ mod tests {
         assert!(matches!(client.ui, Ui::Loading));
         client.finish_server_resource_pack_download(
             hash,
-            Err(ClientError::Io(std::io::Error::other(
+            crate::app::assets::ServerPackDownload::Failed(ClientError::Io(std::io::Error::other(
                 "test download failure",
             ))),
         );
@@ -44928,6 +45552,7 @@ mod tests {
                 mc_protocol::play::c2s::ResourcePackStatusResult::FailedDownload
             )]
         );
+        assert!(crate::app::assets::active_server_resource_pack_path(&client.config).is_none());
     }
 
     #[test]
@@ -44985,7 +45610,7 @@ mod tests {
         std::fs::create_dir_all(legacy.parent().expect("cache parent")).expect("cache dir");
         std::fs::write(&legacy, bytes).expect("legacy cache");
         client.react(&ClientEvent::ResourcePack {
-            url: "https://packs.example/malformed.zip".to_owned(),
+            url: "http://127.0.0.1:9/malformed.zip".to_owned(),
             hash: malformed.clone(),
         });
         assert_eq!(
@@ -44998,7 +45623,7 @@ mod tests {
         );
         client.finish_server_resource_pack_download(
             &malformed,
-            Err(ClientError::Io(std::io::Error::other(
+            crate::app::assets::ServerPackDownload::Failed(ClientError::Io(std::io::Error::other(
                 "test download failure",
             ))),
         );
@@ -45012,6 +45637,92 @@ mod tests {
         assert!(
             !legacy.exists(),
             "a mismatched legacy cache is removed before download"
+        );
+        assert!(crate::app::assets::active_server_resource_pack_path(&client.config).is_none());
+    }
+
+    /// java18 `downloadResourcePack` takes no cache shortcut for a hash that is not 40
+    /// characters, even with its `legacy` file in place: the pack is requested, and `HttpUtil`
+    /// keeps the file when the response has its length. ACCEPTED goes out at once and
+    /// SUCCESSFULLY_LOADED only after the request was answered. The body is another pack of the
+    /// same length, so a download that did not keep the file would replace it.
+    #[test]
+    fn a_hash_that_is_not_40_characters_requests_its_pack_even_with_a_legacy_file() {
+        use mc_protocol::play::c2s::ResourcePackStatusResult as Status;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Some((mut client, _dir, mut to_net)) = resource_pack_client(ResourceMode::Enabled)
+        else {
+            return;
+        };
+        // Empty archives whose one-byte comments give two packs of the same length.
+        let pack = |comment: u8| -> Vec<u8> {
+            let mut zip = b"PK\x05\x06".to_vec();
+            zip.extend_from_slice(&[0; 16]);
+            zip.extend_from_slice(&[1, 0, comment]);
+            zip
+        };
+        let (bytes, served) = (pack(b'a'), pack(b'b'));
+        let legacy = crate::app::assets::server_resource_pack_cache_path(&client.config, "");
+        std::fs::create_dir_all(legacy.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&legacy, &bytes).expect("legacy cache");
+        let listener = client
+            .runtime()
+            .handle()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = client.runtime().handle().spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request");
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.expect("request bytes");
+                assert!(read > 0, "request must have headers");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            );
+            stream.write_all(head.as_bytes()).await.expect("headers");
+            // Another pack of the same length: the client must keep its file, the body unread.
+            let _ = stream.write_all(&served).await;
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        client.react(&ClientEvent::ResourcePack {
+            url: format!("http://{address}/pack.zip"),
+            hash: String::new(),
+        });
+        assert_eq!(
+            resource_pack_statuses(&drained(&mut to_net)),
+            [("", Status::Accepted)],
+            "no cache shortcut: the pack is requested first"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while client.pending_server_resource_pack_hash.is_some() {
+            assert!(Instant::now() < deadline, "the request was never answered");
+            std::thread::sleep(Duration::from_millis(10));
+            client.drain_async();
+        }
+        assert_eq!(
+            resource_pack_statuses(&drained(&mut to_net)),
+            [("", Status::SuccessfullyLoaded)]
+        );
+        let request = client
+            .runtime()
+            .handle()
+            .block_on(server)
+            .expect("server task");
+        assert!(
+            request.starts_with("GET /pack.zip HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(std::fs::read(&legacy).expect("legacy"), bytes, "kept");
+        assert_eq!(
+            crate::app::assets::active_server_resource_pack_path(&client.config).as_deref(),
+            Some(legacy.as_path())
         );
     }
 
@@ -45278,7 +45989,19 @@ mod tests {
         );
         assert!(!client.machine.state().has_session());
         assert!(matches!(client.ui, Ui::Disconnected(_)));
-        assert!(task.is_finished(), "disconnect must abort the pack worker");
+        // Tokio cancellation is a request: the aborted task finishes once a runtime worker polls
+        // it, which a loaded machine can delay past the next line. Await the handle, as the
+        // pack-worker test above does.
+        let join_result = client.runtime.handle().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task).await
+        });
+        let join_error = join_result
+            .expect("disconnect cancellation must settle within five seconds")
+            .expect_err("disconnect must abort, not complete, the pack worker");
+        assert!(
+            join_error.is_cancelled(),
+            "disconnect must abort the pack worker: {join_error}"
+        );
         assert!(client.pending_server_resource_pack_hash.is_none());
         assert!(client.pending_server_resource_pack_abort.is_none());
         assert_eq!(client.current_server_resource_mode, ResourceMode::Prompt);
@@ -45417,7 +46140,7 @@ mod tests {
         client.current_server_address = Some(address.to_owned());
         let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         client.react(&ClientEvent::ResourcePack {
-            url: "https://packs.example/three.zip".to_owned(),
+            url: "http://127.0.0.1:9/three.zip".to_owned(),
             hash: hash.to_owned(),
         });
         assert!(matches!(client.ui, Ui::ConfirmServerResourcePack(_, _, _)));
@@ -45441,7 +46164,7 @@ mod tests {
         assert!(client.server_pack_progress.is_some());
         client.finish_server_resource_pack_download(
             hash,
-            Err(ClientError::Io(std::io::Error::other(
+            crate::app::assets::ServerPackDownload::Failed(ClientError::Io(std::io::Error::other(
                 "test download failure",
             ))),
         );
@@ -46463,7 +47186,7 @@ mod tests {
                 z: 64,
                 yaw: mc_protocol::Angle(0),
                 pitch: mc_protocol::Angle(0),
-                head_pitch: mc_protocol::Angle(0),
+                head_yaw: mc_protocol::Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -51952,6 +52675,102 @@ mod tests {
         assert!(sprinting(&client), "the next tick's gate sees food 7");
     }
 
+    /// java17 has no Peaceful food refill: `EntityPlayer.onLivingUpdate`
+    /// (`entity/player/EntityPlayer.java:488-491`) only heals, and the local player's `heal` is
+    /// empty (`client/entity/EntityClientPlayerMP.java:56`). So a 1.7.10 session at food 6 holding
+    /// forward and the sprint key never passes the sprint gate's `foodLevel > 6`
+    /// (`client/entity/EntityPlayerSP.java:189-206`) and sends no `START_SPRINTING`, and food 19
+    /// stays 19 for the eat check (`EntityPlayer.canEat`, `:1761-1764`). The 1.8.9 session is the
+    /// control: java18 adds one point every tenth tick (`entity/player/EntityPlayer.java:604-615`)
+    /// and the sprint starts the tick after.
+    #[test]
+    fn a_1_7_10_session_keeps_the_servers_food_on_peaceful() {
+        use mc_protocol::play::c2s::EntityActionType;
+        use mc_protocol::play::C2SPlay;
+        use mc_protocol::v5::C2SPlay5;
+        for version in [
+            mc_version::GameVersion::V1_7_10,
+            mc_version::GameVersion::V1_8_9,
+        ] {
+            let Some((mut client, _dir, _to_game, mut to_net)) =
+                super::screen_phase::tests::joined(version)
+            else {
+                return;
+            };
+            let session = client.session.as_mut().expect("joined");
+            let player = mc_physics::state::PhysicsState::new_player(DVec3::new(0.5, 70.0, 0.5));
+            *session.predictor_mut().expect("player") = if version.is_1_7_10() {
+                mc_physics::prediction::Predictor::new_v5(player)
+            } else {
+                mc_physics::prediction::Predictor::new(player)
+            };
+            session.state_mut().env.difficulty =
+                mc_protocol::play::s2c::ServerDifficultyLevel::Peaceful;
+            session.state_mut().local.food_level = 6;
+            client.player_hud.food = 6;
+            while to_net.try_recv().is_ok() {}
+            let run = MoveInput {
+                forward: true,
+                sprint: true,
+                ..MoveInput::default()
+            };
+            let mut foods = Vec::new();
+            let mut sprint_starts = Vec::new();
+            for tick in 0..25_usize {
+                client.tick(&run);
+                let session = client.session.as_ref().expect("joined");
+                foods.push(session.state().local.food_level);
+                while let Ok(message) = to_net.try_recv() {
+                    let start = match message {
+                        crate::net::ToNet::SendV5(C2SPlay5::EntityAction(action)) => {
+                            action.action_id == 4
+                        }
+                        crate::net::ToNet::Send(C2SPlay::EntityAction(action)) => {
+                            action.action == EntityActionType::StartSprinting
+                        }
+                        _ => false,
+                    };
+                    if start {
+                        sprint_starts.push(tick);
+                    }
+                }
+            }
+            let sprinting = client
+                .session
+                .as_ref()
+                .and_then(Session::predictor)
+                .expect("player")
+                .state
+                .sprinting;
+            let session = client.session.as_mut().expect("joined");
+            session.state_mut().local.food_level = 19;
+            client.player_hud.food = 19;
+            for _ in 0..12 {
+                client.tick(&MoveInput::default());
+            }
+            let eat_check_food = client.use_guards().food_level;
+            if version.is_1_7_10() {
+                assert!(
+                    foods.iter().all(|&food| food == 6),
+                    "{version:?}: food per tick {foods:?}"
+                );
+                assert_eq!(sprint_starts, Vec::<usize>::new(), "{version:?}");
+                assert!(!sprinting, "{version:?}");
+                assert_eq!(eat_check_food, 19, "{version:?}");
+            } else {
+                let refilled = foods.iter().position(|&food| food == 7);
+                assert!(refilled.is_some(), "{version:?}: food per tick {foods:?}");
+                assert_eq!(
+                    sprint_starts.first().copied(),
+                    refilled.map(|tick| tick + 1),
+                    "{version:?}: the sprint starts the tick after the refill"
+                );
+                assert!(sprinting, "{version:?}");
+                assert_eq!(eat_check_food, 20, "{version:?}");
+            }
+        }
+    }
+
     #[test]
     fn left_click_cake_respects_disable_damage_before_local_food_or_block_prediction() {
         let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
@@ -52880,7 +53699,7 @@ mod tests {
         let mc_ui::screens::container::ContainerArt::Merchant(merchant) = &screen.art else {
             panic!("villager open must install merchant art")
         };
-        assert_eq!(merchant.recipes.len(), 2);
+        assert_eq!(screen.container.merchant_offers().len(), 2);
         assert_eq!(merchant.selected, 0);
         assert!(screen.select_merchant_recipe(1));
         assert!(screen.select_merchant_recipe(0));
@@ -52931,10 +53750,15 @@ mod tests {
             channel: "MC|TrList".to_owned(),
             data: valid.as_slice().to_vec(),
         });
-        let before = match &client.ui {
-            Ui::Container(screen) => screen.art.clone(),
+        // The page and the offers (which the window's container holds).
+        let installed = |ui: &Ui| match ui {
+            Ui::Container(screen) => (
+                screen.art.clone(),
+                screen.container.merchant_offers().to_vec(),
+            ),
             _ => panic!("merchant screen"),
         };
+        let before = installed(&client.ui);
 
         let mut foreign = mc_protocol::PacketBuffer::new();
         foreign.write_i32(10);
@@ -52945,10 +53769,7 @@ mod tests {
             data: foreign.as_slice().to_vec(),
         });
         assert_eq!(
-            match &client.ui {
-                Ui::Container(screen) => screen.art.clone(),
-                _ => panic!("merchant screen"),
-            },
+            installed(&client.ui),
             before,
             "a foreign body is ignored before recipe decoding"
         );
@@ -52961,10 +53782,7 @@ mod tests {
             data: malformed.as_slice().to_vec(),
         });
         assert_eq!(
-            match &client.ui {
-                Ui::Container(screen) => screen.art.clone(),
-                _ => panic!("merchant screen"),
-            },
+            installed(&client.ui),
             before,
             "a malformed active body is atomic"
         );
@@ -53076,86 +53894,85 @@ mod tests {
         );
     }
 
+    /// java18 `Minecraft.runTick` runs `sendClickBlockToController` only inside `if
+    /// (currentScreen == null || currentScreen.allowUserInput)` (`Minecraft.java:1834`, `:2168`).
+    /// A screen a packet opens ahead of the tick's input (a server window, the server pack
+    /// prompt, a respawn's terrain screen) leaves an active dig alone while it is up; the first
+    /// tick without it aborts the dig once (`resetBlockRemoving`, `PlayerControllerMP.java:
+    /// 274-283`), and the cleared dig cannot later stop.
     #[test]
-    fn packet_driven_modal_routes_abort_active_dig_once_and_cannot_later_stop() {
+    fn packet_driven_modal_routes_abort_active_dig_once_after_they_close() {
         use mc_protocol::play::{c2s, s2c, C2SPlay};
 
-        fn assert_one_abort_without_stop(sent: &[C2SPlay]) {
-            assert_eq!(
-                sent.iter()
-                    .filter(|packet| matches!(
-                        packet,
-                        C2SPlay::PlayerDigging(c2s::PlayerDigging {
-                            status: c2s::PlayerDiggingStatus::AbortDestroyBlock,
-                            ..
-                        })
-                    ))
-                    .count(),
-                1,
-                "modal route must send exactly one ABORT: {sent:?}"
-            );
-            assert!(
-                sent.iter().all(|packet| !matches!(
-                    packet,
-                    C2SPlay::PlayerDigging(c2s::PlayerDigging {
-                        status: c2s::PlayerDiggingStatus::StopDestroyBlock,
-                        ..
-                    })
-                )),
-                "modal route must not finish a stale dig: {sent:?}"
-            );
+        fn diggings(sent: &[C2SPlay]) -> Vec<c2s::PlayerDiggingStatus> {
+            sent.iter()
+                .filter_map(|packet| match packet {
+                    C2SPlay::PlayerDigging(dig) => Some(dig.status),
+                    _ => None,
+                })
+                .collect()
         }
 
-        let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(None) else {
-            return;
-        };
-        client.send_click_block_to_controller(true);
-        let _ = drained(&mut to_net);
-        client.react_to_window(&crate::sync::WindowEvent::Open(s2c::OpenWindow {
-            window_id: 8,
-            inventory_type: "minecraft:chest".to_owned(),
-            window_title: "Chest".to_owned(),
-            slot_count: 27,
-            entity_id: None,
-        }));
-        assert!(matches!(client.ui, Ui::Container(_)));
-        assert!(client.controller.hitting_block().is_none());
-        assert_one_abort_without_stop(&drained(&mut to_net));
-        client.send_click_block_to_controller(false);
-        assert!(drained(&mut to_net).is_empty());
+        /// A route's name and what opens its screen.
+        type Route = (&'static str, fn(&mut Client));
+        let routes: [Route; 3] = [
+            ("a server window", |client| {
+                client.react_to_window(&crate::sync::WindowEvent::Open(s2c::OpenWindow {
+                    window_id: 8,
+                    inventory_type: "minecraft:chest".to_owned(),
+                    window_title: "Chest".to_owned(),
+                    slot_count: 27,
+                    entity_id: None,
+                }));
+                assert!(matches!(client.ui, Ui::Container(_)));
+            }),
+            ("the server pack prompt", |client| {
+                client.current_server_resource_mode = ResourceMode::Prompt;
+                client.react(&ClientEvent::ResourcePack {
+                    url: "https://packs.example/direct-modal.zip".to_owned(),
+                    hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                });
+                assert!(matches!(client.ui, Ui::ConfirmServerResourcePack(_, _, _)));
+            }),
+            ("a respawn's terrain screen", |client| {
+                client.react(&ClientEvent::Respawned {
+                    dimension: -1,
+                    changed_world: true,
+                });
+                assert!(matches!(client.ui, Ui::Loading));
+            }),
+        ];
+        for (route, open) in routes {
+            let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(None) else {
+                return;
+            };
+            client.send_click_block_to_controller(true);
+            let _ = drained(&mut to_net);
+            open(&mut client);
+            let mut keys = client.settings.keys.clone();
+            client.handle_game_input(&InputState::new(), &mut keys);
+            let sent = drained(&mut to_net);
+            assert!(diggings(&sent).is_empty(), "{route}: {sent:?}");
+            assert!(client.controller.hitting_block().is_some(), "{route}");
 
-        let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(None) else {
-            return;
-        };
-        client.current_server_resource_mode = ResourceMode::Prompt;
-        client.send_click_block_to_controller(true);
-        let _ = drained(&mut to_net);
-        client.react(&ClientEvent::ResourcePack {
-            url: "https://packs.example/direct-modal.zip".to_owned(),
-            hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        });
-        assert!(matches!(client.ui, Ui::ConfirmServerResourcePack(_, _, _)));
-        assert!(client.controller.hitting_block().is_none());
-        assert_one_abort_without_stop(&drained(&mut to_net));
-        client.send_click_block_to_controller(false);
-        assert!(drained(&mut to_net).is_empty());
-
-        let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(None) else {
-            return;
-        };
-        client.send_click_block_to_controller(true);
-        let _ = drained(&mut to_net);
-        client.react(&ClientEvent::Respawned {
-            dimension: -1,
-            changed_world: true,
-        });
-        assert!(matches!(client.ui, Ui::Loading));
-        assert!(client.controller.hitting_block().is_none());
-        assert_one_abort_without_stop(&drained(&mut to_net));
-        client.send_click_block_to_controller(false);
-        assert!(drained(&mut to_net).is_empty());
+            client.show_screen(None);
+            client.handle_game_input(&InputState::new(), &mut keys);
+            let sent = drained(&mut to_net);
+            assert_eq!(
+                diggings(&sent),
+                [c2s::PlayerDiggingStatus::AbortDestroyBlock],
+                "{route}: one ABORT once it is gone, no STOP: {sent:?}"
+            );
+            assert!(client.controller.hitting_block().is_none(), "{route}");
+            client.send_click_block_to_controller(false);
+            assert!(drained(&mut to_net).is_empty(), "{route}");
+        }
     }
 
+    /// A screen replaced outside the tick's input block leaves an active dig to the next input
+    /// block (java18 `Minecraft.runTick`, `:1834`, `:2168`): both inventories allow input, so that
+    /// block's `sendClickBlockToController(false)` aborts it once. A disconnect aborts nothing:
+    /// the connection is gone (java18 `NetHandlerPlayClient.onDisconnect`).
     #[test]
     fn direct_modal_replacements_abort_active_dig_once_and_idle_repeats_are_inert() {
         use mc_protocol::play::{c2s, s2c, C2SPlay};
@@ -53172,7 +53989,7 @@ mod tests {
                     ))
                     .count(),
                 1,
-                "direct modal replacement must send exactly one ABORT: {sent:?}"
+                "the next input block must send exactly one ABORT: {sent:?}"
             );
             assert!(sent.iter().all(|packet| !matches!(
                 packet,
@@ -53184,7 +54001,7 @@ mod tests {
         }
 
         // A creative inventory can remain on screen for the tick in which the server changes the
-        // local mode to survival. The direct replacement still crosses the modal ABORT seam.
+        // local mode to survival. The replacement leaves the dig to the input block.
         let Some((mut to_survival, _dir, mut survival_net)) = client_aimed_at_stone(None) else {
             return;
         };
@@ -53194,9 +54011,13 @@ mod tests {
         to_survival.ui = Ui::Creative(Box::new(creative));
         to_survival.sync_inventory_screen_mode();
         assert!(matches!(to_survival.ui, Ui::Container(_)));
+        assert!(drained(&mut survival_net).is_empty());
+        let mut keys = to_survival.settings.keys.clone();
+        to_survival.handle_game_input(&InputState::new(), &mut keys);
         assert!(to_survival.controller.hitting_block().is_none());
         assert_one_abort_without_stop(&drained(&mut survival_net));
         to_survival.sync_inventory_screen_mode();
+        to_survival.handle_game_input(&InputState::new(), &mut keys);
         assert!(drained(&mut survival_net).is_empty());
 
         // The reverse replacement must obey the same ordering. Start the dig while still in
@@ -53225,13 +54046,16 @@ mod tests {
         to_creative.ui = Ui::Container(Box::new(inventory));
         to_creative.sync_inventory_screen_mode();
         assert!(matches!(to_creative.ui, Ui::Creative(_)));
+        assert!(drained(&mut creative_net).is_empty());
+        let mut keys = to_creative.settings.keys.clone();
+        to_creative.handle_game_input(&InputState::new(), &mut keys);
         assert!(to_creative.controller.hitting_block().is_none());
         assert_one_abort_without_stop(&drained(&mut creative_net));
         to_creative.sync_inventory_screen_mode();
+        to_creative.handle_game_input(&InputState::new(), &mut keys);
         assert!(drained(&mut creative_net).is_empty());
 
-        // A play disconnect is another direct assignment. Reopening the disconnected screen after
-        // the one-shot reset must not manufacture a second ABORT.
+        // A play disconnect is another direct assignment: no ABORT at it, none after it.
         let Some((mut disconnected, _dir, mut disconnected_net)) = client_aimed_at_stone(None)
         else {
             return;
@@ -53243,8 +54067,8 @@ mod tests {
         };
         disconnected.show_disconnected("disconnect.lost", &reason);
         assert!(matches!(disconnected.ui, Ui::Disconnected(_)));
-        assert!(disconnected.controller.hitting_block().is_none());
-        assert_one_abort_without_stop(&drained(&mut disconnected_net));
+        let mut keys = disconnected.settings.keys.clone();
+        disconnected.handle_game_input(&InputState::new(), &mut keys);
         disconnected.show_disconnected("disconnect.lost", &reason);
         assert!(drained(&mut disconnected_net).is_empty());
     }
@@ -53815,6 +54639,245 @@ mod tests {
         assert_eq!(cursor_of(&client), Some(dirt));
     }
 
+    /// The window clicks put on the wire since the last drain: `(window, slot, button, mode)`.
+    fn sent_window_clicks(
+        to_net: &mut tokio::sync::mpsc::UnboundedReceiver<crate::net::ToNet>,
+    ) -> Vec<(u8, i16, u8, u8)> {
+        drained(to_net)
+            .into_iter()
+            .filter_map(|packet| match packet {
+                mc_protocol::play::C2SPlay::ClickWindow(c) => {
+                    Some((c.window_id, c.slot_id, c.used_button, c.mode))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One still left click at a window point (GUI scale 1, so GUI pixels), its press and its
+    /// release a frame apart, through the shell's mouse queue and `handle_screen_input`.
+    fn still_left_click(client: &mut Client, (x, y): (f64, f64)) {
+        let mut input = mc_render::InputState::new();
+        input.on_cursor_moved(x, y);
+        client.handle_screen_input(&mut input, 854, 480);
+        input.on_mouse_button(winit::event::MouseButton::Left, true);
+        client.handle_screen_input(&mut input, 854, 480);
+        input.on_mouse_button(winit::event::MouseButton::Left, false);
+        client.handle_screen_input(&mut input, 854, 480);
+    }
+
+    /// A chest the server opens (window `window_id`, 27 slots) with four dirt in its first slot.
+    fn server_opens_chest_with_dirt(client: &mut Client, window_id: u8) {
+        client.react_to_window(&crate::sync::WindowEvent::Open(
+            mc_protocol::play::s2c::OpenWindow {
+                window_id,
+                inventory_type: "minecraft:chest".to_owned(),
+                window_title: "Chest".to_owned(),
+                slot_count: 27,
+                entity_id: None,
+            },
+        ));
+        let mut items = vec![None; 27 + 36];
+        items[0] = Some(stack_named("dirt", 4));
+        client.react_to_window(&crate::sync::WindowEvent::Items { window_id, items });
+    }
+
+    /// Reported: holding Shift in an inventory sometimes did not shift-click.
+    /// java: `GuiContainer.mouseClicked` (`:416`) takes a click as a shift-click when
+    /// `Keyboard.isKeyDown(42) || Keyboard.isKeyDown(54)`, LWJGL's live key state, and
+    /// `displayGuiScreen` never touches that state (`setIngameNotInFocus` only unpresses the
+    /// `KeyBinding`s). So a Shift held from before the server's window arrived (sneaking up to a
+    /// chest, or Shift pressed while the chest was still opening) shift-clicks in it. The client
+    /// forgot every held modifier as a screen opened, so this click went out as mode 0 (a
+    /// pick-up) until Shift was pressed again.
+    #[test]
+    fn a_shift_held_as_the_server_opens_a_chest_shift_clicks_in_it() {
+        use mc_render::input::Input;
+        use winit::keyboard::KeyCode;
+
+        let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        client.settings.gui_scale = 1;
+        client.ui = Ui::InGame;
+        let mut keys = client.settings.keys.clone();
+        // Shift goes down in game: the raw keyboard, then the sneak binding, as the shell
+        // applies every key edge.
+        client.handle_raw_key(KeyCode::ShiftLeft, true, false, None);
+        shell_edge(&client, &mut keys, Input::Key(KeyCode::ShiftLeft), true);
+        server_opens_chest_with_dirt(&mut client, 3);
+        let _ = drained(&mut to_net);
+
+        // GuiChest at scale 1 in 854x480: guiLeft 339, guiTop 156, slot 0 centred at (355, 182).
+        still_left_click(&mut client, (355.0, 182.0));
+        assert_eq!(
+            sent_window_clicks(&mut to_net),
+            vec![(3, 0, 0, 1)],
+            "Shift was held all along: a mode-1 shift-click"
+        );
+        let Ui::Container(screen) = &client.ui else {
+            panic!("the chest must stay open");
+        };
+        assert_eq!(screen.container.slot_stack(0), None);
+        assert_eq!(screen.container.cursor(), None, "nothing was picked up");
+
+        // Control: once Shift is up, the same click is a plain one.
+        client.handle_raw_key(KeyCode::ShiftLeft, false, false, None);
+        server_opens_chest_with_dirt(&mut client, 4);
+        let _ = drained(&mut to_net);
+        still_left_click(&mut client, (355.0, 182.0));
+        assert_eq!(sent_window_clicks(&mut to_net), vec![(4, 0, 0, 0)]);
+    }
+
+    /// The same report through the inventory key: Shift held, then E. `runTick`'s
+    /// `keyBindInventory` loop opens `GuiInventory` (`Minecraft.java:2092-2101`) and Shift is
+    /// still down in LWJGL, so a click in it is a shift-click. The client forgot Shift as the
+    /// screen opened, and while Shift stays held the OS repeats only E, the last key pressed, so
+    /// nothing brought it back: every click in that inventory was a plain one.
+    #[test]
+    fn a_shift_held_through_the_inventory_key_shift_clicks_in_the_inventory() {
+        use mc_render::input::Input;
+        use winit::keyboard::KeyCode;
+
+        let Some((mut client, _dir, mut to_net)) =
+            client_aimed_at_stone(Some(stack_named("dirt", 4)))
+        else {
+            return;
+        };
+        client.settings.gui_scale = 1;
+        client.ui = Ui::InGame;
+        let mut keys = client.settings.keys.clone();
+        // One key edge as the shell applies it: the raw keyboard, then the bindings.
+        let key = |client: &mut Client, keys: &mut KeyBindings, code, down, typed| {
+            client.handle_raw_key(code, down, false, typed);
+            shell_edge(client, keys, Input::Key(code), down);
+        };
+        key(&mut client, &mut keys, KeyCode::ShiftLeft, true, None);
+        key(&mut client, &mut keys, KeyCode::KeyE, true, Some('e'));
+        client.handle_game_input(&InputState::new(), &mut keys);
+        assert!(
+            matches!(client.ui, Ui::Container(_)),
+            "the inventory key opens GuiInventory"
+        );
+        key(&mut client, &mut keys, KeyCode::KeyE, false, None);
+        let _ = drained(&mut to_net);
+
+        // GuiInventory at scale 1 in 854x480: guiLeft 339, guiTop 157; the first hotbar slot
+        // (window slot 36, where the dirt is) is centred at (355, 307).
+        still_left_click(&mut client, (355.0, 307.0));
+        assert_eq!(
+            sent_window_clicks(&mut to_net),
+            vec![(0, 36, 0, 1)],
+            "Shift was held through E: a mode-1 shift-click"
+        );
+        let Ui::Container(screen) = &client.ui else {
+            panic!("the inventory must stay open");
+        };
+        assert_eq!(screen.container.cursor(), None, "nothing was picked up");
+        assert_eq!(
+            screen.container.slot_stack(9),
+            Some(&stack_named("dirt", 4)),
+            "the hotbar stack moved to the main inventory"
+        );
+    }
+
+    /// Windows sends one key-up for the two Shift keys: none for the first of two held keys to
+    /// go up, one for the second. With both held, then both released, Shift is up. The client
+    /// released only the key that key-up named, so the other stayed held and every later click
+    /// was a shift-click (java: LWJGL 2.9.4's `WindowsKeyboard.poll` releases a Shift key the
+    /// OS reports up before each frame's input, for this case).
+    #[test]
+    fn on_windows_two_shift_keys_released_end_the_shift_click() {
+        use winit::keyboard::KeyCode;
+
+        if !cfg!(windows) {
+            return;
+        }
+        let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        client.settings.gui_scale = 1;
+        server_opens_chest_with_dirt(&mut client, 3);
+        let _ = drained(&mut to_net);
+        client.handle_raw_key(KeyCode::ShiftLeft, true, false, None);
+        client.handle_raw_key(KeyCode::ShiftRight, true, false, None);
+        // Left Shift goes up first: Windows sends nothing. Then Right Shift: one key-up.
+        client.handle_raw_key(KeyCode::ShiftRight, false, false, None);
+        still_left_click(&mut client, (355.0, 182.0));
+        assert_eq!(
+            sent_window_clicks(&mut to_net),
+            vec![(3, 0, 0, 0)],
+            "both Shift keys are up: a plain click"
+        );
+    }
+
+    /// A running video export takes the key presses (Esc cancels it) but lets every key-up reach
+    /// the raw keyboard, where it queues nothing: a Shift (or F3) let go during an export is up
+    /// after it, so the next container click is no shift-click. The export swallowed the key-ups
+    /// too, and the Shift stayed held.
+    #[test]
+    fn a_video_export_takes_key_presses_but_not_key_ups() {
+        use winit::keyboard::KeyCode;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        client.shell_key_event(KeyCode::ShiftLeft, true, false, None, 0);
+        client.shell_key_event(KeyCode::F3, true, false, None, 1);
+        let _ = client.keyboard.drain_presses();
+        client.tw_export_start_for_test();
+        client.shell_key_event(KeyCode::KeyE, true, false, Some('e'), 2);
+        assert!(
+            client.keyboard.drain_presses().is_empty(),
+            "the export takes the press"
+        );
+        assert!(client.keyboard.modifiers().shift && client.debug_f3_held);
+        client.shell_key_event(KeyCode::ShiftLeft, false, false, None, 3);
+        client.shell_key_event(KeyCode::F3, false, false, None, 4);
+        assert!(
+            !client.keyboard.modifiers().shift,
+            "Shift let go during the export"
+        );
+        assert!(!client.debug_f3_held, "F3 let go during the export");
+    }
+
+    /// java: the in-game F3 chords read `Keyboard.isKeyDown(61)` when their key comes
+    /// (`Minecraft.java:1951-2012`), and a screen opening leaves that state alone: F3 held while
+    /// chat opens and closes still makes F3+B toggle the hitboxes. The client forgot F3 as the
+    /// screen opened, so the chord needed F3 pressed again. A focus loss is the control: LWJGL
+    /// releases every key then (`WindowsKeyboard.releaseAll`), and B alone is no chord.
+    #[test]
+    fn an_f3_held_through_a_screen_still_makes_its_chords() {
+        use winit::keyboard::KeyCode;
+
+        let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        client.ui = Ui::InGame;
+        let mut input = InputState::new();
+        client.handle_raw_key(KeyCode::F3, true, false, None);
+        client.handle_screen_input(&mut input, 854, 480);
+        client.open_chat("");
+        client.show_screen(None);
+        assert!(matches!(client.ui, Ui::InGame));
+        let shown = client.debug_bounding_box;
+        let mut tap_b = |client: &mut Client| {
+            client.handle_raw_key(KeyCode::KeyB, true, false, Some('b'));
+            client.handle_raw_key(KeyCode::KeyB, false, false, None);
+            client.handle_screen_input(&mut input, 854, 480);
+        };
+        tap_b(&mut client);
+        assert_eq!(client.debug_bounding_box, !shown, "F3 is still down: F3+B");
+
+        client.note_focus_changed_at(false, Instant::now());
+        client.note_focus_changed_at(true, Instant::now());
+        tap_b(&mut client);
+        assert_eq!(
+            client.debug_bounding_box, !shown,
+            "after a focus loss, B alone"
+        );
+    }
+
     #[test]
     fn touchscreen_mouse_edges_pair_until_the_final_release() {
         let Some((mut client, _dir)) = offline_client() else {
@@ -54221,6 +55284,11 @@ mod tests {
         );
     }
 
+    /// java18: Escape opens the game menu inside the keyboard loop (`Minecraft.java:1904`,
+    /// `:1948`), and the same `runTick` still reaches `sendClickBlockToController(false)`
+    /// (`:2168`), whose `resetBlockRemoving` sends the ABORT (`PlayerControllerMP.java:274-283`).
+    /// The Escape goes the way the shell hands it over: the frame queues it and the tick's
+    /// keyboard loop reads it.
     #[test]
     fn raw_escape_modal_aborts_once_clears_dig_and_cannot_later_stop() {
         use mc_protocol::play::{c2s, C2SPlay};
@@ -54235,7 +55303,10 @@ mod tests {
         assert!(client.controller.hitting_block().is_some());
 
         client.handle_raw_key(KeyCode::Escape, true, false, None);
-        client.handle_screen_input(&mut InputState::new(), 854, 480);
+        let mut input = InputState::new();
+        assert!(client.queue_screen_input(&mut input, 854, 480));
+        let mut keys = client.settings.keys.clone();
+        client.handle_game_input(&input, &mut keys);
         assert!(matches!(client.ui, Ui::Pause(_)));
         assert!(client.controller.hitting_block().is_none());
 
@@ -55485,6 +56556,285 @@ mod tests {
         assert_eq!(screen.servers.get(0).unwrap().ping_ms, 0);
     }
 
+    /// java: 1.8.9 runs the server list's status handler on the Netty thread:
+    /// `NetworkManager.channelRead0` processes S00 and S01 as they are decoded (`OldServerPinger`'s
+    /// handler never hands them to the game thread, and `pingPendingNetworks`, which
+    /// `GuiMultiplayer.updateScreen` calls, only flushes). So `handlePong` reads
+    /// `Minecraft.getSystemTime()` when the Pong arrives, and a game thread that takes the result
+    /// later shows the same number.
+    #[test]
+    fn a_late_game_thread_does_not_lengthen_a_server_list_ping() {
+        use mc_protocol::Packet as _;
+        use mc_ui::screens::multiplayer::server_data::PingState;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let port = listener.local_addr().expect("its address").port();
+        let (pong_sent, pong_was_sent) = std::sync::mpsc::channel();
+        // A status server that answers at once and holds its Pong back 30 ms.
+        client.runtime.handle().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            let (socket, _) = listener.accept().await.expect("the ping connects");
+            let mut conn = mc_protocol::connection::Connection::new(socket);
+            let _handshake = conn.read_packet().await.expect("handshake");
+            conn.set_state(mc_protocol::State::Status).expect("status state");
+            let _request = conn.read_packet().await.expect("status request");
+            conn.send(&mc_protocol::status::Response {
+                json: r#"{"description":"late","version":{"name":"1.8.9","protocol":47},"players":{"online":1,"max":20}}"#.to_owned(),
+            })
+            .await
+            .expect("status response");
+            let (_, mut body) = conn.read_packet().await.expect("ping");
+            let ping = mc_protocol::status::Ping::read(&mut body).expect("ping body");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            conn.send(&mc_protocol::status::Pong {
+                payload: ping.payload,
+            })
+            .await
+            .expect("pong");
+            let _ = pong_sent.send(());
+            // Hold the socket until the client closes it.
+            let _ = conn.read_packet().await;
+        });
+
+        let mut servers = ServerList::new();
+        servers.add(ServerEntry::new("late", format!("127.0.0.1:{port}")));
+        let mut multiplayer = MultiplayerScreen::new(servers);
+        let ctx = ScreenCtx::new(client.resolution(854, 480), 0.0);
+        let language = client.assets.language.clone();
+        multiplayer.init(&ctx, &language);
+        client.ui = Ui::Multiplayer(Box::new(multiplayer));
+        client.drive_pings();
+        pong_was_sent
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the status exchange ran");
+        // The game thread is away 300 ms more (a long frame, a window in the background).
+        std::thread::sleep(Duration::from_millis(300));
+        let row = |client: &Client| {
+            let Ui::Multiplayer(screen) = &client.ui else {
+                panic!("the list stays open");
+            };
+            screen.servers.get(0).expect("the row").clone()
+        };
+        for _ in 0..250 {
+            client.drain_async();
+            let now = row(&client);
+            if now.state == PingState::Ok && now.ping_ms >= 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let row = row(&client);
+        assert_eq!(row.state, PingState::Ok);
+        assert!(
+            (30..300).contains(&row.ping_ms),
+            "the Pong's round trip, not the wait for the game thread: {} ms",
+            row.ping_ms
+        );
+    }
+
+    /// java: `OldServerPinger.handleServerInfo` fills the row as S00 arrives (MOTD, players,
+    /// version, icon) and only then sends C01; `pingToServer` stays -1 until `handlePong`. A
+    /// server whose Pong never comes shows its status beside the no-connection sprite at once,
+    /// not "Pinging..." until the read gives up.
+    #[test]
+    fn a_status_shows_at_once_while_its_pong_is_still_to_come() {
+        use mc_ui::screens::multiplayer::server_data::PingState;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let port = listener.local_addr().expect("its address").port();
+        // A status server that answers the request and never the Ping.
+        let server = client.runtime.handle().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            let (socket, _) = listener.accept().await.expect("the ping connects");
+            let mut conn = mc_protocol::connection::Connection::new(socket);
+            let _handshake = conn.read_packet().await.expect("handshake");
+            conn.set_state(mc_protocol::State::Status).expect("status state");
+            let _request = conn.read_packet().await.expect("status request");
+            conn.send(&mc_protocol::status::Response {
+                json: r#"{"description":"no pong here","version":{"name":"1.8.9","protocol":47},"players":{"online":2,"max":20}}"#.to_owned(),
+            })
+            .await
+            .expect("status response");
+            let _ping = conn.read_packet().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let mut servers = ServerList::new();
+        servers.add(ServerEntry::new("quiet", format!("127.0.0.1:{port}")));
+        let mut multiplayer = MultiplayerScreen::new(servers);
+        let ctx = ScreenCtx::new(client.resolution(854, 480), 0.0);
+        let language = client.assets.language.clone();
+        multiplayer.init(&ctx, &language);
+        client.ui = Ui::Multiplayer(Box::new(multiplayer));
+        client.drive_pings();
+        let row = |client: &Client| {
+            let Ui::Multiplayer(screen) = &client.ui else {
+                panic!("the list stays open");
+            };
+            screen.servers.get(0).expect("the row").clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !row(&client).motd.contains("no pong here") && Instant::now() < deadline {
+            client.drain_async();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.abort();
+        let row = row(&client);
+        assert!(
+            row.motd.contains("no pong here"),
+            "the status shows before its Pong: {:?} {:?}",
+            row.state,
+            row.motd
+        );
+        assert_eq!(row.state, PingState::Ok);
+        assert_eq!(row.ping_ms, -1);
+        assert_eq!(
+            mc_ui::screens::multiplayer::row::ping_tooltip(&row),
+            "(no connection)"
+        );
+    }
+
+    /// java: `ServerListEntryNormal`'s five "Server Pinger" threads only run
+    /// `OldServerPinger.ping`, which resolves the address, connects and queues the handshake and
+    /// the status request; the exchange itself goes on on the Netty thread. Servers that accept
+    /// the connection and then say nothing hold no pinger thread, so the sixth row still gets its
+    /// turn.
+    #[test]
+    fn servers_that_connect_and_stay_silent_do_not_hold_up_the_other_rows() {
+        use mc_ui::screens::multiplayer::server_data::PingState;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (accepted, accepts) = std::sync::mpsc::channel();
+        let mut servers = ServerList::new();
+        let mut silent = Vec::new();
+        for server in 0..6 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+            listener
+                .set_nonblocking(true)
+                .expect("a non-blocking listener");
+            let port = listener.local_addr().expect("its address").port();
+            servers.add(ServerEntry::new(
+                format!("silent {server}"),
+                format!("127.0.0.1:{port}"),
+            ));
+            let accepted = accepted.clone();
+            silent.push(client.runtime.handle().spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                let (socket, _) = listener.accept().await.expect("the ping connects");
+                let _ = accepted.send(server);
+                // Never answer, and keep the connection open.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(socket);
+            }));
+        }
+        let mut multiplayer = MultiplayerScreen::new(servers);
+        // Tall enough for every row to be on screen: only the pinger threads limit them.
+        let ctx = ScreenCtx::new(client.resolution(854, 2000), 0.0);
+        let language = client.assets.language.clone();
+        multiplayer.init(&ctx, &language);
+        assert!(multiplayer
+            .servers
+            .entries()
+            .iter()
+            .all(|entry| entry.state != PingState::Unqueried));
+        client.ui = Ui::Multiplayer(Box::new(multiplayer));
+
+        let mut connected = std::collections::BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while connected.len() < 6 && Instant::now() < deadline {
+            client.drive_pings();
+            client.drain_async();
+            while let Ok(server) = accepts.try_recv() {
+                connected.insert(server);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for task in silent {
+            task.abort();
+        }
+        assert_eq!(connected.len(), 6, "rows that connected: {connected:?}");
+    }
+
+    /// java: the title screen's Multiplayer button shows a new `GuiMultiplayer`, whose `initGui`
+    /// loads `servers.dat` afresh: none of its `ServerData` has been pinged (`field_78841_f`), so
+    /// every row is pinged again when first drawn. A return to the screen already shown (Add
+    /// Server, then its Cancel) keeps what the rows learned.
+    #[test]
+    fn a_new_server_list_pings_again_and_a_return_keeps_the_rows() {
+        use mc_ui::screens::multiplayer::server_data::PingState;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let mut servers = ServerList::new();
+        servers.add(ServerEntry::new("seen", "127.0.0.1:9"));
+        client.servers = servers;
+        let answer = |client: &mut Client| {
+            let Ui::Multiplayer(screen) = &client.ui else {
+                panic!("the list is open");
+            };
+            let generation = screen.ping_generation();
+            let ping = crate::net::ping::parse_status(
+                r#"{"description":"seen","version":{"name":"1.8.9","protocol":47}}"#,
+                Duration::from_millis(42),
+            )
+            .expect("status fixture");
+            client
+                .async_tx
+                .send(AsyncMessage::Ping {
+                    generation,
+                    index: 0,
+                    result: Box::new(Ok(ping)),
+                })
+                .expect("the client receiver remains live");
+            client.drain_async();
+        };
+        let row = |client: &Client| {
+            let Ui::Multiplayer(screen) = &client.ui else {
+                panic!("the list is open");
+            };
+            screen.servers.get(0).expect("the row").clone()
+        };
+
+        client.handle_action(Action::OpenMultiplayer);
+        answer(&mut client);
+        assert_eq!(row(&client).ping_ms, 42);
+
+        // A return to the same list: Add Server, then its Cancel.
+        client.handle_action(Action::OpenAddServer);
+        client.handle_action(Action::Back);
+        let kept = row(&client);
+        assert_eq!(kept.state, PingState::Ok);
+        assert_eq!(kept.ping_ms, 42);
+
+        // The list's Cancel goes to the title screen, whose Multiplayer button shows a new list.
+        client.handle_action(Action::Back);
+        assert!(matches!(client.ui, Ui::MainMenu(_)));
+        client.handle_action(Action::OpenMultiplayer);
+        let fresh = row(&client);
+        assert_eq!(
+            fresh.state,
+            PingState::Unqueried,
+            "a new list pings its rows again"
+        );
+        assert!(fresh.motd.is_empty());
+        assert_eq!(fresh.ping_ms, 0);
+    }
+
     #[test]
     fn lan_beacons_dedupe_and_stale_generations_cannot_repopulate_the_screen() {
         let Some((mut client, _dir)) = offline_client() else {
@@ -55947,11 +57297,13 @@ mod tests {
         );
     }
 
-    /// The live driver path must wake a pending workbench map-extension result when S34 creates
-    /// the exact `map_<damage>` record. The wrong-key and `scale == 4` controls below ensure this
-    /// is not a broad "some map exists" feed or an accidental `<= 4` predicate.
+    /// S34's exact `map_<damage>` record reaches an open workbench, and the next grid write (here
+    /// the server's WindowItems again) reads it, as vanilla's recipe reads the world's `MapData`
+    /// there; the map packet itself recomputes nothing (`handleMaps`). The wrong-key and
+    /// `scale == 4` controls below ensure this is not a broad "some map exists" feed or an
+    /// accidental `<= 4` predicate.
     #[test]
-    fn s34_map_scale_reaches_open_workbench_recipe_by_key_and_signed_byte() {
+    fn s34_map_scale_reaches_the_next_workbench_grid_write_by_key_and_signed_byte() {
         let Some((mut client, _dir)) = offline_client() else {
             return;
         };
@@ -55980,10 +57332,11 @@ mod tests {
                 stack_named("paper", 1)
             });
         }
-        client.react_to_window(&crate::sync::WindowEvent::Items {
+        let grid = crate::sync::WindowEvent::Items {
             window_id: 3,
             items,
-        });
+        };
+        client.react_to_window(&grid);
         assert!(
             matches!(&client.ui, Ui::Container(screen) if screen.container.slot_stack(0).is_none()),
             "missing map data must retain vanilla's client-side non-match"
@@ -56005,6 +57358,7 @@ mod tests {
             .apply_map_packet(&wrong_key)
             .expect("valid map snapshot");
         client.react(&ClientEvent::Maps(Box::new(wrong_key)));
+        client.react_to_window(&grid);
         assert!(
             matches!(&client.ui, Ui::Container(screen) if screen.container.slot_stack(0).is_none()),
             "a map with another map_<id> key must not satisfy the centre stack"
@@ -56026,6 +57380,7 @@ mod tests {
             .apply_map_packet(&scale_four)
             .expect("valid map snapshot");
         client.react(&ClientEvent::Maps(Box::new(scale_four)));
+        client.react_to_window(&grid);
         assert!(
             matches!(&client.ui, Ui::Container(screen) if screen.container.slot_stack(0).is_none()),
             "scale 4 is the exact upper non-match boundary"
@@ -56046,6 +57401,11 @@ mod tests {
             .apply_map_packet(&scale_negative)
             .expect("valid map snapshot");
         client.react(&ClientEvent::Maps(Box::new(scale_negative)));
+        assert!(
+            matches!(&client.ui, Ui::Container(screen) if screen.container.slot_stack(0).is_none()),
+            "the map packet itself recomputes nothing"
+        );
+        client.react_to_window(&grid);
 
         let mut root = mc_nbt::NbtCompound::new();
         root.insert("map_is_scaling", mc_nbt::Nbt::Byte(1));
@@ -56422,10 +57782,11 @@ mod tests {
                 stack_named("paper", 1)
             });
         }
-        client.react_to_window(&crate::sync::WindowEvent::Items {
+        let grid = crate::sync::WindowEvent::Items {
             window_id: 3,
             items,
-        });
+        };
+        client.react_to_window(&grid);
         let old_map = mc_protocol::play::s2c::Maps {
             map_id: 31,
             scale: 3,
@@ -56441,12 +57802,14 @@ mod tests {
             .apply_map_packet(&old_map)
             .expect("valid map snapshot");
         client.react(&ClientEvent::Maps(Box::new(old_map)));
+        // The next grid write reads the new record (the map packet itself recomputes nothing).
+        client.react_to_window(&grid);
         assert!(
             matches!(&client.ui, Ui::Container(screen) if screen.container.slot_stack(0).is_some())
         );
 
         // Dispatch's Respawn path has already replaced the world before the driver event. No
-        // map_31 record remains, so the stale sidecar must be cleared and the result retracted.
+        // map_31 record remains, so the stale sidecar must be cleared.
         client.session.as_mut().expect("session").state_mut().world = mc_world::World::new();
         client.react(&ClientEvent::Respawned {
             dimension: -1,
@@ -56771,7 +58134,7 @@ mod tests {
                     z: 64,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -57092,7 +58455,7 @@ mod tests {
                     z: 64,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -57178,7 +58541,7 @@ mod tests {
                     z: 64,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -57887,7 +59250,7 @@ mod tests {
                     z: 64,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -57953,7 +59316,7 @@ mod tests {
                     z: 64,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -58037,7 +59400,7 @@ mod tests {
                     z: 64,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -59491,7 +60854,7 @@ mod tests {
                     z: 0,
                     yaw: mc_protocol::Angle(0),
                     pitch: mc_protocol::Angle(0),
-                    head_pitch: mc_protocol::Angle(0),
+                    head_yaw: mc_protocol::Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,

@@ -634,13 +634,21 @@ fn the_title_corner_shows_the_account_and_opens_the_screen() {
     // Elsewhere: not taken.
     assert!(!client.acc_title_mouse(5.0, 5.0, 0, true));
 
-    // With the Aero Title Screen mod off the title screen is
-    // vanilla's: the corner's old place (it keeps its last rectangle) takes no click.
+    // The Aero Title Screen mod cannot be switched off: back on the title screen, the corner
+    // still opens the Accounts screen.
     client.show_main_menu();
     assert!(
-        client.mods.settings.set_enabled("aero_title", false),
-        "it was on"
+        !client.mods.settings.set_enabled("aero_title", false),
+        "always on"
     );
+    assert!(client.acc_title_mouse(x, y, 0, true));
+    assert!(client.acc_title_mouse(x, y, 0, false));
+    assert!(matches!(client.ui, Ui::Accounts(_)));
+
+    // On vanilla's title screen (shown to tests only) the corner's old
+    // place (it keeps its last rectangle) takes no click.
+    client.show_main_menu();
+    client.vanilla_title_screen_for_tests();
     assert!(
         !client.acc_title_mouse(x, y, 0, true),
         "no corner on vanilla's title screen"
@@ -650,9 +658,6 @@ fn the_title_corner_shows_the_account_and_opens_the_screen() {
         matches!(client.ui, Ui::MainMenu(_)),
         "the Accounts screen did not open"
     );
-    // Back on: the corner works again.
-    assert!(client.mods.settings.set_enabled("aero_title", true));
-    assert!(client.acc_title_mouse(x, y, 0, true));
 }
 
 /// Pictures of the title corner and the Accounts screen through the real client (`Client::new`

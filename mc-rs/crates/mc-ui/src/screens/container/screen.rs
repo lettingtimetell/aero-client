@@ -622,27 +622,38 @@ pub struct AnvilCostLabel {
     pub color: i32,
 }
 
-/// Legacy villager-trade state carried by `GuiMerchant`. Offers arrive out-of-band on the
-/// `MC|TrList` plugin channel; only the selected index is sent back on `MC|TrSel`.
+/// Legacy villager-trade state carried by `GuiMerchant`: the page it shows. Offers arrive
+/// out-of-band on the `MC|TrList` plugin channel and live in the window's container
+/// ([`Container::merchant_offers`]), the one list vanilla's screen and container both read
+/// (`IMerchant.getRecipes`); only the selected index is sent back on `MC|TrSel`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MerchantArt {
-    /// Server-provided offers in wire order.
-    pub recipes: Vec<super::model::MerchantRecipe>,
-    /// Current `ContainerMerchant.currentRecipeIndex`.
+    /// `GuiMerchant.selectedMerchantRecipe`, which the container's `currentRecipeIndex`
+    /// follows.
     pub selected: usize,
 }
 
 impl MerchantArt {
-    /// The currently selected offer, if the server has sent any offers.
+    /// The selected offer of the window's `offers`, if there is one.
     #[must_use]
-    pub fn selected_recipe(&self) -> Option<&super::model::MerchantRecipe> {
-        self.recipes.get(self.selected)
+    pub fn selected_recipe<'a>(
+        &self,
+        offers: &'a [super::model::MerchantRecipe],
+    ) -> Option<&'a super::model::MerchantRecipe> {
+        offers.get(self.selected)
     }
 
-    /// Select an offer and return the exact legacy `MC|TrSel` payload.
+    /// Select an offer of the window's `offers` and return the exact legacy `MC|TrSel` payload.
+    /// Stepping back is allowed from a page past the list (an empty list leaves one): vanilla's
+    /// previous arrow is enabled whenever the page is past the first (`GuiMerchant.updateScreen`,
+    /// java18 `:90-91`, java17 `:65-66`) and steps back one page (`actionPerformed:114-132`).
     #[must_use]
-    pub fn select(&mut self, index: usize) -> Option<Vec<u8>> {
-        if index >= self.recipes.len() {
+    pub fn select(
+        &mut self,
+        index: usize,
+        offers: &[super::model::MerchantRecipe],
+    ) -> Option<Vec<u8>> {
+        if index >= offers.len() && index >= self.selected {
             return None;
         }
         self.selected = index;
@@ -653,16 +664,16 @@ impl MerchantArt {
     #[must_use]
     // This public name mirrors the vanilla arrow operation and is not an iterator adapter.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Option<Vec<u8>> {
-        self.select(self.selected.saturating_add(1))
+    pub fn next(&mut self, offers: &[super::model::MerchantRecipe]) -> Option<Vec<u8>> {
+        self.select(self.selected.saturating_add(1), offers)
     }
 
     /// Java's previous-offer arrow (`GuiMerchant`'s - button).
     #[must_use]
-    pub fn previous(&mut self) -> Option<Vec<u8>> {
+    pub fn previous(&mut self, offers: &[super::model::MerchantRecipe]) -> Option<Vec<u8>> {
         self.selected
             .checked_sub(1)
-            .and_then(|index| self.select(index))
+            .and_then(|index| self.select(index, offers))
     }
 }
 
@@ -1113,12 +1124,13 @@ impl ContainerArt {
                 }
             }
             ContainerArt::Merchant(merchant) => {
-                draw_merchant_buttons(d, &tex, left, top, merchant);
+                let offers = container.merchant_offers();
+                draw_merchant_buttons(d, &tex, left, top, merchant, offers.len());
                 // java: GuiMerchant draws the disabled cross over each buy slot when the
                 // selected offer cannot be completed; the offer item previews themselves are
                 // drawn after the shared slot pass by ContainerScreen.
                 if merchant
-                    .selected_recipe()
+                    .selected_recipe(offers)
                     .is_some_and(|recipe| recipe.disabled || recipe.uses >= recipe.max_uses)
                 {
                     d.blit(&tex, left + 83, top + 21, 212, 0, 28, 21);
@@ -1431,14 +1443,11 @@ fn draw_merchant_buttons(
     left: i32,
     top: i32,
     merchant: &MerchantArt,
+    offers: usize,
 ) {
     let buttons = [
         (17, merchant.selected > 0, false),
-        (
-            147,
-            merchant.selected.saturating_add(1) < merchant.recipes.len(),
-            true,
-        ),
+        (147, merchant.selected.saturating_add(1) < offers, true),
     ];
     for (x, enabled, next) in buttons {
         let u = if enabled { 176 } else { 200 };
@@ -2558,35 +2567,35 @@ impl ContainerScreen {
         let ContainerArt::Merchant(merchant) = &mut self.art else {
             return Ok(false);
         };
-        let page = merchant.selected;
-        merchant.recipes = recipes;
-        merchant.selected = 0;
-        let first = merchant.recipes.first().cloned();
-        self.hovered_merchant_preview = None;
-        // A 1.7.10 window keeps its page and its output (`screen_v5.rs`).
-        if !self.apply_merchant_list_v5(page) {
-            self.container.set_merchant_recipe(first);
+        // java: the handler only stores the list (`NpcMerchant.setRecipes`), so `GuiMerchant`
+        // keeps its page (only its arrows change it, java18 `actionPerformed:98-133`) and the
+        // container its output (`Container::receive_merchant_offers`). A page past a shorter
+        // list becomes the first: vanilla's screen would throw there, reading that index from
+        // the list (java18 `drawScreen:181-182`, java17 `drawGuiContainerBackgroundLayer:
+        // 117-118`), and the first page matches the same offers as an index past the list
+        // (`MerchantRecipeList.canRecipeBeUsed`, java18 `:27`, java17 `:23`: the whole list).
+        // An empty list keeps the page: both screens skip an empty list (java18 `:147`, `:177`;
+        // java17 `:115`, `:136`).
+        if !recipes.is_empty() && merchant.selected >= recipes.len() {
+            merchant.selected = 0;
         }
+        self.hovered_merchant_preview = None;
+        self.container
+            .receive_merchant_offers(recipes, merchant.selected);
         Ok(true)
     }
 
     /// Select a merchant offer and queue the exact `MC|TrSel` payload.
     pub fn select_merchant_recipe(&mut self, index: usize) -> bool {
-        let (data, recipe) = match &mut self.art {
-            ContainerArt::Merchant(merchant) => {
-                let data = merchant.select(index);
-                (data, merchant.selected_recipe().cloned())
-            }
-            _ => (None, None),
+        let ContainerArt::Merchant(merchant) = &mut self.art else {
+            return false;
         };
-        let Some(data) = data else {
+        let Some(data) = merchant.select(index, self.container.merchant_offers()) else {
             return false;
         };
         self.hovered_merchant_preview = None;
-        // A 1.7.10 container takes the whole list (`screen_v5.rs`).
-        if !self.sync_merchant_offers_v5() {
-            self.container.set_merchant_recipe(recipe);
-        }
+        // `ContainerMerchant.setCurrentRecipeIndex`: the same list, another page.
+        self.container.select_merchant_offer(index);
         self.outgoing_plugins.push(c2s::PluginMessage {
             channel: "MC|TrSel".to_owned(),
             data,
@@ -2697,7 +2706,7 @@ impl ContainerScreen {
             collect(stack);
         }
         if let ContainerArt::Merchant(merchant) = &self.art {
-            if let Some(recipe) = merchant.selected_recipe() {
+            if let Some(recipe) = merchant.selected_recipe(self.container.merchant_offers()) {
                 collect(&recipe.buy_a);
                 if let Some(stack) = &recipe.buy_b {
                     collect(stack);
@@ -2870,7 +2879,7 @@ impl ContainerScreen {
         let ContainerArt::Merchant(merchant) = &self.art else {
             return None;
         };
-        let recipe = merchant.selected_recipe()?;
+        let recipe = merchant.selected_recipe(self.container.merchant_offers())?;
         if self.is_point_in_region(36, 24, 16, 16, x, y) {
             Some(&recipe.buy_a)
         } else if self.is_point_in_region(62, 24, 16, 16, x, y) {
@@ -3627,7 +3636,9 @@ impl ContainerScreen {
 
     fn draw_merchant_recipe(&self, d: &mut DrawList, font: &mut FontRenderer) {
         let Some(recipe) = (match &self.art {
-            ContainerArt::Merchant(merchant) => merchant.selected_recipe(),
+            ContainerArt::Merchant(merchant) => {
+                merchant.selected_recipe(self.container.merchant_offers())
+            }
             _ => None,
         }) else {
             return;
@@ -4903,28 +4914,29 @@ mod tests {
 
         // A matching merchant body is decoded atomically. Truncating it must not replace the
         // already-installed offers or selected recipe.
-        let before = s.art.clone();
+        let installed =
+            |s: &ContainerScreen| (s.art.clone(), s.container.merchant_offers().to_vec());
+        let before = installed(&s);
+        assert_eq!(before.1.len(), 2);
         let mut malformed = mc_protocol::PacketBuffer::new();
         malformed.write_i32(8);
         malformed.write_u8(1);
         assert!(s.apply_merchant_plugin(malformed.as_slice()).is_err());
-        assert_eq!(s.art, before);
+        assert_eq!(installed(&s), before);
     }
 
     #[test]
     fn merchant_recipe_previews_share_the_item_tooltip_path() {
         let mut s = opened(ContainerScreen::merchant(8, "Farmer"));
-        let ContainerArt::Merchant(merchant) = &mut s.art else {
-            unreachable!()
-        };
-        merchant.recipes.push(super::super::model::MerchantRecipe {
+        let offer = super::super::model::MerchantRecipe {
             buy_a: stack("wheat", 20),
             buy_b: Some(stack("coal", 3)),
             sell: stack("emerald", 1),
             uses: 0,
             max_uses: 7,
             disabled: false,
-        });
+        };
+        s.container.set_merchant_offers(&[offer], 0);
 
         for (x, expected) in [
             (36, stack("wheat", 20)),
@@ -4969,10 +4981,7 @@ mod tests {
             .apply_merchant_plugin(empty_refresh.as_slice())
             .expect("zero-offer refresh"));
         assert!(s.hovered_tooltip().is_none(), "refresh clears stale hover");
-        let ContainerArt::Merchant(merchant) = &s.art else {
-            unreachable!()
-        };
-        assert!(merchant.recipes.is_empty());
+        assert!(s.container.merchant_offers().is_empty());
         assert!(s.container.slot_stack(2).is_none());
     }
 

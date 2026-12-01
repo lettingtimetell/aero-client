@@ -1,0 +1,16 @@
+{
+  "name": "mobs_knockback_into_water",
+  "about": "A 1.7.10 client moves remote mobs between packets: a zombie and a chicken on the floor north of the edge world's 3-deep pool are knocked south (S12) and fly, fall, splash and sink by the client's own travel; the zombie then gets S15 moves (eased while it keeps travelling) and a teleport (S18), the chicken a second knockback that throws it against the pool's side.",
+  "world": "edge",
+  "spawn": [10.5, 64.0, -1.5, 90.0, 0.0],
+  "setup": [{"spawnMob": [600, 54, -0.5, 64.0, -0.5, 0.0]}, {"spawnMob": [601, 93, 1.5, 64.0, -0.5, 0.0]}],
+  "watchEntities": [600, 601],
+  "steps": [
+    {"hold": 3},
+    {"note": "knocked into the pool", "in": [{"velocity": [0.0, 0.4, -0.5], "entity": 600}, {"velocity": [0.1, 0.3, -0.6], "entity": 601}], "hold": 20},
+    {"note": "S15 moves while it sinks", "in": [{"relMove": [600, 0, 0, -16]}], "hold": 2},
+    {"in": [{"relMove": [600, 8, -8, -16]}], "hold": 4},
+    {"note": "a teleport", "in": [{"teleport": [600, -0.5, 62.0, -6.5, 0.0, 0.0]}], "hold": 10},
+    {"note": "the chicken thrown against the side", "in": [{"velocity": [0.5, 0.2, 0.0], "entity": 601}], "hold": 15}
+  ]
+}

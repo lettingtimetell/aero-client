@@ -151,6 +151,13 @@ fn model_particle_icon(model: &BakedModel) -> Option<ParticleIcon> {
         .or_else(|| synthetic_particle_icon(model))
 }
 
+/// java: `BlockModelShapes.getTexture`: the model's particle sprite, or the one named for a block
+/// whose renderer is built in (a chest, a sign, a skull, a liquid: no model of its own).
+fn block_particle_icon(model: &BakedModel, block: BlockId) -> Option<ParticleIcon> {
+    model_particle_icon(model)
+        .or_else(|| builtin_block_particle_texture(block).and_then(named_sprite_icon))
+}
+
 /// The atlas rectangle `BlockModelShapes.getTexture(state)` exposes to first-person block
 /// overlays. This intentionally shares the digging-particle resolver: both Java callers ask the
 /// baked model for its particle texture, including the same built-in-renderer fallbacks.
@@ -240,8 +247,7 @@ struct ActualAtlasIcons<'a> {
 impl IconLookup for ActualAtlasIcons<'_> {
     fn block_icon(&self, state: BlockState) -> Option<ParticleIcon> {
         if state == self.state.stored() {
-            let model = actual_block_model(self.state);
-            model_particle_icon(model)
+            block_particle_icon(actual_block_model(self.state), state.block())
         } else {
             AtlasIcons.block_icon(state)
         }
@@ -254,9 +260,7 @@ impl IconLookup for ActualAtlasIcons<'_> {
 
 impl IconLookup for AtlasIcons {
     fn block_icon(&self, state: BlockState) -> Option<ParticleIcon> {
-        let model = mc_assets::model_for(state);
-        model_particle_icon(model)
-            .or_else(|| builtin_block_particle_texture(state.block()).and_then(named_sprite_icon))
+        block_particle_icon(mc_assets::model_for(state), state.block())
     }
 
     fn item_icon(&self, item_id: i32, damage: i32) -> Option<ParticleIcon> {
@@ -432,11 +436,17 @@ impl Client {
             return;
         };
         // java: `RenderGlobal.spawnParticle` culls against `getRenderViewEntity()`'s **feet**.
-        let view_pos = session
+        let mut view_pos = session
             .predictor()
             .map_or(DVec3::ZERO, |predictor| predictor.state.pos);
         let world = &session.state().world;
-        let ignore_range = packet::type_by_id(particle_id).is_some_and(|t| t.ignore_range);
+        let mut ignore_range = packet::type_by_id(particle_id).is_some_and(|t| t.ignore_range);
+        // A 1.7.10 session measures from the eye, with 1.7.10's exemptions
+        // (`app/particles_v5.rs`).
+        if let Some(origin) = session.particle_origin_v5() {
+            view_pos = origin;
+            ignore_range = mc_data::v5::ignores_range_v5(particle_id);
+        }
         // java: `gameSettings.particleSetting` is re-read on every spawn attempt (`:2073`).
         self.particles
             .set_density(ParticleDensity::from_raw(self.settings.particles));

@@ -35,6 +35,7 @@ use std::collections::VecDeque;
 use mc_physics::prediction::PositionCorrection;
 use mc_physics::v5::OutboundV5;
 use mc_protocol::v5::{s2c, S2CPlay5};
+use mc_version::GameVersion;
 
 use super::{Phase, Session};
 use crate::net::{DisconnectReason, ToGame};
@@ -141,6 +142,20 @@ impl InboundV5 {
             self.push(message).is_none(),
             "a test message fits the bound"
         );
+    }
+}
+
+/// The top of the max-health attribute's range in `version`: 1024 in 1.8.9 (java18
+/// `entity/SharedMonsterAttributes.java:18`), `Double.MAX_VALUE` in 1.7.10 (java17 `:19`), so a
+/// 1.7.10 player and a 1.7.10 wither take any max health the server sets. Both versions clamp
+/// below at 0 and let NaN through (java17 `RangedAttribute.clampValue`, java18
+/// `MathHelper.clamp_double`), as `f64::clamp` does.
+#[must_use]
+pub(crate) fn max_health_limit(version: GameVersion) -> f64 {
+    if version.is_1_7_10() {
+        f64::MAX
+    } else {
+        1024.0
     }
 }
 
@@ -396,5 +411,149 @@ mod tests {
         to_game.try_send(time_v5()).expect("room");
         assert!(session.poll_next(&mut Vec::new()));
         assert_eq!(session.inbound_v5.len(), 0, "dropped on a 1.8.9 session");
+    }
+
+    /// java17's max-health attribute has no 1024 cap (`entity/SharedMonsterAttributes.java:19`):
+    /// the 1.7.10 player takes the server's 2048 and its health may rise to it. java18 caps
+    /// both at 1024 (the control, through the 1.8.9 packet path); both clamp below at 0.
+    #[test]
+    fn a_1_7_10_player_takes_a_max_health_past_1024() {
+        use mc_protocol::play::s2c as s2c47;
+
+        for (version, limit) in [
+            (GameVersion::V1_7_10, 2048.0),
+            (GameVersion::V1_8_9, 1024.0),
+        ] {
+            let (handle, _to_game, _to_net) = NetHandle::new_pair();
+            let mut session = Session::with_version(handle, JoinSettings::default(), version);
+            session.phase = Phase::Playing;
+            session.state.local.entity_id = 7;
+            let apply = |session: &mut Session, base_value: f64| {
+                if version.is_1_7_10() {
+                    let packet = S2CPlay5::EntityProperties(s2c::EntityProperties {
+                        entity_id: 7,
+                        properties: vec![s2c::AttributeSnapshot {
+                            key: "generic.maxHealth".to_owned(),
+                            base_value,
+                            modifiers: Vec::new(),
+                        }],
+                    });
+                    session
+                        .inbound_v5
+                        .push_back(ToGame::PacketV5(Box::new(packet)));
+                    assert!(session.apply_next_v5(&mut Vec::new()));
+                } else {
+                    let packet = S2CPlay::EntityProperties(s2c47::EntityProperties {
+                        entity_id: 7,
+                        properties: vec![s2c47::AttributePropertySnapshot {
+                            key: "generic.maxHealth".to_owned(),
+                            base_value,
+                            modifiers: Vec::new(),
+                        }],
+                    });
+                    session.apply_packet(packet, None, &mut Vec::new());
+                }
+            };
+            apply(&mut session, 2048.0);
+            assert_eq!(session.state.local.max_health, limit, "{version:?}");
+            session.state.local.apply_server_health(3000.0);
+            assert_eq!(session.state.local.health, limit, "{version:?} health");
+            apply(&mut session, -1.0);
+            assert_eq!(session.state.local.max_health, 0.0, "{version:?} floor");
+        }
+        assert_eq!(max_health_limit(GameVersion::V1_7_10), f64::MAX);
+        assert_eq!(max_health_limit(GameVersion::V1_8_9), 1024.0);
+    }
+
+    /// A remote player's bed through a 1.7.10 connection's drain: after `S0C` and `S0A` the
+    /// sleeper lies where java17 `EntityPlayer.sleepInBedAt` puts it (`posY = (float)y +
+    /// 0.9375F`, `yOffset` 0.2F) and the server's teleport of the sleeper keeps that offset.
+    #[test]
+    fn a_remote_1_7_10_sleeper_keeps_its_height_through_the_drain() {
+        use mc_math::{BlockPos, DVec3};
+        use mc_protocol::Angle;
+        use mc_world::entity::Position;
+
+        let (handle, _to_game, _to_net) = NetHandle::new_pair();
+        let mut session =
+            Session::with_version(handle, JoinSettings::default(), GameVersion::V1_7_10);
+        session.phase = Phase::Playing;
+        session.state.local.entity_id = 7;
+        let data = vec![0; mc_world::expected_chunk_data_len(1, true, true)];
+        let column = S2CPlay::ChunkData(c47::ChunkData {
+            chunk_x: 0,
+            chunk_z: 0,
+            ground_up_continuous: true,
+            primary_bit_mask: 1,
+            data,
+        });
+        crate::sync::dispatch::apply(&mut session.state, column, &mut Vec::new())
+            .expect("an all-air column");
+        let bed = mc_data::BlockState::new(mc_data::block_by_name("bed").expect("bed"), 0);
+        session.state.world.set_block(BlockPos::new(8, 4, 8), bed);
+        let apply = |session: &mut Session, packet| {
+            session
+                .inbound_v5
+                .push_back(ToGame::PacketV5(Box::new(packet)));
+            assert!(session.apply_next_v5(&mut Vec::new()));
+        };
+        apply(
+            &mut session,
+            S2CPlay5::SpawnPlayer(s2c::SpawnPlayer {
+                entity_id: 40,
+                uuid: uuid::Uuid::from_u128(40),
+                name: "P40".to_owned(),
+                properties: Vec::new(),
+                x: 8 * 32,
+                y: 5 * 32,
+                z: 8 * 32,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                current_item: 0,
+                metadata: Vec::new(),
+            }),
+        );
+        apply(
+            &mut session,
+            S2CPlay5::UseBed(s2c::UseBed {
+                player_id: 40,
+                x: 8,
+                y: 4,
+                z: 8,
+            }),
+        );
+        let tracked = session.state.entities.get(40).expect("tracked");
+        let lying = session
+            .state
+            .world
+            .ecs
+            .get::<&Position>(tracked.entity)
+            .expect("position")
+            .0;
+        let sleep_offset = f64::from(0.2_f32);
+        let expected = DVec3::new(
+            8.5,
+            f64::from(4.0_f32 + 0.9375) - sleep_offset,
+            f64::from(8.0_f32 + 0.9),
+        );
+        assert_eq!(lying, expected);
+
+        // The server's sleeper is at `posY` 4.9375, sent as `floor(4.9375 * 32)`.
+        apply(
+            &mut session,
+            S2CPlay5::EntityTeleport(s2c::EntityTeleport {
+                entity_id: 40,
+                x: 8 * 32 + 16,
+                y: 158,
+                z: 8 * 32 + 29,
+                yaw: Angle(0),
+                pitch: Angle(0),
+            }),
+        );
+        let tracked = session.state.entities.get(40).expect("tracked");
+        assert_eq!(
+            tracked.target_pos.y,
+            158.0 / 32.0 + 0.015_625 - sleep_offset
+        );
     }
 }

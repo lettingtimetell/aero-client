@@ -58,6 +58,7 @@ pub mod handshake;
 pub mod item;
 pub mod login;
 pub mod metadata;
+pub mod nbt_order;
 pub mod packet;
 pub mod play;
 pub mod status;

@@ -258,7 +258,7 @@ pub const HAZARDS: [Hazard; 13] = [
             },
             HazardProof {
                 path: "crates/mc-world/tests/chunk_data_fixture.rs",
-                symbol: "s26_map_chunk_bulk_decodes_multiple_columns_and_sets_dimension_sky_flag",
+                symbol: "s26_map_chunk_bulk_decodes_multiple_columns_with_the_worlds_sky_flag",
             },
         ],
         note: "The both-halves of this hazard are covered: byte order, and the nether-shaped \

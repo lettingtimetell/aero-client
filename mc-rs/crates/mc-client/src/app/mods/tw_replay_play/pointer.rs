@@ -242,8 +242,10 @@ impl PointerCache {
     }
 
     /// Draw the pointer with its tip at `tip` (GUI pixels of a target with `gui_scale` of its
-    /// pixels per GUI pixel), at `size` times its 100% size.
-    pub(crate) fn draw(&mut self, list: &mut DrawList, tip: (i32, i32), gui_scale: i32, size: f32) {
+    /// pixels per GUI pixel), at `size` times its 100% size. The tip is put on a whole pixel of
+    /// the target, so its one-pixel quads are pixels at any scale (a whole scale puts every GUI
+    /// pixel on one already).
+    pub(crate) fn draw(&mut self, list: &mut DrawList, tip: (i32, i32), gui_scale: f64, size: f32) {
         #[cfg(test)]
         if self.legacy {
             draw_legacy(list, tip);
@@ -254,8 +256,11 @@ impl PointerCache {
             self.quads = quads(&rasterize(steps as f32 / SIZE_STEPS));
             self.built = Some(steps);
         }
-        let pixel = 1.0 / gui_scale.max(1) as f32;
-        list.push_transform(Transform::translate(tip.0 as f32, tip.1 as f32).then_scale(pixel));
+        let pixel = 1.0 / gui_scale as f32;
+        let on_pixel = |at: i32| ((f64::from(at) * gui_scale).round() / gui_scale) as f32;
+        list.push_transform(
+            Transform::translate(on_pixel(tip.0), on_pixel(tip.1)).then_scale(pixel),
+        );
         list.append(&self.quads);
         list.pop_transform();
     }
@@ -421,7 +426,7 @@ mod tests {
     fn it_is_built_once_and_drawn_at_the_targets_own_pixels() {
         let mut cache = PointerCache::default();
         let mut list = DrawList::new();
-        cache.draw(&mut list, (100, 50), 3, 1.0);
+        cache.draw(&mut list, (100, 50), 3.0, 1.0);
         let built = cache.cached().vertices().len();
         let buffer = cache.cached().vertices().as_ptr();
         eprintln!("the pointer at 100%: {} quads", built / 6);
@@ -448,11 +453,42 @@ mod tests {
             .expect("pixels");
         assert!((right - (100.0 + (widest + 1) as f32 / 3.0)).abs() < 1e-4);
         // Same size again: nothing rebuilt; another size: rebuilt once.
-        cache.draw(&mut list, (0, 0), 2, 1.0);
+        cache.draw(&mut list, (0, 0), 2.0, 1.0);
         assert_eq!(cache.cached().vertices().as_ptr(), buffer);
         assert_eq!(list.vertices().len(), 2 * built);
-        cache.draw(&mut list, (0, 0), 2, 2.0);
+        cache.draw(&mut list, (0, 0), 2.0, 2.0);
         assert!(cache.cached().vertices().len() > built);
+    }
+
+    /// On a monitor whose GUI scale is not whole the tip goes to the nearest pixel of the target
+    /// and every quad stays on its pixels (a 1440-line monitor at Normal is 8/3).
+    #[test]
+    fn at_a_fractional_scale_it_is_still_made_of_whole_pixels() {
+        let mut cache = PointerCache::default();
+        for scale in [4.0 / 3.0, 8.0 / 3.0, 16.0 / 3.0, 10.0 / 9.0, 1.0, 2.0, 4.0] {
+            for tip in [(0, 0), (100, 50), (101, 51), (959, 539)] {
+                let mut list = DrawList::new();
+                cache.draw(&mut list, tip, scale, 1.0);
+                let left = list
+                    .vertices()
+                    .iter()
+                    .map(|v| v.pos[0])
+                    .fold(f32::MAX, f32::min);
+                assert!(
+                    (f64::from(left) - f64::from(tip.0)).abs() <= 0.5 / scale + 1e-4,
+                    "{scale}: {tip:?} drawn at {left}"
+                );
+                for vertex in list.vertices() {
+                    for at in vertex.pos {
+                        let pixel = f64::from(at) * scale;
+                        assert!(
+                            (pixel - pixel.round()).abs() < 2e-3,
+                            "{scale}, {tip:?}: a corner at pixel {pixel}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

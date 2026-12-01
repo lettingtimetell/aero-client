@@ -808,14 +808,14 @@ fn clicking_the_main_menu_actually_presses_its_buttons() {
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // vanilla's buttons at vanilla's coordinates: the vanilla title screen (the
-    // Aero one's own clicks are tested in `app/mods/aero_title.rs`).
-    common::vanilla_title_screen(dir.path());
     let Some(config) = config(dir.path(), "Dev") else {
         eprintln!("skip: no vanilla jar in this checkout");
         return;
     };
     let mut client = Client::new(config, &mut |_, _| {}).expect("assets");
+    // vanilla's buttons at vanilla's coordinates: the vanilla title screen (the
+    // Aero one's own clicks are tested in `app/mods/aero_title.rs`).
+    common::vanilla_title_screen(&mut client);
     let mut phases = PhaseList::new();
     client.install(&gpu, &mut phases, WIDTH, HEIGHT);
     let mut camera = mc_client::app::driver::menu_camera();

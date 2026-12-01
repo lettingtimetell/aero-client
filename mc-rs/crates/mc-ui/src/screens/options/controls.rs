@@ -506,7 +506,11 @@ impl ControlsScreen {
     }
 }
 
-fn binding_display_name(input: Input) -> String {
+/// The name of a key or mouse button as vanilla shows it.
+///
+/// java: `GameSettings.getKeyDisplayString(int)`.
+#[must_use]
+pub fn binding_display_name(input: Input) -> String {
     match input {
         // java: GameSettings.getKeyDisplayString(int), whose `key >= 256` branch treats the
         // stored value as a character rather than asking LWJGL for a key name.

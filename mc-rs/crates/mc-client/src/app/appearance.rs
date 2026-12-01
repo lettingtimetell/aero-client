@@ -1309,6 +1309,8 @@ pub struct AppearanceState {
     /// hands the state back untouched. Written by `app/mods/x5_cosmetics.rs` on a settings
     /// change only.
     pub(crate) cape_motion: CapeMotion,
+    /// The accounts' own profiles, read for 1.7.10 sessions' local players.
+    pub(crate) own_profiles: super::own_profile_v5::OwnProfiles,
 }
 
 /// Optional segmented-cloth settings. Off preserves vanilla's chase and rigid cape exactly.
@@ -1461,7 +1463,8 @@ impl Default for AppearanceState {
 /// for a whole run of the client. Benchmark tools set it (`optimization/quick_ab.py`, and the
 /// PGO training's `pgo_train.py`): their runs must never reach the network and must draw the
 /// same frames every time, so profile skins stay the defaults and the `<assetsDir>/skins` cache
-/// is neither read nor written. Players never set it. Read once.
+/// is neither read nor written, and a 1.7.10 session does not read the account's own profile
+/// (`own_profile_v5.rs`). Players never set it. Read once.
 fn skin_downloads_disabled_by_env() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("MC_NO_SKIN_DOWNLOADS").is_some_and(|value| value == "1"))
@@ -1505,6 +1508,7 @@ impl AppearanceState {
             player_cape_keys: HashMap::new(),
             cape_chases: HashMap::new(),
             cape_motion: CapeMotion::Vanilla,
+            own_profiles: super::own_profile_v5::OwnProfiles::default(),
         }
     }
 
@@ -1530,6 +1534,11 @@ impl AppearanceState {
     #[must_use]
     pub fn worker_running(&self) -> bool {
         self.worker_running
+    }
+
+    /// Whether the download worker may start at all.
+    pub(crate) fn downloads_enabled(&self) -> bool {
+        self.downloads_enabled
     }
 
     /// Marks a skin key as resident on the GPU.
@@ -1762,7 +1771,10 @@ fn player_profile(
     players: &crate::sync::PlayerList,
     uuid: Uuid,
 ) -> Option<(&str, std::sync::Arc<ProfileTextures>)> {
-    let info = players.get(&uuid)?;
+    let Some(info) = players.get(&uuid) else {
+        // A 1.7.10 session's list has no rows; its local player's profile is the account's own.
+        return players.own_profile(uuid);
+    };
     // Render/UI only: never an RSA check inside a frame. `None` while the background verifier
     // works is the same "not ready yet" every caller already handles (HITCH-1).
     info.trusted_textures.try_profile(&info.properties)
@@ -1980,6 +1992,12 @@ fn player_skin_for_profile(
     });
     state.mark_uploaded(&key);
     Some(key)
+}
+
+/// The CAPE URL of the profile [`player_cape_for_player`] draws for `uuid`.
+pub(crate) fn player_cape_url(players: &crate::sync::PlayerList, uuid: Uuid) -> Option<String> {
+    let (_, profile) = player_profile(players, uuid)?;
+    profile.cape_url.clone()
 }
 
 /// Upload a ready profile CAPE for one player, returning its profile/kind-safe entity texture key.

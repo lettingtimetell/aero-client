@@ -1,0 +1,21 @@
+{
+  "name": "window_enchanting",
+  "about": "An enchanting table: right-click, S2D (empty, not provided), S30, the cursor S2F, an S2F per filled slot and the three level S31s on opening, the player's level (S1F); a sword in (C0E), the server's levels, a click on the third option (C11), the enchanted result and the spent levels; a click on an option the player cannot afford sends nothing; closed with Escape.",
+  "world": "room",
+  "spawn": [14.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}, {"experience": [0.0, 30, 1395]}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the enchanting table", "look": [0.0, 35.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [5, 4, 9]}, {"windowItems": [5, 37], "items": [[28, 276, 1]]}, {"slot": -1, "window": -1}, {"slot": 28, "window": 5, "item": 276}, {"windowProperty": [5, 0, 0]}, {"windowProperty": [5, 1, 0]}, {"windowProperty": [5, 2, 0]}], "hold": 2},
+    {"note": "the sword in", "click": [{"slot": 28, "button": 0}], "hold": 1},
+    {"click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"note": "the server's levels", "in": [{"transaction": [5, 1, true]}, {"transaction": [5, 2, true]}, {"windowProperty": [5, 0, 6]}, {"windowProperty": [5, 1, 17]}, {"windowProperty": [5, 2, 30]}], "hold": 2},
+    {"note": "the third option", "point": [114, 61], "hold": 2},
+    {"note": "enchanted, levels spent", "in": [{"slot": 0, "window": 5, "item": 276}, {"experience": [0.0, 0, 0]}, {"windowProperty": [5, 0, 0]}, {"windowProperty": [5, 1, 0]}, {"windowProperty": [5, 2, 0]}], "hold": 2},
+    {"note": "the server offers again; the first option is too dear now", "in": [{"windowProperty": [5, 0, 6]}, {"windowProperty": [5, 1, 17]}, {"windowProperty": [5, 2, 30]}], "hold": 1},
+    {"point": [114, 23], "hold": 2},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 3}
+  ]
+}

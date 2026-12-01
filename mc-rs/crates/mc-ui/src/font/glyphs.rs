@@ -144,6 +144,35 @@ pub fn measure_ascii_widths(rgba: &[u8], width: u32, height: u32) -> [i32; 256] 
     char_width
 }
 
+/// Which of `ascii.png`'s 256 cells hold any drawing: a pixel with non-zero alpha anywhere in
+/// the cell (the area a default glyph's quad samples). Not vanilla: with "Unicode font for
+/// symbols" on, a character whose cell is empty is drawn from the unicode font. Vanilla's own
+/// sheet leaves only the NUL cells (25-31, 255) and the space empty.
+///
+/// A size that is not a 16 x 16 grid yields all `false`, as [`measure_ascii_widths`] yields
+/// zero widths.
+#[must_use]
+pub fn measure_ascii_ink(rgba: &[u8], width: u32, height: u32) -> [bool; 256] {
+    let mut inked = [false; 256];
+    let (cell_w, cell_h) = (width / 16, height / 16);
+    if cell_w == 0 || cell_h == 0 {
+        return inked;
+    }
+    let alpha = |x: u32, y: u32| {
+        let index = (u64::from(y) * u64::from(width) + u64::from(x)) * 4 + 3;
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| rgba.get(index))
+            .copied()
+            .unwrap_or(0)
+    };
+    for (cell, slot) in inked.iter_mut().enumerate() {
+        let (x0, y0) = ((cell as u32 % 16) * cell_w, (cell as u32 / 16) * cell_h);
+        *slot = (y0..y0 + cell_h).any(|y| (x0..x0 + cell_w).any(|x| alpha(x, y) != 0));
+    }
+    inked
+}
+
 /// The two baked width tables, plus the decoded `ascii.png` pixels.
 ///
 /// Construct with [`FontData::load`] (from a [`ResourceManager`]) or [`FontData::from_parts`]
@@ -153,6 +182,8 @@ pub struct FontData {
     glyph_widths: Box<[u8; 0x1_0000]>,
     ascii_rgba: Vec<u8>,
     ascii_size: (u32, u32),
+    /// [`measure_ascii_ink`] of the loaded sheet.
+    ascii_inked: [bool; 256],
 }
 
 impl std::fmt::Debug for FontData {
@@ -233,16 +264,19 @@ impl FontData {
         let glyph_widths: Box<[u8; 0x1_0000]> = glyph_widths
             .try_into()
             .map_err(|_| UiError::GlyphSizes(glyph_sizes.len()))?;
+        let ascii_inked = measure_ascii_ink(&ascii_rgba, ascii_size.0, ascii_size.1);
         Ok(Self {
             char_widths,
             glyph_widths,
             ascii_rgba,
             ascii_size,
+            ascii_inked,
         })
     }
 
     fn reload_sheet_from_png(&mut self, ascii_png: &[u8], sheet: &str) -> Result<(), UiError> {
         let (char_widths, ascii_rgba, ascii_size) = decode_ascii(ascii_png, sheet)?;
+        self.ascii_inked = measure_ascii_ink(&ascii_rgba, ascii_size.0, ascii_size.1);
         self.char_widths = char_widths;
         self.ascii_rgba = ascii_rgba;
         self.ascii_size = ascii_size;
@@ -253,6 +287,13 @@ impl FontData {
     #[must_use]
     pub fn char_widths(&self) -> &[i32; 256] {
         &self.char_widths
+    }
+
+    /// Whether cell `index` (a position in [`FONT_CHARS`]) of the loaded `ascii.png` holds any
+    /// drawing ([`measure_ascii_ink`]). `false` past 255.
+    #[must_use]
+    pub fn ascii_cell_inked(&self, index: usize) -> bool {
+        self.ascii_inked.get(index).copied().unwrap_or(false)
     }
 
     /// The raw `glyph_sizes.bin` bytes, indexed by BMP code point.
@@ -287,11 +328,18 @@ impl FontData {
     // java: FontRenderer.java:300 / :678
     #[must_use]
     pub fn unicode_nibbles(&self, unit: u16) -> (i32, i32) {
-        let b = i32::from(self.glyph_widths[unit as usize] as i8);
-        let start = ((b as u32) >> 4) as i32;
-        let end = b & 15;
-        (start, end)
+        unicode_nibbles_of(self.glyph_widths[unit as usize])
     }
+}
+
+/// [`FontData::unicode_nibbles`] of one `glyph_sizes.bin` byte, Java's sign extension included.
+// java: FontRenderer.java:300 / :678
+#[must_use]
+pub fn unicode_nibbles_of(byte: u8) -> (i32, i32) {
+    let b = i32::from(byte as i8);
+    let start = ((b as u32) >> 4) as i32;
+    let end = b & 15;
+    (start, end)
 }
 
 type DecodedAscii = ([i32; 256], Vec<u8>, (u32, u32));

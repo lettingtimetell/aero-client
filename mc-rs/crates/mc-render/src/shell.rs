@@ -390,6 +390,13 @@ pub trait ShellApp {
     ///
     /// Defaults to doing nothing, so an app that never asks behaves exactly as before.
     fn monitor_refresh_changed(&mut self, _refresh_millihertz: Option<u32>) {}
+    /// The size in physical pixels of the monitor the window is on (`None` when the platform does
+    /// not report one). Called before the first frame and again whenever it changes: the window
+    /// moved to another monitor, or the monitor's resolution changed. The client sizes its GUI by
+    /// the monitor's height.
+    ///
+    /// Defaults to doing nothing, so an app that never asks behaves exactly as before.
+    fn monitor_size_changed(&mut self, _size: Option<(u32, u32)>) {}
     /// The window's scale factor (the desktop's display scaling, 1.0 at 100%). Called before the
     /// first frame and again whenever it changes (a move to a monitor with other scaling, or a
     /// change of the setting). The replay viewer draws the recorded mouse pointer at the size
@@ -494,6 +501,7 @@ impl Shell {
             // The first frame reports the monitor the window opened on.
             monitor_dirty: true,
             reported_refresh: None,
+            reported_monitor_size: None,
             reported_scale: None,
             background: BackgroundWait::default(),
             icon_sizes: None,
@@ -556,6 +564,73 @@ impl Shell {
             input_to_present: runner.input_to_present.summary(),
         })
     }
+}
+
+/// A monitor's size in physical pixels, or `None` when it cannot be read. winit's own query panics
+/// when the monitor is gone, and that is exactly when windows are moved, resized and refocused.
+#[cfg(windows)]
+fn monitor_size(monitor: &winit::monitor::MonitorHandle) -> Option<(u32, u32)> {
+    use winit::platform::windows::MonitorHandleExtWindows;
+
+    monitor_info::size(monitor.hmonitor())
+}
+
+/// The other platforms' queries cannot fail.
+#[cfg(not(windows))]
+fn monitor_size(monitor: &winit::monitor::MonitorHandle) -> Option<(u32, u32)> {
+    Some(monitor.size().into())
+}
+
+/// The one Win32 call [`monitor_size`] needs.
+#[cfg(windows)]
+mod monitor_info {
+    use std::ffi::c_void;
+
+    /// `RECT`, in physical pixels.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    /// `MONITORINFO`.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Info {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        /// `BOOL GetMonitorInfoW(HMONITOR hMonitor, LPMONITORINFO lpmi)`.
+        fn GetMonitorInfoW(monitor: *mut c_void, info: *mut Info) -> i32;
+    }
+
+    /// The monitor's rectangle, `None` when it is gone.
+    pub(super) fn size(handle: isize) -> Option<(u32, u32)> {
+        let mut info = Info {
+            size: std::mem::size_of::<Info>() as u32,
+            ..Info::default()
+        };
+        // SAFETY: `info` is an initialised `MONITORINFO` that says its own size and outlives the
+        // call; a stale handle makes the call fail, which is what the result says.
+        let found = unsafe { GetMonitorInfoW(handle as *mut c_void, &mut info) } != 0;
+        let rect = info.monitor;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        (found && width > 0 && height > 0).then_some((width as u32, height as u32))
+    }
+}
+
+/// Records `now` as the value last reported to the app and says whether it is news: nothing was
+/// reported yet, or something else was.
+fn newly_reported<T: PartialEq + Copy>(reported: &mut Option<T>, now: T) -> bool {
+    reported.replace(now) != Some(now)
 }
 
 struct Live {
@@ -629,6 +704,8 @@ struct Runner<'a, A: ShellApp> {
     monitor_dirty: bool,
     /// The refresh rate last reported to the app (`None`: nothing reported yet).
     reported_refresh: Option<Option<u32>>,
+    /// The monitor size last reported to the app (`None`: nothing reported yet).
+    reported_monitor_size: Option<Option<(u32, u32)>>,
     /// The scale factor last reported to the app (`None`: nothing yet).
     reported_scale: Option<f64>,
     /// Whether the window is minimized, and the next frame's wait while the
@@ -875,9 +952,10 @@ impl<A: ShellApp> Runner<'_, A> {
         true
     }
 
-    /// Tell the app the window's monitor refresh rate when it may have changed. One `bool` test
-    /// on every other frame; the OS query runs only after a move, a DPI change, a resize or a
-    /// fullscreen switch, and the app hears only real changes.
+    /// Tell the app the window's monitor refresh rate and size when they may have changed. One
+    /// `bool` test on every other frame; the OS query runs only after a move, a DPI change, a
+    /// resize, a focus gain (the display settings may have changed meanwhile) or a fullscreen
+    /// switch, and the app hears only real changes.
     fn report_monitor_refresh(&mut self) {
         if !std::mem::take(&mut self.monitor_dirty) {
             return;
@@ -885,12 +963,20 @@ impl<A: ShellApp> Runner<'_, A> {
         let Some(state) = self.state.as_ref() else {
             return;
         };
-        let refresh = state
-            .window
-            .current_monitor()
+        let monitor = state.window.current_monitor();
+        let refresh = monitor
+            .as_ref()
             .and_then(|monitor| monitor.refresh_rate_millihertz());
+        let size = monitor.as_ref().and_then(monitor_size);
+        // A monitor that cannot be read right now (unplugged, changing mode) keeps the last answer:
+        // a guess would resize the GUI under the player.
+        let unreadable = size.is_none() && matches!(self.reported_monitor_size, Some(Some(_)));
         // Read on the same occasions (a DPI change sets the flag too).
         let scale = state.window.scale_factor();
+        if !unreadable && newly_reported(&mut self.reported_monitor_size, size) {
+            tracing::info!(?size, "window monitor size");
+            self.app.monitor_size_changed(size);
+        }
         if self.reported_refresh != Some(refresh) {
             self.reported_refresh = Some(refresh);
             tracing::info!(refresh_rate_millihertz = ?refresh, "window monitor refresh rate");
@@ -3124,6 +3210,10 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
                     tracing::debug!(focused, "background frame woken");
                 }
                 self.input.on_focus(focused);
+                // Display settings (the monitor's resolution) are changed in another window.
+                if focused {
+                    self.monitor_dirty = true;
+                }
                 if !focused {
                     // The pointer goes back to the desktop now; the next
                     // focused frame grabs again if the game still wants it (`apply_cursor`).
@@ -3152,14 +3242,16 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
                     self.next_input_sequence = self.next_input_sequence.wrapping_add(1);
                     self.app.on_key_event(&event, sequence);
                     if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
-                        let pressed = event.state.is_pressed();
-                        if let Some(input) = self.input.on_key(code, pressed, event.repeat) {
-                            self.settings.keys.set_state_when_input_allowed(
-                                input,
-                                pressed,
-                                self.app.game_input_allowed(),
-                            );
-                        }
+                        // Held keys and bindings together (a Shift key-up on Windows lets go of
+                        // both Shift keys in each).
+                        crate::input::apply_key_edge(
+                            &mut self.input,
+                            &mut self.settings.keys,
+                            code,
+                            event.state.is_pressed(),
+                            event.repeat,
+                            self.app.game_input_allowed(),
+                        );
                     }
                 }
             }
@@ -3435,6 +3527,8 @@ mod tests {
         let mut listener = Bare;
         listener.monitor_refresh_changed(Some(144_000));
         listener.monitor_refresh_changed(None);
+        listener.monitor_size_changed(Some((2560, 1440)));
+        listener.monitor_size_changed(None);
         // No background cap: an unfocused or minimized window is paced by
         // the limiter at `effective_frame_cap`, exactly as before.
         assert_eq!(app.background_frame_cap(false), None);
@@ -3605,6 +3699,29 @@ mod tests {
         assert!(motion.contains("if self.focused"));
     }
 
+    /// The keyboard arm hands each key edge, after the app, to `input::apply_key_edge` and to
+    /// nothing else, so the held keys and the bindings follow Windows' one key-up for both Shift
+    /// keys in both versions (the rule itself is tested in `input.rs`; a key event cannot be built
+    /// outside winit, so the wiring is read from the source).
+    #[test]
+    fn the_keyboard_arm_applies_key_edges_through_apply_key_edge() {
+        let source = include_str!("shell.rs");
+        let keyboard = source
+            .split_once("WindowEvent::KeyboardInput")
+            .expect("keyboard arm")
+            .1
+            .split_once("WindowEvent::MouseInput")
+            .expect("end of keyboard arm")
+            .0;
+        let app = keyboard.find("self.app.on_key_event(").expect("app hook");
+        let shell = keyboard
+            .find("crate::input::apply_key_edge(")
+            .expect("edge");
+        assert!(app < shell, "{app} {shell}");
+        assert_eq!(keyboard.matches("apply_key_edge(").count(), 1);
+        assert!(!keyboard.contains(".on_key(") && !keyboard.contains(".set_state"));
+    }
+
     /// The frame cap is app-owned because the live client can switch between the worldless
     /// 30-FPS menu cap and its current settings after the shell's startup settings were cloned.
     /// Keep this CPU-only source contract beside the other `Runner::draw` ordering control so a
@@ -3658,6 +3775,68 @@ mod tests {
         assert!(events.contains("WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged"));
         assert_eq!(events.matches("self.monitor_dirty = true;").count(), 2);
         assert!(draw.contains("!= fullscreen_before"));
+    }
+
+    /// A monitor that is gone has no size, rather than a panic: winit's own query would unwrap a
+    /// failed `GetMonitorInfoW`.
+    #[cfg(windows)]
+    #[test]
+    fn a_monitor_that_is_gone_has_no_size() {
+        for handle in [0, 0x1234, -1] {
+            assert_eq!(monitor_info::size(handle), None, "{handle}");
+        }
+    }
+
+    /// The monitor's size reaches the app in the same report, before the first frame, and only
+    /// when it changed: a window moved to a monitor of another size (or whose resolution changed)
+    /// is news, one moved about on its own monitor is not.
+    #[test]
+    fn the_monitor_size_is_reported_with_the_refresh_rate_and_only_when_it_changes() {
+        let source = include_str!("shell.rs");
+        let report = source
+            .split_once("fn report_monitor_refresh(&mut self)")
+            .expect("the report")
+            .1
+            .split_once("fn should_stop")
+            .expect("its end")
+            .0;
+        let size = report
+            .find("self.app.monitor_size_changed(size);")
+            .expect("the size report");
+        let refresh = report
+            .find("self.app.monitor_refresh_changed(refresh);")
+            .expect("the refresh report");
+        assert!(size < refresh);
+        assert!(report.contains("newly_reported(&mut self.reported_monitor_size, size)"));
+        // Coming back to the window asks again: the display settings may have changed.
+        let focused = source
+            .split_once("WindowEvent::Focused(focused) =>")
+            .expect("the focus arm")
+            .1
+            .split_once("WindowEvent::KeyboardInput")
+            .expect("its end")
+            .0;
+        assert!(focused.contains("if focused {\n                    self.monitor_dirty = true;"));
+
+        let mut reported = None;
+        let told: Vec<bool> = [
+            Some((1920, 1080)),
+            Some((1920, 1080)),
+            Some((2560, 1440)),
+            Some((2560, 1440)),
+            None,
+            None,
+            Some((1920, 1080)),
+        ]
+        .into_iter()
+        .map(|size: Option<(u32, u32)>| newly_reported(&mut reported, size))
+        .collect();
+        assert_eq!(told, [true, false, true, false, true, false, true]);
+        assert_eq!(reported, Some(Some((1920, 1080))));
+        assert!(
+            newly_reported(&mut None, None::<(u32, u32)>),
+            "a platform without monitors is told once too"
+        );
     }
 
     /// `winit::event::KeyEvent` cannot be constructed outside the `winit` crate — its

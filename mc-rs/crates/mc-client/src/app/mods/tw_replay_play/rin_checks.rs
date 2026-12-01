@@ -287,7 +287,7 @@ fn the_pointer_comes_back_in_the_inventorys_own_gui_scale() {
     client
         .mods
         .settings
-        .set_choice("independent_gui", "inventory_scale", 2);
+        .set_choice("independent_gui", "inventory_scale", 1);
     set_layout(&mut client, true, true);
     let one = [effect("Speed", 0)];
     let (records, ctx, live_mouse, live_left, live_list) =

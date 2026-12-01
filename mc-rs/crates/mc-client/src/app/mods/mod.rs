@@ -46,6 +46,8 @@ pub(crate) mod w3_sky;
 pub(crate) mod w4_fog_vignette;
 pub(crate) mod w5_grass;
 pub(crate) mod w9_spotify;
+// Discord Rich Presence: the presence's switch, status and exit.
+pub(crate) mod discord_presence;
 // ---- the Aero title screen -----------------------
 pub(crate) mod aero_title;
 // ---- One marker per lane ---------
@@ -93,6 +95,8 @@ pub(crate) mod w18_fb;
 pub(crate) mod w18_pb;
 // Symbol shadows (the Chat mod's option).
 pub(crate) mod w18_fa;
+// The unicode font for symbols (the Chat mod's option).
+pub(crate) mod w28_symbols;
 // GUI container sheets prewarmed at install.
 pub(crate) mod w19_o2;
 // Tests of the F3 memory figures (OS counters).
@@ -110,6 +114,11 @@ pub(crate) mod background_fps;
 // The version the client plays (1.8.9 or 1.7.10): the title screen's slider, the mod menu's
 // Game version row, `--gameVersion`, and what a connection takes from them.
 pub(crate) mod game_version;
+// 2026-11-28: View Bobbing Strength and Held Item Name against the vanilla code they change.
+#[cfg(test)]
+mod mhud_checks;
+// The Crosshair mod's custom images.
+pub(crate) mod w28_crosshair;
 
 /// A change is written once settings have been still for this long...
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -572,6 +581,10 @@ impl Client {
         if self.mods.settings.catalog()[index].id == game_version::MENU_MOD_ID {
             self.fill_game_version_row(index);
         }
+        // The Crosshair mod's custom image row.
+        if self.mods.settings.catalog()[index].id == "crosshair" {
+            self.fill_crosshair_rows(index);
+        }
     }
 
     /// Write unsaved mod settings now (shutdown).
@@ -627,7 +640,7 @@ impl Client {
             data: &self.mods.hud_data,
             settings: &self.mods.settings,
             screen: (ctx.width as f32, ctx.height as f32),
-            pixel_scale: ctx.resolution.scale_factor() as f32,
+            pixel_scale: ctx.resolution.pixel_scale() as f32,
             editing,
         };
         if under_debug {
@@ -688,6 +701,9 @@ impl Client {
             }));
         data.effects.sort_unstable_by_key(|effect| effect.id);
         self.m1.publish(data);
+        // A replay being watched: the recorded player's clicks, FPS and
+        // reach replace the viewer's (one `Option` test otherwise)
+        tw_replay_play::mhud::fill_hud(&mut self.tw_play, &mut self.m1, data);
         self.m2.fill(data, &self.hud, self.sidebar_cache.as_ref());
         // The Spotify widget (a `bool` while the mod is off)
         self.w9.fill_hud(&mut data.spotify);
@@ -873,7 +889,7 @@ impl Client {
                 resolution.scaled_width() as f32,
                 resolution.scaled_height() as f32,
             ),
-            resolution.scale_factor().max(1) as f32,
+            resolution.pixel_scale() as f32,
         );
         let Ui::ModMenu(screen) = &mut self.ui else {
             return;

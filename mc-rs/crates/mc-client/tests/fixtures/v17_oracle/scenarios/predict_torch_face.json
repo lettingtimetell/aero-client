@@ -1,0 +1,12 @@
+{
+  "name": "predict_torch_face",
+  "about": "A torch on the west face of glass, which cannot hold it, beside a stone wall to the north: 1.7.10's BlockTorch.onBlockPlaced keeps the item metadata, 0, a torch drawn and traced standing; 1.8.9 scans the walls and hangs it on the stone (3).",
+  "world": "predict",
+  "spawn": [12.5, 64.0, 2.5, 270.0, 24.1],
+  "setup": [{"slot": 36, "item": 50, "count": 64}],
+  "watch": [[14, 64, 2]],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

@@ -1366,3 +1366,378 @@ fn a_symbol_shadows_change_drops_the_run_cache_and_moves_the_layout_generation()
         "and the new runs are cached again"
     );
 }
+
+// ---- "Unicode font for symbols" ---------------------------------------------------------------
+
+/// `glyph_sizes.bin` with vanilla 1.8.9's bytes for the example symbols (`˂ ˃` 0x25,
+/// `˄ ˅` 0x17, `▲ ▼` 0x16) and for `A` and `é` (both 0x16), every other code point absent.
+fn symbol_glyph_sizes() -> Vec<u8> {
+    let mut v = vec![0u8; 0x1_0000];
+    for (unit, byte) in [
+        (0x02C2, 0x25),
+        (0x02C3, 0x25),
+        (0x02C4, 0x17),
+        (0x02C5, 0x17),
+        (0x25B2, 0x16),
+        (0x25BC, 0x16),
+        (0x0041, 0x16),
+        (0x00E9, 0x16),
+    ] {
+        v[unit] = byte;
+    }
+    v
+}
+
+/// An `ascii.png` inked like [`synthetic_ascii_png`] (every glyph 5 wide), except for the cells
+/// vanilla's own sheet leaves empty (NUL at 25-31 and 255, the space at 32) and `blank`, the
+/// cells a resource pack left empty.
+fn pack_ascii_png(blank: &[usize]) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(128, 128);
+    for cell in 0..256usize {
+        if (25..=32).contains(&cell) || cell == 255 || blank.contains(&cell) {
+            continue;
+        }
+        let (cx, cy) = ((cell as u32 % 16) * 8, (cell as u32 / 16) * 8);
+        for col in 0..4 {
+            img.put_pixel(cx + col, cy + 2, image::Rgba([255, 255, 255, 255]));
+        }
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode");
+    buf.into_inner()
+}
+
+fn pack_font(blank: &[usize]) -> FontRenderer {
+    let data = FontData::from_parts(&pack_ascii_png(blank), &symbol_glyph_sizes())
+        .expect("synthetic pack font");
+    FontRenderer::new(data, false, false)
+}
+
+/// The sheet each glyph of `text` is drawn from, and the string's measured width.
+fn glyph_sources(font: &mut FontRenderer, text: &str) -> (Vec<FontTexture>, i32) {
+    let mut mesh = TextMesh::new();
+    font.draw_string(&mut mesh, text, 0.0, 0.0, -1, false);
+    let sheets = mesh.glyphs.iter().map(|glyph| glyph.texture).collect();
+    (sheets, font.string_width(text))
+}
+
+/// The example symbols `˄ ˅ ˂ ˃ ▲ ▼` are not among `ascii.png`'s 256 characters, so vanilla
+/// already draws them from the unicode pages (`renderChar`: `indexOf(c) == -1`). The setting
+/// leaves them exactly as they are: same pages, same widths, same quads.
+#[test]
+fn the_example_symbols_come_from_the_unicode_pages_with_the_setting_on_or_off() {
+    let examples = "\u{2c4}\u{2c5}\u{2c2}\u{2c3}\u{25b2}\u{25bc}";
+    let blanks: [&[usize]; 2] = [&[], &[65, 130]];
+    for blank in blanks {
+        let mut font = pack_font(blank);
+        for unit in examples.encode_utf16() {
+            assert_eq!(font_char_index(unit), -1, "{unit:#x} is not on the sheet");
+        }
+        let expected = (
+            [0x02, 0x02, 0x02, 0x02, 0x25, 0x25]
+                .map(FontTexture::UnicodePage)
+                .to_vec(),
+            4 + 4 + 3 + 3 + 4 + 4,
+        );
+        assert_eq!(glyph_sources(&mut font, examples), expected);
+        let mut off = TextMesh::new();
+        font.draw_string(&mut off, examples, 3.0, 4.0, -1, true);
+        font.set_unicode_symbols(true);
+        assert_eq!(glyph_sources(&mut font, examples), expected);
+        let mut on = TextMesh::new();
+        font.draw_string(&mut on, examples, 3.0, 4.0, -1, true);
+        assert_eq!(on, off);
+    }
+}
+
+/// A pack whose `ascii.png` leaves `A` and `é` empty: vanilla (setting off) draws nothing for
+/// them and advances one pixel each; on, they come from the unicode font with its widths. A
+/// letter the pack did draw keeps the pack's glyph.
+#[test]
+fn a_character_the_pack_left_blank_comes_from_the_unicode_font_with_the_setting_on() {
+    let e_acute = font_char_index(0xE9) as usize;
+    assert_eq!((font_char_index(0x41), e_acute), (65, 130));
+    let mut font = pack_font(&[65, e_acute]);
+    assert!(!font.unicode_symbols(), "off by default");
+    assert!(!font.data().ascii_cell_inked(65) && font.data().ascii_cell_inked(66));
+
+    // Off: vanilla. The blank cells measure 1 (the width scan finds no ink).
+    assert_eq!(
+        glyph_sources(&mut font, "A\u{e9}B"),
+        (vec![FontTexture::Ascii; 3], 1 + 1 + 5)
+    );
+    let generation = font.layout_generation();
+    font.set_unicode_symbols(true);
+    assert_ne!(
+        font.layout_generation(),
+        generation,
+        "cached layouts are redone"
+    );
+    // On: the unicode glyphs (page 00) and their widths (0x16: 4 each); `B` stays the pack's.
+    assert_eq!(
+        glyph_sources(&mut font, "A\u{e9}B"),
+        (
+            vec![
+                FontTexture::UnicodePage(0),
+                FontTexture::UnicodePage(0),
+                FontTexture::Ascii
+            ],
+            4 + 4 + 5
+        )
+    );
+    assert_eq!(font.unit_width(0x41), 4);
+    assert_eq!(font.unit_width(0x42), 5);
+    // The drawn advance agrees with the measured width.
+    let advance = font.draw_string(&mut NullSink, "A\u{e9}B", 0.0, 0.0, -1, false);
+    assert_eq!(advance, 4 + 4 + 5);
+    // Space and NUL keep vanilla's handling, and a blank character the unicode font lacks too
+    // (here `C`, cell 67) stays vanilla's one-pixel blank.
+    let mut font = pack_font(&[67]);
+    font.set_unicode_symbols(true);
+    assert_eq!(font.unit_width(0x20), 4);
+    assert_eq!(font.unit_width(0x43), 1);
+    assert_eq!(glyph_sources(&mut font, "C"), (vec![FontTexture::Ascii], 1));
+    // Back off: vanilla again.
+    let mut font = pack_font(&[65]);
+    font.set_unicode_symbols(true);
+    font.set_unicode_symbols(false);
+    assert_eq!(glyph_sources(&mut font, "A"), (vec![FontTexture::Ascii], 1));
+}
+
+/// With a sheet that draws every character (vanilla's own leaves only NUL and the space empty)
+/// the setting changes no glyph and no width. (It does move a symbol's shadow while Symbol
+/// shadows is on, and a bold symbol's copy: `symbols_take_the_unicode_fonts_half_pixel_shadow_
+/// and_bold_step`. This draws without either.)
+#[test]
+fn with_a_complete_sheet_the_setting_changes_no_glyph_and_no_width() {
+    let mut off = pack_font(&[]);
+    let mut on = pack_font(&[]);
+    on.set_unicode_symbols(true);
+    let text: String = FONT_CHARS
+        .chars()
+        .chain("\u{2c4}\u{25b2} \u{4e00}".chars())
+        .collect();
+    for unit in text.encode_utf16() {
+        assert_eq!(on.unit_width(unit), off.unit_width(unit), "{unit:#x}");
+    }
+    let (mut a, mut b) = (TextMesh::new(), TextMesh::new());
+    off.draw_string(&mut a, &text, 0.0, 0.0, -1, true);
+    on.draw_string(&mut b, &text, 0.0, 0.0, -1, true);
+    assert_eq!(a, b);
+}
+
+/// The top-left corner of every glyph a shadowed draw of `text` at `(0, 0)` emits, the shadow
+/// pass first.
+fn shadowed_corners(font: &mut FontRenderer, text: &str) -> Vec<[f32; 2]> {
+    let mut mesh = TextMesh::new();
+    font.draw_string(&mut mesh, text, 0.0, 0.0, -1, true);
+    mesh.glyphs.iter().map(|glyph| glyph.pos[0]).collect()
+}
+
+/// With the setting on, a symbol is drawn the way the unicode font draws it (FontRenderer.java
+/// :479, `f1 = unicodeFlag ? 0.5F : 1.0F`): where Symbol shadows shows its shadow, half a pixel
+/// down and right (one texel of a 16-pixel unicode cell) instead of a letter's whole pixel, and
+/// a bold symbol's second copy half a pixel right. Symbol shadows off keeps the shadow hidden
+/// under it (vanilla); letters keep the default font's whole pixel.
+#[test]
+fn symbols_take_the_unicode_fonts_half_pixel_shadow_and_bold_step() {
+    let mut font = pack_font(&[]);
+    let triangle = "\u{25b2}";
+    // Vanilla: the shadow pass is moved back onto the glyph.
+    assert_eq!(
+        shadowed_corners(&mut font, triangle),
+        [[0.0, 0.0], [0.0, 0.0]]
+    );
+    font.set_symbol_shadows(true);
+    assert_eq!(
+        shadowed_corners(&mut font, triangle),
+        [[1.0, 1.0], [0.0, 0.0]]
+    );
+    font.set_unicode_symbols(true);
+    assert_eq!(
+        shadowed_corners(&mut font, triangle),
+        [[0.5, 0.5], [0.0, 0.0]]
+    );
+    // Bold: the second copy steps half a pixel, in both passes.
+    assert_eq!(
+        shadowed_corners(&mut font, "\u{a7}l\u{25b2}"),
+        [[0.5, 0.5], [1.0, 0.5], [0.0, 0.0], [0.5, 0.0]]
+    );
+    // Letters keep the whole pixel.
+    assert_eq!(shadowed_corners(&mut font, "B"), [[1.0, 1.0], [0.0, 0.0]]);
+    assert_eq!(
+        shadowed_corners(&mut font, "\u{a7}lB"),
+        [[1.0, 1.0], [2.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
+    );
+    // Symbol shadows off: hidden again, as in vanilla.
+    font.set_symbol_shadows(false);
+    assert_eq!(
+        shadowed_corners(&mut font, triangle),
+        [[0.0, 0.0], [0.0, 0.0]]
+    );
+    // A blank cell the setting sends to the unicode font is a symbol too.
+    let mut font = pack_font(&[65]);
+    font.set_symbol_shadows(true);
+    font.set_unicode_symbols(true);
+    assert_eq!(shadowed_corners(&mut font, "A"), [[0.5, 0.5], [0.0, 0.0]]);
+}
+
+/// A 256 x 256 unicode page with a 4 x 4 block of ink in each of `cells`, `offset` pixels into
+/// the cell (another offset is another drawing of the same glyph).
+fn unicode_page_png(cells: &[u8], offset: u32) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(256, 256);
+    for &cell in cells {
+        let (cx, cy) = (u32::from(cell % 16) * 16, u32::from(cell / 16) * 16);
+        for y in 0..4 {
+            for x in 0..4 {
+                img.put_pixel(
+                    cx + offset + x,
+                    cy + offset + y,
+                    image::Rgba([255, 255, 255, 255]),
+                );
+            }
+        }
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode");
+    buf.into_inner()
+}
+
+/// A resource pack over the default one: its page 25 draws `●` but leaves `▲ ▼` empty, its page
+/// 02 draws `˄ ˅` its own way and leaves `˂ ˃` empty, and its `glyph_sizes.bin` gives `▲` a
+/// different width (0x0F) and `●` the default's. The default pack's pages draw all of them,
+/// with vanilla's widths. (`■` would not do: it is one of `ascii.png`'s 256.)
+fn pack_over_default() -> (FontRenderer, UnicodeFallback) {
+    let default_sizes = {
+        let mut v = symbol_glyph_sizes();
+        v[0x25CF] = 0x17;
+        v
+    };
+    let pack_sizes = {
+        let mut v = default_sizes.clone();
+        v[0x25B2] = 0x0F;
+        v
+    };
+    let mut fallback = UnicodeFallback::default();
+    fallback.add_page(
+        0x25,
+        &unicode_page_png(&[0xCF], 6),
+        &unicode_page_png(&[0xCF, 0xB2, 0xBC], 2),
+    );
+    fallback.add_page(
+        0x02,
+        &unicode_page_png(&[0xC4, 0xC5], 8),
+        &unicode_page_png(&[0xC2, 0xC3, 0xC4, 0xC5], 2),
+    );
+    fallback.set_default_widths(&default_sizes);
+    let data = FontData::from_parts(&pack_ascii_png(&[]), &pack_sizes).expect("pack font");
+    (FontRenderer::new(data, false, false), fallback)
+}
+
+/// "Unicode font for symbols" on: a glyph the pack's own unicode page leaves blank while the
+/// default pack's page draws it comes from the default page ([`FontTexture::DefaultUnicodePage`])
+/// with the default pack's width. Off is vanilla: the pack's page and widths, blank or not.
+#[test]
+fn a_glyph_the_packs_own_unicode_page_leaves_blank_comes_from_the_default_page() {
+    let (mut font, fallback) = pack_over_default();
+    let blanks = "\u{25b2}\u{25bc}\u{2c2}\u{2c3}";
+    // Off: vanilla. `▲` takes the pack's 0x0F (9 wide), the rest their 0x16 and 0x25.
+    assert_eq!(
+        glyph_sources(&mut font, blanks),
+        (
+            [0x25, 0x25, 0x02, 0x02]
+                .map(FontTexture::UnicodePage)
+                .to_vec(),
+            9 + 4 + 3 + 3
+        )
+    );
+    font.set_unicode_fallback(1, fallback);
+    assert_eq!(font.unicode_fallback_generation(), Some(1));
+    assert_eq!(
+        glyph_sources(&mut font, blanks).0,
+        [0x25, 0x25, 0x02, 0x02].map(FontTexture::UnicodePage),
+        "the fallback is read only with the setting on"
+    );
+    font.set_unicode_symbols(true);
+    assert_eq!(
+        glyph_sources(&mut font, blanks),
+        (
+            [0x25, 0x25, 0x02, 0x02]
+                .map(FontTexture::DefaultUnicodePage)
+                .to_vec(),
+            4 + 4 + 3 + 3
+        )
+    );
+    // The default width also moves the cursor: the drawn advance is the measured width.
+    let advance = font.draw_string(&mut NullSink, blanks, 0.0, 0.0, -1, false);
+    assert_eq!(advance, 4 + 4 + 3 + 3);
+    // The default glyph's quad is the default page's cell (`▲`: start 1, end 6).
+    let mut mesh = TextMesh::new();
+    font.draw_string(&mut mesh, "\u{25b2}", 0.0, 0.0, -1, false);
+    assert_eq!(mesh.glyphs[0].pos[2][0], (7.0 - 1.0 - 0.02) / 2.0);
+    // Off again: vanilla again.
+    font.set_unicode_symbols(false);
+    assert_eq!(glyph_sources(&mut font, blanks).1, 9 + 4 + 3 + 3);
+}
+
+/// A pack's own drawings win: a cell the pack's page draws keeps the pack's glyph and width,
+/// with the setting on or off, also where the pack draws it differently from the default.
+#[test]
+fn a_packs_own_unicode_drawing_keeps_its_glyph_with_the_setting_on_or_off() {
+    let (mut font, fallback) = pack_over_default();
+    font.set_unicode_fallback(1, fallback);
+    let drawn = "\u{2c4}\u{2c5}\u{25cf}";
+    let expected = (
+        vec![
+            FontTexture::UnicodePage(0x02),
+            FontTexture::UnicodePage(0x02),
+            FontTexture::UnicodePage(0x25),
+        ],
+        4 + 4 + 4,
+    );
+    assert_eq!(glyph_sources(&mut font, drawn), expected);
+    font.set_unicode_symbols(true);
+    assert_eq!(glyph_sources(&mut font, drawn), expected);
+}
+
+/// The scan: a cell is taken from the default page only where the pack's page is empty and the
+/// default page draws it; a pack page that will not decode counts as empty, a default page that
+/// will not decode adds nothing, and the default widths are taken only when 65536 bytes long.
+#[test]
+fn the_fallback_takes_only_cells_the_pack_leaves_blank_and_the_default_draws() {
+    let mut fallback = UnicodeFallback::default();
+    fallback.add_page(
+        0x25,
+        &unicode_page_png(&[0xA0], 0),
+        &unicode_page_png(&[0xA0, 0xB2], 0),
+    );
+    assert!(fallback.takes_default(0x25B2));
+    assert!(!fallback.takes_default(0x25A0), "the pack draws it");
+    assert!(
+        !fallback.takes_default(0x25BC),
+        "the default does not draw it either"
+    );
+    assert!(!fallback.takes_default(0x26B2), "another page");
+    fallback.add_page(0x26, b"not a png", &unicode_page_png(&[0x01, 0x02], 0));
+    assert!(fallback.takes_default(0x2601) && fallback.takes_default(0x2602));
+    assert!(!fallback.takes_default(0x2603));
+    fallback.add_page(0x27, &unicode_page_png(&[], 0), b"not a png");
+    assert!((0..=255u16).all(|cell| !fallback.takes_default(0x2700 | cell)));
+    assert_eq!(
+        fallback.default_width_byte(0x25B2, 0x0F),
+        0x0F,
+        "no default widths yet"
+    );
+    fallback.set_default_widths(&[0x16; 100]);
+    assert_eq!(
+        fallback.default_width_byte(0x25B2, 0x0F),
+        0x0F,
+        "not a glyph_sizes.bin"
+    );
+    fallback.set_default_widths(&vec![0x16; 0x1_0000]);
+    assert_eq!(fallback.default_width_byte(0x25B2, 0x0F), 0x16);
+}

@@ -1,0 +1,26 @@
+{
+  "name": "boat_stand",
+  "about": "The player against boats it does not ride: walking into one, jumping onto it and standing there, the server moving, pushing and lifting it under the player, sneaking at its edge, a boat the client moves rising under the player, jumping off, and starting inside a boat's box.",
+  "world": "boat_shore",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 10.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 64.0, 5.0, 90.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 8.5, 63.6, 10.0, 90.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701],
+  "steps": [
+    {"hold": 2},
+    {"note": "walk into the boat on the shore: a 0.6 step, 1.7.10's 0.5 does not make it", "look": [0.0, 10.0], "keys": ["forward"], "hold": 14},
+    {"note": "jump onto it and stand", "keys": ["forward", "jump"], "hold": 4},
+    {"keys": ["forward"], "hold": 6},
+    {"hold": 6},
+    {"note": "the server moves it under the player", "in": [{"relMove": [700, 8, 0, 4]}], "hold": 4},
+    {"in": [{"velocity": [0.2, 0.0, 0.0], "entity": 700}], "hold": 6},
+    {"note": "lifted under the player", "in": [{"relMove": [700, 0, 8, 0]}], "hold": 10},
+    {"note": "set on the boat in the water, sneaking at its edge", "keys": ["sneak"], "in": [{"posLook": [8.5, 64.25, 10.0, 0.0, 0.0]}], "hold": 4},
+    {"keys": ["sneak", "forward"], "hold": 14},
+    {"note": "the client moves the boat from now on: it rises under the player", "in": [{"attach": [77, 701]}, {"attach": [77, -1]}, {"posLook": [8.5, 64.4, 10.0, 180.0, 0.0]}], "hold": 14},
+    {"note": "sprint and jump off", "look": [180.0, 0.0], "keys": ["forward", "sprint", "jump"], "hold": 12},
+    {"note": "inside the boat's box", "in": [{"posLook": [8.5, 64.1, 10.2, 0.0, 0.0]}], "keys": ["forward"], "hold": 8}
+  ]
+}

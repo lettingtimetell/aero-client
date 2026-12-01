@@ -107,6 +107,7 @@ impl World {
         Some(World {
             chunks: self.chunks.clone(),
             blank_chunk: self.blank_chunk.clone(),
+            absent_columns_hold_blocks: self.absent_columns_hold_blocks,
             ecs,
             dirty: self.dirty.clone(),
             has_sky_light: self.has_sky_light,

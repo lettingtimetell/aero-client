@@ -432,13 +432,14 @@ fn a_set_slot_on_the_1_7_10_tables_slot_re_evaluates_the_offers() {
     }
 }
 
-// ---- the anvil against the real java17 `ContainerRepair` ----
+// ---- the anvil against the real `ContainerRepair` of each version ----
 //
 // `tests/fixtures/v17_anvil/anvil_ref.txt` is written by `tests/javaref/V17AnvilRef.java`
-// (`generate-v17-anvil.ps1`): one case per line, `name, creative, left, right, the name field,
-// maximumCost, materialCost, output`, stacks as `id,count,damage` plus `;ench=id.lvl,...`,
-// `;stored=...`, `;name=...`, `;rc=N`, or `-`; then the whole tag of the left input, the right
-// input and the output in the oracle's canonical text ([`show_nbt`]).
+// (`generate-v17-anvil.ps1`), `tests/fixtures/anvil/anvil_1_8_9.txt` by
+// `tests/javaref/AnvilRef.java` (`generate-anvil.ps1`): one case per line, `name, creative, left,
+// right, the name field, maximumCost, materialCost, output`, stacks as `id,count,damage` plus
+// `;ench=id.lvl,...`, `;stored=...`, `;name=...`, `;rc=N`, or `-`; then the whole tag of the left
+// input, the right input and the output in the oracle's canonical text ([`show_nbt`]).
 
 fn parse_levels(list: &str) -> Vec<(i16, i16)> {
     if list.is_empty() {
@@ -565,11 +566,26 @@ fn show_node(node: &Nbt) -> String {
 
 #[test]
 fn the_anvil_matches_java17_container_repair_case_by_case() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/v17_anvil/anvil_ref.txt"
-    );
-    let fixture = std::fs::read_to_string(path).expect("the java17 anvil fixture");
+    let cases = anvil_matches_java(GameVersion::V1_7_10, "v17_anvil/anvil_ref.txt");
+    assert_eq!(cases, 46);
+}
+
+/// The 1.8.9 control against java18's `ContainerRepair`: the same cases, then a book of every
+/// enchantment put on a book of every enchantment, where only `Enchantment.canApplyTogether`
+/// decides what the two make (luck of the sea refuses silk touch as looting and fortune do,
+/// `EnchantmentLootBonus.canApplyTogether:52-55`).
+#[test]
+fn the_1_8_9_anvil_matches_java18_container_repair_case_by_case() {
+    let cases = anvil_matches_java(GameVersion::V1_8_9, "anvil/anvil_1_8_9.txt");
+    // 25 enchantments in 1.8.9.
+    assert_eq!(cases, 46 + 25 * 25);
+}
+
+/// Runs every case of the fixture `name` (under `tests/fixtures`) through an anvil of
+/// `version` and checks it field by field; returns the number of cases.
+fn anvil_matches_java(version: GameVersion, name: &str) -> usize {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    let fixture = std::fs::read_to_string(&path).expect("the anvil fixture");
     let mut cases = 0;
     for line in fixture.lines().filter(|line| !line.is_empty()) {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -582,7 +598,7 @@ fn the_anvil_matches_java17_container_repair_case_by_case() {
         assert_eq!(show_stack(right.as_ref()), fields[3], "{name}: right input");
         assert_eq!(show_nbt(Some(&left)), fields[8], "{name}: left tag");
         assert_eq!(show_nbt(right.as_ref()), fields[9], "{name}: right tag");
-        let mut c = layouts::anvil_container(1).with_game_version(GameVersion::V1_7_10);
+        let mut c = layouts::anvil_container(1).with_game_version(version);
         c.set_creative_mode(creative);
         c.set_slot_contents(0, Some(left));
         c.set_slot_contents(1, right);
@@ -595,5 +611,5 @@ fn the_anvil_matches_java17_container_repair_case_by_case() {
         assert_eq!(show_nbt(c.slot_stack(2)), fields[10], "{name}: output tag");
         cases += 1;
     }
-    assert_eq!(cases, 46);
+    cases
 }

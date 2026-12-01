@@ -1,0 +1,11 @@
+{
+  "name": "predict_door_upper_half",
+  "about": "A right click with an empty hand on the upper half of a door standing on wool, with no lower half: 1.7.10's BlockDoor.onBlockActivated consumes it (a swing) and toggles the open bit of the block below (wool 0 -> 4); 1.8.9 refuses it.",
+  "world": "predict",
+  "spawn": [6.09, 64.0, 0.5, 0.0, 0.0],
+  "watch": [[6, 64, 2], [6, 65, 2]],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

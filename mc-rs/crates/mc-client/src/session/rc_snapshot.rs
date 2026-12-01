@@ -57,6 +57,7 @@ impl Session {
             riding: self.riding,
             pending_horse_jump: self.pending_horse_jump,
             pending_horse_mount: self.pending_horse_mount,
+            vehicle_fall_at: self.vehicle_fall_at,
             controller_updated: self.controller_updated,
             local_particle_random: self.local_particle_random.clone(),
             local_fire: self.local_fire,

@@ -1,0 +1,21 @@
+{
+  "about": "A stone floor (top y = 64) over chunk columns 0..1 x 0 with slime blocks: a 3 x 3 pad at x 1..3, z 1..3, one under carpet at x 5..7, one under two-high webs at x 9..11, a single row (z = 1) at x 13..15, one a block deep under slabs at x 17..19, a strip at x 21..23, z 1..12, and one at the bottom of a 3-deep pool under a stone ceiling at x 25..27; fences at x 25..27, z 6..8.",
+  "chunks": [0, 0, 1, 0],
+  "boxes": [
+    [0, 60, 0, 31, 63, 15, 1],
+    [1, 63, 1, 3, 63, 3, 165],
+    [5, 63, 1, 7, 63, 3, 165],
+    [5, 64, 1, 7, 64, 3, 171],
+    [9, 63, 1, 11, 63, 3, 165],
+    [9, 64, 1, 11, 65, 3, 30],
+    [13, 63, 1, 15, 63, 1, 165],
+    [17, 62, 1, 19, 62, 3, 165],
+    [17, 63, 1, 19, 63, 3, 44],
+    [21, 63, 1, 23, 63, 12, 165],
+    [25, 60, 1, 27, 63, 3, 165],
+    [25, 61, 1, 27, 63, 3, 9],
+    [25, 64, 1, 27, 64, 3, 1],
+    [25, 60, 6, 27, 63, 8, 85],
+    [25, 64, 6, 27, 64, 8, 0]
+  ]
+}

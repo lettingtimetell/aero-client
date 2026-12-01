@@ -145,7 +145,13 @@ pub const SERVER_RESOURCE_PACK_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const SERVER_RESOURCE_PACK_CACHE_LIMIT: usize = 10;
 const SERVER_RESOURCE_PACK_ACTIVE_MARKER: &str = ".active";
 const SERVER_RESOURCE_PACK_PART_SUFFIX: &str = ".part";
-const SERVER_RESOURCE_PACK_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a download waits without progress: for the connection and the response head after
+/// the request starts, then for each piece of the body after the one before. A deliberate
+/// difference: java's `HttpUtil` sets no time limit and `HttpURLConnection` has none by default,
+/// so a stalled server keeps vanilla's download (and its "Downloading Resource Pack" screen)
+/// waiting forever with no C19; here the download then fails (FAILED_DOWNLOAD). There is no limit
+/// on the whole download, so a big pack on a slow link is read to its end, as in vanilla.
+const SERVER_RESOURCE_PACK_IDLE_LIMIT: Duration = Duration::from_secs(30);
 /// What vanilla's pack download says about itself: the defaults of
 /// Java's `HttpURLConnection`, under the Java 8 runtime (8u51) the launcher runs 1.8.9 on. The
 /// request goes to a host the server names, usually its own, so a client-specific value would
@@ -153,12 +159,12 @@ const SERVER_RESOURCE_PACK_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_RESOURCE_PACK_USER_AGENT: &str = "Java/1.8.0_51";
 /// java: `sun.net.www.protocol.http.HttpURLConnection.acceptString`.
 const SERVER_RESOURCE_PACK_ACCEPT: &str = "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2";
-/// `HttpURLConnection` follows a bounded number of redirects before reporting failure.
+/// `HttpURLConnection` makes a bounded number of requests while following redirects.
 ///
-/// Java 8's implementation defaults to twenty redirects (`http.maxRedirects`). Keeping the
-/// bound here also prevents a server from holding a resource-pack worker in a redirect loop
-/// forever. HTTPS remains in the same bounded policy because rustls is configured on the client.
-const SERVER_RESOURCE_PACK_MAX_REDIRECTS: usize = 20;
+/// Java 8's loop runs while fewer than `http.maxRedirects` (20) redirects were followed, so it
+/// makes at most twenty requests and throws when the twentieth answers with another redirect.
+/// The bound also keeps a server from holding a resource-pack worker in a redirect loop forever.
+const SERVER_RESOURCE_PACK_MAX_REQUESTS: usize = 20;
 /// A `Location` header is metadata, not a resource-pack body. Bound it separately so a redirect
 /// cannot use the response-header budget to make the next URL unreasonably large.
 const SERVER_RESOURCE_PACK_MAX_REDIRECT_LOCATION_BYTES: usize = 8 * 1024;
@@ -590,6 +596,28 @@ pub fn server_resource_pack_cache_path(config: &ClientConfig, hash: &str) -> Pat
     server_resource_pack_dir(config).join(server_resource_pack_cache_key(hash))
 }
 
+/// The file in `server-resource-packs` a 1.7.10 client keeps the pack at `url` in, or `None`
+/// when it fetches nothing from `url`: java17 `ResourcePackRepository.obtainResourcePack`
+/// (`client/resources/ResourcePackRepository.java:159-174`) takes the URL's part after its last
+/// `/`, cut at its first `?`; only a name ending in `.zip` is fetched, into the file named by it
+/// without the characters `\W` matches (all but `[A-Za-z0-9_]`). Such a name always ends in
+/// `zip`, so it is never a 1.8.9 cache key (a 40-character hash or `legacy`).
+#[must_use]
+pub fn server_resource_pack_file_name_v5(url: &str) -> Option<String> {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    let name = name.split('?').next().unwrap_or(name);
+    name.ends_with(".zip").then(|| {
+        name.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    })
+}
+
+/// Whether `key` names a file [`server_resource_pack_file_name_v5`] makes.
+fn is_server_resource_pack_file_name_v5(key: &str) -> bool {
+    key.ends_with("zip") && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn server_resource_pack_active_marker(config: &ClientConfig) -> PathBuf {
     server_resource_pack_dir(config).join(SERVER_RESOURCE_PACK_ACTIVE_MARKER)
 }
@@ -666,6 +694,25 @@ pub fn activate_server_resource_pack(
     Ok(path)
 }
 
+/// Make the file `name` a 1.7.10 session downloaded ([`download_server_resource_pack_v5`]) the
+/// server pack, when it is a pack this client can draw (see
+/// [`cached_server_resource_pack_is_usable`]); otherwise leave none active, which draws what
+/// java17's `FileResourcePack` of a file that is not a pack draws: nothing.
+pub fn activate_server_resource_pack_v5(
+    config: &ClientConfig,
+    name: &str,
+) -> Result<PathBuf, ClientError> {
+    let path = server_resource_pack_dir(config).join(name);
+    if !is_server_resource_pack_file_name_v5(name) || !server_resource_pack_file_is_usable(&path) {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a readable server resource pack", path.display()),
+        )));
+    }
+    write_server_resource_pack_active_marker(config, name)?;
+    Ok(path)
+}
+
 /// Validate and activate a local `level://` resource pack.
 ///
 /// java: `NetHandlerPlayClient.handleResourcePack` accepts an existing save-file, then
@@ -718,7 +765,7 @@ pub fn clear_active_server_resource_pack(config: &ClientConfig) -> bool {
 }
 
 /// Resolve the active marker into a cache or local-level path for `build_pack_stack`.
-fn active_server_resource_pack_path(config: &ClientConfig) -> Option<PathBuf> {
+pub(crate) fn active_server_resource_pack_path(config: &ClientConfig) -> Option<PathBuf> {
     let marker = server_resource_pack_active_marker(config);
     let key = std::fs::read_to_string(marker).ok()?;
     if let Some(child) = key.strip_prefix("level://") {
@@ -726,11 +773,10 @@ fn active_server_resource_pack_path(config: &ClientConfig) -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     let key = key.trim();
-    if key.is_empty()
-        || key.contains('/')
-        || key.contains('\\')
-        || key != server_resource_pack_cache_key(key)
-    {
+    // A 1.8.9 cache key, or the name of a 1.7.10 session's pack.
+    let known =
+        key == server_resource_pack_cache_key(key) || is_server_resource_pack_file_name_v5(key);
+    if key.is_empty() || key.contains('/') || key.contains('\\') || !known {
         return None;
     }
     let path = server_resource_pack_dir(config).join(key);
@@ -739,14 +785,21 @@ fn active_server_resource_pack_path(config: &ClientConfig) -> Option<PathBuf> {
 
 /// Validate the cache entry for an S48 request.
 ///
-/// java: `downloadResourcePack` only hashes an existing file when `hash.length() == 40`; malformed
-/// hashes therefore use the `legacy` cache file without a digest gate.  A strict lowercase SHA-1
-/// mismatch, an oversized file, or a malformed ZIP is deleted and treated as a cache miss.  The
-/// caller can then perform the HTTP leg and report its eventual terminal C19 result.
+/// java: `downloadResourcePack` looks at an existing file only when `hash.length() == 40`, and
+/// uses it, as it is, only when its SHA-1 is the hash. Any other hash is a cache miss here: its
+/// pack is requested every time, and the download keeps the `legacy` file only when its length is
+/// the response's Content-Length ([`download_server_resource_pack`]). A SHA-1 mismatch (always
+/// the case for a 40-character hash that is not lowercase hex) is deleted and treated as a cache
+/// miss, as java does; so is a file over the 50 MiB download limit, which this client never writes
+/// and does not read into memory. The caller can then perform the HTTP leg and report its
+/// eventual terminal C19 result.
 pub fn cached_server_resource_pack(
     config: &ClientConfig,
     hash: &str,
 ) -> Result<Option<PathBuf>, ClientError> {
+    if hash.encode_utf16().count() != 40 {
+        return Ok(None);
+    }
     let path = server_resource_pack_cache_path(config, hash);
     if !path.is_file() {
         return Ok(None);
@@ -774,14 +827,12 @@ pub fn cached_server_resource_pack(
             return Ok(None);
         }
     };
-    if hash.encode_utf16().count() == 40 && sha1_hex(&bytes) != hash {
+    if sha1_hex(&bytes) != hash {
         remove_bad_cache("cache SHA-1 does not match the server hash");
         return Ok(None);
     }
-    if ZipResourcePack::open(&path).is_err() {
-        remove_bad_cache("cache file is not a readable ZIP resource pack");
-        return Ok(None);
-    }
+    // java installs the file as it is, a pack or not (`setResourcePackInstance`); whether it can
+    // be drawn is the installer's question ([`cached_server_resource_pack_is_usable`]).
     Ok(Some(path))
 }
 
@@ -815,114 +866,272 @@ pub fn prune_server_resource_pack_cache(config: &ClientConfig) {
     }
 }
 
-/// Download a server resource pack, atomically install it in the vanilla-shaped cache, and
-/// validate both its size and archive shape before returning.
+/// The cache file a server pack's download keeps the pack in. Either way a file already there
+/// is kept, its body left unread, when its length is the response's Content-Length, whatever it
+/// holds (java18 `HttpUtil.downloadResourcePack`, `:183-195`; java17 `:172-186`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackFile<'a> {
+    /// The S48 hash's file ([`server_resource_pack_cache_path`]), the folder pruned to its ten
+    /// newest files first (java18 `ResourcePackRepository.java:217`). Only a hash that is not 40
+    /// characters reaches the download with its file (`legacy`) still in place, since
+    /// [`cached_server_resource_pack`] has used or deleted a 40-character hash's file.
+    Hash(&'a str),
+    /// A 1.7.10 session's file named after the URL ([`server_resource_pack_file_name_v5`]).
+    /// java17 never prunes the folder.
+    NamedV5(&'a str),
+}
+
+/// How a server pack's download ends, as java18's download future would: it decides the C19
+/// answer and whether the pack's cache file is installed.
 ///
-/// Java-shaped 301/302/303/307/308 redirects are followed for up to twenty hops, with absolute,
-/// network-path, path-relative, and query-only `Location` values resolved against the current
-/// URL. Reqwest supplies rustls TLS and SOCKS5H transport, while this function retains the
-/// vanilla cache/hash/ZIP validation and bounded-body policy around it.
+/// java18 answers an S48 with the future `ResourcePackRepository.downloadResourcePack` returns,
+/// which for a download is `HttpUtil.downloadResourcePack`'s (`ResourcePackRepository.java:
+/// 229-243`). Its task catches what the download throws and logs `getErrorStream()`
+/// (`HttpUtil.java:259-282`), which is null unless the server answered 400 or more with a body;
+/// logging null throws out of the task, and then the future fails.
+#[derive(Debug)]
+pub enum ServerPackDownload {
+    /// The body was read to its end into the pack's cache file (a Content-Length body cut short
+    /// by a normal close included: Java's stream just ends), or the file already had the
+    /// response's length and was kept. The future succeeds.
+    Downloaded,
+    /// Java threw before reading any body, but the future still succeeds: a final status of 400
+    /// or more whose body was logged, or a URL that does not open as http(s) (no connection,
+    /// nothing to log). The cache file is as it was.
+    NotDownloaded,
+    /// The future fails: no response at all, a final status of 400 or more with
+    /// `Content-Length: 0`, a Content-Length over the limit, or a body that broke off with an
+    /// error (the client's own idle limit and redirect limit included). The error says why.
+    Failed(ClientError),
+}
+
+/// Download a server resource pack into the vanilla-shaped cache, keeping a file already in its
+/// cache slot when its length is the response's Content-Length, as java18 keeps it.
+///
+/// Redirects are followed as Java 8's `HttpURLConnection` follows them: 300-303 and 307 with a
+/// `Location` in the same protocol, for at most twenty requests; absolute, network-path,
+/// path-relative and query-only `Location` values are resolved against the current URL. Reqwest
+/// supplies rustls TLS and SOCKS5H transport. The cache file ends as java18's would (a file of
+/// another length deleted, then whatever body arrived written, even one that is not a pack); its
+/// SHA-1 is not checked, as in java18. One deliberate difference: an idle limit
+/// ([`SERVER_RESOURCE_PACK_IDLE_LIMIT`]), where Java waits forever on a stalled server.
 pub async fn download_server_resource_pack(
     config: &ClientConfig,
     url: &str,
     hash: &str,
     headers: &ServerResourcePackHeaders,
-) -> Result<PathBuf, ClientError> {
+) -> ServerPackDownload {
     download_server_resource_pack_with_proxy(config, url, hash, headers, None).await
 }
 
-/// Download a server pack using an optional Java-compatible SOCKS5H proxy.
+/// [`download_server_resource_pack`] using an optional Java-compatible SOCKS5H proxy.
 pub async fn download_server_resource_pack_with_proxy(
     config: &ClientConfig,
     url: &str,
     hash: &str,
     headers: &ServerResourcePackHeaders,
     proxy: Option<&mc_auth::SocksProxy>,
-) -> Result<PathBuf, ClientError> {
-    let client = build_server_resource_pack_client(proxy)?;
-    let mut current_url = url.to_owned();
-    let mut redirects = 0usize;
-    let response = loop {
-        let request = parse_server_resource_pack_url(&current_url)?;
-        let response = request_server_resource_pack(&client, &request, headers).await?;
-        if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-            break response;
+) -> ServerPackDownload {
+    let file = PackFile::Hash(hash);
+    let limit = SERVER_RESOURCE_PACK_IDLE_LIMIT;
+    download_server_resource_pack_with_idle_limit(config, url, file, headers, proxy, limit).await
+}
+
+/// A 1.7.10 session's download of the pack at `url` into the file `name`
+/// ([`server_resource_pack_file_name_v5`]), as java17 `HttpUtil.downloadResourcePack`
+/// (`util/HttpUtil.java:124-276`) downloads it: the 1.8.9 request, redirects, limits and
+/// outcomes of [`download_server_resource_pack_with_proxy`], without the prune before the request.
+pub async fn download_server_resource_pack_v5(
+    config: &ClientConfig,
+    url: &str,
+    name: &str,
+    headers: &ServerResourcePackHeaders,
+    proxy: Option<&mc_auth::SocksProxy>,
+) -> ServerPackDownload {
+    let file = PackFile::NamedV5(name);
+    let limit = SERVER_RESOURCE_PACK_IDLE_LIMIT;
+    download_server_resource_pack_with_idle_limit(config, url, file, headers, proxy, limit).await
+}
+
+/// [`download_server_resource_pack_with_proxy`], giving up after `idle_limit` without progress.
+async fn download_server_resource_pack_with_idle_limit(
+    config: &ClientConfig,
+    url: &str,
+    file: PackFile<'_>,
+    headers: &ServerResourcePackHeaders,
+    proxy: Option<&mc_auth::SocksProxy>,
+    idle_limit: Duration,
+) -> ServerPackDownload {
+    // java18: `deleteOldServerResourcesPacks` runs before the request, whatever the download then
+    // does (`ResourcePackRepository.java:217`). java17 has no such step.
+    if let PackFile::Hash(_) = file {
+        prune_server_resource_pack_cache(config);
+    }
+    // java: `new URL` throws, or the URL opens no `HttpURLConnection`: there is no connection, so
+    // the error handler logs nothing and the future succeeds.
+    let mut request = match parse_server_resource_pack_url(url) {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::warn!(%error, "server resource-pack URL does not open as http(s)");
+            return ServerPackDownload::NotDownloaded;
         }
-        if redirects >= SERVER_RESOURCE_PACK_MAX_REDIRECTS {
-            return Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "server resource-pack URL exceeded the {SERVER_RESOURCE_PACK_MAX_REDIRECTS}-redirect limit"
-                ),
-            )));
-        }
-        let location = response.location.as_deref().ok_or_else(|| {
-            ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "server resource-pack HTTP {} redirect has no Location header",
-                    response.status
-                ),
-            ))
-        })?;
-        current_url = resolve_server_resource_pack_redirect(&request, location)?;
-        redirects += 1;
     };
+    let client = match build_server_resource_pack_client(proxy, idle_limit) {
+        Ok(client) => client,
+        Err(error) => return ServerPackDownload::Failed(error),
+    };
+    let mut requests = 0usize;
+    let response = loop {
+        let response = match request_server_resource_pack(&client, &request, headers).await {
+            Ok(response) => response,
+            Err(error) => return ServerPackDownload::Failed(error),
+        };
+        requests += 1;
+        // java: `HttpURLConnection.followRedirect` follows 300-303 and 307 that name a
+        // `Location` (305 asks for a proxy instead); any other response is the response, whatever
+        // its status, and so is a redirect to another protocol. Its body is never read.
+        let location = match &response.location {
+            Some(location) if matches!(response.status, 300..=303 | 307) => location,
+            _ => break response,
+        };
+        let followed = location
+            .to_str()
+            .map_err(|_| {
+                ClientError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "server resource-pack redirect has a non-UTF-8 Location header",
+                ))
+            })
+            .and_then(|location| resolve_server_resource_pack_redirect(&request, location));
+        match followed {
+            Ok(Redirect::Follow(next)) => {
+                // java: at most `http.maxRedirects` (20) requests; a redirect in the last one
+                // throws before any body.
+                if requests >= SERVER_RESOURCE_PACK_MAX_REQUESTS {
+                    return ServerPackDownload::Failed(ClientError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "server resource-pack URL still redirected after \
+                             {SERVER_RESOURCE_PACK_MAX_REQUESTS} requests"
+                        ),
+                    )));
+                }
+                request = match parse_server_resource_pack_url(&next) {
+                    Ok(next) => next,
+                    Err(error) => return ServerPackDownload::Failed(error),
+                };
+            }
+            Ok(Redirect::Stay) => break response,
+            Err(error) => return ServerPackDownload::Failed(error),
+        }
+    };
+
+    if response.status >= 400 {
+        // java: `getInputStream` throws before the file is touched. The error handler logs the
+        // error body, which `getErrorStream()` gives unless the response's Content-Length is 0;
+        // logging null throws, and the future fails.
+        if response.content_length == Some(0) {
+            return ServerPackDownload::Failed(ClientError::Io(std::io::Error::other(format!(
+                "server resource-pack URL returned HTTP {} with no body",
+                response.status
+            ))));
+        }
+        tracing::warn!(
+            status = response.status,
+            "server resource-pack URL returned an error"
+        );
+        return ServerPackDownload::NotDownloaded;
+    }
 
     let cache_dir = server_resource_pack_dir(config);
     // The worker owns the only blocking filesystem calls in this path.  `mc-client` deliberately
     // keeps Tokio's `fs` feature off; the runtime has two network workers, and these short cache
     // operations happen only once per server-pack push.
-    std::fs::create_dir_all(&cache_dir)?;
-    prune_server_resource_pack_cache(config);
-
-    if !(200..300).contains(&response.status) {
-        return Err(ClientError::Io(std::io::Error::other(format!(
-            "server resource-pack URL returned HTTP {}",
-            response.status
-        ))));
+    if let Err(error) = std::fs::create_dir_all(&cache_dir) {
+        return ServerPackDownload::Failed(error.into());
     }
-    if response.body.len() as u64 > SERVER_RESOURCE_PACK_MAX_BYTES {
-        return Err(ClientError::Io(std::io::Error::new(
+    let path = match file {
+        PackFile::Hash(hash) => server_resource_pack_cache_path(config, hash),
+        PackFile::NamedV5(name) => cache_dir.join(name),
+    };
+    // java: `getContentLength()` is an `int`, -1 above `Integer.MAX_VALUE` as without the header
+    // (`HttpUtil.java:175-176`): such a length keeps no file and passes the size check before the
+    // body, and only the running cap applies.
+    let java_content_length = response
+        .content_length
+        .filter(|&length| length <= i32::MAX as u64);
+    // java: a file of the response's length is kept and the body left unread; a file of another
+    // length is deleted before the body is read (java18 `HttpUtil.java:183-199`, java17
+    // `:172-190`).
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        if java_content_length == Some(metadata.len()) {
+            return ServerPackDownload::Downloaded;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    // java: the file is created, then a Content-Length over the limit throws (`:205-215`).
+    if java_content_length.is_some_and(|length| length > SERVER_RESOURCE_PACK_MAX_BYTES) {
+        let _ = write_server_resource_pack_file(&path, &[]);
+        return ServerPackDownload::Failed(ClientError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "server resource-pack response exceeds the {}-byte limit",
-                SERVER_RESOURCE_PACK_MAX_BYTES
+                "server resource-pack response exceeds the {SERVER_RESOURCE_PACK_MAX_BYTES}-byte \
+                 limit"
             ),
         )));
     }
+    let fixed_length = response.content_length.is_some();
+    let (body, end) = read_server_resource_pack_body(response.body).await;
+    // java writes each buffer as it arrives, so whatever was read is the file, also on an error.
+    if let Err(error) = write_server_resource_pack_file(&path, &body) {
+        return ServerPackDownload::Failed(error);
+    }
+    match end {
+        BodyEnd::Complete => ServerPackDownload::Downloaded,
+        // java: a Content-Length stream ends early without an error; a chunked one throws
+        // ("Premature EOF").
+        BodyEnd::CutShort if fixed_length => ServerPackDownload::Downloaded,
+        BodyEnd::CutShort => ServerPackDownload::Failed(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "server resource-pack body ended before its last chunk",
+        ))),
+        BodyEnd::Error(error) => ServerPackDownload::Failed(error),
+    }
+}
 
-    let path = server_resource_pack_cache_path(config, hash);
+/// Replace the pack's cache file with `bytes`, through a temporary file so a crash leaves either
+/// the old file or the new one.
+fn write_server_resource_pack_file(path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
     let temporary = path.with_extension(SERVER_RESOURCE_PACK_PART_SUFFIX.trim_start_matches('.'));
     let _ = std::fs::remove_file(&temporary);
-    std::fs::write(&temporary, &response.body)?;
+    std::fs::write(&temporary, bytes)?;
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
 
-    let strict_hash = hash.encode_utf16().count() == 40;
-    if strict_hash && sha1_hex(&response.body) != hash {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ClientError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "downloaded server resource-pack SHA-1 does not match the server hash",
-        )));
-    }
-    if ZipResourcePack::open(&temporary).is_err() {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ClientError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "downloaded server resource-pack is not a readable ZIP archive",
-        )));
-    }
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&temporary, &path)?;
-    Ok(path)
+/// Whether the cache slot for `hash` holds a pack this client can draw: a file within the size
+/// cap that opens as a ZIP archive. java18 installs whatever file the slot holds, and one that is
+/// not an archive draws nothing; this client installs only a readable one, to the same effect.
+#[must_use]
+pub fn cached_server_resource_pack_is_usable(config: &ClientConfig, hash: &str) -> bool {
+    server_resource_pack_file_is_usable(&server_resource_pack_cache_path(config, hash))
+}
+
+/// Whether the file at `path` is within the size cap and opens as a ZIP archive.
+fn server_resource_pack_file_is_usable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() <= SERVER_RESOURCE_PACK_MAX_BYTES
+    }) && ZipResourcePack::open(path).is_ok()
 }
 
 fn build_server_resource_pack_client(
     proxy: Option<&mc_auth::SocksProxy>,
+    idle_limit: Duration,
 ) -> Result<reqwest::Client, ClientError> {
     let mut builder = reqwest::Client::builder()
         .user_agent(SERVER_RESOURCE_PACK_USER_AGENT)
-        .timeout(SERVER_RESOURCE_PACK_HTTP_TIMEOUT)
+        .read_timeout(idle_limit)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy) = proxy {
         builder = builder
@@ -935,8 +1144,9 @@ fn reqwest_client_error(error: reqwest::Error) -> ClientError {
     ClientError::Io(std::io::Error::other(error.to_string()))
 }
 
-/// Issue one request through the already-configured rustls/SOCKS client. Redirects remain outside
-/// reqwest so each hop passes through our Java-compatible URL parser and limit.
+/// Issue one request through the already-configured rustls/SOCKS client and read its head; the
+/// body is left to [`read_server_resource_pack_body`]. Redirects remain outside reqwest so each
+/// hop passes through our Java-compatible URL parser and limit.
 async fn request_server_resource_pack(
     client: &reqwest::Client,
     request: &ServerResourcePackUrl,
@@ -954,40 +1164,66 @@ async fn request_server_resource_pack(
     if let Some(uuid) = &headers.uuid {
         call = call.header("X-Minecraft-UUID", uuid);
     }
-    let mut response = call.send().await.map_err(reqwest_client_error)?;
-    let status = response.status().as_u16();
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .map(|value| {
-            value.to_str().map(str::to_owned).map_err(|_| {
-                ClientError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "server resource-pack redirect has a non-UTF-8 Location header",
-                ))
-            })
-        })
-        .transpose()?;
-
-    // Do not accumulate an untrusted body without a hard cap. A redirect body is discarded and
-    // the final body is streamed in chunks so Content-Length lies cannot bypass the 50 MiB cap.
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(reqwest_client_error)? {
-        if body.len() as u64 + chunk.len() as u64 > SERVER_RESOURCE_PACK_MAX_BYTES {
-            return Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "server resource-pack response exceeds the {SERVER_RESOURCE_PACK_MAX_BYTES}-byte limit"
-                ),
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let response = call.send().await.map_err(reqwest_client_error)?;
     Ok(HttpResponse {
-        status,
-        body,
-        location,
+        status: response.status().as_u16(),
+        location: response.headers().get(reqwest::header::LOCATION).cloned(),
+        content_length: response.content_length(),
+        body: response,
     })
+}
+
+/// How the reading of a response body ended.
+enum BodyEnd {
+    /// At its end.
+    Complete,
+    /// The connection closed before the end the response declared.
+    CutShort,
+    /// Anything else: a reset, the client's idle limit, a body over the limit.
+    Error(ClientError),
+}
+
+/// Read a response's body: what arrived, and how it ended. Do not accumulate an untrusted body
+/// without a hard cap: it is streamed in chunks so Content-Length lies cannot bypass the 50 MiB
+/// cap, which java's loop checks the same way against its running total (`HttpUtil.java:228-236`).
+async fn read_server_resource_pack_body(mut response: reqwest::Response) -> (Vec<u8>, BodyEnd) {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() as u64 + chunk.len() as u64 > SERVER_RESOURCE_PACK_MAX_BYTES {
+                    let error = ClientError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "server resource-pack response exceeds the \
+                             {SERVER_RESOURCE_PACK_MAX_BYTES}-byte limit"
+                        ),
+                    ));
+                    return (body, BodyEnd::Error(error));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return (body, BodyEnd::Complete),
+            Err(error) if is_cut_short(&error) => return (body, BodyEnd::CutShort),
+            Err(error) => return (body, BodyEnd::Error(reqwest_client_error(error))),
+        }
+    }
+}
+
+/// Whether a body error is the connection closing before the body's declared end (an
+/// `UnexpectedEof` anywhere in its causes), rather than a reset or a timeout.
+fn is_cut_short(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -998,6 +1234,9 @@ struct ServerResourcePackUrl {
 }
 
 fn parse_server_resource_pack_url(url: &str) -> Result<ServerResourcePackUrl, ClientError> {
+    // java: `new URL` drops the characters at or below a space from both ends of the spec, so a
+    // URL with whitespace around it opens (`server.properties` keeps a trailing space).
+    let url = url.trim_matches(|ch: char| ch <= ' ');
     if url.is_empty() || url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err(ClientError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1032,6 +1271,12 @@ fn parse_server_resource_pack_url(url: &str) -> Result<ServerResourcePackUrl, Cl
     let authority = &rest[..path_start];
     let suffix = &rest[path_start..];
     let suffix = suffix.split_once('#').map_or(suffix, |(path, _)| path);
+    // java: the user info before a single `@` is never sent: `HttpURLConnection` asks the host
+    // after it and names only that host (and port) in `Host`. With a second `@`, or nothing after
+    // the first, Java's URL has no host; such an authority stays refused.
+    let authority = authority
+        .split_once('@')
+        .map_or(authority, |(_user_info, host)| host);
     if authority.is_empty() || authority.contains('@') {
         return Err(ClientError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1133,6 +1378,19 @@ fn render_server_resource_pack_url(request: &ServerResourcePackUrl) -> String {
     )
 }
 
+/// Where a redirect's `Location` leads, as Java 8's `HttpURLConnection.followRedirect` decides.
+#[derive(Debug, PartialEq, Eq)]
+enum Redirect {
+    /// Follow it to this URL.
+    Follow(String),
+    /// It names another protocol Java knows: not followed, the redirect is the response.
+    Stay,
+}
+
+/// The URL protocols Java 8 opens by default; a `Location` in one of them that is not the current
+/// one is not followed, and one in any other protocol fails (`new URL` throws).
+const JAVA_URL_PROTOCOLS: [&str; 7] = ["http", "https", "ftp", "file", "jar", "mailto", "netdoc"];
+
 /// Resolve one HTTP `Location` value against the URL that produced it.
 ///
 /// Java delegates this to `URL`/`HttpURLConnection`, which accepts absolute URLs as well as
@@ -1143,7 +1401,7 @@ fn render_server_resource_pack_url(request: &ServerResourcePackUrl) -> String {
 fn resolve_server_resource_pack_redirect(
     base: &ServerResourcePackUrl,
     location: &str,
-) -> Result<String, ClientError> {
+) -> Result<Redirect, ClientError> {
     if location.len() > SERVER_RESOURCE_PACK_MAX_REDIRECT_LOCATION_BYTES
         || location
             .chars()
@@ -1156,19 +1414,24 @@ fn resolve_server_resource_pack_redirect(
     }
     let location = location.split_once('#').map_or(location, |(path, _)| path);
     if location.is_empty() {
-        return Ok(render_server_resource_pack_url(base));
+        return Ok(Redirect::Follow(render_server_resource_pack_url(base)));
     }
 
-    // An explicit scheme must be absolute. Reject `javascript:`, `file:`, and malformed
-    // `http:/...` references rather than treating them as a path under the original host.
-    if location.contains("://") {
-        return canonical_server_resource_pack_url(location);
-    }
+    // An explicit scheme makes the reference absolute. java: one in the current protocol is
+    // followed, one in another protocol Java knows is not, and anything else (`javascript:`, a
+    // malformed `http:/...`) throws.
     let first_path_delimiter = location.find(['/', '?']).unwrap_or(location.len());
-    if location
+    if let Some(colon) = location
         .find(':')
-        .is_some_and(|colon| colon < first_path_delimiter)
+        .filter(|&colon| colon < first_path_delimiter)
     {
+        let scheme = location[..colon].to_ascii_lowercase();
+        if scheme == base.scheme && location[colon..].starts_with("://") {
+            return canonical_server_resource_pack_url(location).map(Redirect::Follow);
+        }
+        if scheme != base.scheme && JAVA_URL_PROTOCOLS.contains(&scheme.as_str()) {
+            return Ok(Redirect::Stay);
+        }
         return Err(ClientError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "server resource-pack redirect uses an unsupported URL scheme",
@@ -1192,7 +1455,7 @@ fn resolve_server_resource_pack_redirect(
             .map_or("/", |slash| &base_path[..=slash]);
         format!("{authority}{directory}{location}")
     };
-    canonical_server_resource_pack_url(&candidate)
+    canonical_server_resource_pack_url(&candidate).map(Redirect::Follow)
 }
 
 fn canonical_server_resource_pack_url(url: &str) -> Result<String, ClientError> {
@@ -1243,8 +1506,12 @@ fn normalize_server_resource_pack_path(path_and_query: &str) -> String {
 
 struct HttpResponse {
     status: u16,
-    body: Vec<u8>,
-    location: Option<String>,
+    /// The `Location` header as sent; it is decoded only for a redirect that is followed.
+    location: Option<reqwest::header::HeaderValue>,
+    /// The Content-Length header, when the response has one.
+    content_length: Option<u64>,
+    /// The response itself, its body not read yet.
+    body: reqwest::Response,
 }
 
 #[cfg(test)]
@@ -1329,7 +1596,7 @@ fn decode_chunked_body(encoded: &[u8]) -> Result<Vec<u8>, ClientError> {
 }
 
 /// SHA-1 in the exact lowercase hexadecimal form Guava's `Hashing.sha1().toString()` uses.
-fn sha1_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha1_hex(bytes: &[u8]) -> String {
     let mut message = bytes.to_vec();
     let bit_len = (message.len() as u64).wrapping_mul(8);
     message.push(0x80);
@@ -3062,6 +3329,54 @@ mod tests {
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
     }
 
+    /// java17 `ResourcePackRepository.obtainResourcePack` (`:159-174`): the part after the last
+    /// `/`, cut at the first `?`, must end in `.zip`; the file is that name without `\W`
+    /// (`[^A-Za-z0-9_]`). Such names are never a 1.8.9 key, and an active marker may hold one.
+    #[test]
+    fn a_1_7_10_pack_file_is_named_after_its_url() {
+        for (url, name) in [
+            ("http://host/pack.zip", Some("packzip")),
+            (
+                "http://host/a/My Pack-1.2_\u{fc}.zip?token=1",
+                Some("MyPack12_zip"),
+            ),
+            // The last `/` of the whole URL, the query's too.
+            ("http://host/pack.zip?from=a/b.zip", Some("bzip")),
+            ("pack.zip", Some("packzip")),
+            ("http://host/zip?pack.zip", None),
+            ("http://host/pack.ZIP", None),
+            ("http://host/pack.zip ", None),
+            ("http://host/", None),
+        ] {
+            assert_eq!(
+                server_resource_pack_file_name_v5(url).as_deref(),
+                name,
+                "{url}"
+            );
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            ..ClientConfig::default()
+        };
+        let pack = server_resource_pack_dir(&config).join("packzip");
+        std::fs::create_dir_all(pack.parent().expect("a folder")).expect("the pack folder");
+        // An empty ZIP archive.
+        let empty_zip = [b"PK\x05\x06".as_slice(), &[0; 18]].concat();
+        std::fs::write(&pack, empty_zip).expect("a pack");
+        assert_eq!(
+            activate_server_resource_pack_v5(&config, "packzip").expect("a pack"),
+            pack
+        );
+        assert_eq!(
+            active_server_resource_pack_path(&config),
+            Some(pack.clone())
+        );
+        std::fs::write(&pack, b"not a pack").expect("not a pack");
+        assert!(activate_server_resource_pack_v5(&config, "packzip").is_err());
+        assert!(activate_server_resource_pack_v5(&config, "legacy").is_err());
+    }
+
     #[test]
     fn server_pack_cache_hit_requires_a_matching_hash_and_readable_archive() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3098,6 +3413,150 @@ mod tests {
             !legacy.exists(),
             "a wrong strict-hash legacy cache is deleted"
         );
+    }
+
+    /// java18 `ResourcePackRepository.downloadResourcePack` looks at the cache only for a hash of
+    /// 40 characters, so any other hash's pack is requested every time; `HttpUtil` then keeps the
+    /// `legacy` file, without reading the body, when its length is the response's Content-Length,
+    /// and downloads the pack again when it is not.
+    #[test]
+    fn a_hash_that_is_not_40_characters_is_requested_and_keeps_only_a_same_length_file() {
+        // Empty archives whose comments make two of them the same length and one longer.
+        let pack = |comment: &[u8]| {
+            let mut zip = b"PK\x05\x06".to_vec();
+            zip.extend_from_slice(&[0; 16]);
+            zip.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+            zip.extend_from_slice(comment);
+            zip
+        };
+        let cached = pack(b"cached");
+        let same_length = pack(b"served");
+        let longer = pack(b"served again");
+        assert_eq!(cached.len(), same_length.len());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            ..ClientConfig::default()
+        };
+        let legacy = server_resource_pack_cache_path(&config, "");
+        std::fs::create_dir_all(legacy.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&legacy, &cached).expect("legacy cache pack");
+        assert!(
+            cached_server_resource_pack(&config, "")
+                .expect("cache check")
+                .is_none(),
+            "no cache hit without a request"
+        );
+        assert_eq!(std::fs::read(&legacy).expect("legacy"), cached);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        for (served, kept) in [(&same_length, true), (&longer, false)] {
+            let (outcome, request) = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener");
+                let address = listener.local_addr().expect("listener address");
+                let server = tokio::spawn(answer_one_pack_request(listener, served.clone()));
+                let url = format!("http://{address}/pack.zip");
+                let headers = ServerResourcePackHeaders::default();
+                let outcome = download_server_resource_pack(&config, &url, "", &headers).await;
+                (outcome, server.await.expect("server task"))
+            });
+            assert!(
+                request.starts_with("GET /pack.zip HTTP/1.1\r\n"),
+                "{request}"
+            );
+            downloaded(outcome);
+            let expected = if kept { &cached } else { served };
+            assert_eq!(
+                &std::fs::read(&legacy).expect("legacy"),
+                expected,
+                "kept: {kept}"
+            );
+        }
+    }
+
+    /// The download must have completed.
+    fn downloaded(outcome: ServerPackDownload) {
+        assert!(
+            matches!(outcome, ServerPackDownload::Downloaded),
+            "{outcome:?}"
+        );
+    }
+
+    /// The download must have failed; its error.
+    fn failed(outcome: ServerPackDownload) -> ClientError {
+        match outcome {
+            ServerPackDownload::Failed(error) => error,
+            other => panic!("not a failure: {other:?}"),
+        }
+    }
+
+    /// Answer one request on `listener` with `200 OK` and `body`, its length as the
+    /// Content-Length, and return the request's head. The client may close before reading the
+    /// body.
+    async fn answer_one_pack_request(listener: tokio::net::TcpListener, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, _) = listener.accept().await.expect("request");
+        let mut request = Vec::new();
+        let mut chunk = [0; 512];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.expect("request bytes");
+            assert!(read > 0, "request must have headers");
+            request.extend_from_slice(&chunk[..read]);
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.expect("headers");
+        let _ = stream.write_all(&body).await;
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// java18 installs whatever it downloaded: the callback in
+    /// `ResourcePackRepository.downloadResourcePack` (`:230-241`) checks no hash, which is
+    /// compared only with a file already in the cache. So a 40-character hash that is not the
+    /// pack's SHA-1, or one in uppercase (whose `legacy` file can never match), still gets its
+    /// pack.
+    #[test]
+    fn a_downloaded_pack_is_installed_whatever_its_sha1() {
+        const BODY: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            ..ClientConfig::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let another = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        let uppercase = sha1_hex(BODY).to_ascii_uppercase();
+        for hash in [another, uppercase] {
+            let outcome = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener");
+                let address = listener.local_addr().expect("listener address");
+                let server = tokio::spawn(answer_one_pack_request(listener, BODY.to_vec()));
+                let url = format!("http://{address}/pack.zip");
+                let headers = ServerResourcePackHeaders::default();
+                let outcome = download_server_resource_pack(&config, &url, &hash, &headers).await;
+                server.await.expect("server task");
+                outcome
+            });
+            downloaded(outcome);
+            let path = server_resource_pack_cache_path(&config, &hash);
+            assert_eq!(std::fs::read(&path).expect("pack"), BODY, "{hash}");
+        }
     }
 
     #[test]
@@ -3237,16 +3696,16 @@ mod tests {
                 uuid: Some("0123456789abcdef".to_owned()),
                 version: GameVersion::V1_8_9,
             };
-            let path = download_server_resource_pack(
+            let outcome = download_server_resource_pack(
                 &config,
                 &format!("http://{address}/pack.zip?from=test"),
                 hash,
                 &headers,
             )
-            .await
-            .expect("download");
+            .await;
             server.await.expect("server task");
-            assert_eq!(path, server_resource_pack_cache_path(&config, hash));
+            downloaded(outcome);
+            let path = server_resource_pack_cache_path(&config, hash);
             assert_eq!(std::fs::read(path).expect("cached body").as_slice(), BODY);
         });
     }
@@ -3300,9 +3759,7 @@ mod tests {
                     ..ServerResourcePackHeaders::default()
                 };
                 let url = format!("http://{address}/pack.zip");
-                download_server_resource_pack(&config, &url, HASH, &headers)
-                    .await
-                    .expect("download");
+                downloaded(download_server_resource_pack(&config, &url, HASH, &headers).await);
                 server.await.expect("server task")
             });
             let expected = format!("x-minecraft-version: {version}\r\n");
@@ -3387,16 +3844,16 @@ mod tests {
                 uuid: Some("0123456789abcdef".to_owned()),
                 version: GameVersion::V1_8_9,
             };
-            let path = download_server_resource_pack(
+            let outcome = download_server_resource_pack(
                 &config,
                 &format!("http://{address}/packs/start.zip?old=1"),
                 &hash,
                 &headers,
             )
-            .await
-            .expect("redirected download");
+            .await;
             server.await.expect("server task");
-            assert_eq!(path, server_resource_pack_cache_path(&config, &hash));
+            downloaded(outcome);
+            let path = server_resource_pack_cache_path(&config, &hash);
             assert_eq!(std::fs::read(path).expect("cached body").as_slice(), BODY);
         });
     }
@@ -3420,6 +3877,182 @@ mod tests {
             b"PK\x05\x06"
         );
         assert!(decode_chunked_body(b"4\r\nPK\x05").is_err());
+    }
+
+    /// java: `new URL` drops the characters at or below a space from both ends of the spec, and
+    /// the user info before a single `@` names no host; anything else stays as strict as before.
+    #[test]
+    fn a_pack_url_is_read_without_the_whitespace_around_it_or_its_user_info() {
+        for (url, host_header, path) in [
+            (
+                " \thttp://host.invalid/pack.zip\r\n",
+                "host.invalid",
+                "/pack.zip",
+            ),
+            (
+                "http://host.invalid/pack.zip\0",
+                "host.invalid",
+                "/pack.zip",
+            ),
+            (
+                "http://someone:secret@host.invalid:8080/pack.zip?v=1",
+                "host.invalid:8080",
+                "/pack.zip?v=1",
+            ),
+            ("http://@host.invalid/pack.zip", "host.invalid", "/pack.zip"),
+            (
+                "http://someone@[::1]:8080/pack.zip",
+                "[::1]:8080",
+                "/pack.zip",
+            ),
+        ] {
+            let parsed = parse_server_resource_pack_url(url).expect("an http URL");
+            assert_eq!(
+                (parsed.host_header.as_str(), parsed.path.as_str()),
+                (host_header, path),
+                "{url:?}"
+            );
+        }
+        // java: two `@`, or nothing after the `@`, leave the URL an empty host; a no-break
+        // space is above `' '` and stays, so the spec names no protocol.
+        for url in [
+            "http://a@b@host.invalid/pack.zip",
+            "http://someone@/pack.zip",
+            "\u{a0}http://host.invalid/pack.zip",
+            "http://host.invalid/pack zip",
+        ] {
+            assert!(parse_server_resource_pack_url(url).is_err(), "{url:?}");
+        }
+    }
+
+    /// java: `HttpURLConnection` asks the host after the user info for the URL's path, names only
+    /// that host and port in `Host` and sends no `Authorization`; whitespace around the URL is
+    /// not part of it. Vanilla 1.8.9's own `HttpUtil` sent this same request line and `Host`.
+    #[test]
+    fn a_pack_url_with_user_info_or_whitespace_around_it_is_requested_without_them() {
+        const BODY: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let forms: [fn(&str) -> String; 2] = [
+            |address| format!("http://someone:secret@{address}/pack.zip"),
+            |address| format!(" \thttp://{address}/pack.zip \r\n"),
+        ];
+        for form in forms {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = ClientConfig {
+                game_dir: dir.path().to_path_buf(),
+                ..ClientConfig::default()
+            };
+            let (request, address) = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener");
+                let address = listener.local_addr().expect("listener address");
+                let server = tokio::spawn(answer_one_pack_request(listener, BODY.to_vec()));
+                let url = form(&address.to_string());
+                let headers = ServerResourcePackHeaders::default();
+                // Before the server is awaited: a download that made no request leaves it waiting.
+                downloaded(download_server_resource_pack(&config, &url, "", &headers).await);
+                (server.await.expect("server task"), address)
+            });
+            assert!(
+                request.starts_with("GET /pack.zip HTTP/1.1\r\n"),
+                "{request}"
+            );
+            let request = request.to_ascii_lowercase();
+            assert!(
+                request.contains(&format!("host: {address}\r\n")),
+                "{request}"
+            );
+            assert!(!request.contains("authorization"), "{request}");
+            assert!(!request.contains("someone"), "{request}");
+            let path = server_resource_pack_cache_path(&config, "");
+            assert_eq!(std::fs::read(path).expect("pack"), BODY);
+        }
+    }
+
+    /// java: `HttpUtil` sets no time limit and Java's `HttpURLConnection` has none by default (its
+    /// connect and read timeouts are 0, "infinite"), so a pack that keeps arriving is read to its
+    /// end however long that takes. This client gives up only when nothing arrives for its idle
+    /// limit (a stalled server, where vanilla waits forever).
+    #[test]
+    fn a_slow_pack_is_read_to_its_end_and_only_a_stalled_one_gives_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BODY: &[u8] = b"0123456789abcdefghijklmn";
+        let limit = Duration::from_secs(2);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        for stalls in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = ClientConfig {
+                game_dir: dir.path().to_path_buf(),
+                ..ClientConfig::default()
+            };
+            let (outcome, took) = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener");
+                let address = listener.local_addr().expect("listener address");
+                // Two bytes every 250 ms, three seconds in all; or two bytes, then nothing.
+                tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.expect("request");
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 512];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut chunk).await.expect("request bytes");
+                        assert!(read > 0, "request must have headers");
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.expect("headers");
+                    for (index, piece) in BODY.chunks(2).enumerate() {
+                        if stalls && index == 1 {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        stream.write_all(piece).await.expect("a piece");
+                        stream.flush().await.expect("a piece sent");
+                    }
+                });
+                let url = format!("http://{address}/pack.zip");
+                let headers = ServerResourcePackHeaders::default();
+                let started = std::time::Instant::now();
+                let download = download_server_resource_pack_with_idle_limit(
+                    &config,
+                    &url,
+                    PackFile::Hash(""),
+                    &headers,
+                    None,
+                    limit,
+                );
+                let outcome = tokio::time::timeout(limit * 5, download)
+                    .await
+                    .expect("the idle limit ends a stalled download");
+                (outcome, started.elapsed())
+            });
+            if stalls {
+                failed(outcome);
+                assert!(took >= limit, "{took:?}");
+            } else {
+                downloaded(outcome);
+                assert!(
+                    took > limit,
+                    "the pack took longer than the limit: {took:?}"
+                );
+                let path = server_resource_pack_cache_path(&config, "");
+                assert_eq!(std::fs::read(path).expect("pack"), BODY);
+            }
+        }
     }
 
     #[test]
@@ -3492,8 +4125,9 @@ mod tests {
                 &ServerResourcePackHeaders::default(),
                 Some(&socks),
             )
-            .await
-            .expect_err("test proxy deliberately rejects the destination");
+            .await;
+            // The test proxy deliberately rejects the destination: no response.
+            let error = failed(error);
             proxy.await.expect("proxy task");
             assert!(error.to_string().contains("I/O") || error.to_string().contains("connection"));
             assert!(!server_resource_pack_dir(&config).exists());
@@ -3505,7 +4139,8 @@ mod tests {
         let base = parse_server_resource_pack_url("http://example.invalid:8080/dir/pack.zip?old=1")
             .expect("base URL");
         for (location, expected) in [
-            ("https://cdn.invalid/new.zip", "https://cdn.invalid/new.zip"),
+            ("http://cdn.invalid/new.zip", "http://cdn.invalid/new.zip"),
+            ("HTTP://cdn.invalid/new.zip", "http://cdn.invalid/new.zip"),
             ("//cdn.invalid/new.zip", "http://cdn.invalid/new.zip"),
             ("/root.zip#ignored", "http://example.invalid:8080/root.zip"),
             ("?new=2", "http://example.invalid:8080/dir/pack.zip?new=2"),
@@ -3514,12 +4149,35 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_server_resource_pack_redirect(&base, location).expect("redirect"),
-                expected,
+                Redirect::Follow(expected.to_owned()),
                 "Location {location:?}"
             );
         }
-        assert!(resolve_server_resource_pack_redirect(&base, "javascript:alert(1)").is_err());
-        assert!(resolve_server_resource_pack_redirect(&base, "http://bad host/pack.zip").is_err());
+        // java: `HttpURLConnection.followRedirect` follows no change of protocol; the redirect
+        // is then the response itself.
+        for location in [
+            "https://cdn.invalid/new.zip",
+            "ftp://cdn.invalid/new.zip",
+            "file:///pack.zip",
+            "mailto:someone@example.invalid",
+        ] {
+            assert_eq!(
+                resolve_server_resource_pack_redirect(&base, location).expect("redirect"),
+                Redirect::Stay,
+                "Location {location:?}"
+            );
+        }
+        // java: an unknown protocol or a malformed URL throws.
+        for location in [
+            "javascript:alert(1)",
+            "http://bad host/pack.zip",
+            "http:/no-host.zip",
+        ] {
+            assert!(
+                resolve_server_resource_pack_redirect(&base, location).is_err(),
+                "Location {location:?}"
+            );
+        }
 
         let https = parse_server_resource_pack_url("HTTPS://example.invalid/pack.zip")
             .expect("valid HTTPS URL shape");
@@ -3557,8 +4215,9 @@ mod tests {
                 "legacy",
                 &ServerResourcePackHeaders::default(),
             )
-            .await
-            .expect_err("the plain loopback listener is not a TLS server");
+            .await;
+            // The plain loopback listener is not a TLS server: no response.
+            let error = failed(error);
             server.await.expect("TLS probe");
             assert!(!error.to_string().is_empty());
             assert!(

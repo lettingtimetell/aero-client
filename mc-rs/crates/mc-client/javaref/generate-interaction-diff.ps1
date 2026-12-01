@@ -1,12 +1,14 @@
 # Regenerate the interaction differential fixture.
 #
-#   powershell -ExecutionPolicy Bypass -File crates/mc-client/javaref/generate-interaction-diff.ps1 [-Work <dir>] [-Filter <name>] [-Out <path>]
+#   powershell -ExecutionPolicy Bypass -File crates/mc-client/javaref/generate-interaction-diff.ps1 [-Main <class>] [-Work <dir>] [-Filter <name>] [-Out <path>]
 #
 # The same harness as generate-movement-diff.ps1 (the real `Minecraft.runTick()` headless, LWJGL
 # stubbed by javaref/h1stubs over an unsealed copy of the LWJGL jar): InteractionDiffRef.java only
 # adds scenarios and reuses MovementDiffRef's harness classes, so both files compile together.
 # Writes crates/mc-client/tests/fixtures/h2_interaction/interaction_diff.bin, which
-# `src/app/h2_interaction_oracle.rs` replays through the Rust client.
+# `src/app/h2_interaction_oracle.rs` replays through the Rust client. `-Main PredictionDiffRef`
+# runs the local-prediction scenarios instead (PredictionDiffRef.java, which reuses
+# InteractionDiffRef's world and helpers) and writes prediction_diff.bin next to it.
 #
 # Requires a JDK and the recompiled vanilla classes in MCP-919-main/bin/minecraft. Java runs from
 # the work directory, never from inside `crates/` (log4j creates a `logs` folder in the working
@@ -14,6 +16,8 @@
 # packets and player state.
 
 param(
+    [ValidateSet('InteractionDiffRef', 'PredictionDiffRef')]
+    [string]$Main = 'InteractionDiffRef',
     [string]$Work = (Join-Path $env:TEMP 'mc-rs-h2-interaction-diff'),
     [string]$Filter = '',
     [string]$Out = ''
@@ -70,24 +74,25 @@ $cp = @(
     (Join-Path $mcp 'jars\versions\1.8.9\1.8.9.jar')
 ) -join ';'
 
-Write-Host '== javac MovementDiffRef + InteractionDiffRef =='
-& javac -nowarn -encoding UTF-8 -cp $cp -d $classes (Join-Path $here 'MovementDiffRef.java') (Join-Path $here 'InteractionDiffRef.java')
+Write-Host '== javac MovementDiffRef + InteractionDiffRef + PredictionDiffRef =='
+& javac -nowarn -encoding UTF-8 -cp $cp -d $classes (Join-Path $here 'MovementDiffRef.java') (Join-Path $here 'InteractionDiffRef.java') (Join-Path $here 'PredictionDiffRef.java')
 if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
 
-$out = if ($Out) { $Out } else { Join-Path (Split-Path -Parent $here) 'tests\fixtures\h2_interaction\interaction_diff.bin' }
+$fixture = if ($Main -eq 'PredictionDiffRef') { 'prediction_diff.bin' } else { 'interaction_diff.bin' }
+$out = if ($Out) { $Out } else { Join-Path (Split-Path -Parent $here) "tests\fixtures\h2_interaction\$fixture" }
 # Run the `java` of the JDK whose `javac` compiled the classes: a different `java` earlier on PATH
 # (an old runtime) cannot load them.
 $java = Join-Path (Split-Path -Parent (Get-Command javac).Source) 'java.exe'
 if (-not (Test-Path $java)) { $java = 'java' }
-Write-Host "== InteractionDiffRef -> $out ($java) =="
+Write-Host "== $Main -> $out ($java) =="
 Push-Location $Work
 try {
     if ($Filter) {
-        & $java -cp "$classes;$cp" InteractionDiffRef $out $Filter
+        & $java -cp "$classes;$cp" $Main $out $Filter
     } else {
-        & $java -cp "$classes;$cp" InteractionDiffRef $out
+        & $java -cp "$classes;$cp" $Main $out
     }
-    if ($LASTEXITCODE -ne 0) { throw 'InteractionDiffRef failed' }
+    if ($LASTEXITCODE -ne 0) { throw "$Main failed" }
 } finally {
     Pop-Location
 }

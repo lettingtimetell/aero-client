@@ -22,7 +22,7 @@
 //!   0     8  magic "MCCAP001"
 //!   8     1  format version (1)
 //!   9     1  flags — bit 0: the payload section is zlib-compressed
-//!  10     4  protocol version (i32; 47 for 1.8.9)
+//!  10     4  protocol version (i32; 47 for 1.8.9, 5 for 1.7.10)
 //!  14     8  capture start, unix milliseconds (i64)
 //!  22     2  server address length (u16)
 //!  24     n  server address, UTF-8
@@ -174,7 +174,8 @@ impl Default for CaptureLimits {
 /// What a capture is a capture *of*.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureMeta {
-    /// Protocol version in use — 47 for 1.8.9.
+    /// Protocol version in use — 47 for 1.8.9, 5 for 1.7.10. Replay decodes the
+    /// frames with this protocol's packets.
     pub protocol: i32,
     /// The server address the session was against, `host:port` or free text for a synthetic
     /// capture. Purely informational; nothing in replay depends on it.

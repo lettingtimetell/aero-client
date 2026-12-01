@@ -1,0 +1,18 @@
+{
+  "name": "combat_mob_right_click",
+  "about": "Right clicks with an item at mobs in reach: EntityPlayer.interactWith is false for each, so rightClickMouse goes on to use the item: a sword at a zombie (C02 INTERACT, then C08: blocking), a sword at an iron golem (C02 INTERACT, then C08), a golden apple at a zombie (C02 INTERACT, then C08 and the eating: only a villager zombie under Weakness takes a golden apple).",
+  "world": "arena",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}, {"slot": 37, "item": 322, "count": 4}],
+  "steps": [
+    {"note": "a zombie in reach", "in": [{"spawnMob": [300, 54, 8.5, 64.0, 10.5, 180.0]}], "hold": 3},
+    {"note": "a sword at it: C02 INTERACT, then C08 (blocking)", "keys": ["use"], "hold": 5},
+    {"hold": 4},
+    {"note": "an iron golem in reach instead", "in": [{"destroy": [300]}, {"spawnMob": [301, 99, 8.5, 64.0, 10.5, 180.0]}], "hold": 3},
+    {"note": "a sword at it: C02 INTERACT, then C08 (a golem takes no item)", "keys": ["use"], "hold": 5},
+    {"hold": 4},
+    {"note": "a zombie in reach again", "in": [{"destroy": [301]}, {"spawnMob": [302, 54, 8.5, 64.0, 10.5, 180.0]}], "tap": ["hotbar2"], "hold": 3},
+    {"note": "a golden apple at it: C02 INTERACT, then C08 and eating", "keys": ["use"], "hold": 6},
+    {"hold": 4}
+  ]
+}

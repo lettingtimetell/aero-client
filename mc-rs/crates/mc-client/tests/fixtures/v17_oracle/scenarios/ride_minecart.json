@@ -1,0 +1,26 @@
+{
+  "name": "ride_minecart",
+  "about": "A minecart ridden: right-click (C02 INTERACT), the server's S1B; riding sends C05 and C0C every tick (forward while W is held); the server moves the cart along the rail (S15) and the client eases it there, carrying the player; sneak asks to get off (C0C) and the server drops the player off as java17's mountEntity(null) does: dismountEntity's S08 while the player still sits (answered with a C06), S1B to -1, the same S08 again (a second C06).",
+  "world": "rails",
+  "spawn": [8.5, 64.0, 6.5, 0.0, 0.0],
+  "setup": [{"spawnObject": [600, 10, 8.5, 64.35, 9.5, 0.0, 0.0, 0]}],
+  "watchEntities": [600],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the cart", "look": [0.0, 30.0], "hold": 2},
+    {"note": "get in", "tap": ["use"], "hold": 1},
+    {"note": "the server seats the player (S1B, then S08 where it holds the player)", "in": [{"attach": [77, 600]}, {"posLook": [8.5, 64.0, 6.5, 0.0, 30.0]}], "hold": 3},
+    {"note": "push forward; the server moves the cart", "look": [0.0, 0.0], "keys": ["forward"], "in": [{"relMove": [600, 0, 0, 4]}], "hold": 1},
+    {"keys": ["forward"], "in": [{"relMove": [600, 0, 0, 6]}], "hold": 1},
+    {"keys": ["forward"], "in": [{"relMove": [600, 0, 0, 8]}], "hold": 1},
+    {"keys": ["forward"], "in": [{"relMove": [600, 0, 0, 8]}], "hold": 1},
+    {"keys": ["forward"], "in": [{"relMove": [600, 0, 0, 8]}], "hold": 1},
+    {"keys": ["forward"], "in": [{"relMove": [600, 0, 0, 8]}], "hold": 1},
+    {"note": "coasting", "in": [{"relMove": [600, 0, 0, 7]}], "hold": 1},
+    {"in": [{"relMove": [600, 0, 0, 6]}], "hold": 1},
+    {"in": [{"teleport": [600, 8.5, 64.35, 13.5, 0.0, 0.0]}], "hold": 6},
+    {"note": "sneak to get off", "keys": ["sneak"], "hold": 2},
+    {"note": "the server drops the player off: dismountEntity's S08 while seated (the rider at y 63.55 = cart 64.35 - 0.3 - 0.5; the first neighbouring column with a solid block at the rider's feet), S1B to -1, the same S08 again", "keys": ["sneak"], "in": [{"posLook": [7.5, 64.54999998807907, 12.5, 0.0, 0.0]}, {"attach": [77, -1]}, {"posLook": [7.5, 64.54999998807907, 12.5, 0.0, 0.0]}], "hold": 3},
+    {"hold": 10}
+  ]
+}

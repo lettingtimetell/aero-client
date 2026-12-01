@@ -1,0 +1,22 @@
+{
+  "name": "mobs_ladder_vine_spider",
+  "about": "Mobs climbing on a 1.7.10 client: a zombie pushed (S12) against the ladder on the edge world's wall climbs 0.2 a tick while it presses against it and slides down at most 0.15 a tick; one on the vines likewise; a spider whose watched climbing bit is set climbs the bare wall and falls once the server clears the bit (S1C).",
+  "world": "edge",
+  "spawn": [21.5, 64.0, 2.5, 180.0, 0.0],
+  "setup": [
+    {"spawnMob": [620, 54, 21.5, 64.0, -4.0, 0.0]},
+    {"spawnMob": [621, 54, 23.5, 64.0, -4.0, 0.0]},
+    {"spawnLiving": [622, 52, 25.5, 64.0, -4.0, 0.0], "meta": [[16, 0, 1]]}
+  ],
+  "watchEntities": [620, 621, 622],
+  "steps": [
+    {"hold": 3},
+    {"note": "pressed against the ladder, the vines and the wall", "in": [{"velocity": [0.0, 0.0, -0.3], "entity": 620}, {"velocity": [0.0, 0.0, -0.3], "entity": 621}, {"velocity": [0.0, 0.0, -0.3], "entity": 622}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 620}, {"velocity": [0.0, 0.0, -0.3], "entity": 621}, {"velocity": [0.0, 0.0, -0.3], "entity": 622}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 620}, {"velocity": [0.0, 0.0, -0.3], "entity": 621}, {"velocity": [0.0, 0.0, -0.3], "entity": 622}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 620}, {"velocity": [0.0, 0.0, -0.3], "entity": 621}, {"velocity": [0.0, 0.0, -0.3], "entity": 622}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 620}, {"velocity": [0.0, 0.0, -0.3], "entity": 621}, {"velocity": [0.0, 0.0, -0.3], "entity": 622}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 620}, {"velocity": [0.0, 0.0, -0.3], "entity": 621}, {"velocity": [0.0, 0.0, -0.3], "entity": 622}], "hold": 6},
+    {"note": "the spider lets go", "in": [{"metadata": 622, "values": [[16, 0, 0]]}], "hold": 12}
+  ]
+}

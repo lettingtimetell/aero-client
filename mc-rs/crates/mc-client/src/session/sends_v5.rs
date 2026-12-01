@@ -10,10 +10,10 @@
 //! Vanilla handles a screen's mouse and key events inside the tick, in
 //! `currentScreen.handleInput()`: after `updateController` (the tick's C09 and packet handling)
 //! and the death and sleep screens, before the tick's game input and the player's movement
-//! (java17 `client/Minecraft.java:1595-1628`). This client handles them per frame, after the
-//! frame's ticks, so a click's C0E would leave after the movement packet of the tick it belongs
-//! to. On a 1.7.10 connection the shell therefore holds every packet its per-frame screen pass
-//! sends ([`Session::hold_screen_packets_v5`]) and the next tick releases them at that point
+//! (java17 `client/Minecraft.java:1595-1628`). The client hands a vanilla screen its events at
+//! that point in both versions (`app/screen_phase.rs`); what the shell's per-frame screen pass
+//! still sends (its pointer half, the client's own UI) is held on a 1.7.10 connection
+//! ([`Session::hold_screen_packets_v5`]) and released by the next tick at that point
 //! ([`Session::release_screen_packets_v5`]), in order, after the tick's packet replies. A frame
 //! without a tick holds them until the next tick, as vanilla's queued events wait for it.
 
@@ -144,6 +144,23 @@ impl Session {
         if let Some(ticks) = &mut self.terrain_download_ticks {
             *ticks = ticks.wrapping_sub(1);
         }
+    }
+
+    /// [`Session::send`]'s share of the swing: `None` when `packet` was a 1.8.9 C0A on a 1.7.10
+    /// connection, sent here in its protocol-5 form ([`build::swing`]) instead.
+    ///
+    /// That form carries the player's entity id as it is when the swing is sent: java17's
+    /// `C0APacketAnimation(this, 1)` reads `getEntityId()` in its constructor, and the id changes
+    /// only when the tick applies an S01 (`NetHandlerPlayClient.handleJoinGame`, `:237`; a
+    /// respawn keeps it, `Minecraft.setDimensionAndSpawnPlayer`). So it is built here from the
+    /// applied state, not by the network task, which may already have decoded a newer S01 that
+    /// is still waiting for the tick.
+    pub(super) fn swing_v5(&mut self, packet: C2SPlay) -> Option<C2SPlay> {
+        if !matches!(packet, C2SPlay::Animation(_)) || !self.version.is_1_7_10() {
+            return Some(packet);
+        }
+        self.send_v5(build::swing(self.state.local.entity_id));
+        None
     }
 
     /// The drop key on a 1.7.10 connection: `dropOneItem`'s C07 ([`build::drop_item`]). `false`
@@ -433,6 +450,30 @@ mod tests {
         session.hold_screen_packets_v5(false);
         session.release_screen_packets_v5();
         assert!(take_sent(&mut to_net).is_empty());
+    }
+
+    #[test]
+    fn a_1_7_10_swing_carries_the_entity_id_the_join_gave_the_player() {
+        let (mut session, to_game, mut to_net) = rig(GameVersion::V1_7_10);
+        join(&mut session, &to_game);
+        take_sent(&mut to_net);
+        session.player_action(|out, packets| out.swing_arm(packets));
+        let sent = take_sent(&mut to_net);
+        assert!(
+            matches!(sent.as_slice(), [ToNet::SendV5(p)] if *p == build::swing(3)),
+            "{sent:?}"
+        );
+
+        // Negative control: a 1.8.9 session queues 1.8.9's C0A, which has no entity id.
+        let (mut session, to_game, mut to_net) = rig(GameVersion::V1_8_9);
+        join(&mut session, &to_game);
+        take_sent(&mut to_net);
+        session.player_action(|out, packets| out.swing_arm(packets));
+        let sent = take_sent(&mut to_net);
+        assert!(
+            matches!(sent.as_slice(), [ToNet::Send(C2SPlay::Animation(_))]),
+            "{sent:?}"
+        );
     }
 
     /// The tick (counting the join's own as the first) whose terrain screen sends `C00(0)`.

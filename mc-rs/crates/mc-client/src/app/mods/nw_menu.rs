@@ -35,7 +35,7 @@
 //!   screen-sized GPU memory back after a minute away.
 //!
 //! # Cost
-//! Mod off, or any screen but the title screen: nothing of this runs (the title screen's own
+//! Any screen but the title screen: nothing of this runs (the title screen's own
 //! `bool`/enum/`Option` tests). On the title screen: the scene's GPU time (measured in the
 //! lane's report) plus one full-screen composite; on the CPU, a clock step and one small uniform
 //! write per frame. The option is re-read only when the settings change.
@@ -564,15 +564,17 @@ mod tests {
             "Random shows the launch's pick"
         );
         assert_eq!(client.aero.menu.prefetching(), kind.scene());
-        // The mod off (vanilla's title screen): nothing is read for a scene.
+        // A settings file that says the mod is off (saved by an older build): the title screen
+        // is always on, so its scene is prepared all the same.
         let Some((client, _dir)) = deferred(r#"{"menu_scene":"Glass"}"#, false) else {
             return;
         };
         assert_eq!(
             client.aero.menu.prefetching(),
-            None,
-            "the mod off prepares nothing"
+            MenuKind::Glass.scene(),
+            "always on: the scene is prepared"
         );
+        assert!(client.aero.prewarmed);
     }
 
     #[test]

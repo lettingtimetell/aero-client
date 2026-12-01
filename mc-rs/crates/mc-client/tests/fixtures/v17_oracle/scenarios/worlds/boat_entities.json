@@ -1,0 +1,8 @@
+{
+  "about": "A stone floor (top y = 64) over chunk columns 0..1 x 0, with a 4-deep pool at x 0..5, z 10..14.",
+  "chunks": [0, 0, 1, 0],
+  "boxes": [
+    [0, 60, 0, 31, 63, 15, 1],
+    [0, 60, 10, 5, 63, 14, 9]
+  ]
+}

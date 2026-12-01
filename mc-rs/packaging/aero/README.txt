@@ -1,7 +1,7 @@
 AERO CLIENT
 ===========
 
-A Minecraft 1.8.9 PvP client. You need your own copy of Minecraft Java Edition.
+A Minecraft 1.8.9 and 1.7.10 PvP client. You need your own copy of Minecraft Java Edition.
 
 
 ONE-TIME SETUP (about 5 minutes)
@@ -57,6 +57,9 @@ GOOD TO KNOW
   - Right Shift in game opens the mod menu (FPS, keystrokes, zoom, crosshair, shaders and more),
     and so does the "Mods" button on the title screen and the pause menu. Type to search it.
     To use another key, click "Keybinds" on the left of the menu, then the top row.
+  - 1.7.10 servers: on the title screen, click 1.7.10 in the "1.7.10 | 1.8.9" switch above
+    Multiplayer. It counts from the next server you join, and stays until you click 1.8.9 again.
+    You don't need to install Minecraft 1.7.10: it uses the same game files.
   - Replays: turn on "Replay" in the mod menu to record your games, and watch them with the
     "Replays" button on the title screen. Videos you export go to your Videos\Aero Client folder.
   - Your settings, screenshots, replays and logs are in the "game" folder next to this file.

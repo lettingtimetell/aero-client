@@ -30,6 +30,7 @@
 
 pub mod bidi;
 pub mod component;
+pub mod fallback;
 pub mod format;
 pub mod glyphs;
 
@@ -41,13 +42,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::UiError;
 pub use bidi::reorder as bidi_reorder;
 pub use component::{ChatComponent, ChatStyle, ClickAction, ClickEvent, HoverAction, HoverEvent};
+pub use fallback::UnicodeFallback;
 pub use format::{
     color_table, format_from_string, is_format_color, is_format_special, strip_formatting,
     TextFormat, SECTION_SIGN,
 };
 pub use glyphs::{
-    font_char_index, measure_ascii_widths, unicode_page_location, FontData, ASCII_FONT, FONT_CHARS,
-    FONT_HEIGHT, GLYPH_SIZES, STANDARD_GALACTIC_FONT,
+    font_char_index, measure_ascii_ink, measure_ascii_widths, unicode_page_location, FontData,
+    ASCII_FONT, FONT_CHARS, FONT_HEIGHT, GLYPH_SIZES, STANDARD_GALACTIC_FONT,
 };
 
 /// Which font texture a [`GlyphQuad`] samples.
@@ -59,10 +61,15 @@ pub enum FontTexture {
     StandardGalactic,
     /// `textures/font/unicode_page_XX.png`, a 16×16 grid of 16×16 cells.
     UnicodePage(u8),
+    /// The default pack's `unicode_page_XX.png` (the lowest pack that has it), for a glyph a
+    /// resource pack's own page leaves blank while "Unicode font for symbols" is on
+    /// ([`UnicodeFallback`]). Not vanilla.
+    DefaultUnicodePage(u8),
 }
 
 impl FontTexture {
-    /// The resource this texture loads from.
+    /// The resource this texture loads from. [`FontTexture::DefaultUnicodePage`] shares its
+    /// page's location; [`font_texture_resource`] reads it from the lowest pack.
     #[must_use]
     pub fn location(self) -> mc_assets::ResourceLocation {
         match self {
@@ -70,8 +77,30 @@ impl FontTexture {
             FontTexture::StandardGalactic => {
                 mc_assets::ResourceLocation::minecraft(STANDARD_GALACTIC_FONT)
             }
-            FontTexture::UnicodePage(p) => unicode_page_location(p),
+            FontTexture::UnicodePage(p) | FontTexture::DefaultUnicodePage(p) => {
+                unicode_page_location(p)
+            }
         }
+    }
+}
+
+/// The resource behind `texture`: the winning pack's version, except for
+/// [`FontTexture::DefaultUnicodePage`], which is the lowest pack's.
+///
+/// # Errors
+/// [`mc_assets::AssetError::NotFound`] when no pack has it, or the error reading it.
+pub fn font_texture_resource(
+    assets: &ResourceManager,
+    texture: FontTexture,
+) -> Result<mc_assets::Resource, mc_assets::AssetError> {
+    let location = texture.location();
+    match texture {
+        FontTexture::DefaultUnicodePage(_) => assets
+            .all_resources(&location)
+            .into_iter()
+            .next()
+            .ok_or(mc_assets::AssetError::NotFound(location)),
+        _ => assets.resource(&location),
     }
 }
 
@@ -239,6 +268,13 @@ pub struct FontRenderer {
     /// Whether symbols cast a visible shadow ([`Self::set_symbol_shadows`]). Off, the default,
     /// is vanilla. Not a vanilla field.
     symbol_shadows: bool,
+    /// Whether symbols are drawn the way the unicode font draws them
+    /// ([`Self::set_unicode_symbols`]). Off, the default, is vanilla. Not a vanilla field.
+    unicode_symbols: bool,
+    /// The default pack's glyphs behind the blank cells of a pack's unicode pages, and the
+    /// resource generation they were scanned at ([`Self::set_unicode_fallback`]); read only
+    /// while `unicode_symbols` is on. Not a vanilla field.
+    unicode_fallback: Option<(u64, UnicodeFallback)>,
 
     // --- per-string render state, one field per vanilla field ---
     pos_x: f32,
@@ -344,6 +380,8 @@ impl FontRenderer {
             rng: JavaRandom::new(seed),
             layout_generation: next_layout_generation(),
             symbol_shadows: false,
+            unicode_symbols: false,
+            unicode_fallback: None,
             pos_x: 0.0,
             pos_y: 0.0,
             base_color: 0xFFFF_FFFF,
@@ -403,6 +441,8 @@ impl FontRenderer {
         // New character widths change every cached advance and quad.
         self.runs.invalidate();
         self.layout_generation = next_layout_generation();
+        // A new pack stack: the unicode fallback is scanned again for it.
+        self.unicode_fallback = None;
         self.data.reload_ascii(assets)
     }
 
@@ -559,6 +599,107 @@ impl FontRenderer {
         self.symbol_shadows = on;
     }
 
+    /// Whether symbols are drawn the way the unicode font draws them
+    /// ([`Self::set_unicode_symbols`]).
+    #[must_use]
+    pub fn unicode_symbols(&self) -> bool {
+        self.unicode_symbols
+    }
+
+    /// Draw symbols the way the unicode font draws them. Off, the default, is vanilla. The
+    /// client sets it from the Chat mod's "Unicode font for symbols".
+    ///
+    /// java: `renderChar` and `getCharWidth` take the default sheet for any character in its
+    /// 256-character table (`indexOf(c) != -1`) while the unicode font is off, and the unicode
+    /// pages for every other one (FontRenderer.java:232-246, :658-690). Symbols outside the
+    /// table (`❤`, `˄ ˅ ˂ ˃`, `▲ ▼`) therefore already come from the unicode font, in vanilla
+    /// and here, setting or not. A resource pack's `ascii.png` can leave a table cell empty,
+    /// though; vanilla then draws nothing there and advances one pixel (the width scan finds no
+    /// ink). On, such a character takes the unicode path instead: its unicode glyph and width,
+    /// and the unicode glyph's shadow handling. A character the unicode font lacks too stays
+    /// vanilla's. Space and NUL are never affected.
+    ///
+    /// On, every symbol (a unicode-page glyph drawn while the unicode font is off, such a blank
+    /// character included) is also drawn with the unicode font's offsets
+    /// (FontRenderer.java:479, `f1 = unicodeFlag ? 0.5F : 1.0F`): a bold symbol's second copy
+    /// steps half a pixel, and when [`Self::set_symbol_shadows`] shows a symbol's shadow it sits
+    /// half a pixel down and right, as under Force Unicode Font, instead of a letter's whole
+    /// pixel. Thin symbols (one-texel strokes such as `˄ ˅ ˂ ˃`) and small ones (`▲ ▼`) read as a
+    /// second, detached glyph with a whole-pixel shadow. With symbol shadows off the shadow stays
+    /// hidden under the symbol (vanilla).
+    ///
+    /// On, and with [`Self::set_unicode_fallback`] given the pack stack's [`UnicodeFallback`],
+    /// a character whose cell a resource pack's own unicode page leaves empty while the default
+    /// pack's page draws it is measured and drawn from the default pack's page
+    /// ([`FontTexture::DefaultUnicodePage`]) with the default pack's width. A cell the pack drew
+    /// keeps the pack's drawing.
+    ///
+    /// Only a real change drops the run cache and moves [`Self::layout_generation`] (the client
+    /// calls this every frame).
+    pub fn set_unicode_symbols(&mut self, on: bool) {
+        if self.unicode_symbols != on {
+            self.runs.invalidate();
+            self.layout_generation = next_layout_generation();
+        }
+        self.unicode_symbols = on;
+    }
+
+    /// The resource generation the installed [`UnicodeFallback`] was scanned at; `None` until
+    /// one is installed and again after [`Self::reload_ascii`] (a new pack stack).
+    #[must_use]
+    pub fn unicode_fallback_generation(&self) -> Option<u64> {
+        self.unicode_fallback
+            .as_ref()
+            .map(|(generation, _)| *generation)
+    }
+
+    /// Install the [`UnicodeFallback`] scanned from the pack stack at resource generation
+    /// `generation`. Read only while [`Self::unicode_symbols`] is on. Drops the run cache and
+    /// moves [`Self::layout_generation`], so cached text is laid out again.
+    pub fn set_unicode_fallback(&mut self, generation: u64, fallback: UnicodeFallback) {
+        self.runs.invalidate();
+        self.layout_generation = next_layout_generation();
+        self.unicode_fallback = Some((generation, fallback));
+    }
+
+    /// The `glyph_sizes.bin` byte and the sheet a character takes on the unicode path: the
+    /// active pack's, or, with [`Self::unicode_symbols`] on and the pack's page blank where the
+    /// default pack's draws it, the default pack's ([`UnicodeFallback`]).
+    fn unicode_glyph(&self, unit: u16) -> (u8, FontTexture) {
+        let page = (unit >> 8) as u8;
+        let active = self.data.glyph_widths()[usize::from(unit)];
+        if self.unicode_symbols {
+            if let Some((_, fallback)) = &self.unicode_fallback {
+                if fallback.takes_default(unit) {
+                    return (
+                        fallback.default_width_byte(unit, active),
+                        FontTexture::DefaultUnicodePage(page),
+                    );
+                }
+            }
+        }
+        (active, FontTexture::UnicodePage(page))
+    }
+
+    /// `FONT_CHARS.indexOf(unit)` as `renderChar`, `getCharWidth` and `renderStringAtPos` use
+    /// it, except that with [`Self::unicode_symbols`] on, a character whose cell the loaded
+    /// `ascii.png` leaves empty, and that the unicode font has, reads as absent (`-1`): it is
+    /// then measured and drawn from the unicode font.
+    fn sheet_index(&self, unit: u16) -> i32 {
+        let i = font_char_index(unit);
+        if self.unicode_symbols
+            && i >= 0
+            && unit != 0
+            && unit != 32
+            && !self.data.ascii_cell_inked(i as usize)
+            && self.unicode_glyph(unit).0 != 0
+        {
+            -1
+        } else {
+            i
+        }
+    }
+
     /// Turn the glyph-run cache behind [`Self::draw_string`] on or off (on by default).
     ///
     /// The cache is exact — a hit replays the very [`GlyphQuad`]s/[`SolidRect`]s the miss
@@ -647,11 +788,15 @@ impl FontRenderer {
         if unit == 32 {
             return 4;
         }
-        let i = font_char_index(unit);
+        let i = self.sheet_index(unit);
         if unit > 0 && i != -1 && !self.unicode {
-            self.data.char_widths()[i as usize]
-        } else if self.data.glyph_widths()[unit as usize] != 0 {
-            let (mut start, mut end) = self.data.unicode_nibbles(unit);
+            return self.data.char_widths()[i as usize];
+        }
+        // The active pack's `glyph_sizes.bin` byte, or the default pack's
+        // for a glyph taken from the default pack's page.
+        let unicode_byte = self.unicode_glyph(unit).0;
+        if unicode_byte != 0 {
+            let (mut start, mut end) = glyphs::unicode_nibbles_of(unicode_byte);
             if end > 7 {
                 end = 15;
                 start = 0;
@@ -1269,7 +1414,7 @@ impl FontRenderer {
 
                 i += 1;
             } else {
-                let mut j = font_char_index(c0);
+                let mut j = self.sheet_index(c0);
 
                 if self.random_style && j != -1 {
                     self.rng_used = true;
@@ -1282,9 +1427,14 @@ impl FontRenderer {
                             break;
                         }
                     }
+                    // A pick the sheet has no drawing for is drawn
+                    // from the unicode font, so it takes a symbol's shadow handling too.
+                    if self.unicode_symbols {
+                        j = self.sheet_index(c0);
+                    }
                 }
 
-                let f1 = if self.unicode { 0.5f32 } else { 1.0f32 };
+                let mut f1 = if self.unicode { 0.5f32 } else { 1.0f32 };
                 // The shadow pass of a unicode-page glyph (or of a glyph the sheet does not
                 // have) is moved back up and left by `f1`: with the unicode font on, its shadow
                 // ends half a pixel off the glyph; with it off, exactly under it (hidden).
@@ -1295,30 +1445,45 @@ impl FontRenderer {
                 if self.symbol_shadows && j == -1 && !self.unicode {
                     nudged = false;
                 }
+                // How far the shadow pass moves the glyph back: vanilla's `f1`.
+                let mut nudge = f1;
+                // With the unicode font for symbols on, a symbol
+                // drawn while the unicode font is off is drawn the way the unicode font draws
+                // it: its bold copy steps half a pixel (one texel of the unicode pages' 16-pixel
+                // cells) and, where symbol shadows show its shadow, the shadow sits half a pixel
+                // down and right rather than a letter's whole pixel. With symbol shadows off the
+                // shadow stays hidden under it (vanilla's whole-pixel move back).
+                if self.unicode_symbols && j == -1 && !self.unicode {
+                    f1 = 0.5;
+                    if self.symbol_shadows && shadow {
+                        nudged = true;
+                        nudge = 0.5;
+                    }
+                }
 
                 if nudged {
-                    self.pos_x -= f1;
-                    self.pos_y -= f1;
+                    self.pos_x -= nudge;
+                    self.pos_y -= nudge;
                 }
 
                 let mut f = self.render_char(sink, c0, self.italic_style);
 
                 if nudged {
-                    self.pos_x += f1;
-                    self.pos_y += f1;
+                    self.pos_x += nudge;
+                    self.pos_y += nudge;
                 }
 
                 if self.bold_style {
                     self.pos_x += f1;
                     if nudged {
-                        self.pos_x -= f1;
-                        self.pos_y -= f1;
+                        self.pos_x -= nudge;
+                        self.pos_y -= nudge;
                     }
                     self.render_char(sink, c0, self.italic_style);
                     self.pos_x -= f1;
                     if nudged {
-                        self.pos_x += f1;
-                        self.pos_y += f1;
+                        self.pos_x += nudge;
+                        self.pos_y += nudge;
                     }
                     f += 1.0;
                 }
@@ -1359,7 +1524,7 @@ impl FontRenderer {
         if ch == 32 {
             return 4.0;
         }
-        let i = font_char_index(ch);
+        let i = self.sheet_index(ch);
         if i != -1 && !self.unicode {
             self.render_default_char(sink, i, italic)
         } else {
@@ -1399,11 +1564,12 @@ impl FontRenderer {
 
     // java: FontRenderer.java:290 (renderUnicodeChar)
     fn render_unicode_char(&mut self, sink: &mut dyn TextSink, ch: u16, italic: bool) -> f32 {
-        if self.data.glyph_widths()[ch as usize] == 0 {
+        // The active pack's byte and page, or the default pack's.
+        let (byte, texture) = self.unicode_glyph(ch);
+        if byte == 0 {
             return 0.0;
         }
-        let page = (ch / 256) as u8;
-        let (start, end) = self.data.unicode_nibbles(ch);
+        let (start, end) = glyphs::unicode_nibbles_of(byte);
         let f = start as f32;
         let f1 = (end + 1) as f32;
         let f2 = (u32::from(ch % 16) * 16) as f32 + f;
@@ -1417,7 +1583,7 @@ impl FontRenderer {
             (f3 + UNICODE_UV_INSET) / 256.0,
         );
         sink.glyph(GlyphQuad {
-            texture: FontTexture::UnicodePage(page),
+            texture,
             pos: [
                 [x + f5, y],
                 [x - f5, y + 7.99],

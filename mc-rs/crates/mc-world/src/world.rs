@@ -406,6 +406,9 @@ pub struct World {
     /// absent column; the hard-coded accessors stay hard-coded (see `light.rs`). An unload of a
     /// resident column (`doPreChunk(false)`) never touches it. `pub(crate)` for `light.rs`.
     pub(crate) blank_chunk: Chunk,
+    /// Whether block writes into absent columns reach [`Self::blank_chunk`]: `false` in a
+    /// 1.7.10 world, where every absent column is air ([`World::set_absent_columns_hold_blocks`]).
+    absent_columns_hold_blocks: bool,
     /// The `hecs` entity arena. Public per the frozen §7 contract: systems query it directly
     /// rather than going through `World` wrapper methods for every component access.
     pub ecs: hecs::World,
@@ -516,6 +519,7 @@ impl World {
         Self {
             chunks: mc_core::FastMap::default(),
             blank_chunk: Chunk::empty(),
+            absent_columns_hold_blocks: true,
             ecs: hecs::World::new(),
             dirty: mc_core::FastSet::default(),
             has_sky_light: true,
@@ -972,6 +976,17 @@ impl World {
         self.overworld_biome_provider.cleanup_cache();
     }
 
+    /// `false` makes every absent column air whatever is written into it, as a 1.7.10 client's
+    /// are: its `EmptyChunk` keeps no block write (`setBlockIDWithMetadata` returns `true` and
+    /// stores nothing) and answers air and metadata 0 to every block read (java17
+    /// `world/chunk/EmptyChunk.java:37-55`; `World.setBlock` and `World.getBlock` ask it,
+    /// `world/World.java:266-290`, `:350-400`), where 1.8.9's keeps block states for every
+    /// absent column to read back ([`World::set_block`]). A 1.7.10 connection sets it on each
+    /// world it creates.
+    pub fn set_absent_columns_hold_blocks(&mut self, hold: bool) {
+        self.absent_columns_hold_blocks = hold;
+    }
+
     /// Sets the block state at `p` and marks the affected section(s) dirty for the mesher:
     /// `World.setBlockState(pos, state, 3)`. A no-op outside `y = 0..=255`.
     /// `S23PacketBlockChange`/`S22PacketMultiBlockChange` and every local prediction route
@@ -987,13 +1002,14 @@ impl World {
     /// player, together with the server's S23 for it. Nothing else happens: `checkLight`
     /// returns at once (`isAreaLoaded(.., false)` fails on an empty chunk), `markBlockForUpdate`
     /// needs `chunk.isPopulated()` (false), and `EmptyChunk`'s tile-entity hooks are no-ops.
+    /// A 1.7.10 world keeps nothing there ([`World::set_absent_columns_hold_blocks`]).
     pub fn set_block(&mut self, p: BlockPos, s: BlockState) {
         if !(0..256).contains(&p.y) {
             return;
         }
         if !self.chunks.contains_key(&p.chunk_pos()) {
             // java: `World.setBlockState` refuses `!isValid(pos)` before it asks the provider.
-            if is_valid_xz(p) {
+            if is_valid_xz(p) && self.absent_columns_hold_blocks {
                 let (x, z) = local_xz(p);
                 // `Chunk.setBlockState` on the blank chunk: the no-op and air-into-a-hole
                 // refusals, the precipitation-map reset and the storage write. Its light
@@ -1406,15 +1422,22 @@ impl World {
             chunk.fill_from_packet(false, primary_bitmask, has_sky_light, data)?;
             // A partial packet arms the round-robin relight sweep for a resident column.
             chunk.reset_relight_checks();
-        } else {
+        } else if self.absent_columns_hold_blocks {
             // java: `getChunkFromChunkCoords` hands an absent column the provider's shared
             // `EmptyChunk`, whose `fillChunk` is the inherited one (`Chunk.java:1307-1380`): the
             // packet's sections overwrite the blank chunk's, and every absent column then reads
             // them through `getBlockState` (see `World::block_at`). Its `generateHeightMap` is an
             // `EmptyChunk` no-op; the one Rust runs here is unobservable on the blank chunk. A
-            // short payload is rejected before anything is written, as before.
+            // payload cut short keeps what comes before the cut, as the inherited `fillChunk`
+            // does (each light array all or nothing); one cut among its block cells is rejected
+            // before anything is written.
             self.blank_chunk
                 .fill_from_packet(false, primary_bitmask, has_sky_light, data)?;
+        } else {
+            // A 1.7.10 world: its `EmptyChunk` inherits `fillChunk` too, but no block read sees
+            // what it stores (`getBlock` answers air). The payload is read all the same, so a
+            // malformed one fails as it does there, and dropped.
+            Chunk::empty().fill_from_packet(false, primary_bitmask, has_sky_light, data)?;
         }
         // java: `NetHandlerPlayClient.handleChunkData:768` — partial packets and non-surface
         // full packets both arm relight work. The absent-column branch above intentionally has
@@ -1430,15 +1453,15 @@ impl World {
 
     /// Applies an `S26PacketMapChunkBulk` payload: every entry is a full-column send
     /// (`ground_up_continuous = true` always, per `S21PacketChunkData.getExtractedData`'s
-    /// call site in `S26PacketMapChunkBulk`'s constructor). `packet_has_sky_light` is the
-    /// packet's `isOverworld` flag and is used only for its payload layout. The world's dimension
-    /// sky state remains owned by join/respawn, matching `Chunk.fillChunk` consulting the
-    /// `WorldProvider` rather than mutating it from this server-controlled packet field.
-    pub fn apply_chunk_bulk(
-        &mut self,
-        packet_has_sky_light: bool,
-        chunks: &[BulkChunkEntry<'_>],
-    ) -> Result<(), WorldError> {
+    /// call site in `S26PacketMapChunkBulk`'s constructor). The packet's `isOverworld` flag only
+    /// cut its columns apart (`readPacketData`); each is read with **this world's** sky flag, as
+    /// `Chunk.fillChunk` consults the `WorldProvider` (`Chunk.java:1310`). So where the two
+    /// disagree, a column sent with sky light in a dimension without it has its biomes read from
+    /// that sky light, and in a dimension with sky the first column with sections is short: its
+    /// blocks and block light are written, the error is returned and the entries after it are
+    /// left alone, as the throw out of `handleMapChunkBulk` leaves them.
+    pub fn apply_chunk_bulk(&mut self, chunks: &[BulkChunkEntry<'_>]) -> Result<(), WorldError> {
+        let has_sky_light = self.has_sky_light;
         for entry in chunks {
             let pos = ChunkPos::new(entry.chunk_x, entry.chunk_z);
             // java: `handleMapChunkBulk` unconditionally calls `doPreChunk(..., true)` for
@@ -1451,14 +1474,9 @@ impl World {
                 .get_mut(&pos)
                 .map(Arc::make_mut)
                 .expect("bulk insertion immediately precedes lookup");
-            chunk.fill_from_packet(
-                true,
-                entry.primary_bitmask,
-                packet_has_sky_light,
-                entry.data,
-            )?;
+            chunk.fill_from_packet(true, entry.primary_bitmask, has_sky_light, entry.data)?;
             // The relight gate is based on the actual WorldProvider, not S26's layout flag.
-            if !self.has_sky_light {
+            if !has_sky_light {
                 chunk.reset_relight_checks();
             }
             self.mark_chunk_dirty(pos);
@@ -4196,6 +4214,41 @@ mod tests {
         assert_eq!(fresh.block_at(written), BlockState::AIR);
     }
 
+    /// java17's `EmptyChunk` keeps no block write and answers air to every block read
+    /// (`world/chunk/EmptyChunk.java:37-55`): in a 1.7.10 world a block write into an absent
+    /// column (an S23, an S22, a local prediction) and a partial S21 for one leave every absent
+    /// column air, a malformed partial S21 still fails, and resident columns take writes as
+    /// before. A 1.8.9 world (the control) reads both writes back in every absent column.
+    #[test]
+    fn a_1_7_10_world_keeps_nothing_in_absent_columns() {
+        let written = BlockPos::new(1_001, 65, -998);
+        let resident = BlockPos::new(1, 65, 1);
+        let stone = BlockState::new(BlockId(1), 0);
+        let mut stone_cell = vec![0u8; crate::expected_chunk_data_len(0b1, true, false)];
+        // Section 0, local (0, 0, 0): little-endian `1 << 4`, stone.
+        stone_cell[0] = 16;
+        for hold in [true, false] {
+            let mut w = World::new();
+            w.set_absent_columns_hold_blocks(hold);
+            w.set_block(written, stone);
+            w.apply_chunk_data(ChunkPos::new(-50, 9), false, 0b1, &stone_cell)
+                .unwrap();
+            let absent = if hold { stone } else { BlockState::AIR };
+            assert_eq!(w.block_at(written), absent, "the write, holding: {hold}");
+            assert_eq!(
+                w.block_at(BlockPos::new(160, 0, 160)),
+                absent,
+                "the partial S21, holding: {hold}"
+            );
+            assert!(w
+                .apply_chunk_data(ChunkPos::new(-50, 9), false, 0b1, &[16, 0, 0])
+                .is_err());
+            w.load_empty_chunk(resident.chunk_pos());
+            w.set_block(resident, stone);
+            assert_eq!(w.block_at(resident), stone);
+        }
+    }
+
     #[test]
     fn unloaded_empty_chunk_precipitation_ignores_absent_writes_and_resident_chunks_are_separate() {
         let mut w = World::new();
@@ -4599,15 +4652,12 @@ mod tests {
         w.set_block(single_pos.origin(20), stone);
 
         let biomes = vec![7u8; 256];
-        w.apply_chunk_bulk(
-            true,
-            &[BulkChunkEntry {
-                chunk_x: bulk_pos.x,
-                chunk_z: bulk_pos.z,
-                primary_bitmask: 0,
-                data: &biomes,
-            }],
-        )
+        w.apply_chunk_bulk(&[BulkChunkEntry {
+            chunk_x: bulk_pos.x,
+            chunk_z: bulk_pos.z,
+            primary_bitmask: 0,
+            data: &biomes,
+        }])
         .unwrap();
         w.apply_chunk_data(single_pos, true, 0, &[]).unwrap();
 
@@ -4654,7 +4704,7 @@ mod tests {
         w.load_empty_chunk(packet_pos);
         assert_eq!(w.block_at(packet_pos.origin(0)), BlockState::AIR);
         assert_eq!(w.block_at(alias_pos.origin(0)), stone);
-        // A short payload is still rejected before anything is written.
+        // A payload cut among its block cells is still rejected before anything is written.
         let short = vec![0u8; 16];
         assert!(w.apply_chunk_data(alias_pos, false, 0b10, &short).is_err());
         assert_eq!(w.block_at(BlockPos::new(-32, 16, 48)), BlockState::AIR);
@@ -4706,15 +4756,12 @@ mod tests {
                 .apply_chunk_data(pos, true, mask, &payload)
                 .expect("well-formed payload");
             let mut bulk = world();
-            bulk.apply_chunk_bulk(
-                has_sky,
-                &[BulkChunkEntry {
-                    chunk_x: pos.x,
-                    chunk_z: pos.z,
-                    primary_bitmask: mask,
-                    data: &payload,
-                }],
-            )
+            bulk.apply_chunk_bulk(&[BulkChunkEntry {
+                chunk_x: pos.x,
+                chunk_z: pos.z,
+                primary_bitmask: mask,
+                data: &payload,
+            }])
             .expect("well-formed payload");
             let mut installed = world();
             let column = Chunk::from_full_column_packet(mask, has_sky, &payload)
@@ -4781,30 +4828,71 @@ mod tests {
         }
     }
 
+    /// java18 slices an `S26` column by the packet's flag (`S26PacketMapChunkBulk.readPacketData`)
+    /// but `Chunk.fillChunk` reads it by the world's (`Chunk.java:1310`): in a dimension without
+    /// sky, a column sent with sky light is read without it, so its biomes come from the first
+    /// bytes of that sky light. The packet's flag never changes the dimension.
     #[test]
-    fn bulk_packet_sky_flag_shapes_payload_but_does_not_change_dimension() {
+    fn bulk_columns_are_read_by_the_worlds_sky_flag() {
         let mut w = World::new();
         w.set_has_sky_light(false);
         let pos = ChunkPos::new(2, 3);
 
-        // Packet says sky-light is present: blocks, block light, sky light, then biomes. The
-        // distinct sentinels make parsing with the world's no-sky flag read the wrong biome byte.
+        // Packet says sky-light is present: blocks, block light, sky light, then biomes.
         let mut payload = vec![0u8; 8192 + 2048];
         payload.extend(std::iter::repeat_n(0xEEu8, 2048));
         payload.extend(std::iter::repeat_n(9u8, 256));
-        w.apply_chunk_bulk(
-            true,
-            &[BulkChunkEntry {
-                chunk_x: pos.x,
-                chunk_z: pos.z,
-                primary_bitmask: 1,
-                data: &payload,
-            }],
-        )
+        w.apply_chunk_bulk(&[BulkChunkEntry {
+            chunk_x: pos.x,
+            chunk_z: pos.z,
+            primary_bitmask: 1,
+            data: &payload,
+        }])
         .unwrap();
 
         assert!(!w.has_sky_light(), "join/respawn owns the dimension flag");
-        assert_eq!(w.chunk(pos).unwrap().biomes(), &[9u8; 256]);
+        assert_eq!(w.chunk(pos).unwrap().biomes(), &[0xEEu8; 256]);
+    }
+
+    /// The other mismatch: in a dimension with sky, an `S26` sliced without sky light is one light
+    /// array short in every column with sections. `fillChunk` writes such a column's blocks and
+    /// block light, then the sky-light copy throws out of `handleMapChunkBulk` (`Util.runTask`
+    /// logs it): the columns before it stay applied, it keeps what was written, and the rest of
+    /// the packet is never applied.
+    #[test]
+    fn a_bulk_column_short_of_its_sky_light_stops_the_packet_there() {
+        let mut w = World::new();
+        assert!(w.has_sky_light());
+        let (before, short, after) = (
+            ChunkPos::new(0, 0),
+            ChunkPos::new(1, 0),
+            ChunkPos::new(2, 0),
+        );
+        let biomes = vec![3u8; 256];
+        let mut column = vec![0u8; 8192];
+        column[0] = 1 << 4;
+        column.extend(std::iter::repeat_n(0x21u8, 2048));
+        column.extend(std::iter::repeat_n(4u8, 256));
+        let entry = |pos: ChunkPos, primary_bitmask: u16, data| BulkChunkEntry {
+            chunk_x: pos.x,
+            chunk_z: pos.z,
+            primary_bitmask,
+            data,
+        };
+        let entries = [
+            entry(before, 0, &biomes[..]),
+            entry(short, 1, &column[..]),
+            entry(after, 1, &column[..]),
+        ];
+        let error = w.apply_chunk_bulk(&entries).unwrap_err();
+        assert!(matches!(error, WorldError::ChunkDataLength { .. }));
+
+        assert_eq!(w.chunk(before).expect("applied").biomes(), &[3u8; 256]);
+        let origin = short.origin(0);
+        assert_eq!(w.block_at(origin), BlockState::new(BlockId(1), 0));
+        assert_eq!(w.block_light_at(origin), 1);
+        assert_eq!(w.chunk(short).expect("loaded").biomes(), &[0xFF; 256]);
+        assert!(!w.is_chunk_loaded(after), "never applied");
     }
 
     #[test]

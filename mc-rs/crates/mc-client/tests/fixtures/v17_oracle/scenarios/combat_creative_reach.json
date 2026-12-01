@@ -1,0 +1,17 @@
+{
+  "name": "combat_creative_reach",
+  "about": "Creative attacks: the entity ray is 6.0, but at the sky the MISS of the 5.0 block ray (its last block's entry, 4.5 ahead here) caps it: a player 4.1 ahead is hit, 4.7 and 5.6 are not.",
+  "world": "arena",
+  "gameType": 1,
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}],
+  "steps": [
+    {"in": [{"spawnPlayer": [200, 8.5, 64.0, 13.0, 180.0, 0.0], "name": "Target"}], "hold": 2},
+    {"note": "4.1 from the eye", "tap": ["attack"], "hold": 2},
+    {"note": "4.7", "in": [{"teleport": [200, 8.5, 64.0, 13.6, 180.0, 0.0]}], "hold": 6},
+    {"tap": ["attack"], "hold": 2},
+    {"note": "5.6", "in": [{"teleport": [200, 8.5, 64.0, 14.5, 180.0, 0.0]}], "hold": 6},
+    {"tap": ["attack"], "hold": 2},
+    {"note": "two clicks", "tap": ["attack", "attack"], "hold": 2}
+  ]
+}

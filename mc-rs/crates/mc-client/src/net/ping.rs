@@ -9,7 +9,7 @@
 //! this module is the layer above that: turning the JSON into something the server-list screen
 //! can draw.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{future::Future, net::SocketAddr, process::Command};
 
 use base64::Engine as _;
@@ -290,15 +290,11 @@ pub struct ServerPing {
     /// Whether the status JSON contained a primitive `favicon` field. A present value with an
     /// unsupported prefix must keep the previous icon; an absent field clears it.
     pub favicon_present: bool,
-    /// Round-trip time measured across the `Ping`/`Pong` exchange.
-    /// java: `ServerData.pingToServer`
+    /// Round-trip time of the `Ping`/`Pong` exchange in whole milliseconds, taken as the `Pong`
+    /// is decoded ([`mc_protocol::connection::ServerStatus::latency`]); [`Duration::MAX`] when it
+    /// never came. java: `ServerData.pingToServer`, which `OldServerPinger.handlePong` sets on the
+    /// Netty thread: the game thread receiving the result later adds nothing to it.
     pub latency: Duration,
-    /// Transport-side send instant retained until the client thread receives this result.
-    ///
-    /// [`Self::sample_latency_on_client_tick`] is deliberately its only consumer:
-    /// `GuiMultiplayer.updateScreen` processes the queued status Pong once per 20 Hz game tick,
-    /// so the visible number is receipt-time latency rather than Tokio's decode-time round trip.
-    ping_sent_at: Option<Instant>,
     /// The response verbatim, for the F3 screen and for debugging odd servers.
     pub raw_json: String,
 }
@@ -312,18 +308,6 @@ impl ServerPing {
         match (self.online_players, self.max_players) {
             (Some(online), Some(max)) => format!("\u{a7}7{online}\u{a7}8/\u{a7}7{max}"),
             _ => "\u{a7}8???".to_owned(),
-        }
-    }
-
-    /// Commit the displayed latency at the client-thread receipt boundary.
-    ///
-    /// java: `GuiMultiplayer.updateScreen` -> `OldServerPinger.pingPendingNetworks` ->
-    /// `handlePong`. This is intentionally *not* a synthetic 50 ms rounding rule: an actual
-    /// delayed client tick contributes its real delay, just as vanilla does. Calling it more
-    /// than once is harmless; only the first receipt consumes the pending sample.
-    pub fn sample_latency_on_client_tick(&mut self, tick_now: Instant) {
-        if let Some(sent_at) = self.ping_sent_at.take() {
-            self.latency = tick_now.saturating_duration_since(sent_at);
         }
     }
 }
@@ -360,6 +344,39 @@ async fn ping_with_lookup_result_timeout(
     idle_timeout: Option<Duration>,
     version: GameVersion,
 ) -> Result<ServerPing, ClientError> {
+    let conn = connect_status(host, lookup, idle_timeout).await?;
+    let mut no_progress = |_: PingProgress<'_>| {};
+    exchange_status(conn, host, port, idle_timeout, version, &mut no_progress).await
+}
+
+/// How far a server-list ping has got, for its row to show it as vanilla's does.
+///
+/// java: `OldServerPinger` writes each stage into the row's `ServerData` as it happens:
+/// "Pinging..." and `pingToServer = -1` once the connection is made (`ping`), everything the
+/// status response holds as it arrives (`handleServerInfo`, the ping still `-1`), and the round
+/// trip when the Pong comes (`handlePong`).
+#[derive(Debug)]
+pub(crate) enum PingProgress<'a> {
+    /// The status connection is made. Vanilla's "Server Pinger" thread is free from here on: the
+    /// exchange goes on on the Netty thread.
+    Connected,
+    /// The status response arrived and parsed, its latency still [`Duration::MAX`]; the Pong is
+    /// still to come.
+    Status(&'a ServerPing),
+}
+
+/// The part of a ping vanilla runs on a "Server Pinger" thread: connect to the resolved address.
+///
+/// java: `OldServerPinger.ping` resolves (`InetAddress.getByName`: an `UnknownHostException` is
+/// "Can't resolve hostname") and connects (`NetworkManager.createNetworkManagerAndConnect`: any
+/// other failure is "Can't connect to server."), both thrown out to `ServerListEntryNormal`. A
+/// failure here therefore never tries the compatibility ping: only a status connection that was
+/// made and then ended before its response does (`onDisconnect`).
+async fn connect_status(
+    host: &str,
+    lookup: std::io::Result<Option<SocketAddr>>,
+    idle_timeout: Option<Duration>,
+) -> Result<mc_protocol::connection::Connection<TcpStream>, ClientError> {
     let resolved = match lookup {
         Ok(Some(resolved)) => resolved,
         Ok(None) => return Err(unknown_host_error(host, None)),
@@ -368,20 +385,35 @@ async fn ping_with_lookup_result_timeout(
         }
         Err(error) => return Err(unknown_host_error(host, Some(&error))),
     };
-
-    let modern = async {
-        // Java resolves with InetAddress.getByName once under preferIPv4Stack, connects that
-        // first IPv4 address, and keeps ServerAddress.getIP() as the C00Handshake host. Keeping
-        // those values separate also prevents a second DNS failure from escaping as ProtoError::Io.
-        let mut conn = match idle_timeout {
-            Some(timeout_budget) => tokio::time::timeout(
-                timeout_budget,
-                mc_protocol::connection::Connection::connect(resolved),
-            )
+    // Java resolves with InetAddress.getByName once under preferIPv4Stack, connects that first
+    // IPv4 address, and keeps ServerAddress.getIP() as the C00Handshake host. Keeping those values
+    // separate also prevents a second DNS failure from escaping as ProtoError::Io.
+    let connect = mc_protocol::connection::Connection::connect(resolved);
+    Ok(match idle_timeout {
+        Some(timeout_budget) => tokio::time::timeout(timeout_budget, connect)
             .await
             .map_err(|_| ping_timeout_error(timeout_budget))??,
-            None => mc_protocol::connection::Connection::connect(resolved).await?,
-        };
+        None => connect.await?,
+    })
+}
+
+/// The part of a ping vanilla runs on the Netty thread once connected: the handshake and the
+/// status request, the response (reported to `progress`), then the Ping and its Pong; and when
+/// the connection ends before a response, the pre-1.7 compatibility ping (`onDisconnect` ->
+/// `tryCompatibilityPing`).
+async fn exchange_status<F: FnMut(PingProgress<'_>)>(
+    mut conn: mc_protocol::connection::Connection<TcpStream>,
+    host: &str,
+    port: u16,
+    idle_timeout: Option<Duration>,
+    version: GameVersion,
+    progress: &mut F,
+) -> Result<ServerPing, ClientError> {
+    // An idle (not total) deadline per read, as Netty's `ReadTimeoutHandler`: a server that keeps
+    // fragmenting a frame remains valid, and the Pong leg keeps the committed response when its
+    // own idle window expires.
+    let read_timeout = idle_timeout.unwrap_or(mc_protocol::connection::STATUS_READ_TIMEOUT);
+    let modern = async {
         let handshake = mc_protocol::connection::handshake_for(
             &mut conn,
             host,
@@ -395,22 +427,19 @@ async fn ping_with_lookup_result_timeout(
                 .map_err(|_| ping_timeout_error(timeout_budget))??,
             None => handshake.await?,
         }
-        // `status_with_read_timeout` owns an idle (not total) deadline. A server that keeps
-        // fragmenting a frame remains valid, while the post-Response Pong leg still retains its
-        // committed JSON when its own idle window expires.
-        let status = match idle_timeout {
-            Some(timeout_budget) => {
-                mc_protocol::connection::status_with_read_timeout(&mut conn, timeout_budget).await?
-            }
-            None => mc_protocol::connection::status(&mut conn).await?,
-        };
-        parse_status_with_ping_sent_at(&status.json, status.latency, status.ping_sent_at)
+        let json = mc_protocol::connection::status_response(&mut conn, read_timeout).await?;
+        parse_status(&json, Duration::MAX)
     }
     .await;
 
     match modern {
-        Ok(ping) => Ok(ping),
+        Ok(mut ping) => {
+            progress(PingProgress::Status(&ping));
+            ping.latency = mc_protocol::connection::status_pong(&mut conn, read_timeout).await;
+            Ok(ping)
+        }
         Err(modern_error) => {
+            drop(conn);
             let legacy = legacy_ping(host, port);
             let legacy_result = match idle_timeout {
                 Some(timeout_budget) => tokio::time::timeout(timeout_budget, legacy)
@@ -514,7 +543,6 @@ async fn legacy_ping_stream<S: AsyncRead + AsyncWrite + Unpin>(
         favicon_base64: None,
         favicon_present: false,
         latency: Duration::MAX,
-        ping_sent_at: None,
         raw_json,
     })
 }
@@ -574,7 +602,8 @@ pub async fn ping_address(address: &str) -> Result<ServerPing, ClientError> {
     ping(&host, port).await
 }
 
-/// Run one saved-row ping under its client-side lifetime budget.
+/// Run one saved-row ping under its client-side lifetime budget, telling `progress` how far it
+/// has got ([`PingProgress`]).
 ///
 /// The protocol layer deliberately retains a decoded status response when only its follow-up
 /// Pong fails. This wrapper bounds resolution/connect and the compatibility retry while leaving
@@ -583,10 +612,11 @@ pub async fn ping_address(address: &str) -> Result<ServerPing, ClientError> {
 /// close can still abort the whole task instead of leaving a detached read behind.
 ///
 /// `version` is the version the list is shown for: the status handshake carries its protocol.
-pub(crate) async fn ping_with_timeout(
+pub(crate) async fn ping_with_progress(
     address: &str,
     timeout_budget: Duration,
     version: GameVersion,
+    mut progress: impl FnMut(PingProgress<'_>),
 ) -> Result<ServerPing, ClientError> {
     let (host, port) =
         match tokio::time::timeout(timeout_budget, resolve_server_address(address)).await {
@@ -603,7 +633,19 @@ pub(crate) async fn ping_with_timeout(
         Ok(Err(error)) => Err(error),
         Err(_) => return Err(ping_timeout_error(timeout_budget)),
     };
-    ping_with_lookup_result_timeout(&host, port, lookup, Some(timeout_budget), version).await
+    let conn = connect_status(&host, lookup, Some(timeout_budget)).await?;
+    progress(PingProgress::Connected);
+    exchange_status(conn, &host, port, Some(timeout_budget), version, &mut progress).await
+}
+
+/// [`ping_with_progress`] without the stages.
+#[cfg(test)]
+pub(crate) async fn ping_with_timeout(
+    address: &str,
+    timeout_budget: Duration,
+    version: GameVersion,
+) -> Result<ServerPing, ClientError> {
+    ping_with_progress(address, timeout_budget, version, |_: PingProgress<'_>| {}).await
 }
 
 /// Parse and asynchronously resolve one saved/direct-connect server address exactly as Java's
@@ -683,11 +725,18 @@ where
 async fn resolve_minecraft_srv(host: &str) -> Option<(String, u16)> {
     let query = format!("_minecraft._tcp.{host}");
     let lookup = tokio::task::spawn_blocking(move || {
-        let output = Command::new("nslookup")
-            .arg("-type=SRV")
-            .arg(&query)
-            .output()
-            .ok()?;
+        let mut command = Command::new("nslookup");
+        command.arg("-type=SRV").arg(&query);
+        // A console program. Started from the windowed client without this flag, it gets a
+        // console window of its own from Windows: a terminal flashing up on every server-list
+        // ping and every join to a server on the default port.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output().ok()?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         parse_nslookup_srv(&text)
@@ -748,28 +797,6 @@ fn parse_nslookup_srv(output: &str) -> Option<(String, u16)> {
 /// [`ClientError::StatusJson`] if the body is not a JSON object, if a present nested object lacks
 /// one of Gson's required fields, or if `description` is not a component `mc-ui` can parse.
 pub fn parse_status(json: &str, latency: Duration) -> Result<ServerPing, ClientError> {
-    parse_status_with_ping_sent_at(json, latency, None)
-}
-
-/// Constructs a transport-status result with a retained Pong send instant for the client-driver
-/// receipt-boundary regression.  Production callers deliberately cannot manufacture this
-/// transport state: only the socket status path supplies it.
-#[cfg(test)]
-pub(crate) fn parse_status_for_client_tick_test(
-    json: &str,
-    latency: Duration,
-    ping_sent_at: Instant,
-) -> Result<ServerPing, ClientError> {
-    parse_status_with_ping_sent_at(json, latency, Some(ping_sent_at))
-}
-
-/// The live status path retains its Ping send instant until the game thread receives it. Pure
-/// JSON callers deliberately use [`parse_status`] and cannot manufacture that transport state.
-fn parse_status_with_ping_sent_at(
-    json: &str,
-    latency: Duration,
-    ping_sent_at: Option<Instant>,
-) -> Result<ServerPing, ClientError> {
     // java: `S00PacketServerInfo` reads with `Gson.fromJson`, which is
     // always lenient. A strict parse listed a server whose status has, say, a raw newline in
     // its MOTD or a comment as unreachable, while vanilla lists it. Valid JSON parses as before.
@@ -897,7 +924,6 @@ fn parse_status_with_ping_sent_at(
         favicon_base64,
         favicon_present,
         latency,
-        ping_sent_at,
         raw_json: json.to_owned(),
     })
 }
@@ -1173,42 +1199,99 @@ mod tests {
         }
     }
 
-    #[test]
-    fn client_tick_receipt_adds_the_rest_of_a_sub_tick_to_a_decoded_pong() {
-        // A 12 ms RTT decodes on the network worker, but a client tick that began just before
-        // that decode does not dispatch it until 50 ms after send. Vanilla records 50, not 12.
-        let sent_at = Instant::now();
-        let mut ping =
-            parse_status_with_ping_sent_at("{}", Duration::from_millis(12), Some(sent_at))
-                .expect("minimal status");
+    /// java: `OldServerPinger` shows each stage on the row as it happens: "Pinging..." once the
+    /// connection is made (`ping`), the status as S00 arrives (`handleServerInfo`, which sends C01
+    /// only after filling the row), the round trip when S01 comes (`handlePong`).
+    #[tokio::test]
+    async fn a_ping_reports_its_connection_then_its_status_before_the_pong() {
+        use mc_protocol::Packet;
 
-        ping.sample_latency_on_client_tick(sent_at + Duration::from_millis(50));
-        assert_eq!(ping.latency, Duration::from_millis(50));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let port = listener.local_addr().expect("its address").port();
+        let (release_pong, pong_released) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("the ping connects");
+            let mut conn = mc_protocol::connection::Connection::new(socket);
+            let _handshake = conn.read_packet().await.expect("handshake");
+            conn.set_state(mc_protocol::State::Status)
+                .expect("status state");
+            let _request = conn.read_packet().await.expect("status request");
+            conn.send(&mc_protocol::status::Response {
+                json: r#"{"description":"stages"}"#.to_owned(),
+            })
+            .await
+            .expect("status response");
+            let (_, mut body) = conn.read_packet().await.expect("ping");
+            let ping = mc_protocol::status::Ping::read(&mut body).expect("ping body");
+            // The Pong only goes out once the client has reported the status.
+            let _ = pong_released.await;
+            conn.send(&mc_protocol::status::Pong {
+                payload: ping.payload,
+            })
+            .await
+            .expect("pong");
+        });
+
+        let mut stages = Vec::new();
+        let mut release_pong = Some(release_pong);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            ping_with_progress(
+                &format!("127.0.0.1:{port}"),
+                Duration::from_secs(5),
+                GameVersion::V1_8_9,
+                |stage| match stage {
+                    PingProgress::Connected => stages.push("connected".to_owned()),
+                    PingProgress::Status(ping) => {
+                        assert_eq!(ping.latency, Duration::MAX, "no round trip yet");
+                        stages.push(ping.motd.unformatted_text(&lang()));
+                        if let Some(release) = release_pong.take() {
+                            let _ = release.send(());
+                        }
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("the ping stays bounded")
+        .expect("a full ping");
+        assert_eq!(stages, ["connected", "stages"]);
+        assert!(result.latency < Duration::MAX, "the Pong came");
+        server.await.expect("server task");
     }
 
-    #[test]
-    fn client_tick_receipt_keeps_an_exact_tick_boundary() {
-        let sent_at = Instant::now();
-        let mut ping =
-            parse_status_with_ping_sent_at("{}", Duration::from_millis(49), Some(sent_at))
-                .expect("minimal status");
+    /// java: `OldServerPinger.ping` connects first
+    /// (`NetworkManager.createNetworkManagerAndConnect`, on a "Server Pinger" thread). A refused or
+    /// timed-out connect throws out of `ping` into `ServerListEntryNormal`'s catch ("Can't connect
+    /// to server."): only a status connection that was made and then ended before S00 tries the
+    /// compatibility ping (`onDisconnect` -> `tryCompatibilityPing`).
+    #[tokio::test]
+    async fn a_failed_connect_makes_no_compatibility_ping() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let refused = closed.local_addr().expect("its address");
+        drop(closed);
+        // Where a compatibility ping to this server would go.
+        let legacy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let legacy_port = legacy.local_addr().expect("its address").port();
 
-        ping.sample_latency_on_client_tick(sent_at + Duration::from_millis(100));
-        assert_eq!(ping.latency, Duration::from_millis(100));
-    }
-
-    #[test]
-    fn client_tick_receipt_keeps_multi_tick_rtt_and_is_one_shot() {
-        let sent_at = Instant::now();
-        let mut ping =
-            parse_status_with_ping_sent_at("{}", Duration::from_millis(127), Some(sent_at))
-                .expect("minimal status");
-
-        ping.sample_latency_on_client_tick(sent_at + Duration::from_millis(150));
-        assert_eq!(ping.latency, Duration::from_millis(150));
-        // A stale drain must not keep inflating the already-committed row.
-        ping.sample_latency_on_client_tick(sent_at + Duration::from_millis(200));
-        assert_eq!(ping.latency, Duration::from_millis(150));
+        let result = ping_with_lookup_result_timeout(
+            "127.0.0.1",
+            legacy_port,
+            Ok(Some(refused)),
+            Some(Duration::from_secs(2)),
+            GameVersion::V1_8_9,
+        )
+        .await;
+        assert!(result.is_err(), "the connect was refused");
+        let attempt = tokio::time::timeout(Duration::from_millis(200), legacy.accept()).await;
+        assert!(
+            attempt.is_err(),
+            "a compatibility ping followed the failed connect"
+        );
     }
 
     /// A real 64x64 PNG, built here rather than committed, so the test proves the *decode* path
@@ -1666,7 +1749,6 @@ mod tests {
         .expect("a decoded Response is a successful best-effort ping");
         assert_eq!(result.motd.unformatted_text(&lang()), "kept");
         assert_eq!(result.latency, Duration::MAX);
-        assert!(result.ping_sent_at.is_none());
         server.abort();
     }
 
@@ -1689,12 +1771,12 @@ mod tests {
             }
         });
 
-        let result = ping_with_timeout(
-            &format!("127.0.0.1:{port}"),
-            Duration::from_millis(40),
-            GameVersion::V1_8_9,
-        )
-        .await;
+        let result =
+            ping_with_timeout(
+                &format!("127.0.0.1:{port}"),
+                Duration::from_millis(40),
+                GameVersion::V1_8_9,
+            ).await;
         assert!(
             matches!(
                 &result,

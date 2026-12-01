@@ -1,0 +1,24 @@
+{
+  "name": "combat_click_order",
+  "about": "A hotbar key, the wheel or the server's S09 and a click in one tick (C0A, C09, C02); two hotbar keys and two clicks in one tick; releasing use and a click in one tick while blocking (the click is drained); use and attack in one tick (the attack goes first); attack held while blocking at a player.",
+  "world": "arena",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}, {"slot": 37, "item": 267}, {"slot": 38, "item": 268}],
+  "steps": [
+    {"in": [{"spawnPlayer": [200, 8.5, 64.0, 11.0, 180.0, 0.0], "name": "Target"}], "hold": 2},
+    {"note": "a hotbar key and a click in one frame", "tap": ["hotbar2", "attack"], "hold": 2},
+    {"note": "a click and a hotbar key in one frame", "tap": ["attack", "hotbar1"], "hold": 2},
+    {"note": "the wheel and a click in one frame", "tap": ["attack"], "wheel": -1, "hold": 2},
+    {"note": "two hotbar keys and two clicks in one frame", "tap": ["hotbar3", "attack", "hotbar1", "attack"], "hold": 2},
+    {"note": "the server's S09 and a click in one frame", "tap": ["attack"], "in": [{"heldItem": 1}], "hold": 2},
+    {"note": "back to the diamond sword", "tap": ["hotbar1"], "hold": 2},
+    {"note": "block (right-click on the player)", "keys": ["use"], "hold": 3},
+    {"note": "release use and click in one frame: the click is drained", "tap": ["attack"], "hold": 2},
+    {"note": "a click in the next frame hits", "tap": ["attack"], "hold": 2},
+    {"note": "use and attack tapped in one frame: the attack goes first", "tap": ["use", "attack"], "hold": 3},
+    {"note": "press use and tap attack in one frame, then hold use", "keys": ["use"], "tap": ["attack"], "hold": 3},
+    {"note": "attack held while blocking at a player: no swing", "keys": ["use", "attack"], "hold": 3},
+    {"note": "release use, attack still held", "keys": ["attack"], "hold": 2},
+    {"note": "release", "hold": 3}
+  ]
+}

@@ -96,6 +96,29 @@ pub fn is_material_in_bb(w: &World, bb: &Aabb, material: Material) -> bool {
     for_each_block_in(bb, |pos| block_props(w.block_at(pos)).material == material)
 }
 
+/// java: `World.isAABBInMaterial` (java18 `World.java:2166-2205`, java17 `:2163-2200`), the test of
+/// a boat's and a fishing hook's water slices: a block of that liquid in the scan range whose own
+/// surface is not below the box, `y + 1` for a falling one (`level >= 8`) and
+/// `y + 1 - level / 8` otherwise. So the slices of a boat in a stream, whose water stands lower
+/// and lower, are above it where [`is_material_in_bb`] would find them in it.
+#[must_use]
+pub fn is_aabb_in_material(w: &World, bb: &Aabb, material: Material) -> bool {
+    for_each_block_in(bb, |pos| {
+        let state = w.block_at(pos);
+        if block_props(state).material != material {
+            return false;
+        }
+        let level = state.meta();
+        let top = f64::from(pos.y + 1);
+        let surface = if level < 8 {
+            top - f64::from(level) / 8.0
+        } else {
+            top
+        };
+        surface >= bb.min.y
+    })
+}
+
 /// java: `World.isAnyLiquid` (`World.java:2012`).
 ///
 /// Unlike every other `World` material query this one scans
@@ -413,6 +436,42 @@ mod tests {
             assert_eq!((got, vel), (want, s.vel), "case {case}: {bb:?}");
         }
         assert!(!PhysicsState::new_player(DVec3::ZERO).flying);
+    }
+
+    /// java18 `World.isAABBInMaterial` (`World.java:2166-2205`): a box is in a liquid block while
+    /// its bottom is at or under that block's surface, `y + 1 - level / 8` (a falling level: the
+    /// whole block). `isMaterialInBB` (`:2136-2161`) finds the block whatever its level.
+    #[test]
+    fn a_box_is_in_a_liquid_up_to_that_liquids_surface() {
+        let pos = BlockPos::new(0, 64, 0);
+        for (level, surface) in [
+            (0, 65.0),
+            (1, 64.875),
+            (4, 64.5),
+            (7, 64.125),
+            (8, 65.0),
+            (15, 65.0),
+        ] {
+            let mut w = World::new();
+            let water = BlockState::new(block_by_name("flowing_water").unwrap(), level);
+            crate::scene::set_block(&mut w, pos, water);
+            for (bottom, inside) in [
+                (64.0, true),
+                (surface - 0.001, true),
+                (surface + 0.001, false),
+            ] {
+                let bb = Aabb::from_bounds(0.2, bottom, 0.2, 0.8, bottom + 0.1, 0.8);
+                assert_eq!(
+                    is_aabb_in_material(&w, &bb, Material::Water),
+                    inside,
+                    "level {level}, bottom {bottom}"
+                );
+            }
+            let above = Aabb::from_bounds(0.2, 64.99, 0.2, 0.8, 64.999, 0.8);
+            assert!(is_material_in_bb(&w, &above, Material::Water));
+            let lava = Aabb::from_bounds(0.2, 64.0, 0.2, 0.8, 64.1, 0.8);
+            assert!(!is_aabb_in_material(&w, &lava, Material::Lava));
+        }
     }
 
     #[test]

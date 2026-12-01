@@ -48,6 +48,10 @@
 //! 3. Everything after, in the order the client applied or produced it.
 //!
 //! The part to show is [`ReplayMeta::window`]; what comes before its start is fast-applied.
+//!
+//! A clip tagged [`STATE_TAG`] holds instead the **state at its start** (state
+//! prefix blocks at time 0, built by the client's [`SnapshotBuilder`]: the world, the entities,
+//! the player and the HUD as they were then), then only its own records (see `snapshot`).
 
 // `deny` rather than `forbid`, so the one module that talks to
 // the Windows audio stack (`desktop/wasapi.rs`, process loopback through COM) can opt in. Every
@@ -68,6 +72,8 @@ mod format;
 mod library;
 pub mod mic;
 mod reader;
+// Clips that start from a saved state.
+mod snapshot;
 // The viewer's records, packed in memory.
 mod store;
 pub mod voice_out;
@@ -85,6 +91,9 @@ pub use library::{folder_key, is_safe_folder, LibraryTree, MAX_TREE_FOLDERS};
 pub use reader::{
     markers_in, read_info, BlockInfo, Cursor, Reader, RecordRef, ReplayInfo,
     MAX_MARKER_SCAN_RECORDS, RECORDS_MEMORY_BASE, RECORDS_MEMORY_PER_FILE_BYTE,
+};
+pub use snapshot::{
+    cut_file_with, ClipStart, RecordSource, SnapshotBuilder, StateCut, STATE_FALLBACK, STATE_TAG,
 };
 pub use store::{BlockCache, RecordStore};
 pub use writer::{Finished, Finishing, Snapshot, Writer, WriterOptions, WriterStats};
@@ -148,8 +157,10 @@ pub enum ReplayKind {
     /// A whole recording.
     #[default]
     Full,
-    /// A clip. The file holds everything needed to rebuild the world at `start` (the records from
-    /// the last world join on), but the viewer and exporter show only `start..end`.
+    /// A clip. The file holds everything needed to rebuild the world at `start`, but the viewer
+    /// and exporter show only `start..end`. Older clips hold the records from the last world
+    /// join on; a clip tagged [`STATE_TAG`] holds the state at its start (a state prefix at time
+    /// 0) and then only its own records.
     Clip {
         /// Where the clip starts.
         start: ReplayTime,
@@ -219,6 +230,11 @@ pub struct ReplayMeta {
     /// Times of the world resets in the file (a `JoinGame`, or a `Respawn` into another
     /// dimension): points from which the world is rebuilt from scratch.
     pub world_resets: Vec<ReplayTime>,
+    /// Clips: the time in the recording they were cut from that is their
+    /// time 0 (0 for a whole recording, and for clips written before this field). The
+    /// recording's clock (`started_unix_ms` plus this plus the replay time, in milliseconds)
+    /// then reads in a clip exactly as it read at the same moment of the recording.
+    pub clock_base: ReplayTime,
     /// The microphone's encoding, when [`ReplayMeta::has_mic`].
     pub mic_format: Option<MicFormat>,
     /// Whether a desktop audio stream ([`StreamId::Desktop`]) is present.
@@ -246,6 +262,7 @@ impl Default for ReplayMeta {
             has_mic: false,
             markers: Vec::new(),
             view_start: 0,
+            clock_base: 0,
             world_resets: Vec::new(),
             mic_format: None,
             has_desktop: false,
@@ -310,6 +327,7 @@ impl ReplayMeta {
         self.started_unix_ms = self.started_unix_ms.min(MAX_STARTED_UNIX_MS);
         self.duration = time(self.duration);
         self.view_start = time(self.view_start);
+        self.clock_base = time(self.clock_base);
         if let ReplayKind::Clip { start, end } = &mut self.kind {
             *start = time(*start);
             *end = time(*end);

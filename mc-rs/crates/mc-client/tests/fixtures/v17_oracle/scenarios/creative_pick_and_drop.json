@@ -1,0 +1,28 @@
+{
+  "name": "creative_pick_and_drop",
+  "about": "Creative mode: pick block on the wall and the floor (C10 into the held hotbar slot, the held slot switching to a stack already in the hotbar), the inventory key opening the creative screen (C16, then C10 for the occupied slots), a tab clicked, an item taken from the tab and put into the hotbar (C10), one dropped outside the window (C10 slot -1), the inventory tab, a stack moved there (C10 per changed slot), closed with Escape (C0D), the drop key in game (C07).",
+  "world": "room",
+  "gameType": 1,
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"abilities": [13, 0.05, 0.1]}, {"slot": 40, "item": 276}],
+  "steps": [
+    {"hold": 2},
+    {"note": "pick the wall", "tap": ["pick"], "hold": 2},
+    {"note": "pick the floor (stone again)", "look": [0.0, 60.0], "hold": 1},
+    {"tap": ["pick"], "hold": 2},
+    {"note": "hotbar 2, then pick: back to the stone's slot", "tap": ["hotbar2"], "hold": 2},
+    {"tap": ["pick"], "hold": 3},
+    {"note": "open the creative screen", "tap": ["inventory"], "hold": 2},
+    {"note": "the combat tab", "point": [70, 150], "hold": 2},
+    {"note": "take the tab's first item", "click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"note": "put it in hotbar slot 3", "click": [{"slot": 47, "button": 0}], "hold": 2},
+    {"note": "take the second item and drop it outside", "click": [{"slot": 1, "button": 0}], "hold": 1},
+    {"click": [{"outside": true, "button": 0}], "hold": 2},
+    {"note": "the inventory tab", "point": [180, 150], "hold": 2},
+    {"note": "move the stone from hotbar 1 to hotbar 2", "click": [{"slot": 36, "button": 0}], "hold": 4},
+    {"click": [{"slot": 37, "button": 0}], "hold": 2},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 2},
+    {"note": "the drop key in game", "tap": ["hotbar2"], "hold": 1},
+    {"tap": ["drop"], "hold": 3}
+  ]
+}

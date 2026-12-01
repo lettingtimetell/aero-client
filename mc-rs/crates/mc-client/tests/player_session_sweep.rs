@@ -743,7 +743,8 @@ fn sizes_and_scales(rig: &mut Rig, label: &str) {
 }
 
 /// Every screen the title screen reaches without a world, at every size and GUI scale, with
-/// random clicks on the safe ones; F1, F2 and F3 on the title; the vanilla title screen too.
+/// random clicks on the safe ones; F1, F2 and F3 on the title; last, vanilla's title screen (no
+/// player sees it any more: the Aero one is always on; tests still draw it).
 #[test]
 #[ignore = "GPU + vanilla jar; a sweep"]
 fn title_screens_sweep() {
@@ -827,18 +828,10 @@ fn title_screens_sweep() {
         rig.report(&format!("after {label}"));
     }
     set_step("title: vanilla title screen");
-    rig.client
-        .mod_settings_mut()
-        .set_enabled("aero_title", false);
+    rig.client.vanilla_title_screen_for_tests();
     rig.pump(30);
     rig.shot("vanilla-title");
     sizes_and_scales(&mut rig, "vanilla title");
-    set_step("title: aero title again");
-    rig.client
-        .mod_settings_mut()
-        .set_enabled("aero_title", true);
-    rig.pump(30);
-    rig.shot("aero-title-again");
     rig.report("end");
     let screenshots = rig.game_dir.join("screenshots");
     let count = std::fs::read_dir(&screenshots).map_or(0, |dir| dir.count());

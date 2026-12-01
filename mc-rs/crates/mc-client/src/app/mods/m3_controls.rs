@@ -18,6 +18,8 @@
 //! * `borderless_fullscreen`: OFF asks the shell for an exclusive video mode
 //!   (`ShellApp::wants_exclusive_fullscreen`).
 //! * `no_hurt_cam`: the hurt roll is scaled (world camera and held item).
+//! * `view_bobbing` (2026-11-28): the walk bob's amplitude and tilt are scaled
+//!   (world camera and held item).
 //!
 //! # Cost
 //!
@@ -49,6 +51,7 @@ const DYNAMIC_FOV: &str = "dynamic_fov";
 const RAW_INPUT: &str = "raw_input";
 const BORDERLESS_FULLSCREEN: &str = "borderless_fullscreen";
 const NO_HURT_CAM: &str = "no_hurt_cam";
+const VIEW_BOBBING: &str = "view_bobbing";
 
 /// Time constant of the smooth zoom, seconds: the divisor closes `1 - 1/e` of the remaining
 /// gap every 40 ms, so a 4x zoom settles in about 150 ms at any frame rate.
@@ -81,6 +84,8 @@ pub(crate) struct M3State {
     pub(crate) exclusive_fullscreen: bool,
     /// No Hurt Cam's roll scale (`intensity / 100`), while the mod is on.
     hurt_cam: Option<f32>,
+    /// View Bobbing Strength's scale (`strength / 100`), while the mod is on.
+    view_bob: Option<f32>,
 }
 
 impl M3State {
@@ -96,6 +101,7 @@ impl M3State {
             raw_input: true,
             exclusive_fullscreen: false,
             hurt_cam: None,
+            view_bob: None,
         };
         state.sync(settings);
         state
@@ -117,6 +123,9 @@ impl M3State {
         self.hurt_cam = settings
             .enabled(NO_HURT_CAM)
             .then(|| settings.f32(NO_HURT_CAM, "intensity") / 100.0);
+        self.view_bob = settings
+            .enabled(VIEW_BOBBING)
+            .then(|| settings.f32(VIEW_BOBBING, "strength") / 100.0);
     }
 }
 
@@ -264,6 +273,26 @@ impl ToggleSprint {
     }
 }
 
+/// What Toggle Sprint's text says for a player with no toggle on: the replay of
+/// a recording made with the mod off, or before its status was recorded. `sneak_down` and
+/// `sprint_down` are the keys as the replayed tick's input read them.
+#[must_use]
+pub(crate) fn untoggled_status(
+    flying: bool,
+    riding: bool,
+    sprinting: bool,
+    sneak_down: bool,
+    sprint_down: bool,
+) -> SprintStatus {
+    ToggleSprint {
+        enabled: true,
+        sneak_down,
+        sprint_down,
+        ..ToggleSprint::default()
+    }
+    .status(flying, riding, sprinting)
+}
+
 // ---- zoom ---------------------------------------------------------------------------------
 
 /// Zoom's options and its eased FOV divisor.
@@ -343,11 +372,6 @@ impl Zoom {
         let (lo, hi) = ZOOM_SCROLL_RANGE;
         self.target = (self.target * ZOOM_SCROLL_STEP.powf(delta)).clamp(lo, hi);
         true
-    }
-
-    /// Whether [`Self::wheel`] would take a notch now, without zooming.
-    pub(crate) fn takes_wheel(&self) -> bool {
-        self.enabled && self.scroll && self.active
     }
 
     /// The world camera's FOV multiplier, zoomed.
@@ -490,6 +514,38 @@ pub(crate) fn scaled_hurt_camera_transform(
     Mat4::from_rotation_z((-hurt * 14.0 * scale).to_radians())
 }
 
+// ---- view bobbing strength -----------------------------------------------------------------
+
+/// `EntityRenderer.setupViewBobbing` with the bob's amplitude (`cameraYaw`) and its tilt from
+/// moving up or down (`cameraPitch`) scaled by `scale` once interpolated. The arithmetic is
+/// vanilla's, in the same f32 order as `driver.rs`'s `view_bobbing_transform`, so `scale = 1.0`
+/// is the vanilla matrix bit for bit and `0.0` no bob at all.
+#[must_use]
+pub(crate) fn scaled_view_bobbing_transform(
+    state: &mc_physics::PhysicsState,
+    partial_ticks: f32,
+    scale: f32,
+) -> Mat4 {
+    let walked_delta = state.distance_walked_modified - state.prev_distance_walked_modified;
+    let walked = -(state.distance_walked_modified + walked_delta * partial_ticks);
+    let camera_yaw = (state.prev_camera_yaw
+        + (state.camera_yaw - state.prev_camera_yaw) * partial_ticks)
+        * scale;
+    let camera_pitch = (state.prev_camera_pitch
+        + (state.camera_pitch - state.prev_camera_pitch) * partial_ticks)
+        * scale;
+    let phase = walked * std::f32::consts::PI;
+    let sin_phase = mc_math::sin(phase);
+    let cos_phase = mc_math::cos(phase);
+    Mat4::from_translation(mc_math::Vec3::new(
+        sin_phase * camera_yaw * 0.5,
+        -(cos_phase * camera_yaw).abs(),
+        0.0,
+    )) * Mat4::from_rotation_z((sin_phase * camera_yaw * 3.0).to_radians())
+        * Mat4::from_rotation_x(((mc_math::cos(phase - 0.2) * camera_yaw).abs() * 5.0).to_radians())
+        * Mat4::from_rotation_x(camera_pitch.to_radians())
+}
+
 // ---- the hooks -----------------------------------------------------------------------------
 
 impl Client {
@@ -571,12 +627,24 @@ impl Client {
                             state.is_some_and(|state| state.sprinting),
                         )
                     });
-            self.mods.hud_data.sprint_status = if self.session.is_some() {
+            let live = if self.session.is_some() {
                 self.m3.toggle.status(flying, riding, sprinting)
             } else {
                 SprintStatus::Hidden
             };
+            // A replay being watched shows the recorded player's status, never
+            // the viewer's toggle
+            self.mods.hud_data.sprint_status = self
+                .mh_replay_sprint_status(flying, riding, sprinting)
+                .unwrap_or(live);
         }
+        // A recording keeps the status shown, or that the mod is off
+        let shown = self
+            .m3
+            .toggle
+            .enabled
+            .then_some(self.mods.hud_data.sprint_status);
+        self.mh_capture_sprint(shown);
         if self.m3.toggle.stored != Some(self.m3.toggle.sprint_toggled) && self.m3_calm_screen() {
             self.persist_toggle_state();
         }
@@ -641,12 +709,6 @@ impl Client {
         matches!(self.ui, Ui::InGame) && self.m3.zoom.wheel(delta)
     }
 
-    /// Whether [`Client::zoom_wheel`] would consume a notch now, without zooming (the 1.7.10
-    /// screen phase keeps a zoom notch in the frame, `app/send_sites_v5.rs`).
-    pub(crate) fn zoom_takes_wheel(&self) -> bool {
-        matches!(self.ui, Ui::InGame) && self.m3.zoom.takes_wheel()
-    }
-
     /// Dynamic FOV's flattened target. Unchanged at the vanilla
     /// settings (on, 100 %, bow zoom) or when there is no world.
     #[must_use]
@@ -676,6 +738,23 @@ impl Client {
                 scaled_hurt_camera_transform(hurt_time, max_hurt_time, partial_ticks, scale)
             }
             _ => hurt,
+        }
+    }
+
+    /// View Bobbing Strength's bob of `state`.
+    /// `vanilla` is vanilla's matrix for it, returned as is while the mod is off or at 100%.
+    #[must_use]
+    pub(crate) fn view_bob(
+        &self,
+        vanilla: Mat4,
+        state: &mc_physics::PhysicsState,
+        partial_ticks: f32,
+    ) -> Mat4 {
+        match self.m3.view_bob {
+            Some(scale) if scale != 1.0 => {
+                scaled_view_bobbing_transform(state, partial_ticks, scale)
+            }
+            _ => vanilla,
         }
     }
 }
@@ -1309,34 +1388,31 @@ mod tests {
         ));
     }
 
-    /// A 1.7.10 session's screen pass asks [`Client::zoom_takes_wheel`] whether a wheel notch is
-    /// the zoom's before it leaves the notch to the frame (`app/send_sites_v5.rs`), so the copy
-    /// must answer what [`Client::zoom_wheel`] then does: on every kind of screen, for every
-    /// state of the three flags the two gates read (the mod, its scroll option, the key held).
+    /// At 100% the scaled bob is `driver.rs`'s vanilla bob bit for bit,
+    /// whatever the stride, the springs and the partial tick; at 0% there is none.
     #[test]
-    fn zoom_takes_wheel_answers_what_zoom_wheel_does() {
-        let Some((mut client, _dir)) = offline_client() else {
-            return;
-        };
-        let mut taken = 0;
-        for screen in ["in game", "chat", "title"] {
-            for flags in 0..8_u8 {
-                match screen {
-                    "in game" => client.ui = Ui::InGame,
-                    "chat" => client.open_chat(""),
-                    _ => client.ui = Ui::MainMenu(client.main_menu(String::new())),
-                }
-                let zoom = &mut client.m3.zoom;
-                zoom.enabled = flags & 1 != 0;
-                zoom.scroll = flags & 2 != 0;
-                zoom.active = flags & 4 != 0;
-                let takes = client.zoom_takes_wheel();
-                let took = client.zoom_wheel(1.0);
-                assert_eq!(takes, took, "{screen}, flags {flags:03b}");
-                taken += usize::from(took);
+    fn view_bob_scale_one_is_vanilla_bit_for_bit_and_zero_is_the_identity() {
+        let bits = |matrix: Mat4| matrix.to_cols_array().map(f32::to_bits);
+        let mut state = mc_physics::PhysicsState::new_player(mc_math::DVec3::ZERO);
+        for (i, pt) in [0.0_f32, 0.37, 0.5, 0.999].into_iter().enumerate() {
+            for walked in [0.0_f32, 0.73, 3.7, 12.05] {
+                state.prev_distance_walked_modified = walked - 0.6;
+                state.distance_walked_modified = walked;
+                state.prev_camera_yaw = 0.031 * i as f32;
+                state.camera_yaw = 0.1;
+                state.prev_camera_pitch = -0.4;
+                state.camera_pitch = 0.6 + i as f32;
+                let vanilla = super::super::super::view_bobbing_transform(&state, pt);
+                assert_eq!(
+                    bits(scaled_view_bobbing_transform(&state, pt, 1.0)),
+                    bits(vanilla),
+                    "walked {walked}, partial tick {pt}"
+                );
+                assert_eq!(
+                    scaled_view_bobbing_transform(&state, pt, 0.0),
+                    Mat4::IDENTITY
+                );
             }
         }
-        // Not vacuous: the zoom takes the notch in exactly one state (in game, all three set).
-        assert_eq!(taken, 1);
     }
 }

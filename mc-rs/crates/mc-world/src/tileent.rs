@@ -1923,9 +1923,18 @@ impl World {
             .filter_map(|(pos, te)| te.piston().map(|p| (*pos, *p)))
             .collect();
         // The store is a `HashMap`, so fix an order. Vanilla's is insertion order over
-        // `tickableTileEntities`; nothing here is order-sensitive except which shove lands
-        // first when two pistons overlap, which vanilla does not define either.
-        states.sort_unstable_by_key(|(pos, _)| (pos.y, pos.x, pos.z));
+        // `tickableTileEntities`: an extending piston's `BlockPistonBase.doMove` (`:407-430`) puts
+        // the farthest block it moves in first and its head last, a retracting one puts its base in
+        // first (`onBlockEventReceived:184-190`) and then the blocks from the nearest outwards. An
+        // entity can be in the way of two of them, and whether the second still finds it there
+        // depends on that: the rider of a boat that is lifted, whose feet are below the block that
+        // lifts it. Which of two pistons comes first, vanilla does not define either.
+        states.sort_unstable_by_key(|(pos, p)| {
+            let (x, y, z) = p.facing.offset();
+            let along = pos.x * x + pos.y * y + pos.z * z;
+            let order = if p.extending { -along } else { along };
+            (order, pos.y, pos.x, pos.z)
+        });
 
         let mut finished: Vec<(BlockPos, BlockState)> = Vec::new();
         for (pos, mut p) in states {
@@ -5207,6 +5216,91 @@ mod tests {
             pushes.iter().any(|p| !p.slime),
             "the head's does not: {pushes:?}"
         );
+    }
+
+    /// java: `BlockPistonBase.doMove` (`:407-430`) sets the tile entities of the moved blocks from
+    /// the farthest to the nearest and the head's after them, and they update in that order.
+    #[test]
+    fn a_pistons_farthest_block_shoves_first_and_its_head_last() {
+        for facing in [
+            Facing::Down,
+            Facing::Up,
+            Facing::North,
+            Facing::South,
+            Facing::West,
+            Facing::East,
+        ] {
+            let base = BlockPos::new(8, 64, 8);
+            let mut world = world_with(&[
+                (base, piston(facing)),
+                (base.offset(facing, 1), state(1, 0)),
+                (base.offset(facing, 2), state(1, 0)),
+                (base.offset(facing, 3), state(1, 0)),
+            ]);
+            assert!(world
+                .apply_block_action(base, i32::from(PISTON_ID), 0, facing.index())
+                .is_some());
+            let along: Vec<f64> = world
+                .tick_pistons()
+                .iter()
+                .map(|push| {
+                    let (x, y, z) = facing.offset();
+                    let centre = (push.area.min + push.area.max) / 2.0;
+                    centre.x * f64::from(x) + centre.y * f64::from(y) + centre.z * f64::from(z)
+                })
+                .collect();
+            assert_eq!(along.len(), 4, "three stones and the head");
+            assert!(
+                along.windows(2).all(|pair| pair[0] > pair[1]),
+                "{facing:?}: {along:?}"
+            );
+        }
+    }
+
+    /// java: a retracting sticky piston sets its base's tile entity first
+    /// (`BlockPistonBase.onBlockEventReceived:184-185`), then `doMove(false)` the pulled blocks' from
+    /// the nearest to the farthest, and they update, and shove, in that order.
+    #[test]
+    fn a_retracting_pistons_base_shoves_first_and_its_pulled_blocks_follow_outwards() {
+        for facing in [
+            Facing::Down,
+            Facing::Up,
+            Facing::North,
+            Facing::South,
+            Facing::West,
+            Facing::East,
+        ] {
+            let base = BlockPos::new(8, 64, 8);
+            let meta = facing.index();
+            // A slime block drags the one above it along, so two blocks come back.
+            let mut world = world_with(&[
+                (base, state(STICKY_PISTON_ID, meta | 8)),
+                (base.offset(facing, 1), state(PISTON_HEAD_ID, meta | 8)),
+                (base.offset(facing, 2), state(165, 0)),
+                (base.offset(facing, 3), state(1, 0)),
+            ]);
+            assert!(world
+                .apply_block_action(base, i32::from(STICKY_PISTON_ID), 1, facing.index())
+                .is_some());
+            // `progress` goes 0, 0.5, 1 and the shove comes in the tick it ends.
+            let mut pushes = Vec::new();
+            for _ in 0..3 {
+                pushes = world.tick_pistons();
+            }
+            let along: Vec<f64> = pushes
+                .iter()
+                .map(|push| {
+                    let (x, y, z) = facing.offset();
+                    let centre = (push.area.min + push.area.max) / 2.0;
+                    centre.x * f64::from(x) + centre.y * f64::from(y) + centre.z * f64::from(z)
+                })
+                .collect();
+            assert!(along.len() >= 2, "{facing:?}: base and block {along:?}");
+            assert!(
+                along.windows(2).all(|pair| pair[0] < pair[1]),
+                "{facing:?}: {along:?}"
+            );
+        }
     }
 
     #[test]

@@ -563,6 +563,25 @@ impl Environment {
         self.client_ticks = self.client_ticks.wrapping_add(1);
     }
 
+    /// [`Self::tick`] run `ticks` times, at once (a replayed clip's state
+    /// runs the clocks on for the ticks between the packets it keeps).
+    pub fn advance(&mut self, ticks: u64) {
+        // `ticks` wrapping increments of a Java `long`, one bit pattern.
+        let step = ticks as i64;
+        self.total_world_time = self.total_world_time.wrapping_add(step);
+        if !self.daylight_cycle_frozen() {
+            // One at a time, world time counts up to `i64::MAX`, wraps negative, and the cycle
+            // reads frozen from then on.
+            let room = i64::MAX.abs_diff(self.world_time);
+            self.world_time = if ticks <= room {
+                self.world_time.wrapping_add(step)
+            } else {
+                i64::MIN
+            };
+        }
+        self.client_ticks = self.client_ticks.wrapping_add(step);
+    }
+
     /// The `(getTotalWorldTime(), partialTicks)` pair world-time-driven
     /// render animations (the beacon beam) use this frame: vanilla's values while the client and
     /// server clocks agree, and a smooth, never-backwards catch-up after an `S03` corrects the
@@ -1513,5 +1532,31 @@ mod tests {
         let first = env.render_world_time(0.25);
         assert_ne!(first, (env.total_world_time, 0.25), "mid-correction");
         assert_eq!(env.render_world_time(0.25), first);
+    }
+
+    /// Advancing by `n` is ticking `n` times: a running cycle, a frozen
+    /// one, and one that passes `i64::MAX` (and freezes there, as the ticks would leave it).
+    #[test]
+    fn advancing_is_ticking_that_many_times() {
+        for (world_time, ticks) in [
+            (6_000, 0),
+            (6_000, 1),
+            (6_000, 777),
+            (-6_000, 50),
+            (i64::MAX - 3, 3),
+            (i64::MAX - 3, 9),
+        ] {
+            let mut ticked = Environment {
+                total_world_time: 100,
+                world_time,
+                ..Environment::default()
+            };
+            let mut advanced = ticked.clone();
+            for _ in 0..ticks {
+                ticked.tick();
+            }
+            advanced.advance(ticks);
+            assert_eq!(advanced, ticked, "{world_time} + {ticks}");
+        }
     }
 }

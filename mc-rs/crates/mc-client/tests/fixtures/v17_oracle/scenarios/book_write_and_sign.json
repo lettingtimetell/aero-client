@@ -1,0 +1,22 @@
+{
+  "name": "book_write_and_sign",
+  "about": "A book written and signed: a book and quill used in the air (C08) opens the book locally; a page typed, the next-page button adds a page, Done sends C17 MC|BEdit with the pages; used again it shows them; the Sign button, a title typed, the sign-and-close button sends C17 MC|BSign (the held book becomes a written book); the written book opens read-only.",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 386}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the sky", "look": [0.0, -60.0], "hold": 2},
+    {"note": "open the book", "tap": ["use"], "hold": 2},
+    {"note": "page 1", "type": "page one text", "hold": 1},
+    {"note": "next page", "button": 1, "hold": 1},
+    {"type": "two", "hold": 1},
+    {"note": "Done: MC|BEdit", "button": 0, "hold": 3},
+    {"note": "open it again", "tap": ["use"], "hold": 2},
+    {"note": "Sign", "button": 3, "hold": 1},
+    {"type": "my title", "hold": 1},
+    {"note": "sign and close: MC|BSign", "button": 5, "hold": 3},
+    {"note": "the written book opens read-only", "tap": ["use"], "hold": 2},
+    {"tap": ["esc"], "hold": 2}
+  ]
+}

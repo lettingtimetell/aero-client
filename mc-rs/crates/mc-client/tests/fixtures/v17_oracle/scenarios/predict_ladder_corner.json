@@ -1,0 +1,12 @@
+{
+  "name": "predict_ladder_corner",
+  "about": "A ladder placed from the floor's top face into a corner with walls to the north and west: 1.7.10's BlockLadder.onBlockPlaced tries south, north, east, west and takes the north wall (metadata 3); 1.8.9 scans north, east, south, west for the supporting block and takes the west wall (5). The ladder's box is what the player then collides with and picks.",
+  "world": "predict",
+  "spawn": [10.5, 64.0, 4.5, 180.0, 39.0],
+  "setup": [{"slot": 36, "item": 65, "count": 64}],
+  "watch": [[10, 64, 2]],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

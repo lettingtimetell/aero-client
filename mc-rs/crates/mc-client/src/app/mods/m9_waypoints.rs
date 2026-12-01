@@ -419,6 +419,10 @@ pub(super) fn upload_sheet(
         FontTexture::UnicodePage(page) => {
             mc_ui::nameplate::upload_unicode_page(phase, gpu, resources, page)
         }
+        // A glyph the pack's page leaves blank.
+        FontTexture::DefaultUnicodePage(page) => {
+            mc_ui::nameplate::upload_default_unicode_page(phase, gpu, resources, page)
+        }
     };
     if let Err(error) = result {
         tracing::debug!(%error, ?sheet, "a waypoint label font sheet is unavailable");

@@ -30,9 +30,9 @@
 //! `new GZIPOutputStream(...)`: a fixed ten-byte header ([`JAVA_GZIP_HEADER`]), a raw deflate
 //! stream at the default level 6, then the CRC-32 and size trailer. [`write_gzip_compound`]
 //! writes exactly that header and trailer around [`write_compound_java17`] (the bytes of
-//! [`mc_nbt::write_compound`], plus the `TAG_End` lists only 1.7.10 reads). The deflate body
-//! comes from `flate2`, so its bytes can differ from the JDK's zlib while inflating to the same
-//! NBT; a receiver only ever sees the inflated tag.
+//! [`mc_nbt::write_compound`] with every compound's keys in Java's `HashMap` order, plus the
+//! `TAG_End` lists only 1.7.10 reads). The deflate body comes from [`mc_zlib`], the zlib the JDK
+//! runs, so the whole blob is the bytes vanilla sends.
 //!
 //! # Limits beyond Java's
 //!
@@ -45,10 +45,11 @@
 
 use std::io::Read;
 
-use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 use mc_nbt::modified_utf8;
 use mc_nbt::{Nbt, NbtCompound, NbtError, NbtList, TagType};
 
+use crate::nbt_order::java_hash_map_order;
 use crate::ProtoError;
 
 /// java17: `PacketBuffer.readNBTTagCompoundFromBuffer`, `new NBTSizeTracker(2097152L)`.
@@ -67,9 +68,6 @@ const JAVA_INFLATER_BUFFER: usize = 512;
 
 /// `java.io.BufferedInputStream`'s default size: how much is inflated per refill.
 const INFLATE_CHUNK: usize = 8192;
-
-/// `Deflater.DEFAULT_COMPRESSION`, which zlib maps to level 6.
-const JAVA_DEFAULT_LEVEL: u32 = 6;
 
 // Gzip header flag bits (RFC 1952), as `GZIPInputStream.readHeader` tests them.
 const FHCRC: u8 = 2;
@@ -158,11 +156,13 @@ pub fn write_gzip_compound(compound: &NbtCompound) -> Result<Vec<u8>, NbtError> 
 /// The named compound with an empty name, as java17 `CompressedStreamTools.write` and each
 /// `NBTTag*.write` produce it.
 ///
-/// The same bytes as [`mc_nbt::write_compound`] with an empty name, except for one value only the
-/// 1.7.10 reader produces: a `TAG_End` list with elements (`NBTTagList.read` accepts one, see the
-/// module docs), which `NBTTagList.write` writes as type 0, the count and nothing per element, and
-/// which `mc_nbt` refuses. An item carrying such a list therefore goes back to the server as Java
-/// sends it instead of failing the whole packet.
+/// Every compound's keys come out in the order vanilla writes them: its `HashMap`'s iteration
+/// order for the compound's insertion order ([`crate::nbt_order`]). Otherwise these are the bytes
+/// of [`mc_nbt::write_compound`] (which keeps insertion order) with an empty name, except for one
+/// value only the 1.7.10 reader produces: a `TAG_End` list with elements (`NBTTagList.read`
+/// accepts one, see the module docs), which `NBTTagList.write` writes as type 0, the count and
+/// nothing per element, and which `mc_nbt` refuses. An item carrying such a list therefore goes
+/// back to the server as Java sends it instead of failing the whole packet.
 ///
 /// # Errors
 ///
@@ -184,7 +184,11 @@ fn write_compound_entries(
     if depth > MAX_DEPTH {
         return Err(NbtError::DepthLimit { limit: MAX_DEPTH });
     }
-    for (key, value) in compound.iter() {
+    // java17 NBTTagCompound.write: the keys in its HashMap's iteration order.
+    let entries = compound.as_slice();
+    let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+    for index in java_hash_map_order(&keys) {
+        let (key, value) = &entries[index];
         // java17 writeEntry would write a bare 0 here and end the compound early; no read
         // produces it, so refuse it as mc_nbt does.
         if value.tag_type() == TagType::End {
@@ -266,39 +270,23 @@ fn write_payload_java17(out: &mut Vec<u8>, value: &Nbt, depth: u32) -> Result<()
 }
 
 /// Wrap already-serialised bytes the way `java.util.zip.GZIPOutputStream` (JDK 8) does:
-/// [`JAVA_GZIP_HEADER`], a raw deflate stream at level 6, CRC-32 and size (little-endian).
+/// [`JAVA_GZIP_HEADER`], the deflate data `new Deflater(Deflater.DEFAULT_COMPRESSION, true)`
+/// writes (byte for byte: [`mc_zlib`]), CRC-32 and size (little-endian).
 ///
 /// # Errors
 ///
-/// [`NbtError::Message`] if the deflater fails, which it does not for in-memory input.
+/// [`NbtError::Message`] if zlib cannot allocate its state or the input is over 1 GiB.
 pub fn gzip_java(raw: &[u8]) -> Result<Vec<u8>, NbtError> {
     let mut out = Vec::with_capacity(raw.len() / 2 + 32);
     out.extend_from_slice(&JAVA_GZIP_HEADER);
-    deflate_raw(raw, &mut out)?;
+    mc_zlib::Deflater::new(mc_zlib::Format::Raw)
+        .and_then(|mut deflater| deflater.compress_to_vec(raw, &mut out))
+        .map_err(|e| NbtError::Message(format!("deflate failed: {e}")))?;
     let mut crc = Crc::new();
     crc.update(raw);
     out.extend_from_slice(&crc.sum().to_le_bytes());
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     Ok(out)
-}
-
-/// A raw deflate stream (no zlib or gzip wrapper) at the JDK's default level, appended to `out`.
-fn deflate_raw(input: &[u8], out: &mut Vec<u8>) -> Result<(), NbtError> {
-    let mut deflate = Compress::new(Compression::new(JAVA_DEFAULT_LEVEL), false);
-    loop {
-        out.reserve(input.len() / 2 + 64);
-        let in_before = deflate.total_in() as usize;
-        let out_before = deflate.total_out();
-        let status = deflate
-            .compress_vec(&input[in_before..], out, FlushCompress::Finish)
-            .map_err(|e| NbtError::Message(format!("deflate failed: {e}")))?;
-        if matches!(status, Status::StreamEnd) {
-            return Ok(());
-        }
-        if deflate.total_in() as usize == in_before && deflate.total_out() == out_before {
-            return Err(NbtError::Message("deflate made no progress".to_owned()));
-        }
-    }
 }
 
 /// Parse a gzip member header as `GZIPInputStream.readHeader` (JDK 8) does and return its
@@ -835,8 +823,9 @@ mod tests {
         let root = sample();
         let blob = write_gzip_compound(&root).unwrap();
         assert_eq!(&blob[..10], &JAVA_GZIP_HEADER);
+        // The member holds the compound in Java's key order.
         let mut raw = Vec::new();
-        mc_nbt::write_compound(&mut raw, "", &root).unwrap();
+        mc_nbt::write_compound(&mut raw, "", &crate::nbt_order::in_java_order(&root)).unwrap();
         let mut crc = Crc::new();
         crc.update(&raw);
         let n = blob.len();
@@ -1016,8 +1005,9 @@ mod tests {
         root.insert("nested", Nbt::Compound(nested));
         root.insert("empty", Nbt::list(Vec::new()));
         root.insert("unicode", Nbt::String("\u{0}\u{e9}\u{1F600}".into()));
+        // mc_nbt writes insertion order; this writer writes Java's order of the same keys.
         let mut expected = Vec::new();
-        mc_nbt::write_compound(&mut expected, "", &root).unwrap();
+        mc_nbt::write_compound(&mut expected, "", &crate::nbt_order::in_java_order(&root)).unwrap();
         assert_eq!(write_compound_java17(&root).unwrap(), expected);
 
         // Both refuse what Java cannot write.

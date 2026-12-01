@@ -1,0 +1,19 @@
+{
+  "name": "boat_launched",
+  "about": "Pistons throwing boats with a slime block (1.8.9 only, S24): an extending slime block sets the motion of every entity in its way on its axis, on the client too: boats the client moves, sideways and up, one under its rider, and an empty one.",
+  "only": "1.8.9",
+  "world": "boat_launched",
+  "spawn": [28.5, 64.0, 12.5, 90.0, 20.0],
+  "setup": [
+    {"spawnObject": [700, 1, 5.0, 64.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 5.0, 64.0, 6.5, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 10.5, 64.0, 3.5, 0.0, 0.0, 0]},
+    {"spawnObject": [703, 1, 23.0, 64.0, 10.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702, 703],
+  "steps": [
+    {"hold": 2},
+    {"note": "the client moves all but 701; the player sits in 703", "in": [{"attach": [77, 700]}, {"attach": [77, 702]}, {"attach": [77, 703]}, {"posLook": [23.0, 64.0, 10.5, 90.0, 20.0]}], "hold": 4},
+    {"note": "launched", "in": [{"blockAction": [2, 64, 2, 33, 0, 5]}, {"blockAction": [2, 64, 6, 33, 0, 5]}, {"blockAction": [10, 62, 3, 33, 0, 1]}, {"blockAction": [20, 64, 10, 33, 0, 5]}], "hold": 16}
+  ]
+}

@@ -167,8 +167,6 @@ fn a_language_pack_changes_the_rendered_menu_and_reverting_restores_it_exactly()
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // Byte-compares vanilla's (still) title screen; the Aero one animates.
-    common::vanilla_title_screen(dir.path());
     let packs = tempfile::tempdir().expect("packs");
     let Some(mut config) = config(dir.path(), "Dev") else {
         eprintln!("skip: no vanilla jar in this checkout");
@@ -177,6 +175,8 @@ fn a_language_pack_changes_the_rendered_menu_and_reverting_restores_it_exactly()
     config.resource_pack_dir = packs.path().to_path_buf();
 
     let mut client = Client::new(config, &mut |_, _| {}).expect("start");
+    // Byte-compares vanilla's (still) title screen; the Aero one animates.
+    common::vanilla_title_screen(&mut client);
     suppress_animated_menu_splash(&mut client);
     let mut phases = PhaseList::new();
     client.install(&gpu, &mut phases, WIDTH, HEIGHT);
@@ -376,8 +376,6 @@ fn a_pack_that_replaces_block_and_gui_textures_takes_effect_and_reverting_restor
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // Byte-compares vanilla's (still) title screen; the Aero one animates.
-    common::vanilla_title_screen(dir.path());
     let packs = tempfile::tempdir().expect("packs");
     let Some(mut config) = config(dir.path(), "Dev") else {
         eprintln!("skip: no vanilla jar in this checkout");
@@ -386,6 +384,8 @@ fn a_pack_that_replaces_block_and_gui_textures_takes_effect_and_reverting_restor
     config.resource_pack_dir = packs.path().to_path_buf();
 
     let mut client = Client::new(config, &mut |_, _| {}).expect("start");
+    // Byte-compares vanilla's (still) title screen; the Aero one animates.
+    common::vanilla_title_screen(&mut client);
     suppress_animated_menu_splash(&mut client);
     assert!(
         client.assets.models_installed && client.assets.ready,
@@ -518,8 +518,6 @@ fn a_no_op_reload_leaves_the_frame_byte_identical() {
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // Byte-compares vanilla's (still) title screen; the Aero one animates.
-    common::vanilla_title_screen(dir.path());
     let packs = tempfile::tempdir().expect("packs");
     let Some(mut config) = config(dir.path(), "Dev") else {
         eprintln!("skip: no vanilla jar in this checkout");
@@ -528,6 +526,8 @@ fn a_no_op_reload_leaves_the_frame_byte_identical() {
     config.resource_pack_dir = packs.path().to_path_buf();
 
     let mut client = Client::new(config, &mut |_, _| {}).expect("start");
+    // Byte-compares vanilla's (still) title screen; the Aero one animates.
+    common::vanilla_title_screen(&mut client);
     suppress_animated_menu_splash(&mut client);
     let mut phases = PhaseList::new();
     client.install(&gpu, &mut phases, WIDTH, HEIGHT);

@@ -1,0 +1,12 @@
+{
+  "name": "predict_snow_side",
+  "about": "A snow item on the north face of a two-layer snow layer: 1.7.10's ItemSnow.onItemUse adds a layer in that cell from any face; 1.8.9 steps to the next cell and places a new layer there.",
+  "world": "predict",
+  "spawn": [22.5, 64.0, 0.5, 0.0, 45.0],
+  "setup": [{"slot": 36, "item": 78, "count": 16}],
+  "watch": [[22, 64, 2], [22, 64, 1]],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

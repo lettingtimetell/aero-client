@@ -20,6 +20,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mc_data::{BlockState, EntityType};
 use mc_math::{floor_f64, math_helper, Aabb, BlockPos, ChunkPos, DVec3, Facing, JavaRandom};
+use mc_physics::collision::CollisionBorder;
+use mc_physics::movement::MoverBorder;
+use mc_physics::{EntityCollisionCandidate, MoveResult};
 use mc_render::entity::anim::{
     ChickenAnim, GuardianAnim, RemotePlayerCameraState, SheepAnim, SlimeAnim, SpeciesState,
     SquidAnim, WolfAnim,
@@ -37,14 +40,27 @@ use mc_world::entity::{
 use mc_world::{Entity, World};
 use uuid::Uuid;
 
+use self::boat_boxes::{BoatBoxes, RemovedEntity};
 use super::players::PlayerList;
 use super::watched::{DamageWobble, HorseState, Watched};
 use crate::session::AttributeStore;
 
+// Boats as obstacles to the other entities.
+mod boat_boxes;
+// 1.7.10 connections: the boat's own client rules.
+mod boat_v5;
 // 1.7.10 connections: the local rider's seat.
 mod rider_v5;
+// 1.7.10 connections: the other entities the client moves itself.
+mod simulated_v5;
+// 1.7.10 connections: the projectiles' block and entity traces.
+mod projectile_v5;
 // 1.7.10 connections: positions converted from `posY` to the box bottom.
 pub(crate) mod tracker_v5;
+// 1.7.10 connections: the heights XP orbs, the remote air test and spawners measure.
+mod eye_v5;
+// 1.7.10 connections: remote mobs move between packets.
+mod living_v5;
 
 /// The profile data copied by vanilla's `handleSpawnPlayer` into the new
 /// `EntityOtherPlayerMP`/`AbstractClientPlayer` instance.
@@ -219,6 +235,35 @@ struct BoatTickState {
     /// branch afterwards. It, not `riddenByEntity`, picks `onUpdate`'s branch and the packet
     /// setter's ease/dead zone (H2).
     empty: bool,
+    /// The bounding box the physics branch's last `moveEntity` left. Java keeps an entity's box
+    /// across ticks: `moveEntity` offsets it and derives the position from it (java18
+    /// `Entity.moveEntity:704-719` and `resetPositionToBB:941-946`; java17 `:567-598` and
+    /// `:695-697`), and only `setPosition` builds a new one, which that branch never calls. So a
+    /// moving boat's box edges carry their own rounding, and its position is their midpoint.
+    /// `None` means the box is the one `setPosition` builds from the position.
+    moved_box: Option<Aabb>,
+    /// java18: `Entity.isOutsideBorder`, the hysteresis of the world border's wall
+    /// (`World.getCollidingBoundingBoxes:1272-1295`), which only the physics branch's
+    /// `moveEntity` asks for. 1.7.10 has no border: it stays `false` there.
+    outside_border: bool,
+    /// The `posY` a 1.7.10 boat's last `setPosition` gave it, and the box bottom it made of it
+    /// ([`boat_v5`]). `None` for a 1.8.9 boat, and after a `moveEntity`, whose `posY` is the box
+    /// bottom plus `yOffset`.
+    pos_y_v5: Option<(f64, f64)>,
+    /// `boatY`, the `posY` a 1.7.10 boat eases to.
+    target_pos_y_v5: f64,
+    /// `Entity.fallDistance`, which only the physics branch's `moveEntity` adds to
+    /// ([`boat_fall`]).
+    fall_distance: f32,
+}
+
+impl BoatTickState {
+    /// [`Self::moved_box`] while the boat is still where that box puts it; once anything else
+    /// has moved the boat (`setPosition`), its box is rebuilt from the position.
+    fn kept_box(&self, position: DVec3) -> Option<Aabb> {
+        self.moved_box
+            .filter(|bb| position_from_entity_aabb(bb) == position)
+    }
 }
 
 /// The client-only packet and motion state of an `EntityMinecart`.
@@ -256,6 +301,11 @@ struct ArrowCollisionCandidate {
     marker: bool,
     width: f32,
     height: f32,
+    /// The box the entity has (`Entity.boundingBox`, [`entity_bounding_box`]) at the point of
+    /// the tick a 1.7.10 arrow or hook sweeps, which a moved or resized entity keeps apart from
+    /// its position ([`EntityTracker::projectile_candidates_v5`]); `None` in the tick's shared
+    /// snapshot, which holds no box.
+    kept: Option<Aabb>,
 }
 
 /// One generation-owned `EntityDragonPart` snapshot.
@@ -358,6 +408,13 @@ struct TickKindCensus {
     arrow_candidate_consumers: bool,
     /// `EntityDragon` → [`EntityTracker::dragon_crystal_candidates`].
     dragons: bool,
+    /// A boat the client moves (`!isBoatEmpty`) → the arrow collision candidates and the
+    /// spectator list ([`BoatNeighbours`]).
+    boat_physics: bool,
+    /// An entity that rides another → [`EntityTracker::let_go_of_lost_vehicle`].
+    riders: bool,
+    /// `EntityBoat` → the other movers' obstacles ([`BoatBoxes`]).
+    boats: bool,
 }
 
 impl TickKindCensus {
@@ -372,6 +429,7 @@ impl TickKindCensus {
                     self.arrow_candidate_consumers = true;
                 }
                 EntityType::EnderDragon => self.dragons = true,
+                EntityType::Boat => self.boats = true,
                 _ => {}
             },
         }
@@ -382,12 +440,14 @@ impl TickKindCensus {
 ///
 /// The local player is intentionally not a member of [`EntityTracker`].  The session therefore
 /// supplies the two coordinates that `World.getClosestPlayerToEntity` needs at the entity-tick
-/// boundary: feet for the nearest-player distance and eyes for the attraction vector.
+/// boundary: `posY` for the nearest-player distance and the eyes for the attraction vector.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LocalPlayerTarget {
-    /// `EntityPlayer.posX/posY/posZ`, where `posY` is the player's feet.
+    /// `EntityPlayer.posX`, the bottom of its box and `posZ`: its feet.
     pub position: DVec3,
-    /// `EntityPlayer.posY + getEyeHeight()`.
+    /// `Entity.posY`: the feet (`position.y`) in 1.8.9, the eye in 1.7.10 (`mc_physics::v5`).
+    pub pos_y: f64,
+    /// `EntityPlayer.posY + getEyeHeight()` (in 1.7.10, 0.12 above the eye).
     pub eye_position: DVec3,
     /// `AbstractClientPlayer.isSpectator()` as resolved by the tab-list game mode.
     pub spectator: bool,
@@ -419,6 +479,10 @@ pub struct ArrowTeamView<'a> {
     /// `EntityPlayerSP.capabilities.disableDamage` (S39's invulnerable bit): an arrow reaching
     /// such a player passes through (`EntityArrow.java:282`).
     pub local_disable_damage: bool,
+    /// `EntityPlayerSP.rotationYaw` and `rotationPitch` at the tick: the look along which a
+    /// fireball turns when an arrow the local player shot hits it (`EntityFireball.
+    /// attackEntityFrom`; the player's `rotationYawHead` is its yaw, set again in its own update).
+    pub local_rotation: (f32, f32),
 }
 
 /// The local player as one more arrow sweep candidate.
@@ -1120,6 +1184,9 @@ pub struct TrackedEntity {
     pub(crate) first_update: bool,
     /// `Entity.inWater`, sampled by the inherited base tick before a subclass moves.
     pub(crate) in_water: bool,
+    /// `Entity.isInWeb`: a web overlapped after the entity's last move, which its next move
+    /// consumes ([`take_web`]).
+    pub(crate) in_web: bool,
     /// The client-side fire timer used by the inherited `moveEntity` tail.  The server remains
     /// authoritative for damage; this is retained so the wet/fizz and flammability branches do
     /// not accidentally become server-only logic in a client-live mover.
@@ -1161,6 +1228,9 @@ pub struct TrackedEntity {
     /// simulation. It has no client-side despawn authority, but retaining it preserves the exact
     /// item interaction state and makes same-generation reconciliation testable.
     persistence_required: bool,
+    /// Whether this tick's position came out NaN or infinite ([`restore_lost_coordinates`]): the
+    /// position was put back, but not `Entity.boundingBox`, which stays NaN and meets nothing.
+    pub(crate) lost_box: bool,
     /// java: `Entity.ridingEntity`, retained by network id for remote entities. The local player
     /// is intentionally absent from this tracker and keeps its separate session-owned mount
     /// state; this relation is only the remote S1B vehicle edge.
@@ -1177,6 +1247,9 @@ pub struct TrackedEntity {
     /// java: `Entity.riddenByEntity`, retained for the boat teleport override's rider gate.
     /// Vanilla's vehicle field is a single link; a new mount replaces the old occupant's slot.
     ridden_by: Option<i32>,
+    /// The entity's place in the world's list (`loadedEntityList`): greater than that of every
+    /// entity that joined it before.
+    list_seq: u64,
     /// java: `EntityLivingBase.setCurrentItemOrArmor` — index 0 held, 1..=4 boots to helmet.
     /// Fed by `S04PacketEntityEquipment`; read by the armour and held-item layers.
     pub equipment: [Option<mc_protocol::ItemStack>; EQUIPMENT_SLOTS],
@@ -1217,16 +1290,18 @@ pub struct TrackedEntity {
     horse_tail_counter: u8,
     /// `EntityAnimal.inLove`, which is private and never sent in a multiplayer watcher packet.
     /// A local breeding click seeds this generation-owned 600-tick shadow; the client tick
-    /// decrements it and emits the ten-spread HEART cadence just like Java. It resets on a child
-    /// watcher state and on id/generation replacement.
+    /// decrements it and emits the ten-spread HEART cadence just like Java. It resets whenever the
+    /// watched age is not zero (a child, or an adult on its breeding cooldown) and on
+    /// id/generation replacement.
     pub(crate) animal_in_love: i32,
     /// `EntityAgeable.field_175503_c`, seeded to 40 by a baby feed and drained on the client.
     /// Ordinary animal age remains the clamped watcher byte; this counter only owns the local
     /// VILLAGER_HAPPY particle timer.
     pub(crate) animal_happy_ticks: i32,
-    /// `EntityHorse.temper`, a private client field used by horse feed. It starts at the Java
-    /// constructor default and advances only through local horse clicks; server AI and correction
-    /// packets do not serialize it.
+    /// `EntityHorse.temper`, a private field. It starts at the Java constructor default and
+    /// advances, clamped by `increaseTemper`, only through local horse clicks; server AI and
+    /// correction packets do not serialize it. Like Java's client, nothing on the client reads it:
+    /// the feed's temper gate tests the food's temper value.
     pub(crate) horse_temper: i32,
     /// `EntityBodyHelper`'s own two fields, which do not belong to the render state because
     /// they are never interpolated — they are pure tick-domain memory.
@@ -1257,6 +1332,9 @@ pub struct TrackedEntity {
     dragon_health: f32,
     /// `EntityXPOrb.xpOrbAge`, advanced by the client tick and used for local expiry.
     xp_orb_age: u32,
+    /// `EntityXPOrb.xpOrbHealth`, 5 from the constructor; a cactus takes it on the client too
+    /// ([`cactus_damage`]), which removes the orb at 0.
+    xp_orb_health: i32,
     /// `EntityXPOrb.xpTargetColor`, the refresh gate for nearest-player attraction.
     xp_target_color: i32,
     /// `EntityXPOrb.closestPlayer`, represented by tracker id (or the session-owned local player).
@@ -2281,14 +2359,19 @@ impl TrackedEntity {
         partial_ticks: f32,
     ) -> Option<HorseRenderState> {
         (self.kind.entity_type() == Some(EntityType::EntityHorse)).then(|| {
-            self.horse_anim.render_state(
+            let mut state = self.horse_anim.render_state(
                 partial_ticks,
                 horse.horse_type,
                 !child,
                 horse.saddled,
                 horse.chested,
                 ridden,
-            )
+            );
+            // java17 `ModelHorse.render` scales a foal by `getHorseSize()`, which follows its age.
+            if let Some(v5) = self.v5.as_ref() {
+                state.foal_size = v5.horse_size();
+            }
+            state
         })
     }
 
@@ -2349,34 +2432,62 @@ impl TrackedEntity {
         self.riding_entity
     }
 
-    /// Whether this generation's client-local `EntityAnimal` love gate is open. The answer is
-    /// intentionally `None` for non-animals and for malformed/missing age metadata; a caller
-    /// that cannot prove the Java watcher chain should preserve its conservative no-fallback
-    /// interaction policy rather than treating a partial bag as an adult.
+    /// Whether this generation's client-local `EntityAnimal` love gate is open: java18
+    /// `EntityAnimal.interact` (`EntityAnimal.java:157`) and java17 (`EntityAnimal.java:314`) both
+    /// test `getGrowingAge() == 0 && inLove <= 0`, so an adult on its breeding cooldown (a
+    /// positive age) is refused exactly like a child. The answer is intentionally `None` for
+    /// non-animals and for malformed/missing age metadata; a caller that cannot prove the Java
+    /// watcher chain should preserve its conservative no-fallback interaction policy rather than
+    /// treating a partial bag as an adult.
     #[must_use]
     pub(crate) fn animal_breeding_ready(&self, world: &World) -> Option<bool> {
         let entity_type = self.kind.entity_type()?;
         if !is_client_animal(entity_type) {
             return None;
         }
-        let child = self
-            .with_watched(world, |watched| {
-                watched.growing_age().map(|_| watched.is_child())
-            })
-            .flatten()?;
-        Some(!child && self.animal_in_love <= 0)
+        let age_zero = self.growing_age_zero(world)?;
+        Some(age_zero && self.animal_in_love <= 0)
     }
 
-    /// Current private horse temper for the local feed classifier.
+    /// `EntityAgeable.getGrowingAge() == 0` on the client: the watched age at index 12 is exactly
+    /// zero. java18 reads the watcher byte (`EntityAgeable.java:86-89`), which `setGrowingAge`
+    /// clamps to -1, 0 or 1 (`:139-144`); a 1.7.10 session keeps the sign of java17's whole
+    /// watched age there. `None` for a non-ageable and for a missing/malformed age.
     #[must_use]
-    pub(crate) fn horse_temper(&self) -> Option<i32> {
-        (self.kind.entity_type() == Some(EntityType::EntityHorse)).then_some(self.horse_temper)
+    pub(crate) fn growing_age_zero(&self, world: &World) -> Option<bool> {
+        let entity_type = self.kind.entity_type()?;
+        if !is_ageable_entity(entity_type) {
+            return None;
+        }
+        self.with_watched(world, |watched| watched.growing_age().map(|age| age == 0))
+            .flatten()
+    }
+
+    /// The gate of `EntityZombie.interact`'s golden-apple cure, `isVillager() &&
+    /// isPotionActive(Potion.weakness)` (java17 `entity/monster/EntityZombie.java:518`, java18
+    /// `:620`): the watched villager flag (index 13) and a weakness effect (id 18) as the server's
+    /// S1D left it on this client, which keeps it until the S1E. `None` for anything but a zombie.
+    #[must_use]
+    pub(crate) fn zombie_villager_weakened(&self, world: &World) -> Option<bool> {
+        const WEAKNESS: i8 = 18;
+        if self.kind.entity_type()? != EntityType::Zombie {
+            return None;
+        }
+        let villager = self.with_watched(world, |watched| watched.is_zombie_villager())?;
+        Some(villager && self.remote_effect_amplifiers.contains_key(&WEAKNESS))
     }
 
     /// Whether another tracked entity currently occupies Java's single `riddenByEntity` slot.
     #[must_use]
     pub(crate) fn has_rider(&self) -> bool {
         self.ridden_by.is_some() || self.local_rider_occupied
+    }
+
+    /// `riddenByEntity = null`: the slot is empty, whoever was in it (a mount takes it from the
+    /// rider before, who keeps its own `ridingEntity` until its next turn in the world's walk).
+    fn clear_rider(&mut self) {
+        self.ridden_by = None;
+        self.local_rider_occupied = false;
     }
 
     /// The current Java `Entity.width` and `Entity.height` after watcher callbacks and remote
@@ -2706,6 +2817,21 @@ pub struct EntityTracker {
     /// One-point carrot wear emitted by a local pig's client-visible AI shadow. The driver drains
     /// this after the entity tick and applies it to the session-owned hotbar stack.
     pig_carrot_durability_events: Vec<PigCarrotDurabilityEvent>,
+    /// The world border the entity walk's moves meet ([`Self::set_collision_border`]).
+    collision_border: Option<CollisionBorder>,
+    /// The entity the local player's `ridingEntity` names, while it is here.
+    local_vehicle: Option<i32>,
+    /// The boats here, loaded or waiting for their column: usually none, and then nothing looks
+    /// for one.
+    boats: Vec<i32>,
+    /// What packets removed since the last walk, for the boats and as boats ([`RemovedEntity`]).
+    removed: Vec<RemovedEntity>,
+    /// The last [`TrackedEntity::list_seq`] given out.
+    list_seq: u64,
+    /// What the boats the client moves broke since the last drain ([`Self::take_broken_blocks`]).
+    broken_blocks: Vec<(BlockPos, BlockState)>,
+    /// The fall the local player's boat ended in the last tick ([`Self::take_local_fall`]).
+    local_fall: Option<f32>,
 }
 
 impl EntityTracker {
@@ -2758,6 +2884,12 @@ impl EntityTracker {
             .map(|random| JavaRandom::new(random.next_i64()))
     }
 
+    /// The world border of this tick's entity moves, sampled by the session (the interpolated
+    /// edge reads the clock); `None` in 1.7.10, which has no border.
+    pub(crate) fn set_collision_border(&mut self, border: Option<CollisionBorder>) {
+        self.collision_border = border;
+    }
+
     /// How many entities the server currently has us tracking.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -2773,16 +2905,80 @@ impl EntityTracker {
     /// exposes local occupancy to shared model/nameplate consumers, where Java reads
     /// `riddenByEntity` for horses and other living vehicles.
     pub(crate) fn set_local_boat_rider(&mut self, vehicle_id: Option<i32>) {
-        for (network_id, tracked) in &mut self.by_network_id {
-            tracked.local_rider_occupied = vehicle_id == Some(*network_id);
-            // java: `setIsBoatEmpty(false)` (`handleEntityAttach:980-983`) for the local mount
-            // only; a dismount never resets it.
-            if vehicle_id == Some(*network_id) {
-                if let Some(boat) = tracked.boat.as_mut() {
-                    boat.empty = false;
-                }
-            }
+        // `mountEntity` empties the slot of the vehicle it leaves, whoever is in it, and takes
+        // the new one's.
+        let previous = std::mem::replace(&mut self.local_vehicle, vehicle_id);
+        if let Some(vehicle) = previous.and_then(|id| self.by_network_id.get_mut(&id)) {
+            vehicle.clear_rider();
         }
+        let Some(vehicle) = vehicle_id.and_then(|id| self.by_network_id.get_mut(&id)) else {
+            return;
+        };
+        vehicle.clear_rider();
+        vehicle.local_rider_occupied = true;
+        // java: `setIsBoatEmpty(false)` (`handleEntityAttach:980-983`) for the local mount
+        // only; a dismount never resets it.
+        if let Some(boat) = vehicle.boat.as_mut() {
+            boat.empty = false;
+        }
+    }
+
+    /// Whether the vehicle's `riddenByEntity` still names the local player: the question
+    /// `World.updateEntities` asks at his turn ([`Self::let_go_of_lost_vehicle`]).
+    pub(crate) fn carries_local_rider(&self, vehicle_id: i32) -> bool {
+        self.by_network_id
+            .get(&vehicle_id)
+            .is_some_and(|vehicle| vehicle.local_rider_occupied)
+    }
+
+    /// Whether a resident vehicle's update is about to kill it: `Entity.onEntityUpdate` and
+    /// `EntityMinecart.onUpdate` kill what starts its tick below -64 at once, and a living vehicle
+    /// takes damage instead, which does nothing on a client.
+    pub(crate) fn dies_in_the_void(&self, world: &World, vehicle_id: i32) -> bool {
+        self.get_loaded(vehicle_id).is_some_and(|vehicle| {
+            !vehicle.kind.is_living()
+                && simulated_v5::pos_y(vehicle, current_position(world, vehicle).y) < -64.0
+        })
+    }
+
+    /// `World.updateEntities` at a rider's turn (java18 `World.java:1683-1692`, java17
+    /// `:1703-1712`): a rider whose vehicle died or does not name it any more (another entity got
+    /// on) lets go where it is, and empties the vehicle's slot, whoever is in it; so two riders
+    /// of one vehicle end up off it. A vehicle a packet removed has let its riders go already.
+    fn let_go_of_lost_vehicle(&mut self, network_id: i32) {
+        let vehicle_id = self
+            .by_network_id
+            .get(&network_id)
+            .and_then(|rider| rider.riding_entity);
+        let Some(vehicle_id) = vehicle_id else {
+            return;
+        };
+        if let Some(vehicle) = self.by_network_id.get_mut(&vehicle_id) {
+            if vehicle.ridden_by == Some(network_id) {
+                return;
+            }
+            vehicle.clear_rider();
+        }
+        if let Some(rider) = self.by_network_id.get_mut(&network_id) {
+            rider.riding_entity = None;
+            rider.render.entity.riding = false;
+            rider.render.set_mount_body_yaw(None);
+        }
+    }
+
+    /// The remote entities' side of `Minecraft.setDimensionAndSpawnPlayer` when the world stays
+    /// (an S07 to the same dimension; another dimension replaces the world and this tracker).
+    ///
+    /// java: `WorldClient.removeAllEntities` (java18 `:331-383`, java17 `:298-354`) removes only
+    /// the entities of columns unloaded since the last world tick and the dead ones, and unlinks
+    /// riders whose vehicle is dead. This tracker holds neither kind (an unload parks its
+    /// entities at once, a removal is immediate), so every remote entity, parked or not, stays
+    /// as it is. Then `World.removeEntity` takes the old player out of the world and off its
+    /// vehicle (`Entity.mountEntity(null)`). The emitters of the old player's crits stop, as
+    /// before: these would follow the new player, where java18's stay at the old one's place.
+    pub(crate) fn remove_local_player(&mut self) {
+        self.set_local_boat_rider(None);
+        self.local_crit_emitters.clear();
     }
 
     /// Whether nothing is tracked.
@@ -2876,9 +3072,7 @@ impl EntityTracker {
             .and_then(|rider| rider.riding_entity);
         if let Some(vehicle_id) = previous_vehicle {
             if let Some(vehicle) = self.by_network_id.get_mut(&vehicle_id) {
-                if vehicle.ridden_by == Some(network_id) {
-                    vehicle.ridden_by = None;
-                }
+                vehicle.clear_rider();
             }
         }
         let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
@@ -2890,17 +3084,21 @@ impl EntityTracker {
         tracked.riding_entity = None;
         tracked.render.entity.riding = false;
         tracked.render.set_mount_body_yaw(None);
+        // A 1.7.10 connection's player lies where java17 puts it (`tracker_v5`).
+        if tracker_v5::sleep_in_bed_v5(world, tracked, bed) {
+            return true;
+        }
 
         let facing = world
             .is_chunk_loaded(bed.chunk_pos())
             .then(|| remote_bed_facing(world, bed));
         let (x_offset, z_offset) = facing.map(remote_bed_feet_offset).unwrap_or((0.5, 0.5));
-        // These are Java `double` additions.  Do not narrow the fractional bed offset through
-        // `f32`: 0.9F would turn 8.9 into 8.899999618530273 and visibly shifts the sleeping feet.
+        // java18 `EntityPlayer.trySleep:1560` adds in `float` and widens the sum,
+        // `(double)((float)bedLocation.getX() + f)`: 8 + 0.9F is 8.899999618530273.
         let position = DVec3::new(
-            bed.x as f64 + x_offset,
-            bed.y as f64 + 0.6875,
-            bed.z as f64 + z_offset,
+            f64::from(bed.x as f32 + x_offset as f32),
+            f64::from(bed.y as f32 + 0.6875),
+            f64::from(bed.z as f32 + z_offset as f32),
         );
         if let Ok(mut current) = world.ecs.get::<&mut Position>(tracked.entity) {
             current.0 = position;
@@ -2932,6 +3130,10 @@ impl EntityTracker {
         };
         if tracked.kind != TrackedKind::Player {
             return false;
+        }
+        // A 1.7.10 connection's player wakes as java17 wakes it (`tracker_v5`).
+        if tracker_v5::wake_up_v5(world, tracked) {
+            return true;
         }
         let bed = tracked.sleeping_at;
         tracked.width = tracked.base_width;
@@ -3164,7 +3366,10 @@ impl EntityTracker {
     /// Apply the local, private half of an `EntityAnimal.interact` breeding-item click to one
     /// exact generation. The age watcher itself is deliberately untouched for ordinary babies:
     /// Java's remote `getGrowingAge()` reads the clamped byte `-1`, so its integer growth amount
-    /// is zero; only `field_175503_c = 40` and an adult `inLove = 600` survive locally.
+    /// is zero; only `field_175503_c = 40` and an adult `inLove = 600` survive locally. A click
+    /// with neither flag (a tamed wolf eating before `EntityAnimal`, see
+    /// `interact::animal_feed_interaction`) only proves the generation for the caller's stack
+    /// decrement.
     pub(crate) fn apply_client_animal_feed(
         &mut self,
         world: &mut World,
@@ -3182,15 +3387,15 @@ impl EntityTracker {
         if tracked.entity != expected_entity || !is_client_animal(entity_type) {
             return false;
         }
-        let Some((child, _)) = tracked
-            .with_watched(world, |watched| {
-                watched.growing_age().map(|age| (age < 0, age))
-            })
+        let Some(age) = tracked
+            .with_watched(world, |watched| watched.growing_age())
             .flatten()
         else {
             return false;
         };
-        if (child && starts_in_love) || (!child && happy_particles) {
+        // java18 `EntityAnimal.interact`: love needs `getGrowingAge() == 0` (`:157`), the happy
+        // particles a child (`:164`). An age that no longer allows the classified edge refuses it.
+        if (starts_in_love && age != 0) || (happy_particles && age >= 0) {
             return false;
         }
         if starts_in_love {
@@ -3199,12 +3404,14 @@ impl EntityTracker {
         if happy_particles {
             tracked.animal_happy_ticks = 40;
         }
-        starts_in_love || happy_particles
+        true
     }
 
-    /// Apply the local feed/chest state of one `EntityHorse` generation. Health, age, chest and
-    /// private temper are all client-visible through subsequent render/interaction consumers;
-    /// mounted movement, breeding offspring and server damage remain packet-owned.
+    /// Apply the local feed/chest state of one `EntityHorse` generation. Health, age and chest are
+    /// client-visible through subsequent render/interaction consumers; the private temper only
+    /// follows Java's `increaseTemper`, and its update still counts as applied, which is what
+    /// lets the caller decrement an untamed horse's temper food. Mounted movement, breeding
+    /// offspring and server damage remain packet-owned.
     // Keep the packet's independent Java watcher effects explicit for call-site parity.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_client_horse_item(
@@ -3431,6 +3638,21 @@ impl EntityTracker {
         })
     }
 
+    /// Turns the saddled horse `vehicle_id` the session-owned player rides to the player's `yaw`
+    /// and `pitch` ([`turn_horse`]); nothing for any other vehicle. A tracked rider's horse turns
+    /// in the tracker's own tick.
+    pub(crate) fn turn_horse_to_local_rider(
+        &mut self,
+        world: &World,
+        vehicle_id: i32,
+        yaw: f32,
+        pitch: f32,
+    ) {
+        if let Some(horse) = self.by_network_id.get_mut(&vehicle_id) {
+            turn_horse(world, horse, yaw, pitch);
+        }
+    }
+
     /// The session-owned local player's seat after the current vehicle tick.
     ///
     /// java: `Entity.updateRiderPosition` is shared by boats, minecarts, pigs, horses and the
@@ -3592,11 +3814,12 @@ impl EntityTracker {
             {
                 return None;
             }
+            // A 1.7.10 player's `posY` (`eye_v5`).
             world
                 .ecs
                 .get::<&Position>(tracked.entity)
                 .ok()
-                .map(|position| position.0)
+                .map(|position| eye_v5::player_position(tracked, position.0))
         }));
         positions
     }
@@ -3681,6 +3904,22 @@ impl EntityTracker {
         candidates
     }
 
+    /// The remote players the tab list has in spectator mode, whom 1.8.9's entity queries leave
+    /// out (`EntitySelectors.NOT_SPECTATING`; an absent row is not spectator).
+    fn spectator_players(&self, players: &PlayerList) -> Vec<Entity> {
+        self.iter()
+            .filter(|(_, tracked)| {
+                tracked.kind == TrackedKind::Player
+                    && tracked.uuid.is_some_and(|uuid| {
+                        players.get(&uuid).is_some_and(|info| {
+                            info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
+                        })
+                    })
+            })
+            .map(|(_, tracked)| tracked.entity)
+            .collect()
+    }
+
     /// [`Self::collision_candidates`] reduced to the entries that can add a box to the local
     /// player's sweep.
     ///
@@ -3699,17 +3938,19 @@ impl EntityTracker {
         local_entity_id: i32,
         players: &PlayerList,
     ) -> Vec<mc_physics::collision::EntityCollisionCandidate> {
-        if !self
+        let mut candidates = Vec::new();
+        if self
             .by_network_id
             .values()
             .any(|tracked| tracked.resident && has_local_collision_box(tracked.kind))
         {
-            return Vec::new();
+            candidates = self.collision_candidates(world, local_entity_id, players);
+            candidates.retain(|candidate| {
+                candidate.collision_box.is_some() || candidate.mover_collision_box.is_some()
+            });
         }
-        let mut candidates = self.collision_candidates(world, local_entity_id, players);
-        candidates.retain(|candidate| {
-            candidate.collision_box.is_some() || candidate.mover_collision_box.is_some()
-        });
+        // The player's turn is the first of the walk: he still meets every boat a packet removed.
+        candidates.extend(self.removed.iter().filter_map(RemovedEntity::obstacle));
         candidates
     }
 
@@ -3719,15 +3960,17 @@ impl EntityTracker {
     /// `WorldClient` and then calls `entity.mountEntity(vehicle)`. Leash-family packets retain
     /// their raw holder id separately and never set `Entity.ridingEntity`; an unknown vehicle
     /// resolves to `null`, which is the vanilla dismount path. The local player is not in this
-    /// tracker, so a local-player vehicle packet returns `false` and remains available to the
-    /// session owner through [`ClientEvent::EntityAttached`](super::event::ClientEvent::EntityAttached).
+    /// tracker: the caller keeps its packets for the session owner
+    /// ([`ClientEvent::EntityAttached`](super::event::ClientEvent::EntityAttached)).
     pub fn apply_entity_attach(
         &mut self,
         world: &mut World,
         attach: &mc_protocol::play::s2c::EntityAttach,
     ) -> bool {
         if attach.attach_type == mc_protocol::play::s2c::AttachType::Leash {
-            let holder_id = (attach.vehicle_entity_id != -1).then_some(attach.vehicle_entity_id);
+            // -1 is nobody unless a server gave an entity that id.
+            let holder_id = Some(attach.vehicle_entity_id)
+                .filter(|id| *id != -1 || self.by_network_id.contains_key(id));
             let holder_entity = holder_id
                 .and_then(|network_id| self.by_network_id.get(&network_id))
                 .map(|holder| holder.entity);
@@ -3751,16 +3994,27 @@ impl EntityTracker {
             return false;
         }
 
+        // java: `handleEntityAttach` (java18 `:987-995`, java17 `:798-804`): an S1B that names
+        // anyone but the local player, even an entity this client does not know, makes the boat
+        // an empty one; only the local player's own mount makes it his.
+        if let Some(boat) = self
+            .by_network_id
+            .get_mut(&attach.vehicle_entity_id)
+            .and_then(|vehicle| vehicle.boat.as_mut())
+        {
+            boat.empty = true;
+        }
+
         let rider_id = attach.entity_id;
         if !self.by_network_id.contains_key(&rider_id) {
             return false;
         }
 
-        // `-1` is the wire dismount sentinel. Any other unresolved id behaves like Java's
-        // `getEntityByID` returning null and therefore also clears the current mount.
-        let vehicle_id = (attach.vehicle_entity_id != -1)
-            .then_some(attach.vehicle_entity_id)
-            .filter(|id| self.by_network_id.contains_key(id));
+        // An id nobody has is Java's `getEntityByID` returning null, which clears the current
+        // mount: a server's `-1`, unless an entity has that id, which servers that make up the ids
+        // of a floating text do give.
+        let vehicle_id =
+            Some(attach.vehicle_entity_id).filter(|id| self.by_network_id.contains_key(id));
 
         // Java's `Entity.mountEntity` refuses a cycle. Keep the previous relation intact when a
         // hostile packet attempts to make an entity ride itself or one of its descendants.
@@ -3770,14 +4024,12 @@ impl EntityTracker {
             }
         }
 
-        let previous_vehicle = self
-            .by_network_id
-            .get(&rider_id)
-            .and_then(|rider| rider.riding_entity)
-            .and_then(|vehicle_id| {
-                let vehicle = self.by_network_id.get(&vehicle_id)?;
-                Some((current_position(world, vehicle), vehicle.height))
-            });
+        // java: a non-null `mountEntity` only installs the relation; `updateRidden` calls the
+        // vehicle's `updateRiderPosition` on the next world tick. The null branch may move the
+        // rider at once.
+        if vehicle_id.is_none() {
+            self.put_down(world, rider_id);
+        }
 
         let vehicle_samples = vehicle_id
             .and_then(|id| self.by_network_id.get(&id))
@@ -3794,19 +4046,18 @@ impl EntityTracker {
             .and_then(|rider| rider.riding_entity)
         {
             if let Some(previous_vehicle) = self.by_network_id.get_mut(&previous_vehicle_id) {
-                if previous_vehicle.ridden_by == Some(rider_id) {
-                    previous_vehicle.ridden_by = None;
-                }
+                previous_vehicle.clear_rider();
             }
         }
         if let Some(vehicle_id) = vehicle_id {
+            let rider_living = self
+                .by_network_id
+                .get(&rider_id)
+                .is_some_and(|rider| rider.kind.is_living());
             if let Some(vehicle) = self.by_network_id.get_mut(&vehicle_id) {
+                vehicle.clear_rider();
                 vehicle.ridden_by = Some(rider_id);
-                // java: `handleEntityAttach` (`:987-990`) — another entity mounting a boat calls
-                // `setIsBoatEmpty(true)`; only the local player's own mount clears it (H2).
-                if let Some(boat) = vehicle.boat.as_mut() {
-                    boat.empty = true;
-                }
+                living_v5::note_rider(vehicle, rider_living);
             }
         }
 
@@ -3817,27 +4068,68 @@ impl EntityTracker {
         rider.riding_entity = vehicle_id;
         rider.render.entity.riding = vehicle_id.is_some();
         rider.render.set_mount_body_yaw(vehicle_samples);
-
-        // java: a non-null `mountEntity` only installs the relation; `updateRidden` calls the
-        // vehicle's `updateRiderPosition` on the next world tick. The null branch, however,
-        // places the rider immediately at the old vehicle's bounding-box top.
-        if vehicle_id.is_none() {
-            if let Some((vehicle_position, vehicle_height)) = previous_vehicle {
-                // java: `Entity.mountEntity(null)` places the rider at the old vehicle's
-                // bounding box top before clearing `ridingEntity`.
-                let position = DVec3::new(
-                    vehicle_position.x,
-                    vehicle_position.y + f64::from(vehicle_height),
-                    vehicle_position.z,
-                );
-                if let Some(rider) = self.by_network_id.get(&rider_id) {
-                    if let Ok(mut component) = world.ecs.get::<&mut Position>(rider.entity) {
-                        component.0 = position;
-                    }
-                }
-            }
-        }
         true
+    }
+
+    /// The place `Entity.mountEntity(null)` gives a rider leaving its vehicle: the middle of the
+    /// vehicle's box top, its last place too (`setLocationAndAngles`; java18 `Entity.java:
+    /// 1980-1986`, java17 `:1556-1562`). But on a client java18 `EntityLivingBase.mountEntity`
+    /// (`:2078-2098`) lets every living rider go where it sat, and java17 does so for a player
+    /// alone (`EntityPlayer.mountEntity:416-436`).
+    fn put_down(&mut self, world: &mut World, rider_id: i32) {
+        let Some(rider) = self.by_network_id.get(&rider_id) else {
+            return;
+        };
+        let stays = if rider.v5.is_some() {
+            rider.kind == TrackedKind::Player
+        } else {
+            rider.kind.is_living()
+        };
+        let Some(vehicle) = rider
+            .riding_entity
+            .filter(|_| !stays)
+            .and_then(|vehicle_id| self.by_network_id.get(&vehicle_id))
+        else {
+            return;
+        };
+        let place = current_position(world, vehicle);
+        let top = entity_bounding_box(world, vehicle).min.y + f64::from(vehicle.height);
+        let y = if rider.v5.is_some() {
+            tracker_v5::located_box_bottom_v5(rider, top)
+        } else {
+            top
+        };
+        let position = DVec3::new(place.x, y, place.z);
+        let Some(rider) = self.by_network_id.get_mut(&rider_id) else {
+            return;
+        };
+        if let Ok(mut component) = world.ecs.get::<&mut Position>(rider.entity) {
+            component.0 = position;
+        }
+        rider.last_tick_pos = position;
+        if let Some(boat) = rider.boat.as_mut() {
+            boat.moved_box = None;
+        }
+    }
+
+    /// `World.removeEntity`'s `riddenByEntity.mountEntity(null)` (java18 `World.java:1201-1204`,
+    /// java17 `:1250-1253`): a vehicle that a packet removes puts its rider down
+    /// ([`Self::put_down`]). One that dies in the tick does not: its rider lets go at its own turn.
+    fn put_down_rider_of(&mut self, world: &mut World, vehicle_id: i32) {
+        let rider_id = self
+            .by_network_id
+            .get(&vehicle_id)
+            .and_then(|vehicle| vehicle.ridden_by);
+        let Some(rider_id) = rider_id else {
+            return;
+        };
+        let rides_it = self
+            .by_network_id
+            .get(&rider_id)
+            .is_some_and(|rider| rider.riding_entity == Some(vehicle_id));
+        if rides_it {
+            self.put_down(world, rider_id);
+        }
     }
 
     /// Reject a mount that would make `rider_id` reachable from itself through vehicle links.
@@ -3859,6 +4151,20 @@ impl EntityTracker {
             }
         }
         false
+    }
+
+    /// Take the blocks the boats the client moves broke since the last drain: each takes
+    /// `World.destroyBlock`'s effect, `playAuxSFX(2001, pos, stateId)` (java18 `World.java:404-424`;
+    /// java17 `World.breakBlock:483-503`), which the client plays at once, before the server's
+    /// own.
+    pub(crate) fn take_broken_blocks(&mut self) -> Vec<(BlockPos, BlockState)> {
+        std::mem::take(&mut self.broken_blocks)
+    }
+
+    /// Take how far the boat that carries the local player had fallen when it landed in the last
+    /// tick: it calls `fall` on him.
+    pub(crate) fn take_local_fall(&mut self) -> Option<f32> {
+        self.local_fall.take()
     }
 
     /// Take client-generated entity particle effects since the last drain.
@@ -3995,7 +4301,7 @@ impl EntityTracker {
         if let Some(local) = local_player.filter(|player| !player.spectator) {
             candidates.push(XpPlayerCandidate {
                 id: XpClosestPlayer::Local,
-                position: local.position,
+                position: DVec3::new(local.position.x, local.pos_y, local.position.z),
                 eye_position: local.eye_position,
                 spectator: false,
             });
@@ -4015,6 +4321,11 @@ impl EntityTracker {
             let Ok(position) = world.ecs.get::<&Position>(tracked.entity) else {
                 continue;
             };
+            // A 1.7.10 player's `posY` and eye height (`eye_v5`).
+            if let Some(candidate) = eye_v5::xp_candidate(network_id, tracked, position.0) {
+                candidates.push(candidate);
+                continue;
+            }
             let sneaking = tracked
                 .with_watched(world, |watched| watched.is_sneaking())
                 .unwrap_or(false);
@@ -4139,6 +4450,11 @@ impl EntityTracker {
             speed_multiplier: 0.07,
             damage_wobble: watched.damage_wobble().unwrap_or_default(),
             empty: true,
+            moved_box: None,
+            outside_border: false,
+            pos_y_v5: None,
+            target_pos_y_v5: 0.0,
+            fall_distance: 0.0,
         });
         let minecart = kind.is_minecart().then_some(MinecartTickState {
             target_pos: position,
@@ -4269,10 +4585,12 @@ impl EntityTracker {
                 sleeping_at: None,
                 render_offset: DVec3::ZERO,
                 persistence_required: false,
+                lost_box: false,
                 riding_entity: None,
                 leashed_to: None,
                 leash_holder_entity: None,
                 ridden_by: None,
+                list_seq: 0,
                 equipment: Default::default(),
                 held_item_revision: 0,
                 remote_item_use_latched: false,
@@ -4304,6 +4622,7 @@ impl EntityTracker {
                 boat,
                 local_rider_occupied: false,
                 xp_orb_age: 0,
+                xp_orb_health: 5,
                 xp_target_color: 0,
                 xp_closest_player: None,
                 // java: `EntityItem`'s network constructor leaves both counters at zero.
@@ -4358,6 +4677,7 @@ impl EntityTracker {
                 on_ground: false,
                 first_update: true,
                 in_water: false,
+                in_web: false,
                 fire: 0,
                 void_dead: false,
                 decoded_metadata_revision: None,
@@ -4382,7 +4702,10 @@ impl EntityTracker {
                 }
             }
         }
-        self.iteration_order.push(network_id);
+        self.join_list(network_id);
+        if has_local_collision_box(kind) {
+            self.boats.push(network_id);
+        }
         entity
     }
 
@@ -4419,6 +4742,15 @@ impl EntityTracker {
             }
         }
         entity
+    }
+
+    /// Append an entity to the world's list, behind every entity in it.
+    fn join_list(&mut self, network_id: i32) {
+        self.list_seq += 1;
+        if let Some(tracked) = self.by_network_id.get_mut(&network_id) {
+            tracked.list_seq = self.list_seq;
+        }
+        self.iteration_order.push(network_id);
     }
 
     /// Move one live object from the world-list order into the chunk-keyed spawn queue.
@@ -4526,7 +4858,7 @@ impl EntityTracker {
             };
             tracked.resident = true;
             tracked.resident_chunk = chunk;
-            self.iteration_order.push(network_id);
+            self.join_list(network_id);
             activated.push(network_id);
         }
         activated
@@ -4564,6 +4896,8 @@ impl EntityTracker {
     /// java: `WorldClient.removeEntityFromWorld`
     pub fn despawn(&mut self, world: &mut World, network_id: i32) -> bool {
         mc_core::profile_scope!("tracker.despawn");
+        self.put_down_rider_of(world, network_id);
+        self.keep_removed_until_its_turn(world, network_id, Self::boats_that_ask);
         // A queued emitter owns the old ECS generation. Drop it at the same packet boundary as
         // the source, including the remove-before-spawn id-reuse path.
         self.crit_emitters
@@ -4573,6 +4907,10 @@ impl EntityTracker {
         self.unqueue_parked(network_id);
         match self.by_network_id.remove(&network_id) {
             Some(tracked) => {
+                self.local_vehicle = self.local_vehicle.filter(|&id| id != network_id);
+                if has_local_collision_box(tracked.kind) {
+                    self.boats.retain(|&id| id != network_id);
+                }
                 self.move_waiting_leash(network_id, waiting_for_holder(&tracked), None);
                 // `EntityDragon.healingEnderCrystal` is an object reference, not a loose id. Drop
                 // every owner link before the crystal generation disappears (or an id is reused),
@@ -4588,7 +4926,7 @@ impl EntityTracker {
                 if let Some(index) = self.iteration_order.iter().position(|&id| id == network_id) {
                     self.iteration_order.remove(index);
                 }
-                self.release_vehicle_slot(network_id, &tracked);
+                self.release_vehicle_slot(&tracked);
                 // An already-dead handle is not an error: the server can legitimately send a
                 // second `DestroyEntities` for the same id.
                 let _ = world.despawn(tracked.entity);
@@ -4629,10 +4967,14 @@ impl EntityTracker {
             .retain(|(id, _, _)| !listed.contains(id));
         let mut results = Vec::with_capacity(network_ids.len());
         let mut removed = Vec::new();
+        // Counted once and kept as the list goes, not asked of every boat for every id.
+        let mut boats_that_ask = self.boats_that_ask();
         // `unqueue_parked` per id, gathered per queue so each queue is filtered once: a whole
         // list parked in one absent column would otherwise filter that queue once per id.
         let mut unqueued: HashMap<ChunkPos, mc_core::FastSet<i32>> = HashMap::new();
         for &network_id in network_ids {
+            self.put_down_rider_of(world, network_id);
+            self.keep_removed_until_its_turn(world, network_id, |_| boats_that_ask);
             let tracked = self.by_network_id.remove(&network_id);
             if let Some(tracked) = tracked.as_ref().filter(|tracked| !tracked.resident) {
                 unqueued
@@ -4641,6 +4983,11 @@ impl EntityTracker {
                     .insert(network_id);
             }
             results.push(tracked.is_some());
+            if let Some(tracked) = &tracked {
+                self.local_vehicle = self.local_vehicle.filter(|&id| id != network_id);
+                boats_that_ask -= usize::from(tracked.asks());
+                self.release_vehicle_slot(tracked);
+            }
             removed.extend(tracked.map(|tracked| (network_id, tracked)));
         }
         for (chunk, gone) in unqueued {
@@ -4681,9 +5028,7 @@ impl EntityTracker {
             |entity| removed_hook_anglers.contains(&entity),
         );
         self.iteration_order.retain(|id| !removed_ids.contains(id));
-        for (network_id, tracked) in &removed {
-            self.release_vehicle_slot(*network_id, tracked);
-        }
+        self.boats.retain(|id| !removed_ids.contains(id));
         for (_, tracked) in removed {
             let _ = world.despawn(tracked.entity);
         }
@@ -4717,12 +5062,10 @@ impl EntityTracker {
     /// `Entity.mountEntity(null)` clears the vehicle's reverse slot when a rider is removed.
     /// Done before the rider's record is dropped so a later boat packet cannot mistake a
     /// destroyed rider for a live occupant.
-    fn release_vehicle_slot(&mut self, network_id: i32, tracked: &TrackedEntity) {
+    fn release_vehicle_slot(&mut self, tracked: &TrackedEntity) {
         if let Some(vehicle_id) = tracked.riding_entity {
             if let Some(vehicle) = self.by_network_id.get_mut(&vehicle_id) {
-                if vehicle.ridden_by == Some(network_id) {
-                    vehicle.ridden_by = None;
-                }
+                vehicle.clear_rider();
             }
         }
     }
@@ -4763,6 +5106,9 @@ impl EntityTracker {
         self.pending_leash_possible = false;
         self.leashes_waiting_for.clear();
         self.iteration_order.clear();
+        self.boats.clear();
+        self.removed.clear();
+        self.local_vehicle = None;
         self.firework_particles.clear();
         self.firework_starters.clear();
         self.crit_emitters.clear();
@@ -4806,6 +5152,7 @@ impl EntityTracker {
         look: Option<(f32, f32)>,
         on_ground: Option<bool>,
     ) -> bool {
+        let boats = self.boats_to_lift_over(world, network_id);
         let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
             return false;
         };
@@ -4830,7 +5177,7 @@ impl EntityTracker {
         let (yaw, pitch) = look.unwrap_or_else(|| current_rotation(world, tracked));
         let target = painting_target_position(world, tracked, tracked.server_position());
         // `handleEntityMovement` passes `false` to the polymorphic Java setter.
-        set_target(world, tracked, target, yaw, pitch, false);
+        set_target(world, tracked, target, yaw, pitch, false, &boats);
         true
     }
 
@@ -4863,6 +5210,7 @@ impl EntityTracker {
         pitch: f32,
         on_ground: Option<bool>,
     ) -> bool {
+        let boats = self.boats_to_lift_over(world, network_id);
         let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
             return false;
         };
@@ -4889,7 +5237,7 @@ impl EntityTracker {
         let target = painting_target_position(world, tracked, target);
         // `handleEntityTeleport` passes `true`, which is observable only to EntityBoat's
         // ridden-vehicle snap branch; every other override receives the same target either way.
-        set_target(world, tracked, target, yaw, pitch, true);
+        set_target(world, tracked, target, yaw, pitch, true, &boats);
         true
     }
 
@@ -5345,6 +5693,22 @@ impl EntityTracker {
             return;
         }
         let ids = self.iteration_order.clone();
+        // java: a saddled horse turns to its living rider in its own update, which runs before
+        // the rider's (`World.updateEntity`), so it reads the rotation the rider had before its
+        // update this tick ([`turn_horse`]). Before the seats: a rearing horse seats by its body
+        // yaw.
+        for id in &ids {
+            let Some(rider) = self.by_network_id.get(id) else {
+                continue;
+            };
+            let (Some(vehicle_id), true) = (rider.riding_entity, rider.kind.is_living()) else {
+                continue;
+            };
+            let (yaw, pitch) = (rider.prev_rotation_yaw, rider.prev_rotation_pitch);
+            if let Some(horse) = self.by_network_id.get_mut(&vehicle_id) {
+                turn_horse(world, horse, yaw, pitch);
+            }
+        }
         let mut positions = HashMap::with_capacity(ids.len());
         for id in &ids {
             if let Some(tracked) = self.by_network_id.get(id) {
@@ -5388,8 +5752,12 @@ impl EntityTracker {
                 let Some(vehicle_id) = rider.riding_entity else {
                     continue;
                 };
+                // java: a vehicle updates the one entity its `riddenByEntity` names, so a rider
+                // that another took the place of, and that has not let go yet, is not seated.
                 let (Some(vehicle), Some(vehicle_position)) = (
-                    self.by_network_id.get(&vehicle_id),
+                    self.by_network_id
+                        .get(&vehicle_id)
+                        .filter(|vehicle| vehicle.ridden_by == Some(rider_id)),
                     positions.get(&vehicle_id).copied(),
                 ) else {
                     continue;
@@ -5542,6 +5910,30 @@ impl EntityTracker {
         );
     }
 
+    /// `getLookVec()` of the living entity that shot an arrow (`shooter`, its `ArrowShooter`
+    /// id), the damage source whose look a fireball the arrow hits turns along
+    /// ([`turn_fireball`]): the local player's yaw and pitch, or a remote entity's, where java18
+    /// `EntityLivingBase.getLook(1.0F)` reads `rotationYawHead` (`entity/EntityLivingBase.java:
+    /// 2171-2176`) and java17's `rotationYaw` (`:1871-1884`). `None` for a shooter the client
+    /// tracks no more. (An arrow with no shooter is its own source, whose `Entity.getLookVec()`
+    /// is null: the fireball keeps its motion.)
+    fn arrow_shooter_look(
+        &self,
+        world: &World,
+        shooter: i32,
+        teams: Option<ArrowTeamView<'_>>,
+        v5: bool,
+    ) -> Option<DVec3> {
+        if let Some(teams) = teams.filter(|teams| teams.local_entity_id == shooter) {
+            let (yaw, pitch) = teams.local_rotation;
+            return Some(attack_look_vector(yaw, pitch));
+        }
+        let tracked = self.by_network_id.get(&shooter)?;
+        let (yaw, pitch) = current_rotation(world, tracked);
+        let yaw = if v5 { yaw } else { tracked.render.head_yaw };
+        Some(attack_look_vector(yaw, pitch))
+    }
+
     /// Whether an arrow shot by `shooter` passes through the
     /// player `target` instead of hitting them.
     ///
@@ -5576,6 +5968,56 @@ impl EntityTracker {
         !teams
             .scoreboard
             .can_attack_player(shooter_name, target_name)
+    }
+
+    /// The loaded entities in world-list order as a swept collision consults them.
+    fn arrow_collision_candidates(&self, world: &World) -> Vec<ArrowCollisionCandidate> {
+        self.iteration_order
+            .iter()
+            .filter_map(|network_id| {
+                let tracked = self.by_network_id.get(network_id)?;
+                let (width, height) = tracked.dimensions();
+                Some(ArrowCollisionCandidate {
+                    network_id: *network_id,
+                    entity: tracked.entity,
+                    kind: tracked.kind,
+                    dead: tracked.render.death_time >= MAX_DEATH_TIME,
+                    marker: tracked.kind.entity_type() == Some(EntityType::ArmorStand)
+                        && tracked
+                            .with_watched(world, |w| {
+                                w.armor_stand().is_some_and(|stand| stand.marker)
+                            })
+                            .unwrap_or(false),
+                    width,
+                    height,
+                    kept: None,
+                })
+            })
+            .collect()
+    }
+
+    /// The tick's arrow-collision `candidates`, each with the box it has now
+    /// ([`entity_bounding_box`]: a moved boat's or 1.7.10 mob's kept box, a resized mob's
+    /// off-centre one, else the box at its position), for a 1.7.10 arrow's or hook's sweep: java17
+    /// inflates `entity1.boundingBox` (`entity/projectile/EntityArrow.java:240`,
+    /// `EntityFishHook.java:247`), and the walk has already moved the entities listed before the
+    /// projectile.
+    fn projectile_candidates_v5(
+        &self,
+        world: &World,
+        candidates: &[ArrowCollisionCandidate],
+    ) -> Vec<ArrowCollisionCandidate> {
+        candidates
+            .iter()
+            .map(|candidate| ArrowCollisionCandidate {
+                kept: self
+                    .by_network_id
+                    .get(&candidate.network_id)
+                    .filter(|tracked| tracked.entity == candidate.entity)
+                    .map(|tracked| entity_bounding_box(world, tracked)),
+                ..*candidate
+            })
+            .collect()
     }
 
     /// The dimension/weather-aware entity tick with session-owned boat and pig riders.
@@ -5631,6 +6073,8 @@ impl EntityTracker {
         let mut status_effect_events = Vec::new();
         let mut ambient_sound_events = Vec::new();
         let mut pig_carrot_durability_events = Vec::new();
+        let mut broken_blocks = std::mem::take(&mut self.broken_blocks);
+        let mut local_fall = None;
         let mut item_use_math_random = self.item_use_math_random.take();
         // java: `EntitySkeleton.onLivingUpdate` reapplies the wither size when watcher 13 is
         // one, and `EntityArmorStand.onUpdate` applies its marker size on the client. Refresh
@@ -5651,6 +6095,8 @@ impl EntityTracker {
             let network_id = self.iteration_order[index];
             if let Some(tracked) = self.by_network_id.get_mut(&network_id) {
                 census.observe(tracked.kind);
+                census.boat_physics |= tracked.boat.is_some_and(|boat| !boat.empty);
+                census.riders |= tracked.riding_entity.is_some();
                 refresh_wither_skeleton_dimensions(world, tracked);
                 tracker_v5::refresh_skeleton_dimensions_v5(world, tracked);
                 refresh_armor_stand_dimensions(world, tracked);
@@ -5679,8 +6125,13 @@ impl EntityTracker {
         // generation-local and deterministic.
         let mut spawner_player_positions = Vec::new();
         if census.spawner_minecarts {
-            if let Some(local_player) = local_player {
-                spawner_player_positions.push(local_player.position);
+            if let Some(local) = local_player {
+                // `getClosestPlayer` measures `posY`, the eye of a 1.7.10 player.
+                spawner_player_positions.push(DVec3::new(
+                    local.position.x,
+                    local.pos_y,
+                    local.position.z,
+                ));
             }
             spawner_player_positions.extend(
                 self.iter()
@@ -5691,34 +6142,26 @@ impl EntityTracker {
         // `World.getEntitiesWithinAABBExcludingEntity` sees the same loaded-entity order as the
         // outer update loop. Keep enough tracker state to reproduce its predicate, but resolve
         // each candidate's position only when an arrow actually sweeps it below.
-        let arrow_collision_candidates: Vec<_> = self
-            .iteration_order
-            .iter()
-            // Built only when an arrow, Enderman or fishing bobber can read it (see above).
-            .take(if census.arrow_candidate_consumers {
-                usize::MAX
-            } else {
-                0
-            })
-            .filter_map(|network_id| {
-                let tracked = self.by_network_id.get(network_id)?;
-                let (width, height) = tracked.dimensions();
-                Some(ArrowCollisionCandidate {
-                    network_id: *network_id,
-                    entity: tracked.entity,
-                    kind: tracked.kind,
-                    dead: tracked.render.death_time >= MAX_DEATH_TIME,
-                    marker: tracked.kind.entity_type() == Some(EntityType::ArmorStand)
-                        && tracked
-                            .with_watched(world, |w| {
-                                w.armor_stand().is_some_and(|stand| stand.marker)
-                            })
-                            .unwrap_or(false),
-                    width,
-                    height,
-                })
-            })
-            .collect();
+        // Built only when an arrow, Enderman, fishing bobber or simulated boat can read it (see
+        // above).
+        let arrow_collision_candidates = if census.arrow_candidate_consumers || census.boat_physics
+        {
+            self.arrow_collision_candidates(world)
+        } else {
+            Vec::new()
+        };
+        let boat_spectators = if census.boat_physics {
+            self.spectator_players(players)
+        } else {
+            Vec::new()
+        };
+        let collision_border = self.collision_border;
+        // Only a boat is in the way of the others' moves: without one every list stays empty.
+        let mut boats = if census.boats || !self.removed.is_empty() {
+            BoatBoxes::gather(self, world, players)
+        } else {
+            BoatBoxes::default()
+        };
         // `EntityDragon.updateDragonEnderCrystal` sees the loaded crystal list during the same
         // ordered tick. Snapshot the generation-aware candidates before mutable dragon updates;
         // link validation below still rechecks the map after every packet boundary.
@@ -5736,6 +6179,9 @@ impl EntityTracker {
         // same id the old clone held.
         for index in 0..self.iteration_order.len() {
             let network_id = self.iteration_order[index];
+            if census.riders {
+                self.let_go_of_lost_vehicle(network_id);
+            }
             // Update the record in place. This used to `remove` the record and `insert` it back
             // after the body, which memcpy'd the whole multi-KB record twice per entity per tick.
             // The only reason for owning it was the arrow → Enderman branch below, which needs a
@@ -5763,8 +6209,11 @@ impl EntityTracker {
             tracked.prev_rotation_yaw = previous_yaw;
             tracked.prev_rotation_pitch = previous_pitch;
             tracked.last_tick_pos = current_position(world, tracked);
+            boats.come_to(tracked.list_seq);
             tracked.render.snapshot_previous();
             tracked.render.ticks_existed = tracked.render.ticks_existed.saturating_add(1);
+            // A rider's update starts from rest.
+            start_ridden_update(world, tracked);
 
             // `EntityAIControlledByPlayer` is scheduled on the server for a ridden pig, but its
             // private speed/boost fields also gate the client item's reachable right-click
@@ -5888,6 +6337,24 @@ impl EntityTracker {
 
             place_ender_crystal_fire(world, tracked, dimension);
 
+            // A 1.7.10 arrow, hook or boat that sweeps this tick meets each entity's box as it is
+            // at this point of the tick, a moved or resized entity's kept box included
+            // ([`Self::projectile_candidates_v5`]). Its borrow ends for the reads and is taken
+            // again.
+            let projectile_candidates = if projectile_sweeps_v5(world, tracked) {
+                let fresh = self.projectile_candidates_v5(world, &arrow_collision_candidates);
+                tracked = self
+                    .by_network_id
+                    .get_mut(&network_id)
+                    .expect("the ticking projectile stays tracked while it reads the others");
+                Some(fresh)
+            } else {
+                None
+            };
+            let projectile_candidates = projectile_candidates
+                .as_deref()
+                .unwrap_or(arrow_collision_candidates.as_slice());
+
             // `EntityArrow.onUpdate` invokes Enderman's indirect damage override before the
             // remote living short-circuit.  Resolve that one target while the arrow and target
             // records can be borrowed disjointly; the forced hit is then consumed by the arrow
@@ -5896,12 +6363,8 @@ impl EntityTracker {
             // Enderman teleport target and the friendly-fire pass-through.
             // The session-owned local player is a candidate too.
             let local_arrow_candidate = teams.and_then(|teams| teams.local_candidate());
-            let arrow_swept = arrow_swept_hit(
-                world,
-                tracked,
-                &arrow_collision_candidates,
-                local_arrow_candidate,
-            );
+            let arrow_swept =
+                arrow_swept_hit(world, tracked, projectile_candidates, local_arrow_candidate);
             let enderman_arrow_hit = arrow_swept.and_then(|hit| {
                 arrow_enderman_target(world, tracked, &arrow_collision_candidates, hit)
             });
@@ -5960,10 +6423,32 @@ impl EntityTracker {
             } else {
                 None
             };
+            // `EntityArrow.onUpdate` damages the large fireball it hits, whose `attackEntityFrom`
+            // turns it along the damage source's look on a client too. The arrow's borrow ends for
+            // the shooter's look and is taken again below.
+            if let Some(fireball) =
+                arrow_swept.and_then(|hit| arrow_fireball_target(&arrow_collision_candidates, hit))
+            {
+                let shooter = world
+                    .ecs
+                    .get::<&mc_world::ArrowShooter>(tracked.entity)
+                    .ok()
+                    .map(|shooter| shooter.0);
+                let v5 = tracked.v5.is_some();
+                if let Some(look) =
+                    shooter.and_then(|shooter| self.arrow_shooter_look(world, shooter, teams, v5))
+                {
+                    turn_fireball(world, fireball, look);
+                }
+                tracked = self
+                    .by_network_id
+                    .get_mut(&network_id)
+                    .expect("the ticking arrow stays tracked while it turns a fireball");
+            }
             advance_arrow(
                 world,
                 tracked,
-                &arrow_collision_candidates,
+                projectile_candidates,
                 local_arrow_candidate,
                 enderman_arrow_result,
                 friendly_fire_target,
@@ -5981,7 +6466,29 @@ impl EntityTracker {
             // target override consumes the three interpolation ticks instead; only the two
             // ordinary ticks between the server's five-tick updates advance the hook's local
             // motion (the `clientMotion` shadow remains the packet-restore value).
-            advance_fishing_bobber(world, tracked, &arrow_collision_candidates);
+            let hooked =
+                advance_fishing_bobber(world, tracked, projectile_candidates, &boats.boxes);
+            // The entity it hits takes `causeThrownDamage`, indirect damage, which an Enderman
+            // answers with the same teleport tries as an arrow's, on a client too. The hook's
+            // borrow ends for the target and is taken again below.
+            if let Some(target_id) = hooked {
+                if let Some(target) = self
+                    .by_network_id
+                    .get_mut(&target_id)
+                    .filter(|target| target.kind.entity_type() == Some(EntityType::Enderman))
+                {
+                    enderman_indirect_damage_teleport_with_candidates(
+                        world,
+                        target,
+                        &arrow_collision_candidates,
+                        &mut particle_events,
+                    );
+                }
+                tracked = self
+                    .by_network_id
+                    .get_mut(&network_id)
+                    .expect("the ticking hook stays tracked while its Enderman target updates");
+            }
 
             // `EntityThrowable` advances its shared flight tail on both sides. Its subclasses'
             // impact effects have separate owners, but S12 motion cannot stay packet-only:
@@ -5998,6 +6505,7 @@ impl EntityTracker {
                 world,
                 network_id,
                 tracked,
+                &boats.boxes,
                 &mut particle_events,
                 &mut status_effect_events,
             );
@@ -6009,21 +6517,38 @@ impl EntityTracker {
 
             // `EntityBoat.onUpdate` has a subclass-specific packet ease and an empty-remote
             // motion tail; it cannot use the ordinary non-living snap path below.
-            advance_boat(
+            let landed = advance_boat(
                 world,
                 network_id,
                 tracked,
                 &mut particle_events,
+                &mut broken_blocks,
                 local_boat_rider,
+                BoatNeighbours {
+                    candidates: projectile_candidates,
+                    local_player: local_arrow_candidate.map(|local| local.bounds),
+                    spectators: &boat_spectators,
+                    border: collision_border,
+                    boat_ids: &boats.ids,
+                    boats: &boats.boxes,
+                    removed: &boats.removed_others,
+                },
             );
+            if has_local_collision_box(tracked.kind) {
+                boats.moved(world, network_id, tracked);
+            }
+            // `Entity.fall` calls the rider's.
+            if landed.is_some() && tracked.local_rider_occupied {
+                local_fall = landed;
+            }
 
             // These ordinary `Entity` subclasses still run a client-side `onUpdate` between
             // their snap-style position packets.  Without this pass dropped stacks and XP orbs
             // hang at their last wire coordinate, while primed TNT loses both its fall and smoke.
-            advance_dropped_item(world, tracked, &mut particle_events);
-            advance_xp_orb(world, tracked, &xp_player_candidates);
-            advance_primed_tnt(world, tracked, &mut particle_events);
-            advance_falling_block(world, tracked);
+            advance_dropped_item(world, tracked, &boats.boxes, &mut particle_events);
+            advance_xp_orb(world, tracked, &xp_player_candidates, &boats.boxes);
+            advance_primed_tnt(world, tracked, &boats.boxes, &mut particle_events);
+            advance_falling_block(world, tracked, &boats.boxes);
 
             // `EntityOtherPlayerMP.onUpdate` enters through `EntityPlayer.onUpdate`, whose
             // item-use countdown/particles run before the inherited living interpolation and
@@ -6051,13 +6576,27 @@ impl EntityTracker {
                     &mut status_effect_events,
                 );
             } else {
+                living_v5::before_living_update(world, tracked, raining, &mut particle_events);
                 let living_was_interpolating = advance_packet_interpolation(world, tracked);
                 // Most remote living classes only decay/read `motion*`; the two client travel
                 // overrides (`EntitySquid` and `EntityFlying`/`EntityGhast`) are the exceptions
                 // and translate from that same motion. Hanging entities and minecarts
                 // intentionally do not enter this helper: their Java client branches never
-                // consume S12 for movement.
-                advance_client_living_motion(world, tracked, living_was_interpolating);
+                // consume S12 for movement. A 1.7.10 client moves every remote mob (`living_v5`).
+                if !living_v5::advance_living_motion(
+                    world,
+                    tracked,
+                    living_was_interpolating,
+                    &boats.boxes,
+                    &mut particle_events,
+                ) {
+                    advance_client_living_motion(
+                        world,
+                        tracked,
+                        living_was_interpolating,
+                        &boats.boxes,
+                    );
+                }
             }
 
             // `EntityMinecartTNT.onUpdate` decrements the client-side fuse after its base
@@ -6078,6 +6617,7 @@ impl EntityTracker {
             // Only concrete client-live movers reach Entity.moveEntity's fire/flammability tail;
             // remote packet-only mobs still received the base water/void boundary above.
             advance_generic_entity_fire_tail(world, tracked, raining, &mut status_effect_events);
+            restore_lost_coordinates(world, tracked);
         }
 
         // java: `Entity.updateRidden` finishes each rider after its own `onUpdate`; doing this
@@ -6149,6 +6689,8 @@ impl EntityTracker {
         self.ambient_sound_events.extend(ambient_sound_events);
         self.pig_carrot_durability_events
             .extend(pig_carrot_durability_events);
+        self.broken_blocks = broken_blocks;
+        self.local_fall = local_fall;
         self.item_use_math_random = item_use_math_random;
 
         let dead: Vec<i32> = self
@@ -6168,12 +6710,14 @@ impl EntityTracker {
                             || (tracked.kind.entity_type() == Some(EntityType::PrimedTnt)
                                 && tracked.render.ticks_existed > 80)
                             // java: `EntityXPOrb.onUpdate` removes itself after incrementing
-                            // `xpOrbAge` to six thousand ticks.
+                            // `xpOrbAge` to six thousand ticks; lava, fire or a cactus kills it
+                            // at health 0.
                             || (tracked.kind.entity_type() == Some(EntityType::XPOrb)
-                                && tracked.xp_orb_age >= 6000)
-                            // java: `Entity.onEntityUpdate` calls `setDead()` for an item that
-                            // takes lava damage twice or crosses the void boundary; World removes
-                            // that dead item immediately after the same tick's update body.
+                                && (tracked.xp_orb_age >= 6000 || tracked.xp_orb_health <= 0))
+                            // java: an item `setDead()`s when lava, fire or a cactus takes its
+                            // health to 0 (`Entity.onEntityUpdate`, `moveEntity`; lava and fire
+                            // together in its first lava tick) or when it crosses the void
+                            // boundary; World removes it right after the same tick's update.
                             || (tracked.kind.entity_type() == Some(EntityType::Item)
                                 && tracked.dropped_item_dead)
                             // java: `EntityFallingBlock` dies immediately when its decoded
@@ -6187,8 +6731,15 @@ impl EntityTracker {
                 })
             })
             .collect();
+        // An entity that dies in the walk puts no rider down ([`Self::put_down_rider_of`]).
+        for id in &dead {
+            if let Some(vehicle) = self.by_network_id.get_mut(id) {
+                vehicle.ridden_by = None;
+            }
+        }
         // `despawn` per id, walking the records once.
         self.despawn_many(world, &dead);
+        self.removed.clear();
     }
 
     /// Apply `S04PacketEntityEquipment`.
@@ -6341,16 +6892,9 @@ impl EntityTracker {
 
         match kind {
             None if remote_player => {
-                // java: `EntityPlayer.attackTargetEntityWithCurrentItem` (`:1357-1359`). Both
-                // horizontal terms are float expressions, `(-sin(yaw * PI / 180) * i) * 0.5F`,
-                // widened only at the `addVelocity(double, double, double)` call.
                 if impulse > 0 {
-                    let yaw = attacker_yaw * core::f32::consts::PI / 180.0;
-                    let impulse = impulse as f32;
-                    let x = -mc_math::sin(yaw) * impulse * 0.5;
-                    let z = mc_math::cos(yaw) * impulse * 0.5;
                     if let Ok(mut velocity) = world.ecs.get::<&mut Velocity>(entity) {
-                        velocity.0 += DVec3::new(f64::from(x), 0.1, f64::from(z));
+                        velocity.0 += attack_push(attacker_yaw, impulse);
                     }
                 }
                 true
@@ -6369,12 +6913,8 @@ impl EntityTracker {
                 // sampled at the attack call.  `MathHelper.sin/cos` are the same lookup-table
                 // helpers used by the rest of the client interaction path.
                 if impulse > 0 {
-                    let yaw = attacker_yaw * 0.017_453_292_f32;
-                    let sin_yaw = f64::from(mc_math::sin(yaw));
-                    let cos_yaw = f64::from(mc_math::cos(yaw));
-                    let kick = f64::from(impulse) * 0.5;
                     if let Ok(mut velocity) = world.ecs.get::<&mut Velocity>(entity) {
-                        velocity.0 += DVec3::new(-sin_yaw * kick, 0.1, cos_yaw * kick);
+                        velocity.0 += attack_push(attacker_yaw, impulse);
                     }
                 }
                 true
@@ -6383,30 +6923,11 @@ impl EntityTracker {
                 // java: EntityFireball.attackEntityFrom sets motion to the attacker's look and
                 // acceleration to motion * 0.1 before returning true.  SmallFireball and
                 // WitherSkull deliberately do not enter this branch.
-                let look = attack_look_vector(attacker_yaw, attacker_pitch);
-                let missing_velocity = match world.ecs.get::<&mut Velocity>(entity) {
-                    Ok(mut velocity) => {
-                        velocity.0 = look;
-                        false
-                    }
-                    Err(_) => true,
-                };
-                if missing_velocity {
-                    let _ = world.ecs.insert_one(entity, Velocity(look));
-                }
-                let missing_acceleration =
-                    match world.ecs.get::<&mut mc_world::Acceleration>(entity) {
-                        Ok(mut acceleration) => {
-                            acceleration.0 = look * 0.1;
-                            false
-                        }
-                        Err(_) => true,
-                    };
-                if missing_acceleration {
-                    let _ = world
-                        .ecs
-                        .insert_one(entity, mc_world::Acceleration(look * 0.1));
-                }
+                turn_fireball(
+                    world,
+                    entity,
+                    attack_look_vector(attacker_yaw, attacker_pitch),
+                );
                 true
             }
             _ => false,
@@ -6686,6 +7207,14 @@ impl EntityTracker {
             StatusOpcodeClass::LivingDeath => {
                 tracked.dying = true;
                 if let Some(world) = world {
+                    // java: `handleStatusUpdate(3)` (`:1373-1384`) runs `setHealth(0.0F)` (`:1382`;
+                    // watched index 6, `:855-858`) before `onDeath`, so the next tick's decode
+                    // (`advance_render_state`) reads 0 and the entity keeps dying, the removal at
+                    // death time 20 included, whatever health the server last sent. java17 the
+                    // same (`EntityLivingBase.java:1177`, `:723-726`).
+                    if let Ok(mut metadata) = world.ecs.get::<&mut Metadata>(tracked.entity) {
+                        metadata.set(6, MetadataValue::Float(0.0));
+                    }
                     apply_remote_player_death_pose(world, tracked);
                 }
                 consume_path_a_status_sound_random(tracked, opcode);
@@ -7597,11 +8126,15 @@ fn advance_render_state(
             }
         }
     }
-    if tracked.kind.entity_type() != Some(EntityType::EnderDragon) && tracked.dying {
-        apply_remote_player_death_pose(world, tracked);
-    } else if tracked.kind.entity_type() != Some(EntityType::EnderDragon)
-        && tracked.death_pose_applied
-    {
+    // java: a watched health of 0 only turns `EntityLivingBase.onEntityUpdate` (`:347-350`) to
+    // `onDeathUpdate` (`:398-426`: the death time, the tilt, the removal at 20). The 0.2 x 0.2
+    // box and the kick of `EntityPlayer.onDeath` (`:713-742`) come with entity status 3 alone
+    // (`handleStatusUpdate`, `:1373-1384`), which a vanilla server never sends for a player:
+    // `EntityPlayerMP.onDeath` (`:489-540`) skips `EntityLivingBase.onDeath`, the sender
+    // (`:1059`). So a dying opponent keeps its 0.6 x 1.8 box for the death animation, and the
+    // crosshair finds its body. java17 is the same (`EntityLivingBase.java:258-261`, `:303-333`;
+    // `entity/player/EntityPlayerMP.java:403-439`).
+    if !tracked.dying && tracked.death_pose_applied {
         // A healed/reused tracked player has returned to its constructor dimensions. Normal
         // network play replaces corpses instead, but this keeps metadata recovery and tests from
         // leaking the prior entity's narrow box into a living body.
@@ -7896,6 +8429,7 @@ fn queue_living_death_particles(
 }
 
 /// Apply the client-visible half of `EntityPlayer.onDeath` to a remote player exactly once.
+/// Entity status 3 runs it; a watched health of 0 does not (see `advance_render_state`).
 fn apply_remote_player_death_pose(world: &World, tracked: &mut TrackedEntity) {
     if tracked.kind != TrackedKind::Player || tracked.death_pose_applied {
         return;
@@ -8301,11 +8835,20 @@ fn advance_enderman_portal_particles(
 ) {
     // EntityEnderman overrides onLivingUpdate rather than onDeathUpdate.  EntityLivingBase
     // still dispatches that hook while deathTime is 1..19, so the client plume continues through
-    // the retained corpse just like Endermite's identical subclass hook below.
-    if tracked.kind.entity_type() != Some(EntityType::Enderman) {
+    // the retained corpse just like Endermite's identical subclass hook below. A 1.7.10
+    // enderman's plume comes before its teleport (`living_v5::before_living_update`).
+    if tracked.kind.entity_type() != Some(EntityType::Enderman) || tracked.v5.is_some() {
         return;
     }
+    queue_enderman_portal_plume(tracked, position, particle_events);
+}
 
+/// The two portal particles of [`advance_enderman_portal_particles`] at `position`.
+fn queue_enderman_portal_plume(
+    tracked: &mut TrackedEntity,
+    position: DVec3,
+    particle_events: &mut Vec<EntityParticleEvent>,
+) {
     let (width, height) = tracked.dimensions();
     for _ in 0..2 {
         particle_events.push(EntityParticleEvent {
@@ -8363,8 +8906,9 @@ fn advance_endermite_portal_particles(
 /// `field_175503_c` is written by a child feed on the client and emits VILLAGER_HAPPY at 40,
 /// 36, ..., 4 (ten particles). `inLove` is seeded by an adult feed and decremented before the
 /// modulo check, producing HEART at 590, 580, ..., 10. Both values are private Java fields, so
-/// server metadata corrections do not overwrite them; a child watcher does clear inLove every
-/// tick exactly as `EntityAnimal.onLivingUpdate` does.
+/// server metadata corrections do not overwrite them; a watched age other than zero (a child,
+/// or an adult on its breeding cooldown) does clear inLove every tick exactly as
+/// `EntityAnimal.onLivingUpdate` does.
 fn advance_animal_client_state(
     world: &World,
     tracked: &mut TrackedEntity,
@@ -8376,8 +8920,8 @@ fn advance_animal_client_state(
     if !is_client_animal(entity_type) {
         return;
     }
-    let Some(child) = tracked
-        .with_watched(world, |watched| watched.growing_age().map(|age| age < 0))
+    let Some(age) = tracked
+        .with_watched(world, |watched| watched.growing_age())
         .flatten()
     else {
         return;
@@ -8403,8 +8947,9 @@ fn advance_animal_client_state(
         tracked.animal_happy_ticks -= 1;
     }
 
-    // java: EntityAnimal.onLivingUpdate's first guard and love countdown.
-    if child {
+    // java18: EntityAnimal.onLivingUpdate's first guard, `if (this.getGrowingAge() != 0) inLove
+    // = 0` (`EntityAnimal.java:45-48`; java17 the same, `:45-48`), and the love countdown.
+    if age != 0 {
         tracked.animal_in_love = 0;
     } else if tracked.animal_in_love > 0 {
         tracked.animal_in_love -= 1;
@@ -9189,11 +9734,18 @@ fn advance_remote_player_item_use(
                 let args = EntityParticleArgs::item(item_id, metadata);
                 let position = current_position(world, tracked);
                 let (yaw, pitch) = current_rotation(world, tracked);
-                let sneaking = tracked
-                    .with_watched(world, |watched| watched.is_sneaking())
-                    .unwrap_or(false);
-                let eye_height = if sneaking { 1.54_f32 } else { 1.62_f32 };
-                let eye = position + DVec3::new(0.0, f64::from(eye_height), 0.0);
+                let eye = match eye_v5::living_eye_y(tracked, position.y) {
+                    // java17 `EntityPlayer.updateItemUse` (`entity/player/EntityPlayer.java:357`):
+                    // `posY + getEyeHeight()`, 1.82F above a remote 1.7.10 player's `posY`.
+                    Some(eye_y) => DVec3::new(position.x, eye_y, position.z),
+                    None => {
+                        let sneaking = tracked
+                            .with_watched(world, |watched| watched.is_sneaking())
+                            .unwrap_or(false);
+                        let eye_height = if sneaking { 1.54_f32 } else { 1.62_f32 };
+                        position + DVec3::new(0.0, f64::from(eye_height), 0.0)
+                    }
+                };
                 let pitch_radians = -pitch * core::f32::consts::PI / 180.0;
                 let yaw_radians = -yaw * core::f32::consts::PI / 180.0;
                 let math_random = math_random.get_or_insert_with(entity_random);
@@ -9263,6 +9815,10 @@ fn advance_remote_player_item_use(
 /// resize callbacks for slimes and elder guardians.  Static registry dimensions are only the
 /// constructor default stored by [`TrackedEntity::spawn`].
 pub(crate) fn in_water(world: &World, tracked: &TrackedEntity) -> bool {
+    // A 1.7.10 entity's probe is not re-ordered (`simulated_v5`).
+    if let Some(in_water) = simulated_v5::in_water(world, tracked) {
+        return in_water;
+    }
     let (width, height) = tracked.dimensions();
     let position = current_position(world, tracked);
     match tracked.kind.entity_type() {
@@ -9343,6 +9899,22 @@ fn client_moves_entity(kind: TrackedKind) -> bool {
                 | EntityType::Ghast
         )
     )
+}
+
+/// java18 `Entity.updateRidden` (`entity/Entity.java:1880-1891`), as java17's (`:1465-1476`): a
+/// rider's update starts with its motion zeroed, before anything of it reads the motion, then
+/// runs in full, and its vehicle seats it after ([`EntityTracker::update_rider_positions`]);
+/// `World.updateEntityWithOptionalForce` updates a rider only through it (java18
+/// `world/World.java:1875`, java17 `:1871`). So nothing of a rider's motion outlasts its ride: a
+/// squid or a ghast, which a 1.8.9 client moves by its motion, keeps still once off its vehicle,
+/// and a 1.7.10 mob's travel starts from rest.
+fn start_ridden_update(world: &World, tracked: &TrackedEntity) {
+    if tracked.riding_entity.is_none() {
+        return;
+    }
+    if let Ok(mut velocity) = world.ecs.get::<&mut Velocity>(tracked.entity) {
+        velocity.0 = DVec3::ZERO;
+    }
 }
 
 /// Whether the concrete entity overrides `Entity.onUpdate` with `EntityHanging.onUpdate`.
@@ -9453,10 +10025,20 @@ fn advance_generic_entity_base_tick_with_probe(
     // client-simulated projectiles consume that motion here (see the helper). The push is zero
     // unless the latch just read wet, so air flight pays only this branch.
     if tracked.in_water && is_water_pushed_projectile(tracked.kind) {
-        apply_projectile_water_current(world, tracked);
+        apply_water_current(world, tracked);
+    }
+    // So does a 1.7.10 remote mob, which travels on the client.
+    living_v5::push_by_current(world, tracked);
+    // A boat moves by that motion too, coasting or in its physics branch. Its push is taken from
+    // its own box (a moving boat's kept one), so it does not hang on the latch's rebuilt box: no
+    // water in the box is no push.
+    if tracked.kind.entity_type() == Some(EntityType::Boat) {
+        apply_water_current(world, tracked);
     }
     tracked.fire = 0;
-    if !tracked.kind.is_living() && current_position(world, tracked).y < -64.0 {
+    if !tracked.kind.is_living()
+        && simulated_v5::pos_y(tracked, current_position(world, tracked).y) < -64.0
+    {
         tracked.void_dead = true;
     }
     tracked.first_update = false;
@@ -9477,7 +10059,9 @@ fn enderman_unblockable_damage_teleport_with_candidates(
     collision_candidates: &[ArrowCollisionCandidate],
     particle_events: &mut Vec<EntityParticleEvent>,
 ) -> bool {
+    // java17's override has no unblockable-source teleport (`EntityEnderman.java:391-420`).
     if tracked.kind.entity_type() != Some(EntityType::Enderman)
+        || tracked.v5.is_some()
         || tracked.particle_random.next_i32_bound(10) == 0
     {
         return false;
@@ -9504,6 +10088,10 @@ fn enderman_indirect_damage_teleport_with_candidates(
 ) -> bool {
     if tracked.kind.entity_type() != Some(EntityType::Enderman) {
         return false;
+    }
+    if let Some(landed) = living_v5::teleport_after_indirect_damage(world, tracked, particle_events)
+    {
+        return landed;
     }
     for _ in 0..64 {
         if enderman_teleport_randomly_with_candidates(
@@ -9603,6 +10191,18 @@ fn enderman_teleport_randomly_with_candidates(
     // interpolation seam from immediately overwriting the accepted destination.
     tracked.target_pos = position;
     tracked.interpolation_steps = 0;
+    queue_enderman_teleport_burst(tracked, old_position, position, particle_events);
+    true
+}
+
+/// The 128 portal particles of a landed `EntityEnderman.teleportTo` along the way from `from` to
+/// `to`, each drawing three floats and then three doubles.
+fn queue_enderman_teleport_burst(
+    tracked: &mut TrackedEntity,
+    from: DVec3,
+    to: DVec3,
+    particle_events: &mut Vec<EntityParticleEvent>,
+) {
     let (width, height) = tracked.dimensions();
     for step in 0..128 {
         let fraction = f64::from(step) / 127.0;
@@ -9612,21 +10212,20 @@ fn enderman_teleport_randomly_with_candidates(
         particle_events.push(EntityParticleEvent {
             particle_id: PORTAL,
             position: DVec3::new(
-                old_position.x
-                    + (position.x - old_position.x) * fraction
+                from.x
+                    + (to.x - from.x) * fraction
                     + (tracked.particle_random.next_f64() - 0.5) * f64::from(width) * 2.0,
-                old_position.y
-                    + (position.y - old_position.y) * fraction
+                from.y
+                    + (to.y - from.y) * fraction
                     + tracked.particle_random.next_f64() * f64::from(height),
-                old_position.z
-                    + (position.z - old_position.z) * fraction
+                from.z
+                    + (to.z - from.z) * fraction
                     + (tracked.particle_random.next_f64() - 0.5) * f64::from(width) * 2.0,
             ),
             velocity: DVec3::new(x_velocity, y_velocity, z_velocity),
             args: EntityParticleArgs::EMPTY,
         });
     }
-    true
 }
 
 /// `Entity.isEntityInsideOpaqueBlock` for the Enderman's inherited in-wall damage check.
@@ -9650,11 +10249,43 @@ fn enderman_inside_opaque_block(world: &World, tracked: &TrackedEntity) -> bool 
     false
 }
 
+/// java: the end of `World.updateEntityWithOptionalForce` (java18 `world/World.java:1885-1908`,
+/// java17 `:1881-1904`): a coordinate or an angle that came out of the entity's update NaN or
+/// infinite is what it was before the update, which is before the entity's rider is seated on it.
+///
+/// A fireball spawned without a velocity needs it every tick: its acceleration is `0 / 0`
+/// (`EntityFireball`'s constructor), so from the second tick on its motion, its position and its
+/// box are NaN, and only this keeps it where it is. Servers show a 1.7.10 client floating text as a
+/// horse riding such a wither skull.
+fn restore_lost_coordinates(world: &World, tracked: &mut TrackedEntity) {
+    tracked.lost_box = false;
+    if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
+        let (now, before) = (&mut position.0, tracked.last_tick_pos);
+        if !now.is_finite() {
+            for axis in 0..3 {
+                if !now[axis].is_finite() {
+                    now[axis] = before[axis];
+                }
+            }
+            tracked.lost_box = true;
+        }
+    }
+    if let Ok(mut rotation) = world.ecs.get::<&mut Rotation>(tracked.entity) {
+        if !rotation.pitch.is_finite() {
+            rotation.pitch = tracked.prev_rotation_pitch;
+        }
+        if !rotation.yaw.is_finite() {
+            rotation.yaw = tracked.prev_rotation_yaw;
+        }
+    }
+}
+
 /// Run the client-live portion of `Entity.moveEntity`'s fire/flammability tail.
 ///
-/// Java's remote `attackEntityFrom` is a no-op for damage, but the block scan, fire counter and
-/// wet fizz are still reached for subtypes that really move on the client.  The random operands
-/// are consumed even when the entity is silent (Java evaluates method arguments before
+/// Java's remote `attackEntityFrom` is a no-op for damage (but for an item's or XP orb's, which
+/// their own moves take, [`fire_damage`]), but the block scan, fire counter and wet fizz are still
+/// reached for subtypes that really move on the client.  The random operands are consumed even
+/// when the entity is silent (Java evaluates method arguments before
 /// `playSound` checks `isSilent`). No sound event is ever queued: `Entity.playSound` on any
 /// entity but the local `EntityPlayerSP` is `World.playSoundAtEntity`, whose client sink
 /// (`RenderGlobal.playSound`) is empty, and the server's own `moveEntity` sends the audible S29.
@@ -9681,10 +10312,11 @@ fn advance_generic_entity_fire_tail(
     let wet = is_wet(world, tracked, raining);
     let flammable = world.is_flammable_within(&bb.contract(0.001, 0.001, 0.001));
     if flammable {
-        // `dealFireDamage(1)` returns before mutating remote health on a client world.  Java still
-        // increments the fire counter, but only the dry branch does so. `setFire(8)` is an
-        // unreachable overflow guard in ordinary remote ticks; retain its 8-second (160-tick)
-        // unit conversion for direct helper calls that exercise the sentinel boundary.
+        // `dealFireDamage(1)` returns before mutating remote health on a client world (an item
+        // or orb took its point in its move).  Java still increments the fire counter, but only
+        // the dry branch does so. `setFire(8)` is an unreachable overflow guard in ordinary
+        // remote ticks; retain its 8-second (160-tick) unit conversion for direct helper calls
+        // that exercise the sentinel boundary.
         if !wet {
             tracked.fire = tracked.fire.wrapping_add(1);
             if tracked.fire == 0 {
@@ -9738,8 +10370,11 @@ fn advance_living_air(
     } else if entity_type == Some(EntityType::Squid) {
         // EntityWaterMob can breathe underwater, but its subclass tail still decrements the
         // saved pre-super air value whenever the *virtual* isInWater() probe is dry. Squid is
-        // the only concrete EntityWaterMob in the 1.8.9 entity registry.
-        if squid_is_in_water(world, tracked) {
+        // the only concrete EntityWaterMob in the 1.8.9 entity registry. A 1.7.10 squid's probe
+        // pushes it along a current.
+        if living_v5::squid_is_in_water(world, tracked)
+            .unwrap_or_else(|| squid_is_in_water(world, tracked))
+        {
             300
         } else {
             old_air.saturating_sub(1)
@@ -9809,7 +10444,9 @@ fn advance_living_air(
 /// `handleWaterMovement` AABB latch, while this point probe is the ordinary living air test.
 fn living_eye_inside_water(world: &World, tracked: &TrackedEntity) -> bool {
     let position = current_position(world, tracked);
-    let eye_y = position.y + f64::from(tracked.eye_height(world));
+    // A 1.7.10 entity's `posY` and eye height (`eye_v5`).
+    let eye_y = eye_v5::living_eye_y(tracked, position.y)
+        .unwrap_or_else(|| position.y + f64::from(tracked.eye_height(world)));
     let block_pos = BlockPos::from_f64(position.x, eye_y, position.z);
     let state = world.block_at(block_pos);
     if mc_data::block_props(state).material != mc_data::Material::Water {
@@ -9962,6 +10599,8 @@ fn update_render_angles(tracked: &mut TrackedEntity, rotation_yaw: f32, horizont
 /// `EntityFishHook` (`:149-160`) each keep their own three-requested-tick state (the minecart
 /// adds two ticks), while `EntityBoat` (`:171-225`) adds five ticks for an empty boat and has a
 /// teleport-only ridden snap. The seventh setter argument is true only for S18 teleports.
+///
+/// Whether the target was taken: a boat the client moves ignores one within a block of it.
 fn set_target(
     world: &mut World,
     tracked: &mut TrackedEntity,
@@ -9969,7 +10608,8 @@ fn set_target(
     yaw: f32,
     pitch: f32,
     teleport: bool,
-) {
+    boats: &[Aabb],
+) -> bool {
     // java: `EntityHanging.setPosition` derives the live pose from its block anchor rather than
     // retaining the fixed-point packet corner. Item frames use the ordinary non-living snap
     // path, but their thin plate still needs this canonical pose before collision correction.
@@ -10003,7 +10643,7 @@ fn set_target(
             let current = current_position(world, tracked);
             let delta = target - current;
             if delta.x * delta.x + delta.y * delta.y + delta.z * delta.z <= 1.0 {
-                return;
+                return false;
             }
         }
 
@@ -10018,8 +10658,10 @@ fn set_target(
                 // java: `EntityBoat.setPositionAndRotation2` (`:173-184`) sets both current and
                 // previous position, clears the boat ease, and zeroes both motion and the
                 // correction shadow.  Do not run the ordinary base-entity collision lift here.
+                // Its `setPosition` builds the box anew.
                 boat.position_rotation_increments = 0;
                 boat.correction_motion = DVec3::ZERO;
+                boat.moved_box = None;
                 if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
                     position.0 = target;
                 }
@@ -10044,7 +10686,7 @@ fn set_target(
             }
         }
         tracked.interpolation_steps = 0;
-        return;
+        return true;
     }
 
     tracked.target_pos = target;
@@ -10062,7 +10704,7 @@ fn set_target(
         let (current_yaw, current_pitch) = current_rotation(world, tracked);
         tracked.target_yaw = current_yaw;
         tracked.target_pitch = current_pitch;
-        return;
+        return true;
     }
 
     // java: `EntityMinecart.setPositionAndRotation2` (`:970-981`) stores a separate target,
@@ -10079,7 +10721,7 @@ fn set_target(
             }
         }
         tracked.interpolation_steps = 0;
-        return;
+        return true;
     }
 
     if tracked.kind.interpolates() {
@@ -10089,7 +10731,7 @@ fn set_target(
                 velocity.0 = tracked.client_motion;
             }
         }
-        return;
+        return true;
     }
     tracked.interpolation_steps = 0;
     if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
@@ -10105,15 +10747,15 @@ fn set_target(
     // in a wall overlaps that block, so the base lift below popped it on top of the block at
     // every 20-tick S17/S18 the tracker sends for it.
     if tracked.kind.entity_type() == Some(EntityType::Arrow) {
-        return;
+        return true;
     }
 
     // java: `Entity.setPositionAndRotation2` (`:2013-2033`) calls `setPosition`, `setRotation`,
     // then lifts a snapped non-living entity out of any colliding blocks.  The contracted query
     // is important: the entity's own side faces are excluded by 1/32 on X/Z, while the full
     // vertical extent remains eligible.  `collision_boxes_in` is the Rust equivalent of
-    // `World.getCollidingBoundingBoxes` for the block half; entity-vs-entity boxes are not part of
-    // this vanilla method's correction scan.
+    // `World.getCollidingBoundingBoxes` for the block half, `boats` its entity half
+    // ([`boat_boxes`]).
     if let TrackedKind::Type(_entity_type) = tracked.kind {
         // `Entity.setPosition` halves the Java `float width` before widening it to the
         // double-valued AABB, so keep the narrowing for widths such as TNT's `0.98F`.
@@ -10133,7 +10775,14 @@ fn set_target(
             });
         let contracted = box_at_target.contract(0.03125, 0.0, 0.03125);
         let mut collisions = Vec::new();
-        mc_physics::collision_boxes_in(world, &contracted, &mut collisions);
+        if tracked.v5.is_some() {
+            // java17 `Entity.setPositionAndRotation2` (`entity/Entity.java:1589-1611`): the same
+            // lift over 1.7.10's block shapes.
+            mc_physics::v5::collision::collision_boxes(world, &contracted, &[], &mut collisions);
+        } else {
+            mc_physics::collision_boxes_in(world, &contracted, &mut collisions);
+        }
+        collisions.extend(boats.iter().filter(|bb| bb.intersects_with(&contracted)));
         let max_y = collisions
             .iter()
             .map(|collision| collision.max.y)
@@ -10145,6 +10794,7 @@ fn set_target(
             }
         }
     }
+    true
 }
 
 fn current_position(world: &World, tracked: &TrackedEntity) -> DVec3 {
@@ -10391,6 +11041,46 @@ fn remote_safe_bed_exit(world: &World, bed: BlockPos) -> Option<BlockPos> {
     None
 }
 
+/// java: `EntityFireball.attackEntityFrom` (java18 `entity/projectile/EntityFireball.java:305-
+/// 337`, java17 `:261-297`) for a source entity whose `getLookVec()` is `look`: the motion
+/// becomes the look and the acceleration a tenth of it, on a client too.
+fn turn_fireball(world: &mut World, entity: mc_world::Entity, look: DVec3) {
+    let missing_velocity = match world.ecs.get::<&mut Velocity>(entity) {
+        Ok(mut velocity) => {
+            velocity.0 = look;
+            false
+        }
+        Err(_) => true,
+    };
+    if missing_velocity {
+        let _ = world.ecs.insert_one(entity, Velocity(look));
+    }
+    let missing_acceleration = match world.ecs.get::<&mut mc_world::Acceleration>(entity) {
+        Ok(mut acceleration) => {
+            acceleration.0 = look * 0.1;
+            false
+        }
+        Err(_) => true,
+    };
+    if missing_acceleration {
+        let _ = world
+            .ecs
+            .insert_one(entity, mc_world::Acceleration(look * 0.1));
+    }
+}
+
+/// The push of an attack of knockback `impulse` (java18 `EntityPlayer.
+/// attackTargetEntityWithCurrentItem:1357-1359`, java17 `:1096-1098`). Both horizontal terms are
+/// float expressions, `(-sin(yaw * PI / 180) * i) * 0.5F`, widened only at the
+/// `addVelocity(double, double, double)` call.
+fn attack_push(attacker_yaw: f32, impulse: i32) -> DVec3 {
+    let yaw = attacker_yaw * core::f32::consts::PI / 180.0;
+    let impulse = impulse as f32;
+    let x = -mc_math::sin(yaw) * impulse * 0.5;
+    let z = mc_math::cos(yaw) * impulse * 0.5;
+    DVec3::new(f64::from(x), 0.1, f64::from(z))
+}
+
 /// `Entity.getVectorForRotation` for the attacker's current yaw/pitch.  Keep the calculation here
 /// instead of importing the interaction module so the tracker remains usable by packet/tests
 /// without making the sync layer depend on app ownership.
@@ -10466,10 +11156,32 @@ fn emit_local_entity_particle_update(
 /// `Entity.setPosition` narrows `width / 2.0F` before widening it to the double-valued AABB;
 /// retaining that order matters for generated dimensions such as the boat's `1.5F x 0.6F`.
 fn entity_bounding_box(world: &World, tracked: &TrackedEntity) -> Aabb {
+    if tracked.lost_box {
+        return Aabb {
+            min: DVec3::NAN,
+            max: DVec3::NAN,
+        };
+    }
     let position = current_position(world, tracked);
+    // A boat its own physics moved keeps the box that move left (`BoatTickState::moved_box`).
+    if let Some(bb) = tracked.boat.and_then(|boat| boat.kept_box(position)) {
+        return bb;
+    }
+    // So does a 1.7.10 remote mob its travel moved (`living_v5::MovedBox`).
+    if let Some(bb) = living_v5::kept_box(tracked, position) {
+        return bb;
+    }
     let (width, height) = tracked.dimensions();
     let half_width = f64::from(width / 2.0);
-    Aabb::from_bounds(
+    // java17 `Entity.setPosition` (`entity/Entity.java:249-257`) sets the six bounds and re-orders
+    // nothing, so a negative size, such as the foal's of age -1700000 that servers show a line of
+    // floating text with, leaves the box inside out: it meets nothing. java18 sorts each axis.
+    let bounds = if tracked.v5.is_some() {
+        Aabb::from_bounds_as_given
+    } else {
+        Aabb::from_bounds
+    };
+    bounds(
         position.x - half_width,
         position.y,
         position.z - half_width,
@@ -10585,6 +11297,29 @@ fn mounted_position(
     position
 }
 
+/// java: `EntityHorse.moveEntityWithHeading` (java18 `entity/passive/EntityHorse.java:1306-1313`,
+/// java17 `:1183-1190`), with no client check: a saddled horse ridden by a living entity takes
+/// the rider's yaw (its `prevRotationYaw` too) and half its pitch through `setRotation` (`% 360`,
+/// java18 `Entity.java:366-370`, java17 `:243-247`), and its head and body yaw are that yaw.
+/// `yaw` and `pitch` are the rider's. Nothing for an unsaddled horse or anything else.
+fn turn_horse(world: &World, horse: &mut TrackedEntity, yaw: f32, pitch: f32) {
+    if horse.kind.entity_type() != Some(EntityType::EntityHorse)
+        || !horse
+            .with_watched(world, |watched| watched.horse().is_some_and(|h| h.saddled))
+            .unwrap_or(false)
+    {
+        return;
+    }
+    horse.prev_rotation_yaw = yaw;
+    let (yaw, pitch) = (yaw % 360.0, pitch * 0.5 % 360.0);
+    if let Ok(mut rotation) = world.ecs.get::<&mut Rotation>(horse.entity) {
+        rotation.yaw = yaw;
+        rotation.pitch = pitch;
+    }
+    horse.render.head_yaw = yaw;
+    horse.render.body_yaw = yaw;
+}
+
 /// The Y offset from a vehicle's feet to a rider's feet.
 fn mounted_y_offset(vehicle: &TrackedEntity) -> f64 {
     match vehicle.kind.entity_type() {
@@ -10609,18 +11344,20 @@ fn mounted_y_offset(vehicle: &TrackedEntity) -> f64 {
 /// is a double comparison (`k < 1 + horizontal_speed * 60`), and each iteration consumes a
 /// `nextFloat`, `nextInt(2)`, and `nextBoolean` from the boat's own `Entity.rand` stream. Keeping
 /// this here means the same stream remains aligned for any later boat-owned effect.
-/// java: `EntityBoat.onUpdate` (`:263-290`).
+/// java: `EntityBoat.onUpdate` (`:263-290`). `wake_speed` is the version's threshold
+/// ([`BoatRules::wake_speed`]).
 fn queue_boat_wake_particles(
     tracked: &mut TrackedEntity,
     position: DVec3,
     yaw: f32,
     velocity: DVec3,
+    wake_speed: f64,
     particle_events: &mut Vec<EntityParticleEvent>,
 ) {
     // java: this boat path calls `Math.sqrt` directly (a double result), unlike projectile and
     // living look-angle code that calls `MathHelper.sqrt_double` and narrows to float.
     let horizontal_speed = (velocity.x * velocity.x + velocity.z * velocity.z).sqrt();
-    if horizontal_speed <= 0.2975 {
+    if horizontal_speed <= wake_speed {
         return;
     }
 
@@ -10646,7 +11383,8 @@ fn queue_boat_wake_particles(
         };
         particle_events.push(EntityParticleEvent {
             particle_id: WATER_SPLASH,
-            position: DVec3::new(x, position.y - 0.125, z),
+            // `posY - 0.125D`: a 1.7.10 boat's `posY` is 0.3 above its box bottom.
+            position: DVec3::new(x, simulated_v5::pos_y(tracked, position.y) - 0.125, z),
             velocity,
             args: EntityParticleArgs::EMPTY,
         });
@@ -10799,11 +11537,140 @@ fn boat_water_fraction(world: &World, bb: &Aabb) -> f64 {
         let bottom = bb.min.y + (bb.max.y - bb.min.y) * f64::from(slice) / 5.0 - 0.125;
         let top = bb.min.y + (bb.max.y - bb.min.y) * f64::from(slice + 1) / 5.0 - 0.125;
         let slice_bb = Aabb::from_bounds(bb.min.x, bottom, bb.min.z, bb.max.x, top, bb.max.z);
-        if mc_physics::fluid::is_material_in_bb(world, &slice_bb, mc_data::Material::Water) {
+        if mc_physics::fluid::is_aabb_in_material(world, &slice_bb, mc_data::Material::Water) {
             submerged += 0.2;
         }
     }
     submerged
+}
+
+/// What `EntityBoat.onUpdate`'s client branches do differently in each version, chosen once
+/// per boat tick: [`BOAT_RULES`] for a 1.8.9 connection's boat, [`boat_v5::BOAT_RULES_V5`] for
+/// a 1.7.10 one's.
+struct BoatRules {
+    /// The horizontal speed above which the boat throws its wake.
+    wake_speed: f64,
+    /// The pre-move horizontal speed above which a horizontal collision skips the tick's drag
+    /// (the server breaks the boat there; the client keeps it).
+    hard_collision_speed: f64,
+    /// The heading the boat turns towards, `atan2(prevPosZ - posZ, prevPosX - posX)` in radians.
+    heading: fn(f64, f64) -> f64,
+    /// `Entity.moveEntity`'s sweep with the boat's parameters (no step height, never sneaking)
+    /// against the blocks, lily pads left out, the nearby entities' boxes
+    /// ([`boat_entity_collisions`]) and, in 1.8.9, the world border.
+    sweep: BoatSweep,
+}
+
+/// [`BoatRules::sweep`].
+type BoatSweep = fn(
+    &World,
+    &mut Aabb,
+    DVec3,
+    bool,
+    &[EntityCollisionCandidate],
+    Option<MoverBorder<'_>>,
+) -> MoveResult;
+
+/// java18 `EntityBoat.onUpdate`: the wake above `0.2975D` (`:265`), the drag skipped by a
+/// horizontal collision above `0.2975D` (`:410`), `MathHelper.atan2` (`:444`) and the 1.8.9
+/// sweep.
+const BOAT_RULES: BoatRules = BoatRules {
+    wake_speed: 0.2975,
+    hard_collision_speed: 0.2975,
+    heading: mc_math::atan2,
+    sweep: sweep_boat,
+};
+
+/// [`BoatRules::sweep`] for 1.8.9.
+fn sweep_boat(
+    world: &World,
+    bb: &mut Aabb,
+    motion: DVec3,
+    on_ground: bool,
+    entities: &[EntityCollisionCandidate],
+    border: Option<MoverBorder<'_>>,
+) -> MoveResult {
+    mc_physics::movement::move_boat_with_entities(world, bb, motion, on_ground, entities, border)
+}
+
+/// What a boat's own `moveEntity` collides with besides blocks, gathered for the boats the
+/// client moves (only those reach [`boat_entity_collisions`]).
+#[derive(Clone, Copy, Default)]
+struct BoatNeighbours<'a> {
+    /// The loaded entities in update order; positions are read when the boat moves, so an
+    /// entity updated earlier in the tick is met where it now is.
+    candidates: &'a [ArrowCollisionCandidate],
+    /// The local player's box (`EntityPlayerSP` is a loaded entity too), `None` for a
+    /// spectator or no player.
+    local_player: Option<Aabb>,
+    /// The remote players in spectator mode, whom 1.8.9's query leaves out.
+    spectators: &'a [Entity],
+    /// The world border, whose outside is stone to a boat inside it (java18
+    /// `World.getCollidingBoundingBoxes:1298-1303`); `None` in 1.7.10, which has none.
+    border: Option<CollisionBorder>,
+    /// The boats' boxes now ([`BoatBoxes`]: `ids` and `boxes`), which their own moves left.
+    boat_ids: &'a [i32],
+    boats: &'a [EntityCollisionCandidate],
+    /// The boxes of the other entities a packet removed that the walk has not come to.
+    removed: &'a [(u64, Aabb)],
+}
+
+/// The entity boxes a boat's `moveEntity` sweeps against: `World.getCollidingBoundingBoxes`
+/// adds, for every entity whose box meets the swept box grown by 0.25, that entity's
+/// `getBoundingBox()` (non-null only for another boat) and the boat's
+/// `getCollisionBox(other)`, which for a boat is the other entity's whole box (java17
+/// `World.java:1337-1357`, `EntityBoat.java:55-58`; java18 `World.java:1309-1332`,
+/// `EntityBoat.java:65-68`). So a boat stops at any entity, another boat counting twice, the
+/// local player included. The query skips spectators in 1.8.9 (`EntitySelectors.NOT_SPECTATING`,
+/// java18 `World.java:2990-2993`) and nobody in 1.7.10 (no selector). Dragon parts are left out.
+///
+/// `near` is that query's box, the swept box grown by 0.25 on every side: only an entity whose
+/// box meets it is listed, as the sweep would skip any other, so a boat's list costs its
+/// neighbours and not every loaded entity.
+fn boat_entity_collisions(
+    world: &World,
+    boat: &TrackedEntity,
+    neighbours: BoatNeighbours<'_>,
+    near: &Aabb,
+) -> Vec<EntityCollisionCandidate> {
+    let mover = |bb: Aabb, solid: bool| EntityCollisionCandidate {
+        mover_collision_box: Some(bb),
+        ..EntityCollisionCandidate::new(bb, solid.then_some(bb))
+    };
+    let v5 = boat.v5.is_some();
+    let mut entities: Vec<EntityCollisionCandidate> = neighbours
+        .local_player
+        .filter(|bb| bb.intersects_with(near))
+        .map(|bb| mover(bb, false))
+        .into_iter()
+        .collect();
+    for candidate in neighbours.candidates {
+        if candidate.entity == boat.entity
+            || candidate.dead
+            || (!v5 && neighbours.spectators.contains(&candidate.entity))
+        {
+            continue;
+        }
+        let is_boat = candidate.kind.entity_type() == Some(EntityType::Boat);
+        let kept = is_boat
+            .then(|| BoatBoxes::of(neighbours.boat_ids, neighbours.boats, candidate.network_id))
+            .flatten();
+        if let Some(bb) = kept.or_else(|| projectile_v5::collision_bounds(world, v5, *candidate)) {
+            if bb.intersects_with(near) {
+                entities.push(mover(bb, is_boat));
+            }
+        }
+    }
+    // Last, what a packet removed and the walk has not come to: boats behind the live ones.
+    let gone_boats = neighbours.boats.iter().skip(neighbours.boat_ids.len());
+    let gone = gone_boats
+        .map(|boat| (boat.query_box, true))
+        .chain(neighbours.removed.iter().map(|&(_, bb)| (bb, false)));
+    entities.extend(
+        gone.filter(|(bb, _)| bb.intersects_with(near))
+            .map(|(bb, solid)| mover(bb, solid)),
+    );
+    entities
 }
 
 /// Run the client-visible `EntityBoat.onUpdate` branches.
@@ -10816,21 +11683,39 @@ fn boat_water_fraction(world: &World, bb: &Aabb) -> f64 {
 /// this branch merely because `ridden_by` is populated.
 /// java: `EntityBoat.onUpdate` (`:231-324, :428-457`), `NetHandlerPlayClient.handleEntityAttach`
 /// (`:976-997`).
+///
+/// Returns the fall this tick's move ended, if it was one of more than 3 blocks ([`boat_fall`]).
 fn advance_boat(
     world: &mut World,
     network_id: i32,
     tracked: &mut TrackedEntity,
     particle_events: &mut Vec<EntityParticleEvent>,
+    broken_blocks: &mut Vec<(BlockPos, BlockState)>,
     local_boat_rider: Option<LocalBoatRider>,
-) {
+    neighbours: BoatNeighbours<'_>,
+) -> Option<f32> {
     if tracked.kind.entity_type() != Some(EntityType::Boat) {
-        return;
+        return None;
     }
-    let Some(mut boat) = tracked.boat else {
-        return;
-    };
+    let mut boat = tracked.boat?;
+    let mut landed = None;
 
     tick_damage_wobble(&mut boat.damage_wobble);
+
+    // `Entity.onEntityUpdate`: water ends a fall, lava halves it.
+    if tracked.in_water {
+        boat.fall_distance = 0.0;
+    } else if boat.fall_distance != 0.0 {
+        let bb = entity_bounding_box(world, tracked);
+        let in_lava = if tracked.v5.is_some() {
+            simulated_v5::is_in_lava_v5(world, &bb)
+        } else {
+            is_in_lava(world, &bb)
+        };
+        if in_lava {
+            boat.fall_distance *= 0.5;
+        }
+    }
 
     let start_position = current_position(world, tracked);
     let (start_yaw, start_pitch) = current_rotation(world, tracked);
@@ -10844,6 +11729,11 @@ fn advance_boat(
     // entity mounts it) runs the client physics and never consumes `boatPosRotationIncrements`
     // (H2). Steering below still needs the live local rider.
     let occupied = !boat.empty;
+    let rules = if tracked.v5.is_some() {
+        &boat_v5::BOAT_RULES_V5
+    } else {
+        &BOAT_RULES
+    };
 
     // java: wake particles are emitted before the empty-boat movement branch and use the old
     // position, old yaw, and old motion.
@@ -10852,31 +11742,48 @@ fn advance_boat(
         start_position,
         start_yaw,
         velocity,
+        rules.wake_speed,
         particle_events,
     );
 
     if !occupied && boat.position_rotation_increments > 0 {
         // java: `boatPosRotationIncrements` is decremented after each fraction is applied.
         let steps = f64::from(boat.position_rotation_increments);
-        let position = start_position + (boat.target_pos - start_position) / steps;
+        let mut position = start_position + (boat.target_pos - start_position) / steps;
+        if tracked.v5.is_some() {
+            let pos_y = simulated_v5::pos_y(tracked, start_position.y);
+            let pos_y = pos_y + (boat.target_pos_y_v5 - pos_y) / steps;
+            position.y = boat_v5::set_pos_y(&mut boat, pos_y);
+        }
         let yaw_delta = mc_math::wrap_degrees_f64(boat.target_yaw - f64::from(start_yaw));
         let yaw = (f64::from(start_yaw) + yaw_delta / steps) as f32;
         let pitch =
             (f64::from(start_pitch) + (boat.target_pitch - f64::from(start_pitch)) / steps) as f32;
         boat.position_rotation_increments -= 1;
+        // java: `setPosition` builds the box anew from the eased position.
+        boat.moved_box = None;
 
         if let Ok(mut component) = world.ecs.get::<&mut Position>(tracked.entity) {
             component.0 = position;
         }
+        // java: `setRotation` stores the float remainders (`Entity.java:366-370`), which Rust's
+        // `%` computes as Java's does.
         if let Ok(mut component) = world.ecs.get::<&mut Rotation>(tracked.entity) {
-            component.yaw = yaw;
-            component.pitch = pitch;
+            component.yaw = yaw % 360.0;
+            component.pitch = pitch % 360.0;
         }
     } else if !occupied {
         // java: the empty remote branch calls `setPosition`, not `moveEntity`; walls therefore
         // do not clip this client-predicted interval. `onGround` is the last packet flag and is
-        // intentionally left unchanged by this direct position update.
-        let position = start_position + velocity;
+        // intentionally left unchanged by this direct position update. Nor does it touch the
+        // rotation: the turn toward travel and the pitch reset belong to the physics branch
+        // below (java18 `:304-321` against `:437-460`; java17 `:255-272` against `:386-409`).
+        let mut position = start_position + velocity;
+        if tracked.v5.is_some() {
+            let pos_y = simulated_v5::pos_y(tracked, start_position.y) + velocity.y;
+            position.y = boat_v5::set_pos_y(&mut boat, pos_y);
+        }
+        boat.moved_box = None;
         if tracked.on_ground {
             velocity *= 0.5;
         }
@@ -10884,27 +11791,8 @@ fn advance_boat(
         velocity.y *= 0.949_999_988_079_071;
         velocity.z *= 0.990_000_009_536_743_2;
 
-        // java: `rotationPitch = 0.0F`, then movement-facing yaw changes by at most twenty
-        // degrees. The desired heading is narrowed to float before it is compared to the live
-        // float yaw, matching `(float)MathHelper.atan2(...)`.
-        let mut yaw = start_yaw;
-        let dx = tracked.last_tick_pos.x - position.x;
-        let dz = tracked.last_tick_pos.z - position.z;
-        if dx * dx + dz * dz > 0.001 {
-            yaw = (mc_math::atan2(dz, dx) * 180.0 / core::f64::consts::PI) as f32;
-        }
-        // Java widens both already-rounded float angles before subtracting; subtracting as
-        // `f32` first can move a wrap-boundary clamp by one ULP.
-        let mut yaw_delta = mc_math::wrap_degrees_f64(f64::from(yaw) - f64::from(start_yaw));
-        yaw_delta = yaw_delta.clamp(-20.0, 20.0);
-        yaw = (f64::from(start_yaw) + yaw_delta) as f32;
-
         if let Ok(mut component) = world.ecs.get::<&mut Position>(tracked.entity) {
             component.0 = position;
-        }
-        if let Ok(mut component) = world.ecs.get::<&mut Rotation>(tracked.entity) {
-            component.yaw = yaw;
-            component.pitch = 0.0;
         }
         if let Ok(mut component) = world.ecs.get::<&mut Velocity>(tracked.entity) {
             component.0 = velocity;
@@ -10925,7 +11813,9 @@ fn advance_boat(
             velocity.y += 0.007_000_000_216_066_837;
         }
 
-        if let Some(rider) = local_boat_rider.filter(|rider| rider.vehicle_id == network_id) {
+        let rider = local_boat_rider
+            .filter(|rider| rider.vehicle_id == network_id && tracked.local_rider_occupied);
+        if let Some(rider) = rider {
             // Java narrows the rider-yaw expression and the radians product to float before
             // widening for `Math.sin`/`Math.cos`.
             let rider_angle =
@@ -10965,15 +11855,22 @@ fn advance_boat(
 
         // `snow_layer` and `waterlily` are the 1.8.9 numeric blocks 78 and 111. Both removal
         // calls are client-visible; only the boat drop branch after a hard collision is
-        // server-gated and therefore deliberately absent here.
+        // server-gated and therefore deliberately absent here. The rows start at `floor(posY)`,
+        // 0.3 above the box bottom for a 1.7.10 boat (java17 `:337`).
+        let base_y = floor_f64(simulated_v5::pos_y(tracked, start_position.y));
         for i in 0..4 {
             let x = floor_f64(start_position.x + (f64::from(i % 2) - 0.5) * 0.8);
             let z = floor_f64(start_position.z + (f64::from(i / 2) - 0.5) * 0.8);
             for y_offset in 0..2 {
-                let pos = BlockPos::new(x, floor_f64(start_position.y) + y_offset, z);
+                let pos = BlockPos::new(x, base_y + y_offset, z);
                 let state = world.block_at(pos);
                 if matches!(state.block().0, 78 | 111) {
                     world.set_block(pos, BlockState::AIR);
+                }
+                // Snow goes silently (`setBlockToAir`), a lily pad with `World.destroyBlock`'s
+                // break effect (java18 `:393-397`; java17 `:345-349`).
+                if state.block().0 == 111 {
+                    broken_blocks.push((pos, state));
                 }
             }
         }
@@ -10985,52 +11882,41 @@ fn advance_boat(
         }
 
         let requested_velocity = velocity;
-        let mut bounding_box = entity_bounding_box(world, tracked);
-        let moved = mc_physics::move_entity_with(
+        let (moved, fall) = move_boat(
             world,
-            &mut bounding_box,
+            tracked,
+            &mut boat,
             requested_velocity,
-            0.0,
-            tracked.on_ground,
-            false,
+            &mut velocity,
+            neighbours,
         );
-        if moved.applied.x != requested_velocity.x {
-            velocity.x = 0.0;
-        }
-        if moved.applied.y != requested_velocity.y {
-            velocity.y = 0.0;
-        }
-        if moved.applied.z != requested_velocity.z {
-            velocity.z = 0.0;
-        }
-        tracked.on_ground = moved.on_ground;
+        landed = fall;
 
         // The hard-collision `setDead`/planks/sticks drop sequence is wrapped in
         // `!worldObj.isRemote`; a client still keeps the clipped boat, but skips that server-only
         // branch and therefore also skips the otherwise-normal drag on this one tick.
-        if !(moved.collided_horizontally && previous_horizontal_speed > 0.2975) {
+        if !(moved.collided_horizontally && previous_horizontal_speed > rules.hard_collision_speed)
+        {
             velocity.x *= 0.990_000_009_536_743_2;
             velocity.y *= 0.949_999_988_079_071;
             velocity.z *= 0.990_000_009_536_743_2;
         }
 
-        let position = position_from_entity_aabb(&bounding_box);
+        let position = current_position(world, tracked);
         let mut yaw = start_yaw;
         let dx = tracked.last_tick_pos.x - position.x;
         let dz = tracked.last_tick_pos.z - position.z;
         if dx * dx + dz * dz > 0.001 {
             // Java narrows `atan2`'s result to the boat's float yaw before wrapping it.
-            yaw = (mc_math::atan2(dz, dx) * 180.0 / core::f64::consts::PI) as f32;
+            yaw = ((rules.heading)(dz, dx) * 180.0 / core::f64::consts::PI) as f32;
         }
         let mut yaw_delta = mc_math::wrap_degrees_f64(f64::from(yaw) - f64::from(start_yaw));
         yaw_delta = yaw_delta.clamp(-20.0, 20.0);
         yaw = (f64::from(start_yaw) + yaw_delta) as f32;
 
-        if let Ok(mut component) = world.ecs.get::<&mut Position>(tracked.entity) {
-            component.0 = position;
-        }
+        // java: `setRotation(rotationYaw, 0.0F)`, the yaw's float remainder (see the ease above).
         if let Ok(mut component) = world.ecs.get::<&mut Rotation>(tracked.entity) {
-            component.yaw = yaw;
+            component.yaw = yaw % 360.0;
             component.pitch = 0.0;
         }
         if let Ok(mut component) = world.ecs.get::<&mut Velocity>(tracked.entity) {
@@ -11039,6 +11925,102 @@ fn advance_boat(
     }
 
     tracked.boat = Some(boat);
+    landed
+}
+
+/// `Entity.moveEntity(requested)` of a boat (java18 `Entity.java:600-900`, java17 `:462-780`): a
+/// web it is in scales the move and stops it, the sweep runs against blocks, entities and border,
+/// and a collision, the block landed on, webs and soul sand have their say on its motion. Writes
+/// its place, its box and its ground flag; returns the sweep and the fall it ended ([`boat_fall`]).
+fn move_boat(
+    world: &World,
+    tracked: &mut TrackedEntity,
+    boat: &mut BoatTickState,
+    requested: DVec3,
+    velocity: &mut DVec3,
+    neighbours: BoatNeighbours<'_>,
+) -> (MoveResult, Option<f32>) {
+    let rules = if tracked.v5.is_some() {
+        &boat_v5::BOAT_RULES_V5
+    } else {
+        &BOAT_RULES
+    };
+    let requested = match take_web(&mut tracked.in_web, requested) {
+        Some(scaled) => {
+            *velocity = DVec3::ZERO;
+            scaled
+        }
+        None => requested,
+    };
+    let mut bounding_box = entity_bounding_box(world, tracked);
+    let near = bounding_box
+        .add_coord(requested.x, requested.y, requested.z)
+        .expand(0.25, 0.25, 0.25);
+    let entities = boat_entity_collisions(world, tracked, neighbours, &near);
+    let border = neighbours.border.map(|border| MoverBorder {
+        border,
+        position: current_position(world, tracked),
+        outside: &mut boat.outside_border,
+    });
+    let moved = (rules.sweep)(
+        world,
+        &mut bounding_box,
+        requested,
+        tracked.on_ground,
+        &entities,
+        border,
+    );
+    boat.moved_box = Some(bounding_box);
+    boat.pos_y_v5 = None;
+    if moved.applied.x != requested.x {
+        velocity.x = 0.0;
+    }
+    if moved.applied.y != requested.y {
+        let ground = landing_block(world, &bounding_box);
+        velocity.y = landed_motion_y(ground, velocity.y, tracked.v5.is_some());
+    }
+    if moved.applied.z != requested.z {
+        velocity.z = 0.0;
+    }
+    tracked.on_ground = moved.on_ground;
+    let landed = boat_fall(world, tracked, boat, &bounding_box, moved.applied.y);
+    collide_with_blocks(world, &bounding_box, &mut tracked.in_web, velocity);
+    // `setInWeb` ends a fall.
+    if tracked.in_web {
+        boat.fall_distance = 0.0;
+    }
+    if let Ok(mut component) = world.ecs.get::<&mut Position>(tracked.entity) {
+        component.0 = position_from_entity_aabb(&bounding_box);
+    }
+    (moved, landed)
+}
+
+/// `EntityBoat.updateFallState` after a move that went `moved_y` up or down (java18
+/// `EntityBoat.java:531-564`, java17 `:474-507`). In the air a boat counts its fall, unless the
+/// block below its `posY` is water; on the ground it ends one of more than 3 blocks and calls
+/// `fall` on its rider (that it breaks is the server's), and keeps the count of a smaller one.
+fn boat_fall(
+    world: &World,
+    tracked: &TrackedEntity,
+    boat: &mut BoatTickState,
+    moved: &Aabb,
+    moved_y: f64,
+) -> Option<f32> {
+    if tracked.on_ground {
+        return (boat.fall_distance > 3.0).then(|| std::mem::take(&mut boat.fall_distance));
+    }
+    if moved_y < 0.0 {
+        let at = position_from_entity_aabb(moved);
+        let below = BlockPos::new(
+            floor_f64(at.x),
+            floor_f64(simulated_v5::pos_y(tracked, at.y)) - 1,
+            floor_f64(at.z),
+        );
+        if world.block_at(below).props().material != mc_data::Material::Water {
+            boat.fall_distance = (f64::from(boat.fall_distance) - moved_y) as f32;
+        }
+    }
+    None
 }
 
 /// Run the client-observable flight portion of `EntityArrow.onUpdate`.
@@ -11104,7 +12086,12 @@ fn advance_arrow(
 
     let initial_position = current_position(world, tracked);
     let mut position = initial_position;
-    let block_hit = arrow_block_hit(world, initial_position, initial_position + velocity);
+    let block_hit = arrow_block_hit(
+        world,
+        tracked.v5.is_some(),
+        initial_position,
+        initial_position + velocity,
+    );
     let end = block_hit
         .as_ref()
         .map_or(initial_position + velocity, |hit| hit.hit_vec);
@@ -11112,7 +12099,7 @@ fn advance_arrow(
         || {
             arrow_entity_hit(
                 world,
-                tracked.entity,
+                tracked,
                 initial_position,
                 end,
                 flight.ticks_in_air,
@@ -11178,13 +12165,17 @@ fn advance_arrow(
         );
         let length = f64::from(mc_math::sqrt_d(velocity.length_squared()));
         position -= velocity / length * 0.050_000_000_745_058_06;
+        let state = world.block_at(hit.pos);
         flight.embedded = Some(ArrowEmbedded {
             pos: hit.pos,
-            state: world.block_at(hit.pos),
+            state,
         });
         if let Ok(mut shake) = world.ecs.get::<&mut ArrowShake>(tracked.entity) {
             shake.on_block_impact();
         }
+        // java: `inTile.onEntityCollidedWithBlock(..)` (java18 `EntityArrow.java:387-390`,
+        // java17 `:371-374`) before the arrow moves up to the block: soul sand shortens the move.
+        collide_with_block(state, &mut tracked.in_web, &mut velocity);
     }
 
     // java: `EntityArrow.setIsCritical(false)` in the block-hit branch clears watcher index 16
@@ -11251,9 +12242,23 @@ fn advance_arrow(
             });
         }
     }
-    let motion_factor = if in_water { 0.6_f32 } else { 0.99_f32 };
+    let water_drag = if tracked.v5.is_some() {
+        simulated_v5::ARROW_WATER_DRAG_V5
+    } else {
+        0.6
+    };
+    let motion_factor = if in_water { water_drag } else { 0.99_f32 };
     velocity *= f64::from(motion_factor);
     velocity.y -= f64::from(0.05_f32);
+    // java: `setPosition(posX, posY, posZ); doBlockCollisions();` (java18 `EntityArrow.java:
+    // 453-454`, java17 `:437-438`): soul sand in a cell the moved box overlaps slows the arrow.
+    // The web's `setInWeb()` is consumed only by `moveEntity`, which an arrow never calls.
+    collide_with_blocks(
+        world,
+        &entity_aabb_at(EntityType::Arrow, position),
+        &mut tracked.in_web,
+        &mut velocity,
+    );
 
     if let Ok(mut component) = world.ecs.get::<&mut Position>(tracked.entity) {
         component.0 = position;
@@ -11274,14 +12279,37 @@ fn advance_arrow(
 /// `EntityThrowable`'s two-argument trace, the middle `true` (`ignoreBlockWithoutBoundingBox`)
 /// skips every block whose collision box is null: an arrow flies through tall grass, flowers,
 /// torches and rails. The crosshair's `raytrace_blocks` (`false, false, true`) used to be called
-/// here, which stuck client arrows in grass until the next 20-tick server correction.
+/// here, which stuck client arrows in grass until the next 20-tick server correction. A 1.7.10
+/// connection's arrow (`v5`) traces with 1.7.10's walk ([`projectile_v5`]).
 fn arrow_block_hit(
     world: &World,
+    v5: bool,
     start: DVec3,
     end: DVec3,
 ) -> Option<crate::app::interact::BlockHit> {
+    if v5 {
+        return projectile_v5::arrow_block_hit(world, start, end);
+    }
     crate::app::interact::raytrace_blocks_with_options(world, start, end, false, true, false)
         .and_then(|trace| trace.as_block())
+}
+
+/// The block a fishing hook's or a throwable's motion segment hits this tick.
+///
+/// java: `World.rayTraceBlocks(start, end)`, the two-argument overload (`false, false, false`)
+/// `EntityFishHook.onUpdate:252` and `EntityThrowable.onUpdate:183` call: block hits only. A
+/// 1.7.10 connection's projectile (`v5`) traces with 1.7.10's walk ([`projectile_v5`]).
+fn projectile_block_hit(
+    world: &World,
+    v5: bool,
+    start: DVec3,
+    end: DVec3,
+) -> Option<crate::app::interact::BlockHit> {
+    if v5 {
+        return projectile_v5::block_hit(world, start, end);
+    }
+    crate::app::interact::raytrace_blocks(world, start, end)
+        .and_then(crate::app::interact::RayTrace::as_block)
 }
 
 /// Resolve the Enderman target of the current arrow sweep before its teleport mutates the target
@@ -11327,13 +12355,18 @@ fn arrow_swept_hit(
         .map(|velocity| velocity.0)
         .unwrap_or(DVec3::ZERO);
     let initial_position = current_position(world, tracked);
-    let block_hit = arrow_block_hit(world, initial_position, initial_position + velocity);
+    let block_hit = arrow_block_hit(
+        world,
+        tracked.v5.is_some(),
+        initial_position,
+        initial_position + velocity,
+    );
     let end = block_hit
         .as_ref()
         .map_or(initial_position + velocity, |hit| hit.hit_vec);
     arrow_entity_hit(
         world,
-        tracked.entity,
+        tracked,
         initial_position,
         end,
         flight.ticks_in_air.saturating_add(1),
@@ -11370,25 +12403,60 @@ fn arrow_enderman_target(
     (!shooter_is_endermite).then_some(hit)
 }
 
+/// Whether `tracked` is a 1.7.10 arrow or fishing hook that searches for entities this tick, the
+/// only turns that need [`EntityTracker::projectile_candidates_v5`]: an arrow not stuck in a block
+/// ([`advance_arrow`] returns before its search otherwise, as java17's in-ground branch does) and
+/// a hook with no packet ease left ([`advance_fishing_bobber`]'s gate).
+fn projectile_sweeps_v5(world: &World, tracked: &TrackedEntity) -> bool {
+    if tracked.v5.is_none() {
+        return false;
+    }
+    match tracked.kind {
+        TrackedKind::FishingBobber => tracked.interpolation_steps == 0,
+        kind if kind.entity_type() == Some(EntityType::Arrow) => world
+            .ecs
+            .get::<&ArrowFlight>(tracked.entity)
+            .ok()
+            .is_none_or(|flight| flight.embedded.is_none()),
+        _ => tracked.boat.is_some_and(|boat| !boat.empty),
+    }
+}
+
+/// The large fireball (`EntityLargeFireball`) an arrow's swept `hit` is, if it is one. The small
+/// fireball and the wither skull cannot be collided with, so an arrow never hits them.
+fn arrow_fireball_target(
+    candidates: &[ArrowCollisionCandidate],
+    hit: i32,
+) -> Option<mc_world::Entity> {
+    candidates
+        .iter()
+        .find(|candidate| candidate.network_id == hit)
+        .filter(|candidate| candidate.kind.entity_type() == Some(EntityType::Fireball))
+        .map(|candidate| candidate.entity)
+}
+
 /// The nearest eligible entity intercept along an arrow's already block-clamped segment.
 ///
 /// `EntityArrow` does not use `getCollisionBorderSize`: every candidate is inflated by the
 /// literal `0.3F`, and only its shooter is exempt during the first four air ticks.
 /// `attackEntityFrom` then short-circuits on a multiplayer client, so the caller applies the
 /// observable bounce except when the Enderman override accepts an indirect teleport.
-/// java: `EntityArrow.onUpdate` (`:245-337`).
+/// java: `EntityArrow.onUpdate` (`:245-337`). A 1.7.10 connection's arrow meets 1.7.10's boxes
+/// ([`projectile_v5::collision_bounds`]) and orders the intercepts by 1.7.10's distance
+/// ([`projectile_v5::intercept_distance`]).
 fn arrow_entity_hit(
     world: &World,
-    arrow: Entity,
+    arrow: &TrackedEntity,
     start: DVec3,
     end: DVec3,
     ticks_in_air: u32,
     candidates: &[ArrowCollisionCandidate],
     local_candidate: Option<LocalArrowCandidate>,
 ) -> Option<i32> {
+    let v5 = arrow.v5.is_some();
     let shooter = world
         .ecs
-        .get::<&mc_world::ArrowShooter>(arrow)
+        .get::<&mc_world::ArrowShooter>(arrow.entity)
         .ok()
         .map(|shooter| shooter.0);
     let mut closest: Option<(i32, f64)> = None;
@@ -11407,35 +12475,43 @@ fn arrow_entity_hit(
             ) {
                 closest = Some((
                     local.network_id,
-                    (intercept.hit_vec - start).length_squared(),
+                    projectile_v5::intercept_distance(v5, start, intercept.hit_vec),
                 ));
             }
         }
     }
     for candidate in candidates {
-        if candidate.entity == arrow
+        if candidate.entity == arrow.entity
             || !arrow_candidate_collidable(candidate)
             || (shooter == Some(candidate.network_id) && ticks_in_air < 5)
         {
             continue;
         }
-        let Some(bounds) = arrow_collision_bounds(world, *candidate) else {
+        let Some(bounds) = projectile_v5::collision_bounds(world, v5, *candidate) else {
             continue;
         };
         let Some(intercept) = crate::app::interact::collision_ray_trace(
-            bounds.expand(f64::from(0.3_f32), f64::from(0.3_f32), f64::from(0.3_f32)),
+            projectile_v5::inflated(v5, &bounds),
             BlockPos::new(0, 0, 0),
             start,
             end,
         ) else {
             continue;
         };
-        let distance_squared = (intercept.hit_vec - start).length_squared();
-        if closest.is_none_or(|(_, nearest)| distance_squared < nearest) {
-            closest = Some((candidate.network_id, distance_squared));
+        let distance = projectile_v5::intercept_distance(v5, start, intercept.hit_vec);
+        if nearer_intercept(distance, closest) {
+            closest = Some((candidate.network_id, distance));
         }
     }
     closest.map(|(network_id, _)| network_id)
+}
+
+/// `EntityArrow`'s and `EntityFishHook`'s test for a nearer entity intercept: `d < d0 || d0 ==
+/// 0.0D`, `d0` starting at 0 (java18 `EntityArrow.java:264`, `EntityFishHook.java:279`; java17
+/// `:247`, `:254`). An intercept at distance 0, a segment that starts on an inflated box, gives
+/// way to any later one.
+fn nearer_intercept(distance: f64, nearest: Option<(i32, f64)>) -> bool {
+    nearest.is_none_or(|(_, nearest)| distance < nearest || nearest == 0.0)
 }
 
 /// Whether the hit target's `attackEntityFrom(arrowDamage, ...)` returns true on a client, which
@@ -11617,7 +12693,7 @@ fn fishing_bobber_water_fraction(world: &World, bb: &mc_math::Aabb) -> f64 {
             + (bb.max.y - bb.min.y) * f64::from(slice + 1) / f64::from(FISHING_BOBBER_WATER_SLICES);
         let slice_bb =
             mc_math::Aabb::from_bounds(bb.min.x, bottom, bb.min.z, bb.max.x, top, bb.max.z);
-        if mc_physics::fluid::is_material_in_bb(world, &slice_bb, mc_data::Material::Water) {
+        if mc_physics::fluid::is_aabb_in_material(world, &slice_bb, mc_data::Material::Water) {
             submerged += 1.0 / f64::from(FISHING_BOBBER_WATER_SLICES);
         }
     }
@@ -11640,7 +12716,9 @@ fn fishing_bobber_candidate_collidable(candidate: &ArrowCollisionCandidate) -> b
 /// over a farther block, while an entity behind that block is not considered. The `0.3F` expansion
 /// is the literal collision border in `EntityFishHook.onUpdate`, not the ordinary crosshair
 /// `getCollisionBorderSize` value.
-/// java: `EntityFishHook.onUpdate` (`:250-291`).
+/// java: `EntityFishHook.onUpdate` (`:250-291`). A 1.7.10 connection's hook meets 1.7.10's boxes
+/// ([`projectile_v5::collision_bounds`]) and orders the intercepts by 1.7.10's distance
+/// ([`projectile_v5::intercept_distance`]).
 fn fishing_bobber_entity_hit(
     world: &World,
     bobber: &TrackedEntity,
@@ -11649,6 +12727,7 @@ fn fishing_bobber_entity_hit(
     ticks_in_air: u32,
     candidates: &[ArrowCollisionCandidate],
 ) -> Option<i32> {
+    let v5 = bobber.v5.is_some();
     let mut closest: Option<(i32, f64)> = None;
     for candidate in candidates {
         if candidate.entity == bobber.entity || !fishing_bobber_candidate_collidable(candidate) {
@@ -11664,18 +12743,18 @@ fn fishing_bobber_entity_hit(
         {
             continue;
         }
-        let Some(bounds) = arrow_collision_bounds(world, *candidate) else {
+        let Some(bounds) = projectile_v5::collision_bounds(world, v5, *candidate) else {
             continue;
         };
-        let expanded = bounds.expand(f64::from(0.3_f32), f64::from(0.3_f32), f64::from(0.3_f32));
+        let expanded = projectile_v5::inflated(v5, &bounds);
         let Some(intercept) =
             crate::app::interact::collision_ray_trace(expanded, BlockPos::new(0, 0, 0), start, end)
         else {
             continue;
         };
-        let distance_squared = (intercept.hit_vec - start).length_squared();
-        if closest.is_none_or(|(_, nearest)| distance_squared < nearest) {
-            closest = Some((candidate.network_id, distance_squared));
+        let distance = projectile_v5::intercept_distance(v5, start, intercept.hit_vec);
+        if nearer_intercept(distance, closest) {
+            closest = Some((candidate.network_id, distance));
         }
     }
     closest.map(|(network_id, _)| network_id)
@@ -11688,14 +12767,18 @@ fn fishing_bobber_entity_hit(
 /// before the shared water/bobbing tail. This is deliberately separate from `EntityThrowable`:
 /// neither its `0.99` drag nor `0.03F` gravity is applicable here.
 /// java: `EntityFishHook.onUpdate` (`:224-358`, `:475-487`); checked tick for tick against the
-/// real classes by `fishing_hook_parity`.
+/// real classes by `fishing_hook_parity`. Returns the entity the hook hit this tick, whose
+/// `attackEntityFrom(DamageSource.causeThrownDamage(this, angler), 0.0F)` runs on a client too
+/// (java18 `EntityFishHook.java:297`, java17 `:272`): indirect damage, which a client Enderman
+/// answers with its 64 teleport tries (java18 `EntityEnderman.java:387-401`, java17 `:406-420`).
 fn advance_fishing_bobber(
     world: &mut World,
     tracked: &mut TrackedEntity,
     collision_candidates: &[ArrowCollisionCandidate],
-) {
+    obstacles: &[EntityCollisionCandidate],
+) -> Option<i32> {
     if tracked.kind != TrackedKind::FishingBobber || tracked.interpolation_steps != 0 {
-        return;
+        return None;
     }
 
     let mut flight = tracked.fishing_flight;
@@ -11722,9 +12805,12 @@ fn advance_fishing_bobber(
         flight.ticks_in_air = flight.ticks_in_air.saturating_add(1);
     }
 
-    let block_hit =
-        crate::app::interact::raytrace_blocks(world, initial_position, initial_position + velocity)
-            .and_then(crate::app::interact::RayTrace::as_block);
+    let block_hit = projectile_block_hit(
+        world,
+        tracked.v5.is_some(),
+        initial_position,
+        initial_position + velocity,
+    );
     let segment_end = block_hit
         .as_ref()
         .map_or(initial_position + velocity, |hit| hit.hit_vec);
@@ -11748,7 +12834,7 @@ fn advance_fishing_bobber(
             component.0 = velocity;
         }
         tracked.fishing_flight = flight;
-        return;
+        return None;
     }
 
     let mut bb = fishing_bobber_aabb(initial_position);
@@ -11757,18 +12843,49 @@ fn advance_fishing_bobber(
     // FishHook has no step height and never takes the player's sneak edge guard. An entity hit
     // remains a non-embedded hit on the client: living damage/caughtEntity is server-authoritative,
     // while the local movement tail still runs exactly as it does after Java's false return.
-    let moved =
-        mc_physics::move_entity_with(world, &mut bb, velocity, 0.0, tracked.on_ground, false);
-    if moved.applied.x != velocity.x {
+    // A 1.7.10 connection's hook sweeps 1.7.10's block shapes.
+    let requested = match take_web(&mut tracked.in_web, velocity) {
+        Some(scaled) => {
+            velocity = DVec3::ZERO;
+            scaled
+        }
+        None => velocity,
+    };
+    let moved = if tracked.v5.is_some() {
+        mc_physics::v5::movement::move_entity_box(
+            world,
+            &mut bb,
+            requested,
+            0.0,
+            tracked.on_ground,
+            obstacles,
+        )
+    } else {
+        mc_physics::movement::move_entity_with_entities_full(
+            world,
+            &mut bb,
+            requested,
+            0.0,
+            tracked.on_ground,
+            false,
+            obstacles,
+        )
+    };
+    if moved.applied.x != requested.x {
         velocity.x = 0.0;
     }
-    if moved.applied.y != velocity.y {
-        velocity.y = 0.0;
+    if moved.applied.y != requested.y {
+        let ground = landing_block(world, &bb);
+        velocity.y = landed_motion_y(ground, velocity.y, tracked.v5.is_some());
     }
-    if moved.applied.z != velocity.z {
+    if moved.applied.z != requested.z {
         velocity.z = 0.0;
     }
     tracked.on_ground = moved.on_ground;
+    if moved.on_ground && tracked.v5.is_none() {
+        walk_on_slime(landing_block(world, &bb), &mut velocity);
+    }
+    collide_with_blocks(world, &bb, &mut tracked.in_web, &mut velocity);
 
     // `EntityFishHook` computes a new target from the post-collision motion and eases 20% of
     // the way there. `wrap_degrees` supplies the same shortest-arc choice after Java's
@@ -11816,6 +12933,7 @@ fn advance_fishing_bobber(
         component.0 = velocity;
     }
     tracked.fishing_flight = flight;
+    entity_hit
 }
 
 /// Build the AABB that `Entity.setPosition` would derive for an ordinary registered entity.
@@ -12165,6 +13283,7 @@ fn advance_client_living_motion(
     world: &mut World,
     tracked: &mut TrackedEntity,
     interpolating: bool,
+    obstacles: &[EntityCollisionCandidate],
 ) {
     let Some(entity_type) = tracked.kind.entity_type() else {
         return;
@@ -12241,8 +13360,16 @@ fn advance_client_living_motion(
         // performs no drag after moveEntity. The base living 0.98 pass above is its only drag.
         EntityType::Squid => {
             let mut bb = entity_bounding_box(world, tracked);
-            let (_, next_velocity, on_ground) =
-                sweep_living_motion(world, &mut bb, velocity, tracked.on_ground);
+            let (_, next_velocity, on_ground) = sweep_living_motion(
+                world,
+                &mut bb,
+                velocity,
+                tracked.on_ground,
+                tracked.v5.is_some(),
+                false,
+                obstacles,
+                &mut tracked.in_web,
+            );
             tracked.on_ground = on_ground;
             let next_position = position_from_entity_aabb(&bb);
             if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
@@ -12260,27 +13387,37 @@ fn advance_client_living_motion(
         EntityType::Ghast => {
             let mut bb = entity_bounding_box(world, tracked);
             let in_lava = is_in_lava(world, &bb);
-            let (_, mut next_velocity, on_ground) =
-                sweep_living_motion(world, &mut bb, velocity, tracked.on_ground);
-            tracked.on_ground = on_ground;
-            let next_position = position_from_entity_aabb(&bb);
+            // java: EntityFlying samples the ground's slipperiness twice before `moveEntity`
+            // (`:46-60`, the move at `:62`), both times with the pre-move position, box and
+            // `onGround`; the second sample is the drag applied after the move. A ghast landing
+            // in this tick keeps the air's drag, one lifting off the ground's.
             let drag = if tracked.in_water {
                 f64::from(0.8_f32)
             } else if in_lava {
                 0.5
-            } else if on_ground {
-                // java: EntityFlying repeats the slipperiness sample after `moveEntity`, using
-                // the post-sweep position and the post-sweep `onGround` flag. This is distinct
-                // from the pre-move sample above; a zero-Y grounded sweep becomes airborne.
+            } else if tracked.on_ground {
+                let position = current_position(world, tracked);
                 let below = BlockPos::new(
-                    floor_f64(next_position.x),
+                    floor_f64(position.x),
                     floor_f64(bb.min.y) - 1,
-                    floor_f64(next_position.z),
+                    floor_f64(position.z),
                 );
                 f64::from(world.block_at(below).props().slipperiness * 0.91_f32)
             } else {
                 f64::from(0.91_f32)
             };
+            let (_, mut next_velocity, on_ground) = sweep_living_motion(
+                world,
+                &mut bb,
+                velocity,
+                tracked.on_ground,
+                tracked.v5.is_some(),
+                true,
+                obstacles,
+                &mut tracked.in_web,
+            );
+            tracked.on_ground = on_ground;
+            let next_position = position_from_entity_aabb(&bb);
             next_velocity *= drag;
             if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
                 position.0 = next_position;
@@ -12346,15 +13483,21 @@ fn advance_client_living_motion_tail(world: &mut World, tracked: &TrackedEntity)
         return;
     }
 
-    if tracked.dying {
+    // A 1.7.10 corpse still travels, so its chicken tail counts.
+    if tracked.dying && tracked.v5.is_none() {
         return;
     }
 
     match entity_type {
         // java: EntityChicken.onLivingUpdate (`:84-88`) applies this after super, and therefore
-        // after the shared remote 0.98 pass.
+        // after the shared remote 0.98 pass. java17's (`passive/EntityChicken.java:84-87`)
+        // multiplies by the double 0.6, which its client travel then applies.
         EntityType::Chicken if !tracked.on_ground && velocity.y < 0.0 => {
-            velocity.y *= 0.600_000_023_841_857_9;
+            velocity.y *= if tracked.v5.is_some() {
+                0.6
+            } else {
+                0.600_000_023_841_857_9
+            };
         }
 
         _ => {}
@@ -12386,13 +13529,16 @@ fn advance_client_living_motion_tail(world: &mut World, tracked: &TrackedEntity)
 /// `mc-physics`: vanilla's base method examines the whole entity AABB, includes the upward
 /// escape direction, and chooses a random speed in `[0.1, 0.3)`.  It returns the `noClip` flag
 /// consumed by `EntityItem`'s following `moveEntity` call; XP orbs invoke the method only for its
-/// motion side effect and continue with a normal sweep.
+/// motion side effect and continue with a normal sweep. A 1.7.10 connection's entity (`v5`) asks
+/// about 1.7.10's block shapes (java17 `Entity.pushOutOfBlocks`, `entity/Entity.java:1765-1773`,
+/// whose world query returns the block collision boxes alone).
 fn push_out_of_blocks(
     world: &World,
     position: DVec3,
     bb: &mc_math::Aabb,
     random: &mut JavaRandom,
     motion: &mut DVec3,
+    v5: bool,
 ) -> bool {
     let block = BlockPos::new(
         floor_f64(position.x),
@@ -12400,7 +13546,11 @@ fn push_out_of_blocks(
         floor_f64(position.z),
     );
     let mut collisions = Vec::new();
-    mc_physics::collision_boxes_in(world, bb, &mut collisions);
+    if v5 {
+        mc_physics::v5::collision::collision_boxes(world, bb, &[], &mut collisions);
+    } else {
+        mc_physics::collision_boxes_in(world, bb, &mut collisions);
+    }
     if collisions.is_empty() && !world.block_at(block).props().normal_cube {
         return false;
     }
@@ -12449,15 +13599,22 @@ fn push_out_of_blocks(
 /// `mc_physics::move_entity_with` owns the Java Y/X/Z clipping and step retry.  This small
 /// adapter supplies the missing base-entity bookkeeping: a horizontal or vertical clip zeros
 /// the corresponding requested motion component, while the no-clip branch offsets directly and
-/// leaves the old ground flag untouched.
+/// leaves the old ground flag untouched. `v5` marks a 1.7.10 connection's entity, which sweeps
+/// with 1.7.10's collision boxes and step ([`mc_physics::v5::movement::move_entity_box`]).
+#[allow(clippy::too_many_arguments)]
 fn sweep_nonliving_motion(
     world: &World,
     bb: &mut mc_math::Aabb,
     requested: DVec3,
     on_ground: bool,
     no_clip: bool,
+    v5: bool,
+    obstacles: &[EntityCollisionCandidate],
+    in_web: &mut bool,
 ) -> (DVec3, DVec3, bool) {
-    sweep_entity_motion(world, bb, requested, on_ground, no_clip, 0.0)
+    sweep_entity_motion(
+        world, bb, requested, on_ground, no_clip, 0.0, v5, false, obstacles, in_web,
+    )
 }
 
 /// The same `Entity.moveEntity` adapter with the living entity's constructor step height.
@@ -12466,19 +13623,36 @@ fn sweep_nonliving_motion(
 /// client travel overrides actually call `moveEntity` (`EntitySquid` and `EntityFlying`).  The
 /// ordinary living path deliberately does not call this helper because Java's base
 /// `moveEntityWithHeading` is server-world gated.
+#[allow(clippy::too_many_arguments)]
 fn sweep_living_motion(
     world: &World,
     bb: &mut mc_math::Aabb,
     requested: DVec3,
     on_ground: bool,
+    v5: bool,
+    walks: bool,
+    obstacles: &[EntityCollisionCandidate],
+    in_web: &mut bool,
 ) -> (DVec3, DVec3, bool) {
-    // java: Entity.moveEntity invokes the landed block's `onLanded` hook after a vertical clip.
-    // The base Block implementation zeros motionY, so use the ordinary collision bookkeeping
-    // here as well as the living entity's 0.6 step height. (Special bounce blocks remain a
-    // separate block-hook seam.)
-    sweep_entity_motion(world, bb, requested, on_ground, false, 0.6)
+    // A 1.8.9 living entity steps 0.6, a 1.7.10 one 0.5 (`STEP_HEIGHT`).
+    let step_height = if v5 { mc_physics::v5::STEP_HEIGHT } else { 0.6 };
+    sweep_entity_motion(
+        world,
+        bb,
+        requested,
+        on_ground,
+        false,
+        step_height,
+        v5,
+        walks,
+        obstacles,
+        in_web,
+    )
 }
 
+// The entity's own `Entity.moveEntity` inputs, in Java's order; `walks` is its
+// `canTriggerWalking()`, `obstacles` the boats it meets and `in_web` its `isInWeb`.
+#[allow(clippy::too_many_arguments)]
 fn sweep_entity_motion(
     world: &World,
     bb: &mut mc_math::Aabb,
@@ -12486,25 +13660,199 @@ fn sweep_entity_motion(
     on_ground: bool,
     no_clip: bool,
     step_height: f32,
+    v5: bool,
+    walks: bool,
+    obstacles: &[EntityCollisionCandidate],
+    in_web: &mut bool,
 ) -> (DVec3, DVec3, bool) {
     if no_clip {
         *bb = bb.offset(requested.x, requested.y, requested.z);
         return (requested, requested, on_ground);
     }
 
-    let moved = mc_physics::move_entity_with(world, bb, requested, step_height, on_ground, false);
-    let mut motion = requested;
+    let (requested, mut motion) = match take_web(in_web, requested) {
+        Some(scaled) => (scaled, DVec3::ZERO),
+        None => (requested, requested),
+    };
+    let moved = if v5 {
+        mc_physics::v5::movement::move_entity_box(
+            world,
+            bb,
+            requested,
+            step_height,
+            on_ground,
+            obstacles,
+        )
+    } else {
+        mc_physics::movement::move_entity_with_entities_full(
+            world,
+            bb,
+            requested,
+            step_height,
+            on_ground,
+            false,
+            obstacles,
+        )
+    };
     if moved.applied.x != requested.x {
         motion.x = 0.0;
     }
     if moved.applied.y != requested.y {
-        motion.y = 0.0;
+        motion.y = landed_motion_y(landing_block(world, bb), motion.y, v5);
     }
     if moved.applied.z != requested.z {
         motion.z = 0.0;
     }
+    if walks && moved.on_ground && !v5 {
+        walk_on_slime(landing_block(world, bb), &mut motion);
+    }
+    collide_with_blocks(world, bb, in_web, &mut motion);
     (moved.applied, motion, moved.on_ground)
 }
+
+/// The block an entity whose move left it the box `bb` landed or stands on, for `moveEntity`'s
+/// callbacks: the one 0.2 below it (java18 `Entity.java:822-826`). Java falls back to a fence, wall
+/// or gate under an air block (`:828-837`), which no callback here tells from air.
+fn landing_block(world: &World, bb: &Aabb) -> BlockState {
+    let position = position_from_entity_aabb(bb);
+    world.block_at(BlockPos::new(
+        floor_f64(position.x),
+        floor_f64(position.y - 0.200_000_002_980_232_24),
+        floor_f64(position.z),
+    ))
+}
+
+/// What a vertical collision leaves of `motionY` (java18 `Entity.java:851-854`, `Block.onLanded`):
+/// nothing, but a slime block turns a fall around and stops nothing else
+/// (`BlockSlime.onLanded:44-54`; the entities the client moves never sneak). 1.7.10 zeroes it
+/// (java17 `Entity.java:709-712`) and has no slime block.
+fn landed_motion_y(ground: BlockState, motion_y: f64, v5: bool) -> f64 {
+    if v5 || ground.block().0 != SLIME_BLOCK {
+        0.0
+    } else if motion_y < 0.0 {
+        -motion_y
+    } else {
+        motion_y
+    }
+}
+
+/// `BlockSlime`'s walking callback for an entity standing on it whose `canTriggerWalking()` holds
+/// (java18 `Entity.java:856-870`, `BlockSlime.onEntityCollidedWithBlock:59-69`): below a fall speed
+/// of 0.1 it keeps `0.4 + |motionY| * 0.2` of its X and Z motion.
+fn walk_on_slime(ground: BlockState, motion: &mut DVec3) {
+    if ground.block().0 == SLIME_BLOCK && motion.y.abs() < 0.1 {
+        let kept = 0.4 + motion.y.abs() * 0.2;
+        motion.x *= kept;
+        motion.z *= kept;
+    }
+}
+
+/// `Entity.moveEntity`'s web: a web the entity overlapped after its last move (`isInWeb`) is
+/// consumed, and this move is scaled to a quarter across and a twentieth up and down, the
+/// entity's motion stopped (java18 `Entity.java:612-620`, java17 `:474-483`). `Some` is the
+/// scaled move.
+fn take_web(in_web: &mut bool, requested: DVec3) -> Option<DVec3> {
+    std::mem::take(in_web).then(|| {
+        DVec3::new(
+            requested.x * 0.25,
+            requested.y * 0.050_000_000_745_058_06,
+            requested.z * 0.25,
+        )
+    })
+}
+
+/// `Entity.doBlockCollisions` at the end of a client-moved entity's `moveEntity` (java18
+/// `Entity.java:897`, `:953-976`; java17 `:767`, `:813`), for the two blocks whose callback
+/// changes its movement: a web it overlaps sets `isInWeb` for its next move
+/// (`BlockWeb.onEntityCollidedWithBlock`, java18 `:26-29`, java17 `:22-25`), and soul sand keeps
+/// 0.4 of its X and Z motion (`BlockSoulSand.onEntityCollidedWithBlock`, java18 `:29-33`, java17
+/// `:25-29`). `bb` is the moved box.
+fn collide_with_blocks(world: &World, bb: &Aabb, in_web: &mut bool, motion: &mut DVec3) {
+    let Some((from, to)) = block_collision_cells(world, bb) else {
+        return;
+    };
+    for x in from.x..=to.x {
+        for y in from.y..=to.y {
+            for z in from.z..=to.z {
+                collide_with_block(world.block_at(BlockPos::new(x, y, z)), in_web, motion);
+            }
+        }
+    }
+}
+
+/// One block's `onEntityCollidedWithBlock` for an entity the client moves: a web sets `isInWeb`,
+/// soul sand keeps 0.4 of the X and Z motion (see [`collide_with_blocks`]); no other block's
+/// callback changes a client entity's movement.
+fn collide_with_block(state: BlockState, in_web: &mut bool, motion: &mut DVec3) {
+    match state.block().0 {
+        WEB_BLOCK => *in_web = true,
+        SOUL_SAND_BLOCK => {
+            motion.x *= 0.4;
+            motion.z *= 0.4;
+        }
+        _ => {}
+    }
+}
+
+/// The first and last block cell `Entity.doBlockCollisions` visits for the box `bb`, those it
+/// overlaps by more than 0.001, or `None` when they are not all loaded (`isAreaLoaded`).
+fn block_collision_cells(world: &World, bb: &Aabb) -> Option<(BlockPos, BlockPos)> {
+    let from = BlockPos::new(
+        floor_f64(bb.min.x + 0.001),
+        floor_f64(bb.min.y + 0.001),
+        floor_f64(bb.min.z + 0.001),
+    );
+    let to = BlockPos::new(
+        floor_f64(bb.max.x - 0.001),
+        floor_f64(bb.max.y - 0.001),
+        floor_f64(bb.max.z - 0.001),
+    );
+    mc_physics::is_area_loaded(world, from, to).then_some((from, to))
+}
+
+/// The damage `Entity.doBlockCollisions` deals a client-moved item or XP orb after a move (`bb`
+/// the moved box): `BlockCactus.onEntityCollidedWithBlock` calls `attackEntityFrom(cactus, 1.0F)`
+/// for every cactus cell it visits (java18 `:121-124`, java17 `:126-129`). Neither entity's
+/// `attackEntityFrom` is remote-gated: it takes the damage off its health of 5 and `setDead`s it
+/// at 0 on a client too (`EntityItem`, java18 `:279-301`, java17 `:215-237`; `EntityXPOrb`,
+/// java18 `:189-207`, java17 `:164-182`), so five ticks against a cactus remove it before the
+/// server's destroy packet.
+fn cactus_damage(world: &World, bb: &Aabb) -> i32 {
+    let Some((from, to)) = block_collision_cells(world, bb) else {
+        return 0;
+    };
+    let mut damage = 0;
+    for x in from.x..=to.x {
+        for y in from.y..=to.y {
+            for z in from.z..=to.z {
+                if world.block_at(BlockPos::new(x, y, z)).block().0 == CACTUS_BLOCK {
+                    damage += 1;
+                }
+            }
+        }
+    }
+    damage
+}
+
+/// The damage `Entity.moveEntity`'s fire test deals a client-moved item or XP orb after a move
+/// (`bb` the moved box): a box that, contracted by `0.001`, meets fire or lava calls
+/// `dealFireDamage(1)` (java18 `Entity.java:909-911`, java17 `:779-781`), which both classes
+/// override as `attackEntityFrom(DamageSource.inFire, 1)` with no remote check (java18
+/// `EntityItem.java:271-274`, `EntityXPOrb.java:181-184`; java17 `EntityItem.java:210-213`,
+/// `EntityXPOrb.java:159-162`). With the base tick's lava damage (4) a vanilla item or orb in lava
+/// is gone after its first tick there; in fire, after its fifth.
+fn fire_damage(world: &World, bb: &Aabb) -> i32 {
+    i32::from(world.is_flammable_within(&bb.contract(0.001, 0.001, 0.001)))
+}
+
+/// `minecraft:web`, `minecraft:soul_sand` and `minecraft:cactus` (a 1.7.10 world stores the same
+/// blocks).
+const WEB_BLOCK: u16 = 30;
+const SOUL_SAND_BLOCK: u16 = 88;
+const CACTUS_BLOCK: u16 = 81;
+
+/// `minecraft:slime`, a 1.8 block.
+const SLIME_BLOCK: u16 = 165;
 
 /// Apply one `World.handleMaterialAcceleration(..., water, this)` call to an entity motion.
 ///
@@ -12601,13 +13949,26 @@ fn update_item_water_state(
     motion
 }
 
+/// `Entity.onEntityUpdate`'s lava test for a client-moved item or XP orb whose box is `bb`:
+/// java18's `isInLava` ([`is_in_lava`]), or for a 1.7.10 connection's java17
+/// `handleLavaMovement`, whose box is inside out for both (0.25 and 0.5 high) and meets no lava
+/// at some heights ([`simulated_v5::is_in_lava_v5`]).
+fn item_in_lava(world: &World, tracked: &TrackedEntity, bb: &Aabb) -> bool {
+    if tracked.v5.is_some() {
+        simulated_v5::is_in_lava_v5(world, bb)
+    } else {
+        is_in_lava(world, bb)
+    }
+}
+
 /// Apply the client-visible hazard half of `Entity.onEntityUpdate` for a dropped item.
 ///
 /// `Entity.onEntityUpdate` runs from `EntityItem.onUpdate` on both logical sides.  Its ordinary
 /// fire-damage block is skipped on a remote world because `fire` is reset to zero first, but the
 /// following lava and void branches are not remote-gated.  `EntityItem.attackEntityFrom` starts
-/// with five health and subtracts four for lava, setting the entity dead on the second lava tick;
-/// the void branch sets it dead immediately when the pre-move Y position is below -64.  The
+/// with five health and subtracts four for lava (and `moveEntity`'s fire test one more,
+/// [`fire_damage`]), setting the entity dead on its first lava tick; the void branch sets it
+/// dead immediately when the pre-move Y position is below -64.  The
 /// server still owns item merging/expiry, so those remain in the caller's server-only omissions.
 fn advance_dropped_item_hazards(
     world: &World,
@@ -12617,16 +13978,12 @@ fn advance_dropped_item_hazards(
 ) {
     // java: `Entity.isInLava()` — the base entity shrinks the item AABB by 0.1 horizontally and
     // 0.4 vertically before `World.isMaterialInBB(Material.lava)` scans it.
-    let lava_bb = bb.expand(
-        -0.100_000_001_490_116_12,
-        -0.400_000_005_960_464_5,
-        -0.100_000_001_490_116_12,
-    );
-    if mc_physics::fluid::is_material_in_bb(world, &lava_bb, mc_data::Material::Lava) {
+    if item_in_lava(world, tracked, bb) {
         // java: `Entity.setOnFireFromLava()` → `EntityItem.attackEntityFrom(..., 4.0F)`.  The
-        // remote-world `fire = 0` reset means the later on-fire damage branch never contributes
-        // an additional hit here.  `setFire(15)` has no client-visible lifetime consumer in this
-        // tracker and is therefore intentionally not retained.
+        // remote-world `fire = 0` reset means the base tick's on-fire damage branch never
+        // contributes an additional hit here (`moveEntity`'s fire test does, after the move).
+        // `setFire(15)` has no client-visible lifetime consumer in this tracker and is therefore
+        // intentionally not retained.
         tracked.dropped_item_health -= 4;
         if tracked.dropped_item_health <= 0 {
             tracked.dropped_item_dead = true;
@@ -12635,7 +13992,7 @@ fn advance_dropped_item_hazards(
 
     // java: `Entity.onEntityUpdate` checks the current position before EntityItem's gravity and
     // moveEntity body.  Keep the strict boundary: exactly -64 survives this tick; below it dies.
-    if position.y < -64.0 {
+    if simulated_v5::pos_y(tracked, position.y) < -64.0 {
         tracked.dropped_item_dead = true;
     }
 }
@@ -12649,6 +14006,7 @@ fn advance_dropped_item_hazards(
 fn advance_dropped_item(
     world: &mut World,
     tracked: &mut TrackedEntity,
+    obstacles: &[EntityCollisionCandidate],
     particle_events: &mut Vec<EntityParticleEvent>,
 ) {
     if tracked.kind.entity_type() != Some(EntityType::Item) || tracked.interpolation_steps != 0 {
@@ -12663,8 +14021,13 @@ fn advance_dropped_item(
         .map(|velocity| velocity.0)
         .unwrap_or(DVec3::ZERO);
     // java: `Entity.onEntityUpdate` calls the overridden `EntityItem.handleWaterMovement` from
-    // `super.onUpdate`, before this subclass applies gravity.
-    motion = update_item_water_state(world, tracked, &bb, motion, particle_events);
+    // `super.onUpdate`, before this subclass applies gravity. 1.7.10's override only pushes.
+    let v5 = tracked.v5.is_some();
+    motion = if v5 {
+        item_water_acceleration(world, &bb, motion).1
+    } else {
+        update_item_water_state(world, tracked, &bb, motion, particle_events)
+    };
     // java: `Entity.onEntityUpdate` clears `firstUpdate` before returning to EntityItem's body,
     // so the later post-drag probe can run the normal water-entry edge.
     tracked.dropped_item_first_update = false;
@@ -12692,19 +14055,42 @@ fn advance_dropped_item(
         &bb,
         &mut tracked.particle_random,
         &mut motion,
+        tracked.v5.is_some(),
     );
     let was_on_ground = tracked.on_ground;
-    let (_, mut next_motion, on_ground) =
-        sweep_nonliving_motion(world, &mut bb, motion, was_on_ground, no_clip);
+    let (_, mut next_motion, on_ground) = sweep_nonliving_motion(
+        world,
+        &mut bb,
+        motion,
+        was_on_ground,
+        no_clip,
+        tracked.v5.is_some(),
+        obstacles,
+        &mut tracked.in_web,
+    );
+    // java: `moveEntity` ends with `doBlockCollisions` and the fire test, except for a `noClip`
+    // move.
+    if !no_clip {
+        tracked.dropped_item_health -= cactus_damage(world, &bb);
+        tracked.dropped_item_health -= fire_damage(world, &bb);
+        if tracked.dropped_item_health <= 0 {
+            tracked.dropped_item_dead = true;
+        }
+    }
     let on_ground = if no_clip { was_on_ground } else { on_ground };
     tracked.on_ground = on_ground;
 
     let next_position = position_from_entity_aabb(&bb);
     // java: `flag = (int)prevPosX != (int)posX || ...`, followed by the lava/merge branch.
     // Rust's float-to-int cast truncates toward zero, which is the Java narrowing conversion (and
-    // deliberately differs from the floor used for block lookup).
+    // deliberately differs from the floor used for block lookup). Both read `posY`, which is
+    // above the box bottom in 1.7.10 (`simulated_v5::pos_y`).
+    let (pos_y, next_pos_y) = (
+        simulated_v5::pos_y(tracked, position.y),
+        simulated_v5::pos_y(tracked, next_position.y),
+    );
     let changed_integer_coordinate = position.x as i32 != next_position.x as i32
-        || position.y as i32 != next_position.y as i32
+        || pos_y as i32 != next_pos_y as i32
         || position.z as i32 != next_position.z as i32;
     if changed_integer_coordinate || tracked.render.ticks_existed.is_multiple_of(25) {
         // java: `new BlockPos(this)` samples the *post-move* position.  The client-side lava
@@ -12712,7 +14098,7 @@ fn advance_dropped_item(
         // its fifth entity-random draw without emitting an event here.
         let block = BlockPos::new(
             floor_f64(next_position.x),
-            floor_f64(next_position.y),
+            floor_f64(next_pos_y),
             floor_f64(next_position.z),
         );
         if world.block_at(block).props().material == mc_data::Material::Lava {
@@ -12753,8 +14139,10 @@ fn advance_dropped_item(
 
     // java: EntityItem calls its override once more after friction/bounce.  This is a second
     // current impulse, not a probe-only state update; retaining it is observable in a flowing
-    // water stream.
-    next_motion = update_item_water_state(world, tracked, &bb, next_motion, particle_events);
+    // water stream. 1.7.10's `EntityItem.onUpdate` has no second call (`simulated_v5`).
+    if !v5 {
+        next_motion = update_item_water_state(world, tracked, &bb, next_motion, particle_events);
+    }
 
     if let Ok(mut component) = world.ecs.get::<&mut Position>(tracked.entity) {
         component.0 = next_position;
@@ -12793,6 +14181,7 @@ fn advance_xp_orb(
     world: &mut World,
     tracked: &mut TrackedEntity,
     player_candidates: &[XpPlayerCandidate],
+    obstacles: &[EntityCollisionCandidate],
 ) {
     if tracked.kind.entity_type() != Some(EntityType::XPOrb) || tracked.interpolation_steps != 0 {
         return;
@@ -12814,13 +14203,20 @@ fn advance_xp_orb(
         false,
         &mut motion,
     );
+    // java: `Entity.onEntityUpdate`'s lava test (java18 `Entity.java:508-512`, java17 `:395-399`):
+    // `setOnFireFromLava` (`:539-546`, java17 `:420-427`) calls `attackEntityFrom(lava, 4.0F)`,
+    // which takes an orb's health on a client too ([`fire_damage`]).
+    if item_in_lava(world, tracked, &bb) {
+        tracked.xp_orb_health -= 4;
+    }
     // java: EntityXPOrb.onUpdate:99.
     motion.y -= 0.029_999_999_329_447_746;
     // java: EntityXPOrb.onUpdate:101-107.  The sound itself belongs to the audio owner, but its
     // fifth RNG draw still matters because `Entity.rand` is shared with later client effects.
+    // The block is at `posY` (`simulated_v5::pos_y`).
     let block = BlockPos::new(
         floor_f64(position.x),
-        floor_f64(position.y),
+        floor_f64(simulated_v5::pos_y(tracked, position.y)),
         floor_f64(position.z),
     );
     if world.block_at(block).props().material == mc_data::Material::Lava {
@@ -12838,8 +14234,12 @@ fn advance_xp_orb(
         &bb,
         &mut tracked.particle_random,
         &mut motion,
+        tracked.v5.is_some(),
     );
 
+    // A 1.7.10 orb measures and aims from its `posY`, a quarter above its box bottom; the
+    // candidates carry each version's player heights (`eye_v5`).
+    let aim_from = eye_v5::xp_orb_aim_origin(tracked, position);
     // java: EntityXPOrb.onUpdate:113-139.  The nearest-player query is refreshed at the same
     // sparse xpColor gate as vanilla; once selected, attraction continues until the player is
     // more than eight blocks away or the player becomes a spectator.
@@ -12849,10 +14249,10 @@ fn advance_xp_orb(
             player_candidates
                 .iter()
                 .find(|candidate| candidate.id == target)
-                .is_none_or(|candidate| xp_player_distance_sq(*candidate, position) > 64.0)
+                .is_none_or(|candidate| xp_player_distance_sq(*candidate, aim_from) > 64.0)
         });
         if refresh {
-            tracked.xp_closest_player = nearest_xp_player(position, player_candidates);
+            tracked.xp_closest_player = nearest_xp_player(aim_from, player_candidates);
         }
         tracked.xp_target_color = xp_age;
     }
@@ -12864,14 +14264,14 @@ fn advance_xp_orb(
         else {
             tracked.xp_closest_player = None;
             // A player removed from the loaded list cannot attract this tick.
-            return advance_xp_orb_motion_tail(world, tracked, position, bb, motion);
+            return advance_xp_orb_motion_tail(world, tracked, position, bb, motion, obstacles);
         };
         if target.spectator {
             tracked.xp_closest_player = None;
         } else {
-            let d1 = (target.position.x - position.x) / 8.0;
-            let d2 = (target.eye_position.y - position.y) / 8.0;
-            let d3 = (target.position.z - position.z) / 8.0;
+            let d1 = (target.position.x - aim_from.x) / 8.0;
+            let d2 = (target.eye_position.y - aim_from.y) / 8.0;
+            let d3 = (target.position.z - aim_from.z) / 8.0;
             let d4 = (d1 * d1 + d2 * d2 + d3 * d3).sqrt();
             let d5 = 1.0 - d4;
             if d4 > 0.0 && d5 > 0.0 {
@@ -12883,7 +14283,7 @@ fn advance_xp_orb(
         }
     }
 
-    advance_xp_orb_motion_tail(world, tracked, position, bb, motion);
+    advance_xp_orb_motion_tail(world, tracked, position, bb, motion, obstacles);
 }
 
 /// Finish the common XP-orb move/drag/age tail after the pre-move effects have run.
@@ -12893,11 +14293,23 @@ fn advance_xp_orb_motion_tail(
     _position: DVec3,
     mut bb: Aabb,
     motion: DVec3,
+    obstacles: &[EntityCollisionCandidate],
 ) {
     let was_on_ground = tracked.on_ground;
-    let (_, mut next_motion, on_ground) =
-        sweep_nonliving_motion(world, &mut bb, motion, was_on_ground, false);
+    let (_, mut next_motion, on_ground) = sweep_nonliving_motion(
+        world,
+        &mut bb,
+        motion,
+        was_on_ground,
+        false,
+        tracked.v5.is_some(),
+        obstacles,
+        &mut tracked.in_web,
+    );
     tracked.on_ground = on_ground;
+    // java: `moveEntity` ends with `doBlockCollisions` and the fire test.
+    tracked.xp_orb_health -= cactus_damage(world, &bb);
+    tracked.xp_orb_health -= fire_damage(world, &bb);
 
     let next_position = position_from_entity_aabb(&bb);
     let slipperiness = if on_ground {
@@ -12938,6 +14350,7 @@ fn advance_xp_orb_motion_tail(
 fn advance_primed_tnt(
     world: &mut World,
     tracked: &mut TrackedEntity,
+    obstacles: &[EntityCollisionCandidate],
     particle_events: &mut Vec<EntityParticleEvent>,
 ) {
     if tracked.kind.entity_type() != Some(EntityType::PrimedTnt) || tracked.interpolation_steps != 0
@@ -12955,8 +14368,16 @@ fn advance_primed_tnt(
     // java: EntityTNTPrimed.onUpdate:67.
     motion.y -= 0.039_999_999_105_930_33;
     let was_on_ground = tracked.on_ground;
-    let (_, mut next_motion, on_ground) =
-        sweep_nonliving_motion(world, &mut bb, motion, was_on_ground, false);
+    let (_, mut next_motion, on_ground) = sweep_nonliving_motion(
+        world,
+        &mut bb,
+        motion,
+        was_on_ground,
+        false,
+        tracked.v5.is_some(),
+        obstacles,
+        &mut tracked.in_web,
+    );
     tracked.on_ground = on_ground;
 
     next_motion *= 0.980_000_019_073_486_3;
@@ -12978,6 +14399,13 @@ fn advance_primed_tnt(
     // `else` branch.  `ticks_existed` is incremented at the top of this tracker tick, matching
     // that first-call offset.
     if tracked.render.ticks_existed <= 80 {
+        // java18 `:90`: that branch first calls `handleWaterMovement()`, whose current push
+        // moves primed TNT along flowing water (`firstUpdate` stays true without
+        // `super.onUpdate()`, so it never splashes). java17's `onUpdate` (`:49-79`) has no such
+        // call.
+        if tracked.v5.is_none() {
+            apply_water_current(world, tracked);
+        }
         particle_events.push(EntityParticleEvent {
             particle_id: SMOKE_NORMAL,
             position: DVec3::new(next_position.x, next_position.y + 0.5, next_position.z),
@@ -13022,7 +14450,11 @@ fn advance_tnt_minecart(
 /// ungated. The landing/place/drop/expiry block is wholly under `!worldObj.isRemote`, so it must
 /// not be predicted here; in particular, a client keeps falling-block entities after a source
 /// mismatch or after `fallTime > 600` until the server's destroy/block update arrives.
-fn advance_falling_block(world: &mut World, tracked: &mut TrackedEntity) {
+fn advance_falling_block(
+    world: &mut World,
+    tracked: &mut TrackedEntity,
+    obstacles: &[EntityCollisionCandidate],
+) {
     if tracked.kind.entity_type() != Some(EntityType::FallingSand)
         || tracked.interpolation_steps != 0
     {
@@ -13046,7 +14478,8 @@ fn advance_falling_block(world: &mut World, tracked: &mut TrackedEntity) {
     // clear, then wrap like Java's signed int increment rather than saturating at the deadline.
     let first_tick = tracked.falling_block_fall_time == 0;
     tracked.falling_block_fall_time = tracked.falling_block_fall_time.wrapping_add(1);
-    if first_tick {
+    // A 1.7.10 falling block leaves its source block to the server (`simulated_v5`).
+    if first_tick && tracked.v5.is_none() {
         if let Some(state) = falling_state {
             let position = current_position(world, tracked);
             let source = BlockPos::new(
@@ -13073,8 +14506,16 @@ fn advance_falling_block(world: &mut World, tracked: &mut TrackedEntity) {
         .unwrap_or(DVec3::ZERO);
     // java: EntityFallingBlock.onUpdate:86.
     motion.y -= 0.039_999_999_105_930_33;
-    let (_, mut next_motion, on_ground) =
-        sweep_nonliving_motion(world, &mut bb, motion, tracked.on_ground, false);
+    let (_, mut next_motion, on_ground) = sweep_nonliving_motion(
+        world,
+        &mut bb,
+        motion,
+        tracked.on_ground,
+        false,
+        tracked.v5.is_some(),
+        obstacles,
+        &mut tracked.in_web,
+    );
     tracked.on_ground = on_ground;
     next_motion *= 0.980_000_019_073_486_3;
 
@@ -13122,29 +14563,25 @@ fn is_water_pushed_projectile(kind: TrackedKind) -> bool {
     )
 }
 
-/// `World.handleMaterialAcceleration`'s current push for one projectile.
+/// `World.handleMaterialAcceleration`'s current push for one projectile or boat.
 ///
 /// java: `Entity.handleWaterMovement` (`Entity.java:1111-1130`) passes
 /// `getEntityBoundingBox().expand(0, -0.4, 0).contract(0.001)` — the box the `in_water` latch
 /// probes — and `World.handleMaterialAcceleration` (`World.java:2077`) adds `0.014` times the
-/// normalised sum of the flow vectors of the water blocks it finds to `motion*`. A projectile in
-/// still water gets a zero sum and no push; one in a current drifts with it on the server, so the
-/// client copy must too.
-fn apply_projectile_water_current(world: &World, tracked: &TrackedEntity) {
-    let (width, height) = tracked.dimensions();
-    let p = current_position(world, tracked);
-    // `Entity.setPosition` halves the Java `float` width before widening, as everywhere else.
-    let half = f64::from(width / 2.0);
-    let bb = Aabb::from_bounds(
-        p.x - half,
-        p.y,
-        p.z - half,
-        p.x + half,
-        p.y + f64::from(height),
-        p.z + half,
-    )
-    .expand(0.0, -0.400_000_005_960_464_5, 0.0)
-    .contract(0.001, 0.001, 0.001);
+/// normalised sum of the flow vectors of the water blocks it finds to `motion*` of an entity
+/// `isPushedByWater()` (`Entity.java:2590-2593`; java17 `:926`, `World.java:2084`, `:2030-2033`).
+/// One in still water gets a zero sum and no push; one in a current drifts with it on the server,
+/// so the client copy must too. The box is the entity's own ([`entity_bounding_box`]: built from
+/// the position, or a moving boat's kept box); a 1.7.10 entity's probe is not re-ordered
+/// ([`simulated_v5::water_probe`]).
+fn apply_water_current(world: &World, tracked: &TrackedEntity) {
+    let bb = entity_bounding_box(world, tracked);
+    let bb = if tracked.v5.is_some() {
+        simulated_v5::water_probe(&bb)
+    } else {
+        bb.expand(0.0, -0.400_000_005_960_464_5, 0.0)
+            .contract(0.001, 0.001, 0.001)
+    };
     if let Ok(mut velocity) = world.ecs.get::<&mut Velocity>(tracked.entity) {
         let _ = mc_physics::fluid::material_acceleration_vel(
             world,
@@ -13214,10 +14651,13 @@ fn advance_throwable(
 
     // java: EntityThrowable.onUpdate raytraces blocks on both sides; the whole entity
     // sweep is guarded by !worldObj.isRemote. Portals call setPortal instead of onImpact.
-    let impact =
-        crate::app::interact::raytrace_blocks(world, initial_position, initial_position + velocity)
-            .and_then(|trace| trace.as_block())
-            .is_some_and(|hit| world.block_at(hit.pos).block().0 != 90);
+    let impact = projectile_block_hit(
+        world,
+        tracked.v5.is_some(),
+        initial_position,
+        initial_position + velocity,
+    )
+    .is_some_and(|hit| world.block_at(hit.pos).block().0 != 90);
     // A surviving client projectile can hit another block on a later tick. Java has no
     // generation-wide impact latch; S13 eventually removes the tracked object.
     if impact {
@@ -13252,6 +14692,9 @@ fn advance_throwable(
                         args: EntityParticleArgs::EMPTY,
                     });
                 }
+            }
+            EntityType::ThrownEgg if tracked.v5.is_some() => {
+                projectile_v5::egg_impact(initial_position, particle_events);
             }
             EntityType::ThrownEgg => {
                 // java: `EntityEgg.onImpact` emits eight ITEM_CRACK particles with the egg item
@@ -13447,9 +14890,10 @@ fn place_ender_crystal_fire(world: &mut World, tracked: &TrackedEntity, dimensio
     }
 
     let position = current_position(world, tracked);
+    // `floor(posY)`: a 1.7.10 crystal's `posY` is a block above its box bottom.
     let block_pos = BlockPos::new(
         floor_f64(position.x),
-        floor_f64(position.y),
+        floor_f64(simulated_v5::pos_y(tracked, position.y)),
         floor_f64(position.z),
     );
     let fire = BlockState::new(
@@ -13520,6 +14964,7 @@ fn advance_firework_rocket(
     world: &mut World,
     _network_id: i32,
     tracked: &mut TrackedEntity,
+    obstacles: &[EntityCollisionCandidate],
     particle_events: &mut Vec<EntityParticleEvent>,
     _status_effect_events: &mut Vec<EntityStatusEffectEvent>,
 ) {
@@ -13537,8 +14982,18 @@ fn advance_firework_rocket(
     velocity.z *= 1.15;
     velocity.y += 0.04;
     let mut bb = entity_aabb_at(EntityType::FireworksRocketEntity, position);
-    let (applied, next_velocity, on_ground) =
-        sweep_nonliving_motion(world, &mut bb, velocity, tracked.on_ground, false);
+    let (applied, next_velocity, on_ground) = sweep_entity_motion(
+        world,
+        &mut bb,
+        velocity,
+        tracked.on_ground,
+        false,
+        0.0,
+        tracked.v5.is_some(),
+        true,
+        obstacles,
+        &mut tracked.in_web,
+    );
     tracked.on_ground = on_ground;
     let next_position = position_from_entity_aabb(&bb);
 
@@ -13665,13 +15120,16 @@ fn advance_fireball(
     }
     // java: `World.spawnParticle(SMOKE_NORMAL, posX, posY + 0.5, posZ, 0, 0, 0)`, unconditionally
     // on the client. It comes after water bubbles and after the new motion is stored, although
-    // its own position and velocity are the translated position and zero.
-    particle_events.push(EntityParticleEvent {
-        particle_id: SMOKE_NORMAL,
-        position: position + DVec3::new(0.0, 0.5, 0.0),
-        velocity: DVec3::ZERO,
-        args: EntityParticleArgs::EMPTY,
-    });
+    // its own position and velocity are the translated position and zero. Smoke at a lost position
+    // ([`restore_lost_coordinates`]) is drawn nowhere, so it is left out.
+    if position.is_finite() {
+        particle_events.push(EntityParticleEvent {
+            particle_id: SMOKE_NORMAL,
+            position: position + DVec3::new(0.0, 0.5, 0.0),
+            velocity: DVec3::ZERO,
+            args: EntityParticleArgs::EMPTY,
+        });
+    }
 }
 
 /// `EntityFireball` unwraps its newly-derived yaw/pitch around `prevRotation*`, then advances
@@ -13742,6 +15200,8 @@ pub(crate) fn metadata_for_kind(kind: TrackedKind, entries: &mc_protocol::Metada
 }
 
 // L9: `EntityFishHook` client flight replayed against tables printed by the real Java classes.
+#[cfg(test)]
+mod boat_probe;
 #[cfg(test)]
 mod fishing_hook_parity;
 
@@ -14129,12 +15589,22 @@ mod tests {
             DVec3::ZERO,
             Metadata::new(),
         );
+        // java18 `EntityPlayer.trySleep:1560` sums in `float` and widens the sum:
+        // `(double)((float)bedLocation.getX() + f)`, so the 0.9F side lands on 8.899999618530273.
+        let feet = |x_offset: f32, z_offset: f32| {
+            DVec3::new(
+                f64::from(8.0_f32 + x_offset),
+                f64::from(65.0_f32 + 0.6875),
+                f64::from(8.0_f32 + z_offset),
+            )
+        };
+        assert_eq!(feet(0.5, 0.9).z, 8.899_999_618_530_273);
         let expected = [
             // metadata 0..=3 is S-W-N-E, matching EnumFacing.HORIZONTALS.
-            (DVec3::new(8.5, 65.6875, 8.9), DVec3::new(0.0, 0.0, -1.8)),
-            (DVec3::new(8.1, 65.6875, 8.5), DVec3::new(1.8, 0.0, 0.0)),
-            (DVec3::new(8.5, 65.6875, 8.1), DVec3::new(0.0, 0.0, 1.8)),
-            (DVec3::new(8.9, 65.6875, 8.5), DVec3::new(-1.8, 0.0, 0.0)),
+            (feet(0.5, 0.9), DVec3::new(0.0, 0.0, -1.8)),
+            (feet(0.1, 0.5), DVec3::new(1.8, 0.0, 0.0)),
+            (feet(0.5, 0.1), DVec3::new(0.0, 0.0, 1.8)),
+            (feet(0.9, 0.5), DVec3::new(-1.8, 0.0, 0.0)),
         ];
         for (meta, (position, render_offset)) in expected.into_iter().enumerate() {
             world.set_block(
@@ -15379,6 +16849,47 @@ mod tests {
         assert_eq!(actual_random.raw_seed(), expected_random.raw_seed());
     }
 
+    /// java18 `EntityTNTPrimed.onUpdate:90` calls `handleWaterMovement()` on every fuse tick,
+    /// after the drag and bounce, so a current pushes primed TNT along (0.014 times the flow);
+    /// java17's `onUpdate` (`:49-79`) has no such call, and 1.7.10 TNT ignores the current.
+    #[test]
+    fn primed_tnt_drifts_with_a_current_in_1_8_9_only() {
+        let push = |v5: bool| {
+            let mut world = resident_test_world();
+            world.set_block(
+                BlockPos::new(0, 64, 0),
+                BlockState::new(block_by_name("water").unwrap(), 0),
+            );
+            // A shallower east neighbour gives the source a +X current.
+            world.set_block(
+                BlockPos::new(1, 64, 0),
+                BlockState::new(block_by_name("flowing_water").unwrap(), 1),
+            );
+            let mut tracker = EntityTracker::new();
+            let tnt = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::PrimedTnt),
+                None,
+                [0, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            // Without the constructor's random launch.
+            world.ecs.get::<&mut Velocity>(tnt).unwrap().0 = DVec3::ZERO;
+            tracker.tick_interpolation(&mut world);
+            let velocity = world.ecs.get::<&Velocity>(tnt).map(|v| v.0).unwrap();
+            velocity.x
+        };
+        assert_eq!(push(false), 0.014);
+        assert_eq!(push(true), 0.0);
+    }
+
     #[test]
     fn non_tnt_constructor_velocity_does_not_consume_or_invent_motion() {
         let wire_velocity = DVec3::ZERO;
@@ -15899,10 +17410,10 @@ mod tests {
             (second_lava_velocity * 0.5).to_bits()
         );
 
-        // A single tick crosses x == 0. Java floors the old position for the pre-move acceleration
-        // sample, but the second slipperiness read happens after moveEntity. Since motionY is zero,
-        // that sweep clears onGround and the post-move drag is the default 0.91F, not the ice's
-        // slipperiness. This catches the old Rust single-sample drag shortcut.
+        // A single tick crosses x == 0. Java samples the ground twice before moveEntity
+        // (`EntityFlying.java:46-60`, the move at `:62`), both times with the old position, box
+        // and onGround, so the drag is the ice's under x = -0.25, although the ghast ends over the
+        // stone and its zero-Y sweep clears onGround.
         let ice = BlockState::new(block_by_name("ice").expect("ice"), 0);
         let stone = BlockState::new(block_by_name("stone").expect("stone"), 0);
         let mut air_world = World::new();
@@ -15940,8 +17451,38 @@ mod tests {
                 .0
                 .x
                 .to_bits(),
-            (post_living_drag * f64::from(0.91_f32)).to_bits(),
-            "air drag uses Java's post-move onGround/slipperiness branch"
+            (post_living_drag * f64::from(0.98_f32 * 0.91_f32)).to_bits(),
+            "the drag is the ice's, sampled before the move"
+        );
+    }
+
+    /// java: `EntityFlying.moveEntityWithHeading` samples the ground before `moveEntity`
+    /// (`:46-62`), so a ghast that lands in this tick keeps the air's `0.91F`, not the
+    /// slipperiness of the stone it lands on.
+    #[test]
+    fn ghast_entity_flying_landing_keeps_the_air_drag() {
+        let stone = BlockState::new(block_by_name("stone").expect("stone"), 0);
+        let mut world = World::new();
+        world.load_empty_chunk(BlockPos::new(0, 63, 0).chunk_pos());
+        world.set_block(BlockPos::new(0, 63, 0), stone);
+        let mut tracker = EntityTracker::new();
+        let entity = tracker.spawn(
+            &mut world,
+            105,
+            TrackedKind::Type(EntityType::Ghast),
+            None,
+            [0, 64 * 32, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        assert!(tracker.apply_velocity(&mut world, 105, [4000, -4000, 0]));
+        tracker.tick_interpolation(&mut world);
+        assert!(tracker.get(105).unwrap().on_ground, "the ghast landed");
+        assert_eq!(
+            world.ecs.get::<&Velocity>(entity).unwrap().0.x.to_bits(),
+            (0.5_f64 * 0.98 * f64::from(0.91_f32)).to_bits()
         );
     }
 
@@ -16076,6 +17617,7 @@ mod tests {
             marker: false,
             width: 0.5,
             height: 0.5,
+            kept: None,
         };
         let bounds = arrow_collision_bounds(&world, candidate).expect("frame bounds");
         assert_eq!(bounds.min.x, expected.x - 1.0 / 32.0);
@@ -16835,6 +18377,10 @@ mod tests {
         let tracked = tracker.by_network_id.get_mut(&1).expect("item");
         tracked.particle_random = JavaRandom::new(0x5eed);
         tracked.render.ticks_existed = 24;
+        // A vanilla item takes 4 + 1 of its 5 health in lava and is removed after this tick
+        // (`fire_and_lava_remove_a_client_moved_item_or_xp_orb`); more health keeps the one here
+        // to show the impulse.
+        tracked.dropped_item_health = 100;
         let x = (expected_random.next_f32() - expected_random.next_f32()) * 0.2;
         let z = (expected_random.next_f32() - expected_random.next_f32()) * 0.2;
         let _sound_pitch = expected_random.next_f32();
@@ -16886,6 +18432,11 @@ mod tests {
             DVec3::ZERO,
             Metadata::new(),
         );
+        quiet_tracker
+            .by_network_id
+            .get_mut(&2)
+            .expect("item")
+            .dropped_item_health = 100;
         quiet_tracker.tick_interpolation(&mut quiet_world);
         let quiet_velocity = quiet_world.ecs.get::<&Velocity>(quiet_item).unwrap().0;
         assert_eq!(
@@ -16895,11 +18446,13 @@ mod tests {
         );
     }
 
-    /// java: `Entity.onEntityUpdate`'s lava damage is outside the remote-world guard.  A network
-    /// item starts at five health, loses four on each lava tick, and is removed by the client on
-    /// the second hit; an air item is the negative control for an unconditional damage path.
+    /// java: `Entity.onEntityUpdate`'s lava damage is outside the remote-world guard, and so is
+    /// `moveEntity`'s fire test, which `EntityItem.dealFireDamage` turns into one more point of
+    /// damage (java18 `Entity.java:508-512`, `:909-911`, `EntityItem.java:271-274`). A network
+    /// item starts at five health, loses four and then one on its first lava tick, and is removed
+    /// by the client then; an air item is the negative control for an unconditional damage path.
     #[test]
-    fn dropped_item_lava_damage_is_client_side_and_removes_on_second_hit() {
+    fn dropped_item_lava_damage_is_client_side_and_removes_on_first_tick() {
         let mut world = resident_test_world();
         world.set_block(
             BlockPos::new(0, 64, 0),
@@ -16931,9 +18484,10 @@ mod tests {
 
         tracker.tick_interpolation(&mut world);
 
-        let lava = tracker.get(1).expect("first lava hit leaves item alive");
-        assert_eq!(lava.dropped_item_health, 1);
-        assert!(!lava.dropped_item_dead);
+        assert!(
+            tracker.get(1).is_none(),
+            "EntityItem.setDead is removed from the client world after the first lava tick"
+        );
         assert_eq!(
             tracker
                 .get(2)
@@ -16945,10 +18499,6 @@ mod tests {
 
         tracker.tick_interpolation(&mut world);
 
-        assert!(
-            tracker.get(1).is_none(),
-            "EntityItem.setDead is removed from the client world after the second lava hit"
-        );
         assert_eq!(
             tracker
                 .get(2)
@@ -17127,11 +18677,12 @@ mod tests {
             Metadata::new(),
         );
         let mut expected_random = JavaRandom::new(0x5eed);
-        tracker
-            .by_network_id
-            .get_mut(&51)
-            .expect("XP orb")
-            .particle_random = JavaRandom::new(0x5eed);
+        let tracked = tracker.by_network_id.get_mut(&51).expect("XP orb");
+        tracked.particle_random = JavaRandom::new(0x5eed);
+        // A vanilla orb takes 4 + 1 of its 5 health in lava and is removed after this tick
+        // (`fire_and_lava_remove_a_client_moved_item_or_xp_orb`); more health keeps the one here
+        // to show the impulse.
+        tracked.xp_orb_health = 100;
         let x = (expected_random.next_f32() - expected_random.next_f32()) * 0.2;
         let z = (expected_random.next_f32() - expected_random.next_f32()) * 0.2;
         let _sound_pitch = expected_random.next_f32();
@@ -17184,6 +18735,7 @@ mod tests {
         );
         let local = LocalPlayerTarget {
             position: DVec3::new(4.0, 64.0, 0.0),
+            pos_y: 64.0,
             eye_position: DVec3::new(4.0, 65.62, 0.0),
             spectator: false,
             width: 0.6,
@@ -17782,6 +19334,203 @@ mod tests {
         assert_eq!(world.ecs.get::<&Velocity>(arrow).unwrap().0, after_hit);
     }
 
+    fn arrow_vector_bits(world: &World, arrow: Entity) -> [[u64; 3]; 2] {
+        let bits = |v: DVec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        [
+            bits(world.ecs.get::<&Position>(arrow).unwrap().0),
+            bits(world.ecs.get::<&Velocity>(arrow).unwrap().0),
+        ]
+    }
+
+    /// The block an arrow sticks in is told of the collision before the arrow moves up to it
+    /// (`inTile.onEntityCollidedWithBlock`, java18 `EntityArrow.java:387-390`, java17
+    /// `:371-374`), and soul sand keeps 0.4 of the X and Z motion (`BlockSoulSand`, java18
+    /// `:29-33`, java17 `:25-29`): the arrow stops well short of the face. The expected bits are
+    /// the real classes' in both versions (`javaref/RayTraceV18Ref.java` and
+    /// `RayTraceV17Ref.java`, `arrow_soul_sand_hit`).
+    #[test]
+    fn an_arrow_stuck_in_soul_sand_moves_four_tenths_of_the_way_across() {
+        for v5 in [false, true] {
+            let mut world = resident_test_world();
+            world.set_block(
+                BlockPos::new(3, 64, 0),
+                BlockState::new(block_by_name("soul_sand").unwrap(), 0),
+            );
+            let mut tracker = EntityTracker::new();
+            let arrow = tracker.spawn(
+                &mut world,
+                60,
+                TrackedKind::Type(EntityType::Arrow),
+                None,
+                [16, 64 * 32 + 16, 16],
+                0.0,
+                0.0,
+                DVec3::new(1.5, 0.0, 0.25),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 60, None));
+            }
+            tracker.tick_interpolation(&mut world);
+            tracker.tick_interpolation(&mut world);
+            assert_eq!(
+                arrow_vector_bits(&world, arrow),
+                [
+                    [
+                        0x4002_ce3f_b906_1641,
+                        0x4050_1df3_8ad8_c3fa,
+                        0x3fe9_ded5_26f3_7969
+                    ],
+                    [
+                        0x3fd9_5810_6666_6667,
+                        0xbfb5_5555_5c6b_4bc0,
+                        0x3fb0_e560_4cb6_f467
+                    ],
+                ],
+                "v5 {v5}: position and motion after the hit"
+            );
+            assert!(world
+                .ecs
+                .get::<&ArrowFlight>(arrow)
+                .unwrap()
+                .embedded
+                .is_some());
+        }
+    }
+
+    /// An arrow ends its tick with `setPosition` and `doBlockCollisions()` (java18
+    /// `EntityArrow.java:453-454`, java17 `:437-438`): soul sand in a cell its 0.5 box overlaps
+    /// keeps 0.4 of the X and Z motion, though the ray never touches it. The expected bits are the
+    /// real classes' in both versions (`arrow_soul_sand_beside`).
+    #[test]
+    fn an_arrow_whose_box_crosses_soul_sand_is_slowed() {
+        for v5 in [false, true] {
+            let mut world = resident_test_world();
+            world.set_block(
+                BlockPos::new(2, 64, 1),
+                BlockState::new(block_by_name("soul_sand").unwrap(), 0),
+            );
+            let mut tracker = EntityTracker::new();
+            let arrow = tracker.spawn(
+                &mut world,
+                60,
+                TrackedKind::Type(EntityType::Arrow),
+                None,
+                [16, 64 * 32 + 8, 26],
+                0.0,
+                0.0,
+                DVec3::new(0.75, 0.0, 0.0),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 60, None));
+            }
+            let mut ticks = Vec::new();
+            for _ in 0..4 {
+                tracker.tick_interpolation(&mut world);
+                ticks.push(arrow_vector_bits(&world, arrow));
+            }
+            assert_eq!(
+                ticks,
+                [
+                    [
+                        [
+                            0x3ff4_0000_0000_0000,
+                            0x4050_1000_0000_0000,
+                            0x3fea_0000_0000_0000
+                        ],
+                        [0x3fe7_c28f_6000_0000, 0xbfa9_9999_a000_0000, 0],
+                    ],
+                    [
+                        [
+                            0x3fff_e147_b000_0000,
+                            0x4050_0ccc_cccc_0000,
+                            0x3fea_0000_0000_0000
+                        ],
+                        [0x3fd2_d163_3a97_e133, 0xbfb9_78d5_065e_3540, 0],
+                    ],
+                    [
+                        [
+                            0x4002_4ad0_3f52_fc26,
+                            0x4050_066e_978a_6873,
+                            0x3fea_0000_0000_0000
+                        ],
+                        [0x3fbd_cebd_f722_15ac, 0xbfc3_0236_42f3_2df6, 0],
+                    ],
+                    [
+                        [
+                            0x4003_3946_2f0c_0cd3,
+                            0x404f_f9da_f8d1_ddb8,
+                            0x3fea_0000_0000_0000
+                        ],
+                        [0x3fa7_9b8c_3a3b_9a1f, 0xbfc9_37f3_2d52_61b4, 0],
+                    ],
+                ],
+                "v5 {v5}: four ticks past the soul sand"
+            );
+        }
+    }
+
+    /// `EntityArrow` keeps the nearest intercept with `d < d0 || d0 == 0.0D`, `d0` starting at 0
+    /// (java18 `EntityArrow.java:264`, java17 `:247`): an intercept at distance 0, a segment
+    /// starting exactly on an inflated face, is replaced by any later one. Here the arrow starts on
+    /// the pig's face, the boat listed after it wins, and the client's boat accepts the hit: the
+    /// arrow dies in both versions (`javaref/RayTraceV18Ref.java`, `RayTraceV17Ref.java`,
+    /// `arrow_zero_distance`), where keeping the pig bounced it.
+    #[test]
+    fn an_intercept_at_distance_zero_gives_way_to_any_later_one() {
+        for v5 in [false, true] {
+            let mut world = resident_test_world();
+            let mut tracker = EntityTracker::new();
+            tracker.spawn(
+                &mut world,
+                60,
+                TrackedKind::Type(EntityType::Arrow),
+                None,
+                [16, 64 * 32 + 8, 16],
+                0.0,
+                0.0,
+                DVec3::new(2.0, 0.0, 0.0),
+                Metadata::new(),
+            );
+            // The pig's box, inflated by 0.3F, starts at x 0.5 exactly; the boat's at 2.25.
+            tracker.spawn(
+                &mut world,
+                61,
+                TrackedKind::Type(EntityType::Pig),
+                None,
+                [40, 64 * 32, 16],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            let boat = tracker.spawn(
+                &mut world,
+                62,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 64 * 32, 16],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            world.ecs.get::<&mut Position>(boat).unwrap().0 =
+                DVec3::new(3.300_000_011_920_929, 64.0, 0.5);
+            if v5 {
+                for id in 60..=62 {
+                    assert!(tracker.init_v5(&world, id, None));
+                }
+            }
+            tracker.tick_interpolation(&mut world);
+            assert!(
+                tracker.get(60).is_none(),
+                "v5 {v5}: the boat took the hit and the arrow is gone (the pig bounces it)"
+            );
+        }
+    }
+
     /// An entity intercept takes precedence over the later block trace, but because
     /// `attackEntityFrom` is false on a client it reaches only EntityArrow's small reverse
     /// bounce.  In particular it must not borrow the block's embedding/shake state.
@@ -17996,6 +19745,7 @@ mod tests {
                 local_username: "Me",
                 local_box: in_sweep.then_some(local_box),
                 local_disable_damage: disable_damage,
+                local_rotation: (0.0, 0.0),
             };
             tracker
                 .tick_interpolation_with_local_player_in_dimension_and_weather_with_riders_and_teams(
@@ -18018,6 +19768,167 @@ mod tests {
             let x = world.ecs.get::<&Position>(arrow).unwrap().0.x;
             let expected = if bounces { -f64::from(0.1_f32) } else { 1.0 };
             assert_eq!(x, expected, "{label}");
+        }
+    }
+
+    /// java: `EntityArrow.onUpdate` damages the entity it hits on a client too (java18
+    /// `EntityArrow.java:302-316`, java17 `:288-302`), with its shooter as the source, and
+    /// `EntityFireball.attackEntityFrom` (java18 `:305-337`, java17 `:261-297`) turns a large
+    /// fireball along the source's `getLookVec()`, its acceleration a tenth of it: java18's look is
+    /// the shooter's head yaw and pitch, java17's its yaw and pitch (`EntityLivingBase.getLook`).
+    /// The arrow is gone either way (the fireball takes the hit). An arrow with no shooter is its
+    /// own source, whose `Entity.getLookVec()` is null: the fireball flies on as it was.
+    #[test]
+    fn an_arrow_turns_a_fireball_along_its_shooters_look() {
+        for v5 in [false, true] {
+            for shot in [true, false] {
+                let mut world = World::new();
+                let mut tracker = EntityTracker::new();
+                // A skeleton at (8.5, 64, 0.5), turned to yaw 90 and pitch -30, its head to 120.
+                tracker.spawn(
+                    &mut world,
+                    1,
+                    TrackedKind::Type(EntityType::Skeleton),
+                    None,
+                    [272, 64 * 32, 16],
+                    90.0,
+                    -30.0,
+                    DVec3::ZERO,
+                    Metadata::new(),
+                );
+                assert!(tracker.apply_head_look(1, 120.0));
+                let fireball = tracker.spawn(
+                    &mut world,
+                    2,
+                    TrackedKind::Type(EntityType::Fireball),
+                    None,
+                    [16, 64 * 32, 16],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    Metadata::new(),
+                );
+                world
+                    .ecs
+                    .insert_one(fireball, mc_world::Acceleration(DVec3::ZERO))
+                    .unwrap();
+                // Two blocks west of the fireball, flying east into it.
+                let arrow = tracker.spawn(
+                    &mut world,
+                    3,
+                    TrackedKind::Type(EntityType::Arrow),
+                    None,
+                    [-48, 64 * 32 + 16, 16],
+                    0.0,
+                    0.0,
+                    DVec3::new(2.0, 0.0, 0.0),
+                    Metadata::new(),
+                );
+                if shot {
+                    world
+                        .ecs
+                        .insert_one(arrow, mc_world::ArrowShooter(1))
+                        .unwrap();
+                }
+                if v5 {
+                    for id in 1..=3 {
+                        assert!(tracker.init_v5(&world, id, None));
+                    }
+                }
+                tracker.tick_interpolation(&mut world);
+                assert!(tracker.get(3).is_none(), "v5 {v5}: the arrow is gone");
+                let velocity = world.ecs.get::<&Velocity>(fireball).unwrap().0;
+                let acceleration = world
+                    .ecs
+                    .get::<&mc_world::Acceleration>(fireball)
+                    .unwrap()
+                    .0;
+                let expected = if shot {
+                    let look = attack_look_vector(if v5 { 90.0 } else { 120.0 }, -30.0);
+                    (look, look * 0.1)
+                } else {
+                    (DVec3::ZERO, DVec3::ZERO)
+                };
+                assert_eq!((velocity, acceleration), expected, "v5 {v5}, shot {shot}");
+            }
+        }
+    }
+
+    /// The player's own arrow turns a fireball along the player's look: the session hands the
+    /// tracker the player's yaw and pitch (`ArrowTeamView::local_rotation`), and the player's
+    /// `rotationYawHead` is its yaw in both versions.
+    #[test]
+    fn the_players_own_arrow_turns_a_fireball_along_the_players_look() {
+        use crate::sync::scoreboard::Scoreboard;
+
+        const LOCAL_ID: i32 = 7;
+        for v5 in [false, true] {
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            let fireball = tracker.spawn(
+                &mut world,
+                2,
+                TrackedKind::Type(EntityType::Fireball),
+                None,
+                [16, 64 * 32, 16],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            world
+                .ecs
+                .insert_one(fireball, mc_world::Acceleration(DVec3::ZERO))
+                .unwrap();
+            let arrow = tracker.spawn(
+                &mut world,
+                3,
+                TrackedKind::Type(EntityType::Arrow),
+                None,
+                [-48, 64 * 32 + 16, 16],
+                0.0,
+                0.0,
+                DVec3::new(2.0, 0.0, 0.0),
+                Metadata::new(),
+            );
+            world
+                .ecs
+                .insert_one(arrow, mc_world::ArrowShooter(LOCAL_ID))
+                .unwrap();
+            if v5 {
+                for id in 2..=3 {
+                    assert!(tracker.init_v5(&world, id, None));
+                }
+            }
+            let board = Scoreboard::new();
+            let teams = ArrowTeamView {
+                scoreboard: &board,
+                local_entity_id: LOCAL_ID,
+                local_username: "Me",
+                local_box: None,
+                local_disable_damage: false,
+                local_rotation: (45.0, -20.0),
+            };
+            tracker
+                .tick_interpolation_with_local_player_in_dimension_and_weather_with_riders_and_teams(
+                    &mut world,
+                    None,
+                    &PlayerList::new(),
+                    0,
+                    false,
+                    None,
+                    None,
+                    Some(teams),
+                );
+            assert!(tracker.get(3).is_none(), "v5 {v5}: the arrow is gone");
+            let velocity = world.ecs.get::<&Velocity>(fireball).unwrap().0;
+            let acceleration = world
+                .ecs
+                .get::<&mc_world::Acceleration>(fireball)
+                .unwrap()
+                .0;
+            let look = attack_look_vector(45.0, -20.0);
+            assert_eq!((velocity, acceleration), (look, look * 0.1), "v5 {v5}");
         }
     }
 
@@ -18123,6 +20034,7 @@ mod tests {
                 local_username: "Archer",
                 local_box: None,
                 local_disable_damage: false,
+                local_rotation: (0.0, 0.0),
             });
             tracker
                 .tick_interpolation_with_local_player_in_dimension_and_weather_with_riders_and_teams(
@@ -18200,9 +20112,11 @@ mod tests {
             marker: false,
             width: tracker.get(71).unwrap().dimensions().0,
             height: tracker.get(71).unwrap().dimensions().1,
+            kept: None,
         };
         let start = DVec3::new(0.0, 64.0, 0.0);
         let end = DVec3::new(2.0, 64.0, 0.0);
+        let arrow = tracker.get(70).unwrap();
 
         assert_eq!(
             arrow_entity_hit(&world, arrow, start, end, 4, &[candidate], None),
@@ -19291,6 +21205,7 @@ mod tests {
                 marker: false,
                 width,
                 height,
+                kept: None,
             }
         };
         // Start outside the expanded player box; Java's `calculateIntercept` returns no face when
@@ -24399,6 +26314,157 @@ mod tests {
         assert_eq!(tracker.get(2).unwrap().animal_in_love, 600);
     }
 
+    /// An ageable spawned with the watched age byte `age` at index 12 (none for `None`).
+    fn spawn_ageable(
+        tracker: &mut EntityTracker,
+        world: &mut World,
+        id: i32,
+        kind: EntityType,
+        age: Option<i8>,
+    ) -> Entity {
+        let mut metadata = Metadata::new();
+        if let Some(age) = age {
+            metadata.set(12, MetadataValue::Byte(age));
+        }
+        tracker.spawn(
+            world,
+            id,
+            TrackedKind::Type(kind),
+            None,
+            [0, 0, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            metadata,
+        )
+    }
+
+    /// java18 `EntityAnimal.interact` (`EntityAnimal.java:157`; java17 `:314`) feeds an adult
+    /// only at `getGrowingAge() == 0 && inLove <= 0`, and the client's `getGrowingAge()` is the
+    /// watched byte (`EntityAgeable.java:86-89`) that the server clamps to -1, 0 or 1. An adult
+    /// on its breeding cooldown (1) passed as ready when only `isChild()` was tested.
+    #[test]
+    fn the_breeding_gate_is_shut_on_the_cooldown_byte() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        for (id, kind, age, ready) in [
+            (1, EntityType::Cow, Some(1), Some(false)),
+            (2, EntityType::Wolf, Some(1), Some(false)),
+            (3, EntityType::Ozelot, Some(1), Some(false)),
+            (4, EntityType::EntityHorse, Some(1), Some(false)),
+            // Controls: an adult off the cooldown is ready, a child is not, and a missing age or
+            // a villager (ageable, not an animal) has no answer.
+            (5, EntityType::Cow, Some(0), Some(true)),
+            (6, EntityType::Cow, Some(-1), Some(false)),
+            (7, EntityType::Cow, None, None),
+            (8, EntityType::Villager, Some(0), None),
+        ] {
+            spawn_ageable(&mut tracker, &mut world, id, kind, age);
+            assert_eq!(
+                tracker.get(id).unwrap().animal_breeding_ready(&world),
+                ready,
+                "{kind:?} at age {age:?}"
+            );
+        }
+        // The private love timer still shuts the gate of an adult off the cooldown.
+        tracker.by_network_id.get_mut(&5).unwrap().animal_in_love = 600;
+        assert_eq!(
+            tracker.get(5).unwrap().animal_breeding_ready(&world),
+            Some(false)
+        );
+    }
+
+    /// java18 `EntityAnimal.onLivingUpdate` (`EntityAnimal.java:45-48`; java17 `:45-48`) clears
+    /// `inLove` whenever `getGrowingAge() != 0`. After a breed the server puts both parents on
+    /// the cooldown (watched age 1), so their hearts stop at once; only a child's age used to
+    /// clear the timer, and the hearts (and a tamed ocelot's purring) ran out the 600 ticks.
+    #[test]
+    fn the_love_timer_clears_on_the_cooldown_byte_too() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        let cow = spawn_ageable(&mut tracker, &mut world, 1, EntityType::Cow, Some(0));
+        assert!(tracker.apply_client_animal_feed(&mut world, 1, cow, true, false));
+        let mut particles = Vec::new();
+        advance_animal_client_state(
+            &world,
+            tracker.by_network_id.get_mut(&1).unwrap(),
+            &mut particles,
+        );
+        assert_eq!(
+            tracker.get(1).unwrap().animal_in_love,
+            599,
+            "control: age 0 counts the timer down"
+        );
+
+        world
+            .ecs
+            .get::<&mut Metadata>(cow)
+            .unwrap()
+            .set(12, MetadataValue::Byte(1));
+        for _ in 0..20 {
+            advance_animal_client_state(
+                &world,
+                tracker.by_network_id.get_mut(&1).unwrap(),
+                &mut particles,
+            );
+        }
+        assert_eq!(tracker.get(1).unwrap().animal_in_love, 0);
+        assert!(
+            particles.iter().all(|event| event.particle_id != HEART),
+            "no hearts once the cooldown byte has arrived"
+        );
+    }
+
+    /// The application re-checks the age each edge needs (java18 `EntityAnimal.java:157`,
+    /// `:164`): love at age 0 only, the happy particles for a child only. A click with neither
+    /// edge (a tamed wolf eating before `EntityAnimal`) still answers for the stack decrement.
+    #[test]
+    fn a_local_feed_applies_only_the_edge_its_age_allows() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        let cooldown = spawn_ageable(&mut tracker, &mut world, 1, EntityType::Cow, Some(1));
+        assert!(!tracker.apply_client_animal_feed(&mut world, 1, cooldown, true, false));
+        assert!(!tracker.apply_client_animal_feed(&mut world, 1, cooldown, false, true));
+        assert_eq!(tracker.get(1).unwrap().animal_in_love, 0);
+
+        let wolf = spawn_ageable(&mut tracker, &mut world, 2, EntityType::Wolf, Some(0));
+        assert!(tracker.apply_client_animal_feed(&mut world, 2, wolf, false, false));
+        assert_eq!(tracker.get(2).unwrap().animal_in_love, 0);
+        assert_eq!(tracker.get(2).unwrap().animal_happy_ticks, 0);
+
+        let child = spawn_ageable(&mut tracker, &mut world, 3, EntityType::Cow, Some(-1));
+        assert!(!tracker.apply_client_animal_feed(&mut world, 3, child, true, false));
+        assert!(tracker.apply_client_animal_feed(&mut world, 3, child, false, true));
+        assert_eq!(tracker.get(3).unwrap().animal_happy_ticks, 40);
+
+        // A stale generation is refused whatever the edge.
+        assert!(!tracker.apply_client_animal_feed(&mut world, 2, cooldown, false, false));
+    }
+
+    /// `growing_age_zero` is `EntityAgeable.getGrowingAge() == 0` for the ten ageables (the
+    /// villager included) and has no answer for anything else or a missing age: a zombie's
+    /// index 12 is its child flag, not an age.
+    #[test]
+    fn growing_age_zero_reads_the_watched_age_of_ageables_only() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        for (id, kind, age, zero) in [
+            (1, EntityType::EntityHorse, Some(0), Some(true)),
+            (2, EntityType::EntityHorse, Some(1), Some(false)),
+            (3, EntityType::EntityHorse, Some(-1), Some(false)),
+            (4, EntityType::Villager, Some(0), Some(true)),
+            (5, EntityType::Cow, None, None),
+            (6, EntityType::Zombie, Some(0), None),
+        ] {
+            spawn_ageable(&mut tracker, &mut world, id, kind, age);
+            assert_eq!(
+                tracker.get(id).unwrap().growing_age_zero(&world),
+                zero,
+                "{kind:?} at age {age:?}"
+            );
+        }
+    }
+
     /// Every byte emitted by the vanilla `setEntityState` call sites is classified by its entity
     /// family. These controls make it hard to regress to the tempting but wrong global
     /// `opcode == 10`/`opcode == 3` dispatch: a sheep, TNT cart, egg, generic projectile, and
@@ -24695,6 +26761,7 @@ mod tests {
             &mut world,
             Some(LocalPlayerTarget {
                 position: DVec3::ZERO,
+                pos_y: 0.0,
                 eye_position: DVec3::new(0.0, 1.62, 0.0),
                 spectator: false,
                 width: 0.6,
@@ -24714,6 +26781,7 @@ mod tests {
 
         let far_away = LocalPlayerTarget {
             position: DVec3::new(100.0, 0.0, 100.0),
+            pos_y: 0.0,
             eye_position: DVec3::new(100.0, 1.62, 100.0),
             spectator: false,
             width: 0.6,
@@ -26324,6 +28392,7 @@ mod tests {
                 marker: false,
                 width,
                 height,
+                kept: None,
             };
 
             *tracker.particle_random_mut(1).unwrap() = JavaRandom::new(seed);
@@ -26404,6 +28473,7 @@ mod tests {
                 marker: false,
                 width: tracker.get(1).unwrap().width,
                 height: tracker.get(1).unwrap().height,
+                kept: None,
             },
             ArrowCollisionCandidate {
                 network_id: 2,
@@ -26413,6 +28483,7 @@ mod tests {
                 marker: false,
                 width: boat_width,
                 height: boat_height,
+                kept: None,
             },
             ArrowCollisionCandidate {
                 network_id: 3,
@@ -26422,6 +28493,7 @@ mod tests {
                 marker: false,
                 width: item_width,
                 height: item_height,
+                kept: None,
             },
         ];
         *tracker.particle_random_mut(1).unwrap() = JavaRandom::new(seed);
@@ -27556,9 +29628,11 @@ mod tests {
         );
     }
 
-    /// java: `EntityBoat.onUpdate` (`:263-290`, `:306-320`, `:448-457`) emits a speed-gated wake,
-    /// halves motion on the ground before drag, and turns toward travel by at most twenty
-    /// degrees. A stationary/slow boat is the negative control for the wake threshold.
+    /// java: `EntityBoat.onUpdate` (`:263-290`, `:306-320`) emits a speed-gated wake, halves
+    /// motion on the ground before drag, and leaves the rotation alone: the turn toward travel
+    /// and the pitch reset (`:437-460`) belong to the physics branch, not to the empty boat's
+    /// coasting (`:304-321`). A stationary/slow boat is the negative control for the wake
+    /// threshold.
     #[test]
     fn an_empty_boat_wake_and_ground_drag_follow_java_thresholds() {
         let mut world = World::new();
@@ -27588,8 +29662,11 @@ mod tests {
         );
         assert_eq!(velocity.y.to_bits(), 0.0_f64.to_bits());
         let rotation = *world.ecs.get::<&Rotation>(entity).unwrap();
-        assert_eq!(rotation.yaw, -20.0, "the 180-degree travel turn is clamped");
-        assert_eq!(rotation.pitch, 0.0, "boat pitch is reset by onUpdate");
+        assert_eq!(
+            rotation.yaw, 0.0,
+            "a coasting empty boat does not turn toward its travel"
+        );
+        assert_eq!(rotation.pitch, 23.0, "nor does it reset its pitch");
 
         let events = tracker.take_particle_events();
         assert_eq!(events.len(), 25, "1 + 0.4 * 60 wake iterations");
@@ -27677,6 +29754,61 @@ mod tests {
         );
     }
 
+    /// java: the five slices are tested with `World.isAABBInMaterial` (java18
+    /// `EntityBoat.java:251-261`, `World.java:2166-2205`; java17 `:194-204`, `:2163-2200`), which
+    /// looks at each water block's own level: over level 7 (its surface an eighth up the block) a
+    /// boat at 0.3 has no slice in the water and falls, over a source it rises.
+    #[test]
+    fn a_boat_floats_by_the_waters_own_level() {
+        for v5 in [false, true] {
+            let motion_over = |level: u8| {
+                let mut world = World::new();
+                world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+                let water = BlockState::new(
+                    block_by_name("flowing_water").expect("flowing_water"),
+                    level,
+                );
+                for x in -1..=1 {
+                    for z in -1..=1 {
+                        world.set_block(BlockPos::new(x, 1, z), water);
+                    }
+                }
+                let mut tracker = EntityTracker::new();
+                // y = 1 + 10/32: the lowest slice starts at 1.1875.
+                let boat = tracker.spawn(
+                    &mut world,
+                    1,
+                    TrackedKind::Type(EntityType::Boat),
+                    None,
+                    [0, 42, 0],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    Metadata::new(),
+                );
+                if v5 {
+                    assert!(tracker.init_v5(&world, 1, None));
+                }
+                tracker.set_local_boat_rider(Some(1));
+                tracker.tick_interpolation(&mut world);
+                let velocity = world.ecs.get::<&Velocity>(boat).unwrap().0;
+                velocity.y
+            };
+            // Every slice in the water: 0.007 up.
+            assert_eq!(
+                motion_over(0),
+                0.007_000_000_216_066_837 * 0.949_999_988_079_071,
+                "v5 {v5}"
+            );
+            // No slice in it: 0.04 down.
+            assert_eq!(
+                motion_over(7),
+                -0.039_999_999_105_930_33 * 0.949_999_988_079_071,
+                "v5 {v5}"
+            );
+        }
+    }
+
     /// java: an occupied boat still uses `moveEntity` against block geometry, but the hard
     /// horizontal-collision death/drop path is `!worldObj.isRemote` and therefore does not run
     /// on this client. The clipped cart remains alive and keeps zeroed horizontal motion.
@@ -27731,6 +29863,1147 @@ mod tests {
             tracker.get(1).is_some(),
             "server-only death/drop does not run remotely"
         );
+    }
+
+    /// java: both `EntityBoat.onUpdate` branches that turn the boat end with `setRotation`
+    /// (java18 `:302`, `:460`; java17 `:253`, `:409`), which stores `yaw % 360.0F` and
+    /// `pitch % 360.0F` (java18 `Entity.java:366-370`, java17 `:243-247`). A ridden boat turning
+    /// past a full circle and an empty boat easing across it keep a yaw inside (-360, 360), in
+    /// both versions.
+    #[test]
+    fn a_turning_boat_keeps_its_yaw_within_a_circle() {
+        for v5 in [false, true] {
+            // Ridden: heading 0 (moving towards -X) from yaw 350 turns it to 360, stored as 0.
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            let ridden = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 0, 0],
+                350.0,
+                0.0,
+                DVec3::new(-0.3, 0.0, 0.0),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            tracker.set_local_boat_rider(Some(1));
+            tracker.tick_interpolation(&mut world);
+            let yaw = world.ecs.get::<&Rotation>(ridden).unwrap().yaw;
+            assert_eq!(yaw.to_bits(), 0.0_f32.to_bits(), "v5 {v5}: 360 % 360");
+
+            // Empty: a packet yaw of 5 from 355 eases +10 over eight ticks; the fourth step
+            // reaches 360, stored as 0, and the ease then ends at 5, not 365.
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            let empty = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 0, 0],
+                355.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+                assert!(tracker.apply_teleport_v5(&mut world, 1, [0, 0, 0], 5.0, 0.0));
+            } else {
+                assert!(tracker.apply_teleport(&mut world, 1, [0, 0, 0], 5.0, 0.0));
+            }
+            let mut seen = Vec::new();
+            for _ in 0..BOAT_PACKET_INTERPOLATION_TICKS {
+                tracker.tick_interpolation(&mut world);
+                seen.push(world.ecs.get::<&Rotation>(empty).unwrap().yaw);
+            }
+            assert_eq!(seen[3], 0.0, "v5 {v5}: {seen:?}");
+            assert_eq!(seen[7], 5.0, "v5 {v5}: {seen:?}");
+        }
+    }
+
+    /// java: the physics branch moves a boat with `moveEntity`, which offsets the boat's own box
+    /// and puts the boat at the box's midpoint (java18 `Entity.moveEntity:704-719`,
+    /// `resetPositionToBB:941-946`; java17 `:567-598`, `:695-697`); only `setPosition` builds a
+    /// box from the position. Two diagonal ticks from x = z = 0.5 land on Java's values, which a
+    /// box rebuilt from the position every tick misses by an ulp on both axes. The local player
+    /// collides with that same box, and a 1.8.9 ridden-teleport snap builds a new one.
+    #[test]
+    fn a_ridden_boat_moves_its_own_bounding_box() {
+        for v5 in [false, true] {
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            let (vx, vz) = (0.192_765, -0.080_587);
+            let boat = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [16, 0, 16],
+                0.0,
+                0.0,
+                DVec3::new(vx, 0.0, vz),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            tracker.set_local_boat_rider(Some(1));
+            tracker.tick_interpolation(&mut world);
+            tracker.tick_interpolation(&mut world);
+
+            // Java's edges: the spawn's box (0.5 -/+ 0.75), offset by each tick's motion.
+            let drag = 0.990_000_009_536_743_2;
+            let (min_x, max_x) = ((-0.25 + vx) + vx * drag, (1.25 + vx) + vx * drag);
+            let (min_z, max_z) = ((-0.25 + vz) + vz * drag, (1.25 + vz) + vz * drag);
+            let position = world.ecs.get::<&Position>(boat).unwrap().0;
+            assert_eq!(position.x, (min_x + max_x) / 2.0, "v5 {v5}");
+            assert_eq!(position.z, (min_z + max_z) / 2.0, "v5 {v5}");
+            // A box rebuilt every tick: x 0.8836023518383505, z 0.33963186923146255.
+            assert_eq!(position.x, 0.883_602_351_838_350_3, "v5 {v5}");
+            assert_eq!(position.z, 0.339_631_869_231_462_5, "v5 {v5}");
+
+            let collision = |tracker: &EntityTracker, world: &World| {
+                tracker.collision_candidates(world, -1, &PlayerList::new())[0]
+                    .collision_box
+                    .expect("a boat is solid")
+            };
+            let bb = collision(&tracker, &world);
+            assert_eq!(
+                (bb.min.x, bb.max.x, bb.min.z, bb.max.z),
+                (min_x, max_x, min_z, max_z),
+                "v5 {v5}: the local player collides with the moved box"
+            );
+
+            if !v5 {
+                assert!(tracker.apply_teleport(&mut world, 1, [8 * 32, 0, 0], 0.0, 0.0));
+                let bb = collision(&tracker, &world);
+                assert_eq!((bb.min.x, bb.max.x), (7.25, 8.75), "the snap's setPosition");
+            }
+        }
+    }
+
+    /// `EntityFishHook.onUpdate` (java18 `:354`, java17 `:327`) asks `isAABBInMaterial` for each
+    /// fifth of the hook: in flowing water only those under the water's own surface count.
+    #[test]
+    fn a_hook_floats_by_the_waters_own_level() {
+        let fraction = |level: u8, bottom: f64| {
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            let water = BlockState::new(block_by_name("flowing_water").expect("water"), level);
+            world.set_block(BlockPos::new(0, 1, 0), water);
+            let bb = Aabb::from_bounds(0.375, bottom, 0.375, 0.625, bottom + 0.25, 0.625);
+            fishing_bobber_water_fraction(&world, &bb)
+        };
+        // Slices 0.05 high from 1.375: level 4 stands at 1.5, so three start in it.
+        assert_eq!(fraction(4, 1.375), 0.2 + 0.2 + 0.2);
+        assert_eq!(fraction(0, 1.375), 0.2 + 0.2 + 0.2 + 0.2 + 0.2);
+        assert_eq!(fraction(8, 1.375), 0.2 + 0.2 + 0.2 + 0.2 + 0.2);
+        assert_eq!(fraction(7, 1.375), 0.0);
+        assert_eq!(fraction(7, 1.0625), 0.2 + 0.2);
+    }
+
+    /// java18 `Entity.moveEntity:851-854` hands a vertical collision to the block 0.2 below, and
+    /// `BlockSlime.onLanded` (`:44-54`) turns the fall around where every other block ends it: a
+    /// boat the client moves bounces, whatever else its box rests on (its centre decides; carpet on
+    /// the slime is the block below), and a ceiling over slime does not stop it. 1.7.10 ends the
+    /// motion (java17 `Entity.java:709-712`).
+    #[test]
+    fn a_simulated_boat_bounces_on_slime() {
+        let drag = 0.949_999_988_079_071;
+        let land = |v5: bool, floor: &[(i32, &str)], above: Option<&str>, motion_y: f64| {
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            let block = |name: &str| BlockState::new(block_by_name(name).expect(name), 0);
+            for &(x, name) in floor {
+                for z in -1..=1 {
+                    world.set_block(BlockPos::new(x, 1, z), block(name));
+                    if let Some(name) = above {
+                        world.set_block(BlockPos::new(x, 2, z), block(name));
+                    }
+                }
+            }
+            let mut tracker = EntityTracker::new();
+            // Box bottom 2 + 2/32 (2.125 on carpet), centred in the cell 0.
+            let boat = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [16, 66 + if above.is_some() { 2 } else { 0 }, 16],
+                0.0,
+                0.0,
+                DVec3::new(0.0, motion_y, 0.0),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            tracker.set_local_boat_rider(Some(1));
+            tracker.tick_interpolation(&mut world);
+            let velocity = world.ecs.get::<&Velocity>(boat).unwrap().0;
+            velocity.y
+        };
+        let slime = [(-1, "slime"), (0, "slime"), (1, "slime")];
+        // The tick's own 0.04 down first.
+        let fall = 0.3 + 0.039_999_999_105_930_33;
+        assert_eq!(land(false, &slime, None, -0.3), fall * drag);
+        assert_eq!(land(true, &slime, None, -0.3), 0.0, "no onLanded in 1.7.10");
+        let stone_under_the_centre = [(-1, "slime"), (0, "stone"), (1, "slime")];
+        assert_eq!(land(false, &stone_under_the_centre, None, -0.3), 0.0);
+        let slime_under_the_centre = [(-1, "stone"), (0, "slime"), (1, "stone")];
+        assert_eq!(
+            land(false, &slime_under_the_centre, None, -0.3),
+            fall * drag
+        );
+        // On carpet the block 0.2 below is the slime; 1.7.10's carpet has no height.
+        assert_eq!(land(false, &slime, Some("carpet"), -0.3), fall * drag);
+        assert_eq!(
+            land(false, &slime, None, -0.01),
+            0.0 + (0.01 + 0.039_999_999_105_930_33) * -drag
+        );
+    }
+
+    /// The slime block's other callers: a dropped item bounces and is not slowed (its
+    /// `canTriggerWalking()` is false, java18 `EntityItem.java:61-64`), a firework rocket resting on
+    /// slime keeps `0.4 + |motionY| * 0.2` of its X and Z motion (the base class's is true), as a
+    /// hook would (java18 `Entity.java:851-870`, `BlockSlime.java:44-69`). In a 1.7.10 world neither
+    /// happens.
+    #[test]
+    fn a_client_moved_entity_bounces_and_slows_on_slime() {
+        let land = |kind: EntityType, v5: bool, motion: DVec3| {
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            let slime = BlockState::new(block_by_name("slime").expect("slime"), 0);
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    world.set_block(BlockPos::new(x, 1, z), slime);
+                }
+            }
+            let mut tracker = EntityTracker::new();
+            let entity = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(kind),
+                None,
+                [16, 64, 16],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            world.ecs.get::<&mut Velocity>(entity).unwrap().0 = motion;
+            tracker.tick_interpolation(&mut world);
+            let velocity = world.ecs.get::<&Velocity>(entity).unwrap().0;
+            velocity
+        };
+        let item = land(EntityType::Item, false, DVec3::new(0.1, -0.3, 0.0));
+        // Up at 0.34 (0.04 of gravity), then the item's own drag and bounce.
+        let up = 0.3 + 0.039_999_999_105_930_33;
+        assert_eq!(item.y, up * 0.980_000_019_073_486_3 * -0.5);
+        let sliding = 0.1 * f64::from(0.8_f32 * 0.98);
+        assert_eq!(item.x, sliding, "slime's slipperiness, no slowing");
+        assert_eq!(
+            land(EntityType::Item, true, DVec3::new(0.1, -0.3, 0.0)).y,
+            0.0
+        );
+
+        let rocket = |v5: bool| {
+            land(
+                EntityType::FireworksRocketEntity,
+                v5,
+                DVec3::new(0.1, -0.09, 0.0),
+            )
+        };
+        // 0.04 of thrust: it comes down at 0.05 and bounces, slowed by 0.4 + 0.05 * 0.2.
+        let down: f64 = -0.09 + 0.04;
+        let kept = 0.4 + down.abs() * 0.2;
+        assert_eq!(rocket(false), DVec3::new(0.1 * 1.15 * kept, -down, 0.0));
+        assert_eq!(rocket(true), DVec3::new(0.1 * 1.15, 0.0, 0.0));
+    }
+
+    /// java18 `NetHandlerPlayClient.handleEntityAttach:980-1000` (java17 `:789-806`): an S1B puts
+    /// the boat it names back to an empty one before it looks for its rider, so one for a rider the
+    /// client does not know (out of its view) does too, where the rider's own link is nothing.
+    #[test]
+    fn a_boat_taken_by_an_unknown_rider_is_an_empty_one() {
+        use mc_protocol::play::s2c::{AttachType, EntityAttach};
+
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        for id in [1, 2] {
+            tracker.spawn(
+                &mut world,
+                id,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 64, 96 * id],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+        }
+        tracker.set_local_boat_rider(Some(1));
+        tracker.set_local_boat_rider(None);
+        let empty = |tracker: &EntityTracker| tracker.get(1).unwrap().boat.unwrap().empty;
+        assert!(!empty(&tracker), "leaving does not empty it");
+        let mut attach = |tracker: &mut EntityTracker, vehicle: i32, kind: AttachType| {
+            assert!(!tracker.apply_entity_attach(
+                &mut world,
+                &EntityAttach {
+                    entity_id: 77,
+                    vehicle_entity_id: vehicle,
+                    attach_type: kind,
+                },
+            ));
+        };
+        attach(&mut tracker, 2, AttachType::Vehicle);
+        attach(&mut tracker, 1, AttachType::Leash);
+        attach(&mut tracker, -1, AttachType::Vehicle);
+        assert!(!empty(&tracker));
+        attach(&mut tracker, 1, AttachType::Vehicle);
+        assert!(empty(&tracker));
+        assert_eq!(tracker.get(1).unwrap().rider_id(0), None);
+    }
+
+    /// java18 `NetHandlerPlayClient.handleEntityAttach:971` (java17 `:779`) looks the vehicle up by
+    /// its id, whatever its sign: a skull with the id -1 seats its rider, and only a -1 that no
+    /// entity has makes it get off. The same for what a mob is leashed to.
+    #[test]
+    fn a_vehicle_with_the_id_minus_one_is_a_vehicle() {
+        use mc_protocol::play::s2c::{AttachType, EntityAttach};
+
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        let attach = |tracker: &mut EntityTracker, world: &mut World, vehicle: i32, kind| {
+            assert!(tracker.apply_entity_attach(
+                world,
+                &EntityAttach {
+                    entity_id: 44,
+                    vehicle_entity_id: vehicle,
+                    attach_type: kind,
+                },
+            ));
+        };
+        let spawn = |tracker: &mut EntityTracker, world: &mut World, id: i32, kind| {
+            tracker.spawn(
+                world,
+                id,
+                TrackedKind::Type(kind),
+                None,
+                [0, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+        };
+        spawn(&mut tracker, &mut world, 44, EntityType::Pig);
+        spawn(&mut tracker, &mut world, -3, EntityType::WitherSkull);
+        attach(&mut tracker, &mut world, -3, AttachType::Vehicle);
+        assert_eq!(tracker.get(44).unwrap().riding_entity(), Some(-3));
+        // Nobody has the id -1 yet.
+        attach(&mut tracker, &mut world, -1, AttachType::Vehicle);
+        assert_eq!(tracker.get(44).unwrap().riding_entity(), None);
+        attach(&mut tracker, &mut world, -1, AttachType::Leash);
+        assert_eq!(tracker.get(44).unwrap().leashed_to(), None);
+
+        spawn(&mut tracker, &mut world, -1, EntityType::WitherSkull);
+        attach(&mut tracker, &mut world, -1, AttachType::Vehicle);
+        assert_eq!(tracker.get(44).unwrap().riding_entity(), Some(-1));
+        attach(&mut tracker, &mut world, -1, AttachType::Leash);
+        assert_eq!(tracker.get(44).unwrap().leashed_to(), Some(-1));
+    }
+
+    /// `Entity.riddenByEntity` is one slot: the last to get on takes it, anyone who gets off
+    /// empties it (java18 `Entity.mountEntity:1975-2011`), and at its turn in the world's walk a
+    /// rider the slot does not name lets go and empties it (java18 `World.java:1683-1692`; java17
+    /// `:1703-1712`). So two riders of one boat are both off it within two ticks, the local player
+    /// included, whose turn comes first.
+    #[test]
+    fn a_vehicle_carries_one_rider() {
+        use mc_protocol::play::s2c::{AttachType, EntityAttach};
+
+        let scene = || {
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            for (id, kind) in [
+                (1, TrackedKind::Type(EntityType::Boat)),
+                (2, TrackedKind::Player),
+                (3, TrackedKind::Player),
+                (4, TrackedKind::Type(EntityType::Boat)),
+            ] {
+                tracker.spawn(
+                    &mut world,
+                    id,
+                    kind,
+                    (kind == TrackedKind::Player)
+                        .then(|| uuid::Uuid::from_u128(id.unsigned_abs().into())),
+                    [64 * id, 64, 0],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    Metadata::new(),
+                );
+            }
+            (world, tracker)
+        };
+        let attach = |tracker: &mut EntityTracker, world: &mut World, rider: i32, vehicle: i32| {
+            assert!(tracker.apply_entity_attach(
+                world,
+                &EntityAttach {
+                    entity_id: rider,
+                    vehicle_entity_id: vehicle,
+                    attach_type: AttachType::Vehicle,
+                },
+            ));
+        };
+        // Who the boat names (9: the local player), and what its two riders name.
+        let links = |tracker: &EntityTracker| {
+            (
+                tracker.get(1).unwrap().rider_id(9),
+                tracker.get(2).unwrap().riding_entity(),
+                tracker.get(3).unwrap().riding_entity(),
+            )
+        };
+
+        let (mut world, mut tracker) = scene();
+        attach(&mut tracker, &mut world, 2, 1);
+        attach(&mut tracker, &mut world, 3, 1);
+        assert_eq!(links(&tracker), (Some(3), Some(1), Some(1)));
+        tracker.tick_interpolation(&mut world);
+        assert_eq!(links(&tracker), (None, None, None), "2 lets go, then 3");
+
+        // The later one's turn first: it goes a tick later.
+        let (mut world, mut tracker) = scene();
+        attach(&mut tracker, &mut world, 3, 1);
+        attach(&mut tracker, &mut world, 2, 1);
+        tracker.tick_interpolation(&mut world);
+        assert_eq!(links(&tracker), (None, Some(1), None));
+        tracker.tick_interpolation(&mut world);
+        assert_eq!(links(&tracker), (None, None, None));
+
+        // The local player takes the slot and loses it at the other's turn.
+        let (mut world, mut tracker) = scene();
+        attach(&mut tracker, &mut world, 2, 1);
+        tracker.set_local_boat_rider(Some(1));
+        assert_eq!(links(&tracker), (Some(9), Some(1), None));
+        assert!(tracker.carries_local_rider(1));
+        tracker.tick_interpolation(&mut world);
+        assert_eq!(links(&tracker), (None, None, None));
+        assert!(!tracker.carries_local_rider(1));
+
+        // Someone who gets off empties it, though another sits in it; so does one who goes.
+        for gone in [false, true] {
+            let (mut world, mut tracker) = scene();
+            attach(&mut tracker, &mut world, 2, 1);
+            attach(&mut tracker, &mut world, 3, 1);
+            if gone {
+                assert!(tracker.despawn(&mut world, 2));
+                assert_eq!(tracker.get(1).unwrap().rider_id(9), None);
+            } else {
+                attach(&mut tracker, &mut world, 2, -1);
+                assert_eq!(links(&tracker), (None, None, Some(1)));
+            }
+            tracker.tick_interpolation(&mut world);
+            assert_eq!(tracker.get(3).unwrap().riding_entity(), None);
+        }
+        let (mut world, mut tracker) = scene();
+        tracker.set_local_boat_rider(Some(1));
+        attach(&mut tracker, &mut world, 2, 1);
+        assert!(!tracker.carries_local_rider(1));
+        tracker.set_local_boat_rider(Some(4));
+        assert_eq!(links(&tracker), (None, Some(1), None));
+        assert!(tracker.carries_local_rider(4));
+
+        // One rider alone stays; a boat that took a dead one's id has nobody on it.
+        let (mut world, mut tracker) = scene();
+        attach(&mut tracker, &mut world, 2, 1);
+        tracker.set_local_boat_rider(Some(4));
+        tracker.tick_interpolation(&mut world);
+        assert_eq!(links(&tracker), (Some(2), Some(1), None));
+        assert!(tracker.carries_local_rider(4));
+        assert!(tracker.despawn(&mut world, 4));
+        tracker.spawn(
+            &mut world,
+            4,
+            TrackedKind::Type(EntityType::Boat),
+            None,
+            [0, 64, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        attach(&mut tracker, &mut world, 3, 4);
+        tracker.set_local_boat_rider(None);
+        assert_eq!(tracker.get(4).unwrap().rider_id(9), Some(3));
+    }
+
+    /// `EntityBoat.updateFallState` (java18 `:531-564`, java17 `:474-507`): a boat the client moves
+    /// that fell more than 3 blocks and lands calls `fall` on the local player it carries; water
+    /// (its own, or the block below it as it falls) and webs end a fall, a fall of 3 blocks or
+    /// less is kept and added to, and a boat nobody sits in calls nobody.
+    #[test]
+    fn a_landing_boat_calls_fall_on_its_rider() {
+        // Lets it fall at 0.5 a tick from `height` above the floor, `hops` times: the falls it
+        // ended.
+        let run = |v5: bool, height: f64, web: bool, ridden: bool, floor: &str, hops: i32| {
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            let block = |name: &str| BlockState::new(block_by_name(name).expect(name), 0);
+            for x in 6..10 {
+                for z in 6..10 {
+                    world.set_block(BlockPos::new(x, 9, z), block(floor));
+                }
+            }
+            if web {
+                world.set_block(BlockPos::new(8, 12, 8), block("web"));
+            }
+            let mut tracker = EntityTracker::new();
+            let boat = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [8 * 32 + 16, 10 * 32, 8 * 32 + 16],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            tracker.set_local_boat_rider(Some(1));
+            if !ridden {
+                tracker.set_local_boat_rider(None);
+            }
+            let mut falls = Vec::new();
+            for _ in 0..hops {
+                let start = DVec3::new(8.5, 10.0 + height, 8.5);
+                world.ecs.get::<&mut Position>(boat).unwrap().0 = start;
+                for _ in 0..40 {
+                    // The tick's own 0.04 down comes on top.
+                    let fall = DVec3::new(0.0, -0.5 + 0.039_999_999_105_930_33, 0.0);
+                    world.ecs.get::<&mut Velocity>(boat).unwrap().0 = fall;
+                    tracker.tick_interpolation(&mut world);
+                    falls.extend(tracker.take_local_fall());
+                }
+            }
+            falls
+        };
+        for v5 in [false, true] {
+            // The move that lands counts nothing.
+            assert_eq!(run(v5, 4.25, false, true, "stone", 1), [4.0], "v5 {v5}");
+            let none = Vec::<f32>::new();
+            assert_eq!(run(v5, 4.25, false, false, "stone", 1), none, "left");
+            assert_eq!(run(v5, 3.25, false, true, "stone", 1), none, "3 blocks");
+            // The second fall starts at half speed, off the ground, and counts all of its way.
+            let added = run(v5, 2.25, false, true, "stone", 2);
+            assert_eq!(added, [4.25], "two and two");
+            assert_eq!(run(v5, 4.25, true, true, "stone", 1), none, "through a web");
+            assert_eq!(run(v5, 4.25, false, true, "water", 1), none, "into water");
+        }
+    }
+
+    /// java18 `World.getCollidingBoundingBoxes:1271-1303`: to a mover inside the world border every
+    /// cell outside it is stone. So a boat the client moves stops at the border; one outside it is
+    /// let in, and held once it is a block inside the edge (`World.isInsideBorder:1335-1358`,
+    /// the boat's own `isOutsideBorder`). An empty boat coasts through, as `setPosition` does.
+    #[test]
+    fn a_simulated_boat_meets_the_world_border() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        // The edges are at x = -2 and 2.
+        tracker.set_collision_border(Some(CollisionBorder::new(0.0, 0.0, 4.0, 29_999_984)));
+        let boat = tracker.spawn(
+            &mut world,
+            1,
+            TrackedKind::Type(EntityType::Boat),
+            None,
+            [32, 320, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        let x = |world: &World| world.ecs.get::<&Position>(boat).unwrap().0.x;
+        let push = |world: &World, x: f64| {
+            world.ecs.get::<&mut Velocity>(boat).unwrap().0 = DVec3::new(x, 0.0, 0.0);
+        };
+        push(&world, 0.35);
+        tracker.tick_interpolation(&mut world);
+        assert!(
+            x(&world) > 1.34,
+            "an empty boat's setPosition has no border"
+        );
+
+        world.ecs.get::<&mut Position>(boat).unwrap().0 = DVec3::new(1.0, 10.0, 0.0);
+        tracker.set_local_boat_rider(Some(1));
+        push(&world, 0.35);
+        tracker.tick_interpolation(&mut world);
+        assert_eq!(x(&world), 1.25, "the boat's side stops at the edge");
+
+        // Beyond the edge and its one-block margin the boat is outside: nothing stops it on the
+        // way in, until it is a block inside the edge; then the border holds it again.
+        world.ecs.get::<&mut Position>(boat).unwrap().0 = DVec3::new(3.5, 10.0, 0.0);
+        for _ in 0..20 {
+            if x(&world) > 0.8 {
+                push(&world, -0.3);
+                tracker.tick_interpolation(&mut world);
+            }
+        }
+        assert!(x(&world) <= 0.8, "let in from outside");
+        for _ in 0..20 {
+            push(&world, 0.35);
+            tracker.tick_interpolation(&mut world);
+        }
+        assert!((x(&world) - 1.25).abs() < 1e-9, "held again: {}", x(&world));
+
+        // Negative control: without a border the boat leaves.
+        tracker.set_collision_border(None);
+        for _ in 0..4 {
+            push(&world, 0.35);
+            tracker.tick_interpolation(&mut world);
+        }
+        assert!(x(&world) > 2.0);
+    }
+
+    /// java: `World.getCollidingBoundingBoxes` gives a moving boat every nearby entity's box,
+    /// `EntityBoat.getCollisionBox(other)` being the other's own box (java17
+    /// `World.java:1337-1357`, java18 `World.java:1309-1332`). So a boat the client moves (here
+    /// one the local player got off) rising under a player standing on it stops there, whether
+    /// the player is the local one or a remote one. 1.8.9's query skips spectators
+    /// (`NOT_SPECTATING`), 1.7.10's skips nobody.
+    #[test]
+    fn a_simulated_boat_rising_under_a_player_stops() {
+        use mc_protocol::play::s2c::{AddPlayerEntry, GameMode, PlayerListItem};
+
+        let board = crate::sync::scoreboard::Scoreboard::new();
+        // The boat's top is at 0.6F; the local player stands on it, a remote player (at the
+        // wire's 20/32) a little above it.
+        let top = f64::from(0.6_f32);
+        let standing = Aabb::from_bounds(-0.3, top, -0.3, 0.3, top + 1.8, 0.3);
+        let rise = |v5: bool, local: bool, remote: Option<GameMode>| {
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            let boat = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 0, 0],
+                0.0,
+                0.0,
+                DVec3::new(0.0, 0.1, 0.0),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            tracker.set_local_boat_rider(Some(1));
+            tracker.set_local_boat_rider(None);
+            let mut players = PlayerList::new();
+            if let Some(game_mode) = remote {
+                tracker.spawn(
+                    &mut world,
+                    2,
+                    TrackedKind::Player,
+                    Some(Uuid::from_u128(2)),
+                    [0, 20, 0],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    Metadata::new(),
+                );
+                players
+                    .apply(&PlayerListItem::AddPlayer(vec![AddPlayerEntry {
+                        uuid: Uuid::from_u128(2),
+                        username: "rider".to_owned(),
+                        properties: Vec::new(),
+                        game_mode,
+                        ping: 0,
+                        display_name: None,
+                    }]))
+                    .expect("valid tab row");
+            }
+            let teams = ArrowTeamView {
+                scoreboard: &board,
+                local_entity_id: 7,
+                local_username: "Me",
+                local_box: local.then_some(standing),
+                local_disable_damage: false,
+                local_rotation: (0.0, 0.0),
+            };
+            tracker
+                .tick_interpolation_with_local_player_in_dimension_and_weather_with_riders_and_teams(
+                    &mut world,
+                    None,
+                    &players,
+                    0,
+                    false,
+                    None,
+                    None,
+                    Some(teams),
+                );
+            let position = world.ecs.get::<&Position>(boat).unwrap().0;
+            position.y
+        };
+        // In the air: 0.1 up, less the 0.04 of a boat out of water.
+        let free = 0.1 - 0.039_999_999_105_930_33;
+        for v5 in [false, true] {
+            assert_eq!(rise(v5, false, None), free, "v5 {v5}: nobody above");
+            assert_eq!(rise(v5, true, None), 0.0, "v5 {v5}: the local player");
+            assert_eq!(
+                rise(v5, false, Some(GameMode::Survival)),
+                0.625 - top,
+                "v5 {v5}: a remote player"
+            );
+            let spectator = rise(v5, false, Some(GameMode::Spectator));
+            assert_eq!(
+                spectator,
+                if v5 { 0.625 - top } else { free },
+                "v5 {v5}: a spectator"
+            );
+        }
+    }
+
+    /// java: `Entity.moveEntity` ends with `doBlockCollisions()` (java18 `Entity.java:897`,
+    /// java17 `:767`): a web the entity overlaps calls `setInWeb()` (`BlockWeb:26-29`), and the
+    /// next move is scaled to a quarter across and a twentieth up and down, its motion stopped
+    /// (java18 `Entity.java:612-620`, java17 `:474-483`); soul sand keeps 0.4 of the motion on X
+    /// and Z (`BlockSoulSand:29-33`). Here for a dropped item, in both versions.
+    #[test]
+    fn a_client_moved_entity_is_held_by_webs_and_slowed_by_soul_sand() {
+        let item = |world: &mut World, tracker: &mut EntityTracker, v5: bool, y: i32| {
+            let entity = tracker.spawn(
+                world,
+                1,
+                TrackedKind::Type(EntityType::Item),
+                None,
+                [16, y, 16],
+                0.0,
+                0.0,
+                DVec3::new(0.1, 0.0, 0.0),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(world, 1, None));
+            }
+            entity
+        };
+        let state = |name: &str| BlockState::new(block_by_name(name).unwrap(), 0);
+        assert_eq!(block_by_name("web"), Some(mc_data::BlockId(WEB_BLOCK)));
+        assert_eq!(
+            block_by_name("soul_sand"),
+            Some(mc_data::BlockId(SOUL_SAND_BLOCK))
+        );
+        for v5 in [false, true] {
+            // A web: the first move ends in it, the second is a twentieth of its fall and stops.
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            world.set_block(BlockPos::new(0, 64, 0), state("web"));
+            let mut tracker = EntityTracker::new();
+            let webbed = item(&mut world, &mut tracker, v5, 64 * 32 + 16);
+            tracker.tick_interpolation(&mut world);
+            let p1 = world.ecs.get::<&Position>(webbed).unwrap().0;
+            let v1 = world.ecs.get::<&Velocity>(webbed).map(|v| v.0).unwrap();
+            tracker.tick_interpolation(&mut world);
+            let p2 = world.ecs.get::<&Position>(webbed).unwrap().0;
+            let v2 = world.ecs.get::<&Velocity>(webbed).map(|v| v.0).unwrap();
+            assert_eq!(v2, DVec3::ZERO, "v5 {v5}: the web stops it");
+            assert_eq!(
+                p2.y,
+                p1.y + (v1.y - 0.039_999_999_105_930_33) * 0.050_000_000_745_058_06,
+                "v5 {v5}: a twentieth of the fall"
+            );
+
+            // Soul sand under an item: 0.4 of its X motion, then the ground friction of the
+            // block under the soul sand.
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            world.set_block(BlockPos::new(0, 63, 0), state("stone"));
+            world.set_block(BlockPos::new(0, 64, 0), state("soul_sand"));
+            let mut tracker = EntityTracker::new();
+            // Box bottom 64.875, on the soul sand's top.
+            let slowed = item(&mut world, &mut tracker, v5, 64 * 32 + 28);
+            tracker.by_network_id.get_mut(&1).unwrap().on_ground = true;
+            tracker.tick_interpolation(&mut world);
+            let v = world.ecs.get::<&Velocity>(slowed).map(|v| v.0).unwrap();
+            assert_eq!(
+                v.x,
+                0.1 * 0.4 * f64::from(0.6_f32 * 0.98),
+                "v5 {v5}: soul sand"
+            );
+        }
+    }
+
+    /// java: `Entity.doBlockCollisions` (java18 `Entity.java:953-976`, java17 `:813-842`) calls
+    /// `BlockCactus.onEntityCollidedWithBlock` for each cactus cell a client-moved item or XP orb
+    /// overlaps, and its `attackEntityFrom(cactus, 1.0F)` runs on a client too (`EntityItem`
+    /// java18 `:279-301`, java17 `:215-237`; `EntityXPOrb` java18 `:189-207`, java17
+    /// `:164-182`): the fifth tick on a cactus takes the last of its health of 5 and removes it,
+    /// in both versions. Falling through an empty cell (the control) removes nothing.
+    #[test]
+    fn a_cactus_removes_a_client_moved_item_or_xp_orb_on_the_fifth_tick() {
+        let cactus = BlockState::new(block_by_name("cactus").unwrap(), 0);
+        assert_eq!(cactus.block(), mc_data::BlockId(CACTUS_BLOCK));
+        for kind in [EntityType::Item, EntityType::XPOrb] {
+            for v5 in [false, true] {
+                for with_cactus in [true, false] {
+                    let mut world = World::new();
+                    world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+                    if with_cactus {
+                        world.set_block(BlockPos::new(0, 64, 0), cactus);
+                    }
+                    let mut tracker = EntityTracker::new();
+                    // Box bottom 64.96875: in the cactus cell, above its top (64.9375).
+                    tracker.spawn(
+                        &mut world,
+                        1,
+                        TrackedKind::Type(kind),
+                        None,
+                        [16, 64 * 32 + 31, 16],
+                        0.0,
+                        0.0,
+                        DVec3::ZERO,
+                        Metadata::new(),
+                    );
+                    if v5 {
+                        assert!(tracker.init_v5(&world, 1, None));
+                    }
+                    for _ in 0..4 {
+                        tracker.tick_interpolation(&mut world);
+                    }
+                    assert!(
+                        tracker.get(1).is_some(),
+                        "{kind:?}, v5 {v5}: one health left"
+                    );
+                    tracker.tick_interpolation(&mut world);
+                    assert_eq!(
+                        tracker.get(1).is_none(),
+                        with_cactus,
+                        "{kind:?}, v5 {v5}, cactus {with_cactus}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// java: `Entity.moveEntity` ends with `isFlammableWithin(box.contract(0.001))` ->
+    /// `dealFireDamage(1)` (java18 `Entity.java:909-911`, java17 `:779-781`), which `EntityItem`
+    /// and `EntityXPOrb` override as `attackEntityFrom(inFire, 1.0F)` with no remote check (java18
+    /// `EntityItem.java:271-274`, `EntityXPOrb.java:181-184`; java17 `EntityItem.java:210-213`,
+    /// `EntityXPOrb.java:159-162`); `Entity.onEntityUpdate`'s lava test deals 4 more
+    /// (`setOnFireFromLava`, java18 `Entity.java:508-512`, `:539-546`; java17 `:395-399`,
+    /// `:420-427`), to an orb as to an item. So in both versions an item or an orb in fire loses a
+    /// point a tick and is gone after its fifth tick there, and one in lava after its first (box
+    /// bottom 64.25: both versions' lava boxes reach the lava cell); one on the floor next to
+    /// nothing (the control) keeps its health of 5.
+    #[test]
+    fn fire_and_lava_remove_a_client_moved_item_or_xp_orb() {
+        let state = |name: &str| BlockState::new(block_by_name(name).unwrap(), 0);
+        let health = |tracker: &EntityTracker| {
+            tracker
+                .get(1)
+                .map(|tracked| match tracked.kind.entity_type() {
+                    Some(EntityType::Item) => tracked.dropped_item_health,
+                    _ => tracked.xp_orb_health,
+                })
+        };
+        for kind in [EntityType::Item, EntityType::XPOrb] {
+            for v5 in [false, true] {
+                for (hazard, y, gone_after) in [
+                    (Some("fire"), 64 * 32, 5),
+                    (Some("lava"), 64 * 32 + 8, 1),
+                    (None, 64 * 32, 0),
+                ] {
+                    let mut world = World::new();
+                    world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+                    world.set_block(BlockPos::new(0, 63, 0), state("stone"));
+                    if let Some(hazard) = hazard {
+                        world.set_block(BlockPos::new(0, 64, 0), state(hazard));
+                    }
+                    let mut tracker = EntityTracker::new();
+                    tracker.spawn(
+                        &mut world,
+                        1,
+                        TrackedKind::Type(kind),
+                        None,
+                        [16, y, 16],
+                        0.0,
+                        0.0,
+                        DVec3::ZERO,
+                        Metadata::new(),
+                    );
+                    if v5 {
+                        assert!(tracker.init_v5(&world, 1, None));
+                    }
+                    let case = format!("{kind:?}, v5 {v5}, {hazard:?}");
+                    if gone_after == 0 {
+                        for _ in 0..5 {
+                            tracker.tick_interpolation(&mut world);
+                        }
+                        assert_eq!(health(&tracker), Some(5), "{case}");
+                        continue;
+                    }
+                    for _ in 1..gone_after {
+                        tracker.tick_interpolation(&mut world);
+                    }
+                    assert_eq!(health(&tracker), Some(6 - gone_after), "{case}");
+                    tracker.tick_interpolation(&mut world);
+                    assert_eq!(health(&tracker), None, "{case}: removed");
+                }
+            }
+        }
+    }
+
+    /// java: `BlockLilyPad.addCollisionBoxesToList` adds nothing for an `EntityBoat` (java18
+    /// `block/BlockLilyPad.java:28-34`, java17 `:30-36`), so a boat the client moves passes over
+    /// a lily pad outside the four columns it clears, where any other entity meets its thin box.
+    #[test]
+    fn a_simulated_boat_passes_over_lily_pads() {
+        let pad = BlockState::new(block_by_name("waterlily").unwrap(), 0);
+        for v5 in [false, true] {
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            world.set_block(BlockPos::new(2, 1, 0), pad);
+            let mut tracker = EntityTracker::new();
+            // x = 35/32: the boat clears columns 0 and 1 only; its box meets the pad's height.
+            let boat = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [35, 29, 16],
+                0.0,
+                0.0,
+                DVec3::new(0.3, 0.0, 0.0),
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            tracker.set_local_boat_rider(Some(1));
+            tracker.tick_interpolation(&mut world);
+            let position = world.ecs.get::<&Position>(boat).unwrap().0;
+            let half = f64::from(1.5_f32 / 2.0);
+            let x = 35.0 / 32.0;
+            assert_eq!(
+                position.x,
+                ((x - half + 0.3) + (x + half + 0.3)) / 2.0,
+                "v5 {v5}: the full move"
+            );
+            assert_eq!(world.block_at(BlockPos::new(2, 1, 0)), pad, "v5 {v5}");
+        }
+    }
+
+    /// A boat's entity list holds only the entities its sweep can meet, those whose box meets
+    /// the swept box grown by 0.25 (the query `World.getCollidingBoundingBoxes` makes), so a boat
+    /// the client moves pays for its neighbours, not for every loaded entity; and the sweep
+    /// comes out exactly as with every entity listed.
+    #[test]
+    fn a_simulated_boats_entity_list_holds_only_its_neighbours() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        let spawn = |tracker: &mut EntityTracker, world: &mut World, id: i32, kind, x: i32| {
+            tracker.spawn(
+                world,
+                id,
+                kind,
+                (kind == TrackedKind::Player).then(|| Uuid::from_u128(id as u128)),
+                [x, 0, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+        };
+        spawn(
+            &mut tracker,
+            &mut world,
+            1,
+            TrackedKind::Type(EntityType::Boat),
+            0,
+        );
+        // In reach: a player whose box starts 0.2 past the boat's moved side.
+        spawn(&mut tracker, &mut world, 2, TrackedKind::Player, 40);
+        // Out of reach by 0.15, and 40 players far away.
+        spawn(&mut tracker, &mut world, 3, TrackedKind::Player, 56);
+        for id in 4..44 {
+            spawn(
+                &mut tracker,
+                &mut world,
+                id,
+                TrackedKind::Player,
+                id * 32 * 4,
+            );
+        }
+        let candidates: Vec<_> = (1..44)
+            .map(|id| {
+                let tracked = tracker.get(id).unwrap();
+                let (width, height) = tracked.dimensions();
+                ArrowCollisionCandidate {
+                    network_id: id,
+                    entity: tracked.entity,
+                    kind: tracked.kind,
+                    dead: false,
+                    marker: false,
+                    width,
+                    height,
+                    kept: None,
+                }
+            })
+            .collect();
+        let neighbours = BoatNeighbours {
+            candidates: &candidates,
+            local_player: None,
+            spectators: &[],
+            ..BoatNeighbours::default()
+        };
+        let boat = tracker.get(1).unwrap();
+        let motion = DVec3::new(0.3, 0.0, 0.0);
+        let start = entity_bounding_box(&world, boat);
+        let near = start
+            .add_coord(motion.x, motion.y, motion.z)
+            .expand(0.25, 0.25, 0.25);
+        let listed = boat_entity_collisions(&world, boat, neighbours, &near);
+        assert_eq!(listed.len(), 1, "only the player in reach");
+
+        let everything = Aabb::from_bounds(-1e9, -1e9, -1e9, 1e9, 1e9, 1e9);
+        let all = boat_entity_collisions(&world, boat, neighbours, &everything);
+        assert_eq!(all.len(), 42);
+        for rules in [&BOAT_RULES, &boat_v5::BOAT_RULES_V5] {
+            let (mut with_listed, mut with_all) = (start, start);
+            let a = (rules.sweep)(&world, &mut with_listed, motion, false, &listed, None);
+            let b = (rules.sweep)(&world, &mut with_all, motion, false, &all, None);
+            assert_eq!((with_listed, a), (with_all, b));
+            assert!(
+                a.collided_horizontally,
+                "the player in reach stops the boat"
+            );
+        }
+    }
+
+    /// java: `World.getCollidingBoundingBoxes` looks for entities around the box swept by the
+    /// move (`addCoord`), grown by 0.25 (java18 `World.java:1309-1332`, java17 `:1337-1357`), so
+    /// a ridden boat's own list must come from its move: a player whose side is 0.29 ahead of a
+    /// boat moving 0.35 a tick, beyond the standing box grown by 0.25, stops the boat at its side.
+    /// (The growth alone moves nothing: an entity only it reaches is not in the move's way.)
+    #[test]
+    fn a_ridden_boat_stops_at_an_entity_only_its_move_reaches() {
+        for v5 in [false, true] {
+            let mut world = World::new();
+            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            let mut tracker = EntityTracker::new();
+            tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::new(0.35, 0.0, 0.0),
+                Metadata::new(),
+            );
+            // x = 43/32: the player's box starts 0.29375 past the boat's side at 0.75.
+            tracker.spawn(
+                &mut world,
+                2,
+                TrackedKind::Player,
+                Some(Uuid::from_u128(2)),
+                [43, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+                assert!(tracker.init_v5(&world, 2, None));
+            }
+            let player = entity_bounding_box(&world, tracker.get(2).unwrap());
+            let gap = player.min.x - entity_bounding_box(&world, tracker.get(1).unwrap()).max.x;
+            assert!(gap > 0.25 && gap < 0.35, "v5 {v5}: {gap}");
+            tracker.set_local_boat_rider(Some(1));
+            tracker.tick_interpolation(&mut world);
+            let boat = entity_bounding_box(&world, tracker.get(1).unwrap());
+            assert!(
+                (boat.max.x - player.min.x).abs() < 1e-9,
+                "v5 {v5}: the boat's side at {}, the player's at {}",
+                boat.max.x,
+                player.min.x
+            );
+        }
+    }
+
+    /// java: `EntityBoat.onUpdate` starts with `super.onUpdate()`, whose
+    /// `Entity.handleWaterMovement` (java18 `Entity.java:1111`, java17 `:926`) has
+    /// `World.handleMaterialAcceleration` (java18 `World.java:2077`, java17 `:2084`) add 0.014
+    /// times the normalised flow to the motion of anything `isPushedByWater()`, a boat included
+    /// (java18 `Entity.java:2590-2593`, java17 `:2030-2033`). So a boat the client moves, and an
+    /// empty one coasting, drift with a current; in still water nothing changes.
+    #[test]
+    fn a_boat_drifts_with_a_water_current() {
+        let drift = |v5: bool, occupied: bool, current: bool| {
+            let mut world = resident_test_world();
+            world.set_block(
+                BlockPos::new(0, 64, 0),
+                BlockState::new(block_by_name("water").unwrap(), 0),
+            );
+            // A shallower east neighbour gives the source a +X current.
+            let east = if current { "flowing_water" } else { "water" };
+            world.set_block(
+                BlockPos::new(1, 64, 0),
+                BlockState::new(block_by_name(east).unwrap(), u8::from(current)),
+            );
+            let mut tracker = EntityTracker::new();
+            let boat = tracker.spawn(
+                &mut world,
+                1,
+                TrackedKind::Type(EntityType::Boat),
+                None,
+                [0, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            if occupied {
+                tracker.set_local_boat_rider(Some(1));
+            }
+            tracker.tick_interpolation(&mut world);
+            let position = world.ecs.get::<&Position>(boat).unwrap().0;
+            position.x
+        };
+        for v5 in [false, true] {
+            // Ridden: the box moves by the pushed motion, the position is its midpoint.
+            assert_eq!(
+                drift(v5, true, true),
+                ((-0.75 + 0.014) + (0.75 + 0.014)) / 2.0,
+                "v5 {v5}: ridden"
+            );
+            assert_eq!(drift(v5, false, true), 0.014, "v5 {v5}: coasting");
+            assert_eq!(drift(v5, true, false), 0.0, "v5 {v5}: still water");
+            assert_eq!(
+                drift(v5, false, false),
+                0.0,
+                "v5 {v5}: still water, coasting"
+            );
+        }
     }
 
     /// java: `EntityBodyHelper.updateRenderAngles` (`:32-33`) writes the clamped head back into
@@ -28071,7 +31344,7 @@ mod tests {
     /// java: `EntityBoat.updateRiderPosition` uses the boat's current rotation for the 0.4-block
     /// seat offset, then adds `getMountedYOffset()` and the rider's `getYOffset()`.
     #[test]
-    fn a_remote_player_follows_a_boat_and_dismounts_at_its_bounding_box_top() {
+    fn a_remote_player_follows_a_boat_and_dismounts_where_it_sat() {
         use mc_protocol::play::s2c::{AttachType, EntityAttach};
 
         let mut world = World::new();
@@ -28123,7 +31396,7 @@ mod tests {
         assert!((mounted.z - 1.4).abs() < 1e-6, "{mounted:?}");
         assert!(tracker.get(11).unwrap().render.params(0.5).entity.riding);
 
-        // java: `mountEntity(null)` puts a rider at the former vehicle's bounding-box top.
+        // java: on a client `EntityLivingBase.mountEntity(null)` moves no one.
         assert!(tracker.apply_entity_attach(
             &mut world,
             &EntityAttach {
@@ -28133,11 +31406,84 @@ mod tests {
             },
         ));
         let dismounted = world.ecs.get::<&Position>(rider_entity).unwrap().0;
-        assert!((dismounted.x - 1.0).abs() < 1e-6, "{dismounted:?}");
-        assert!((dismounted.y - (2.0 + f64::from(EntityType::Boat.info().height))).abs() < 1e-6);
-        assert!((dismounted.z - 1.0).abs() < 1e-6, "{dismounted:?}");
+        assert_eq!(dismounted, mounted);
         assert_eq!(tracker.get(11).unwrap().riding_entity(), None);
         assert!(!tracker.get(11).unwrap().render.entity.riding);
+    }
+
+    /// `Entity.mountEntity(null)`: an S1B without a vehicle, or the removal of the vehicle, puts
+    /// the rider on the vehicle's box top, its last place too; but java18 `EntityLivingBase.
+    /// mountEntity:2078-2098` lets any living rider go where it sat, and java17 `EntityPlayer.
+    /// mountEntity:416-436` a player alone.
+    #[test]
+    fn a_rider_is_put_down_as_its_version_puts_it_down() {
+        use mc_protocol::play::s2c::{AttachType, EntityAttach};
+
+        let leave = |v5: bool, kind: TrackedKind, removed: Option<bool>| {
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            for (id, kind, y) in [
+                (10, TrackedKind::Type(EntityType::Boat), 64),
+                (11, kind, 0),
+                (12, TrackedKind::Type(EntityType::Zombie), 0),
+            ] {
+                tracker.spawn(
+                    &mut world,
+                    id,
+                    kind,
+                    (kind == TrackedKind::Player).then(uuid::Uuid::nil),
+                    [32, y, 32],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    Metadata::new(),
+                );
+                if v5 {
+                    assert!(tracker.init_v5(&world, id, None));
+                }
+            }
+            let attach = |tracker: &mut EntityTracker, world: &mut World, vehicle: i32| {
+                assert!(tracker.apply_entity_attach(
+                    world,
+                    &EntityAttach {
+                        entity_id: 11,
+                        vehicle_entity_id: vehicle,
+                        attach_type: AttachType::Vehicle,
+                    },
+                ));
+            };
+            attach(&mut tracker, &mut world, 10);
+            tracker.tick_interpolation(&mut world);
+            let entity = tracker.get(11).unwrap().entity;
+            let seat = world.ecs.get::<&Position>(entity).unwrap().0;
+            match removed {
+                None => attach(&mut tracker, &mut world, -1),
+                Some(false) => assert!(tracker.despawn(&mut world, 10)),
+                Some(true) => {
+                    let gone = tracker.despawn_many(&mut world, &[12, 10]);
+                    assert_eq!(gone, [true, true]);
+                }
+            }
+            assert_eq!(tracker.get(11).unwrap().riding_entity(), None);
+            let at = world.ecs.get::<&Position>(entity).unwrap().0;
+            (at != seat).then(|| (at, tracker.get(11).unwrap().last_tick_pos))
+        };
+        let height = f64::from(EntityType::Boat.info().height);
+        for removed in [None, Some(false), Some(true)] {
+            // The boat's box starts at 2.
+            let top = DVec3::new(1.0, 2.0 + height, 1.0);
+            let pig = TrackedKind::Type(EntityType::Pig);
+            let item = TrackedKind::Type(EntityType::Item);
+            assert_eq!(leave(false, TrackedKind::Player, removed), None);
+            assert_eq!(leave(false, pig, removed), None);
+            assert_eq!(leave(false, item, removed), Some((top, top)));
+            assert_eq!(leave(true, TrackedKind::Player, removed), None);
+            assert_eq!(leave(true, pig, removed), Some((top, top)));
+            let (at, last) = leave(true, item, removed).expect("a 1.7.10 item is put down");
+            assert_eq!(at, last);
+            // Its `posY` is `yOffset` (0.125F) higher, and its box bottom that much lower.
+            assert_eq!(at, DVec3::new(1.0, (2.0 + height + 0.125) - 0.125, 1.0));
+        }
     }
 
     /// java: `EntitySpider.getMountedYOffset()` is half the spider's height, while an adult
@@ -28723,6 +32069,54 @@ mod tests {
         assert_eq!(world.ecs.get::<&Velocity>(boat).unwrap().0, before);
     }
 
+    /// java18 `EntityPlayer.attackTargetEntityWithCurrentItem:1359`: the push's two horizontal
+    /// terms are float expressions of `rotationYaw * (float)Math.PI / 180.0F`, for a vehicle as
+    /// for a player. At 127.76 degrees that angle's sine is the next table entry to the one of
+    /// `rotationYaw * 0.017453292F`, and three levels round otherwise than in doubles.
+    #[test]
+    fn a_push_is_the_float_expression_java_writes() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        for (id, kind) in [
+            (80, TrackedKind::Type(EntityType::Boat)),
+            (81, TrackedKind::Type(EntityType::MinecartRideable)),
+            (82, TrackedKind::Player),
+        ] {
+            let entity = tracker.spawn(
+                &mut world,
+                id,
+                kind,
+                (kind == TrackedKind::Player).then(uuid::Uuid::nil),
+                [0, 0, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            for (yaw, impulse) in [(127.76_f32, 1), (127.76, 3), (-168.75, 2), (33.0, 3)] {
+                world.ecs.get::<&mut Velocity>(entity).unwrap().0 = DVec3::ZERO;
+                assert!(tracker.apply_local_target_attack(
+                    &mut world,
+                    id,
+                    kind.entity_type(),
+                    yaw,
+                    0.0,
+                    impulse - 1,
+                    true,
+                ));
+                let angle = yaw * core::f32::consts::PI / 180.0;
+                let level = impulse as f32;
+                let java = DVec3::new(
+                    f64::from(-mc_math::sin(angle) * level * 0.5),
+                    0.1,
+                    f64::from(mc_math::cos(angle) * level * 0.5),
+                );
+                let velocity = world.ecs.get::<&Velocity>(entity).unwrap().0;
+                assert_eq!(velocity, java, "{kind:?} at {yaw}, {impulse}");
+            }
+        }
+    }
+
     #[test]
     fn large_fireball_attack_reflects_motion_and_acceleration_but_small_fireball_does_not() {
         let mut world = World::new();
@@ -28839,6 +32233,7 @@ mod tests {
         let mut tracker = EntityTracker::new();
         let local = LocalPlayerTarget {
             position: DVec3::new(7.0, 20.0, -3.0),
+            pos_y: 20.0,
             eye_position: DVec3::new(7.0, 21.62, -3.0),
             spectator: false,
             width: 0.6,
@@ -29286,6 +32681,7 @@ mod tests {
         let players = PlayerList::new();
         let local = Some(LocalPlayerTarget {
             position: DVec3::new(0.5, 64.0, 0.5),
+            pos_y: 64.0,
             eye_position: DVec3::new(0.5, 64.0 + f64::from(1.62_f32), 0.5),
             spectator: false,
             width: 0.6,
@@ -29450,8 +32846,8 @@ mod tests {
 
     /// `despawn_many` leaves exactly the state that `despawn` per id
     /// leaves, with the same results, for random trackers (resident and parked generations,
-    /// zombies and hooks, every link field set at random, consistent or not) and random lists
-    /// (repeats, unknown ids, and ids whose records link to each other).
+    /// zombies, hooks and boats, every link field set at random, consistent or not) and random
+    /// lists (repeats, unknown ids, and ids whose records link to each other).
     #[test]
     fn despawning_a_list_at_once_matches_despawning_it_id_by_id() {
         struct Stream(u64);
@@ -29473,10 +32869,10 @@ mod tests {
             for id in IDS {
                 // Column (3, 3) is absent: those generations wait in the spawn queue.
                 let column = if stream.below(3) == 0 { 3 } else { 0 };
-                let kind = if stream.below(4) == 0 {
-                    TrackedKind::FishingBobber
-                } else {
-                    zombie()
+                let kind = match stream.below(6) {
+                    0 => TrackedKind::FishingBobber,
+                    1 => TrackedKind::Type(EntityType::Boat),
+                    _ => zombie(),
                 };
                 handles.push(tracker.spawn_packet(
                     &mut world,
@@ -29496,6 +32892,9 @@ mod tests {
                 let link_id = any_id(&mut stream);
                 let link_entity = handles[stream.below(handles.len())];
                 let record = tracker.by_network_id.get_mut(&id).expect("spawned");
+                if let Some(boat) = record.boat.as_mut() {
+                    boat.empty = stream.below(4) != 0;
+                }
                 if maybe(&mut stream) {
                     record.riding_entity = Some(link_id);
                     record.render.entity.riding = true;
@@ -29583,8 +32982,9 @@ mod tests {
                 .collect();
             waiting.sort_unstable();
             out += &format!(
-                "order {:?}\npending {pending:?}\nalive {alive:?}\nwaiting {waiting:?}\n",
-                tracker.iteration_order
+                "order {:?}\npending {pending:?}\nalive {alive:?}\nwaiting {waiting:?}\n\
+                 boats {:?}\nremoved {:?}\n",
+                tracker.iteration_order, tracker.boats, tracker.removed
             );
             out
         }
@@ -29627,8 +33027,8 @@ mod tests {
     /// The one-pass mount placement puts every rider exactly where the
     /// former passes (repeated over every entity until nothing moved) put it, bit for bit, for
     /// random forests of mounts in random spawn order: riders before or after their vehicles,
-    /// several riders on one vehicle, vehicles waiting for their chunk, vehicles that are not
-    /// tracked, and every vehicle type with its own seat rule.
+    /// several riders on one vehicle (it seats the last to get on), vehicles waiting for their chunk,
+    /// vehicles that are not tracked, and every vehicle type with its own seat rule.
     #[test]
     fn rider_placement_matches_the_former_fixpoint_passes() {
         struct Stream(u64);
@@ -29657,8 +33057,12 @@ mod tests {
                     let Some(vehicle_id) = rider.riding_entity else {
                         continue;
                     };
+                    // The vehicle seats the one rider it names.
                     let (Some(vehicle), Some(vehicle_position)) = (
-                        tracker.by_network_id.get(&vehicle_id),
+                        tracker
+                            .by_network_id
+                            .get(&vehicle_id)
+                            .filter(|vehicle| vehicle.ridden_by == Some(*rider_id)),
                         positions.get(&vehicle_id).copied(),
                     ) else {
                         continue;
@@ -29846,6 +33250,7 @@ mod tests {
                             .unwrap_or(false),
                     width,
                     height,
+                    kept: None,
                 })
             })
             .collect();
@@ -29856,7 +33261,9 @@ mod tests {
         // `World.updateEntities` walks `loadedEntityList` in append order.  Apart from making
         // the tick deterministic, this matters whenever two client-side entity behaviours
         // consume a shared particle RNG later in the tick.
+        let mut boats = BoatBoxes::gather(tracker, world, players);
         for network_id in tracker.iteration_order.clone() {
+            tracker.let_go_of_lost_vehicle(network_id);
             // Own the current record for its update. This keeps the id map available when an
             // arrow's Enderman hit must mutate a different generation before the arrow chooses
             // its bounce versus successful-hit motion branch.
@@ -29882,6 +33289,7 @@ mod tests {
             tracked.prev_rotation_yaw = previous_yaw;
             tracked.prev_rotation_pitch = previous_pitch;
             tracked.last_tick_pos = current_position(world, &tracked);
+            boats.come_to(tracked.list_seq);
             tracked.render.snapshot_previous();
             tracked.render.ticks_existed = tracked.render.ticks_existed.saturating_add(1);
 
@@ -30044,7 +33452,12 @@ mod tests {
             // target override consumes the three interpolation ticks instead; only the two
             // ordinary ticks between the server's five-tick updates advance the hook's local
             // motion (the `clientMotion` shadow remains the packet-restore value).
-            advance_fishing_bobber(world, &mut tracked, &arrow_collision_candidates);
+            advance_fishing_bobber(
+                world,
+                &mut tracked,
+                &arrow_collision_candidates,
+                &boats.boxes,
+            );
 
             // `EntityThrowable` advances its shared flight tail on both sides. Its subclasses'
             // impact effects have separate owners, but S12 motion cannot stay packet-only:
@@ -30061,6 +33474,7 @@ mod tests {
                 world,
                 network_id,
                 &mut tracked,
+                &boats.boxes,
                 &mut particle_events,
                 &mut status_effect_events,
             );
@@ -30077,16 +33491,27 @@ mod tests {
                 network_id,
                 &mut tracked,
                 &mut particle_events,
+                &mut Vec::new(),
                 local_boat_rider,
+                BoatNeighbours {
+                    candidates: &arrow_collision_candidates,
+                    local_player: None,
+                    spectators: &tracker.spectator_players(players),
+                    border: tracker.collision_border,
+                    boat_ids: &boats.ids,
+                    boats: &boats.boxes,
+                    removed: &boats.removed_others,
+                },
             );
+            boats.moved(world, network_id, &tracked);
 
             // These ordinary `Entity` subclasses still run a client-side `onUpdate` between
             // their snap-style position packets.  Without this pass dropped stacks and XP orbs
             // hang at their last wire coordinate, while primed TNT loses both its fall and smoke.
-            advance_dropped_item(world, &mut tracked, &mut particle_events);
-            advance_xp_orb(world, &mut tracked, &xp_player_candidates);
-            advance_primed_tnt(world, &mut tracked, &mut particle_events);
-            advance_falling_block(world, &mut tracked);
+            advance_dropped_item(world, &mut tracked, &boats.boxes, &mut particle_events);
+            advance_xp_orb(world, &mut tracked, &xp_player_candidates, &boats.boxes);
+            advance_primed_tnt(world, &mut tracked, &boats.boxes, &mut particle_events);
+            advance_falling_block(world, &mut tracked, &boats.boxes);
 
             // `EntityOtherPlayerMP.onUpdate` enters through `EntityPlayer.onUpdate`, whose
             // item-use countdown/particles run before the inherited living interpolation and
@@ -30120,7 +33545,12 @@ mod tests {
                 // and translate from that same motion. Hanging entities and minecarts
                 // intentionally do not enter this helper: their Java client branches never
                 // consume S12 for movement.
-                advance_client_living_motion(world, &mut tracked, living_was_interpolating);
+                advance_client_living_motion(
+                    world,
+                    &mut tracked,
+                    living_was_interpolating,
+                    &boats.boxes,
+                );
             }
 
             // `EntityMinecartTNT.onUpdate` decrements the client-side fuse after its base
@@ -30238,12 +33668,14 @@ mod tests {
                             || (tracked.kind.entity_type() == Some(EntityType::PrimedTnt)
                                 && tracked.render.ticks_existed > 80)
                             // java: `EntityXPOrb.onUpdate` removes itself after incrementing
-                            // `xpOrbAge` to six thousand ticks.
+                            // `xpOrbAge` to six thousand ticks; lava, fire or a cactus kills it
+                            // at health 0.
                             || (tracked.kind.entity_type() == Some(EntityType::XPOrb)
-                                && tracked.xp_orb_age >= 6000)
-                            // java: `Entity.onEntityUpdate` calls `setDead()` for an item that
-                            // takes lava damage twice or crosses the void boundary; World removes
-                            // that dead item immediately after the same tick's update body.
+                                && (tracked.xp_orb_age >= 6000 || tracked.xp_orb_health <= 0))
+                            // java: an item `setDead()`s when lava, fire or a cactus takes its
+                            // health to 0 (`Entity.onEntityUpdate`, `moveEntity`; lava and fire
+                            // together in its first lava tick) or when it crosses the void
+                            // boundary; World removes it right after the same tick's update.
                             || (tracked.kind.entity_type() == Some(EntityType::Item)
                                 && tracked.dropped_item_dead)
                             // java: `EntityFallingBlock` dies immediately when its decoded
@@ -30256,9 +33688,15 @@ mod tests {
                 })
             })
             .collect();
+        for id in &dead {
+            if let Some(vehicle) = tracker.by_network_id.get_mut(id) {
+                vehicle.ridden_by = None;
+            }
+        }
         for network_id in dead {
             tracker.despawn(world, network_id);
         }
+        tracker.removed.clear();
     }
 
     /// Pristine (pre-07) `update_rider_positions`, the rider half of the parity oracle.
@@ -30396,6 +33834,7 @@ mod tests {
         let players = PlayerList::new();
         let local = Some(LocalPlayerTarget {
             position: DVec3::new(0.5, 64.0, 0.5),
+            pos_y: 64.0,
             eye_position: DVec3::new(0.5, 64.0 + f64::from(1.62_f32), 0.5),
             spectator: false,
             width: 0.6,

@@ -180,7 +180,9 @@ impl ModMenuScreen {
         };
         let descriptor = catalog[m];
         let interactive = self.interactive();
-        // The title bar: the name, where it lives, its switch.
+        // The title bar: the name, where it lives, its switch (none for a mod the player cannot
+        // switch off: `mc_mods::settings::ALWAYS_ON`).
+        let has_switch = !settings.always_on_at(m);
         let sw = Rect::new(
             rect.right() - 56.0 * s,
             rect.y + (TITLE_H * s - 20.0 * s) * 0.5,
@@ -193,27 +195,29 @@ impl ModMenuScreen {
             rect,
             descriptor.name,
             &breadcrumb(descriptor.id),
-            sw.w + 14.0 * s,
+            if has_switch { sw.w + 14.0 * s } else { 0.0 },
             s,
         );
-        let sw_hit = sw.inset(-5.0 * s);
-        let sw_hover = interactive && sw_hit.contains(self.cursor.0, self.cursor.1);
-        let t = self.switch_anim.get(m).copied().unwrap_or(0.0);
-        draw_switch(painter, sw, t, sw_hover);
         let details = Pane::Details.index();
-        let focused =
-            self.keyboard && self.pane == Pane::Details && self.cursors[details] == Some(0);
-        if focused {
-            draw_focus_ring(painter, sw, sw.h * 0.5, s);
+        if has_switch {
+            let sw_hit = sw.inset(-5.0 * s);
+            let sw_hover = interactive && sw_hit.contains(self.cursor.0, self.cursor.1);
+            let t = self.switch_anim.get(m).copied().unwrap_or(0.0);
+            draw_switch(painter, sw, t, sw_hover);
+            let focused =
+                self.keyboard && self.pane == Pane::Details && self.cursors[details] == Some(0);
+            if focused {
+                draw_focus_ring(painter, sw, sw.h * 0.5, s);
+            }
+            if interactive {
+                self.hits.push((sw_hit, Target::Switch(m)));
+            }
+            self.nav[details].push(NavRow {
+                enter: Target::Switch(m),
+                space: Some(Target::Switch(m)),
+                span: (0.0, 0.0),
+            });
         }
-        if interactive {
-            self.hits.push((sw_hit, Target::Switch(m)));
-        }
-        self.nav[details].push(NavRow {
-            enter: Target::Switch(m),
-            space: Some(Target::Switch(m)),
-            span: (0.0, 0.0),
-        });
 
         let area = self.begin_body(painter, rect, Pane::Details, s);
         let mut reveal = None;

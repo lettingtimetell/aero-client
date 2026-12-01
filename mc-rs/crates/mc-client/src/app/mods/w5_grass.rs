@@ -8,18 +8,20 @@
 //!   The world is never changed: targeting, the selection outline, breaking, collisions and
 //!   every packet stay vanilla, so hidden grass still takes the crosshair and still blocks a
 //!   melee hit on a player behind it, exactly as visible grass does in 1.8.9.
-//! * **The F5 camera** ([`third_person_camera_distance`]) is `EntityRenderer.orientCamera`'s
-//!   eight corner rays, ported bit for bit and checked against the real 1.8.9 classes
+//! * **The F5 camera** ([`orient_camera_distance`]) is `EntityRenderer.orientCamera`'s eight
+//!   corner rays, ported bit for bit and checked against the real 1.8.9 classes
 //!   (`javaref/CameraRayRef.java`, `javaref/camera_ray_ref.txt`). Every block is tested against
 //!   its own vanilla bounds: tall grass is 0.1-0.9 x 0-0.8 x 0.1-0.9, a double plant a full
-//!   cube, a flower 0.3-0.7 x 0-0.6. With the mod off the rays pass through hidden grass, so
-//!   the camera never bumps into plants you cannot see.
+//!   cube, a flower 0.3-0.7 x 0-0.6. The live camera ([`third_person_camera_distance`]) differs
+//!   from vanilla in two ways, and only the camera does: its rays always pass through cobwebs,
+//!   so a player in or beside a web keeps the full view, and with the mod off they pass through
+//!   hidden grass, so the camera never bumps into plants you cannot see.
 //!
-//! Cost with the mod on (vanilla): one `u64` compare per frame here, one `bool` test per block
-//! at mesh time, nothing extra in the F5 rays. Off: two packed-id compares per block at mesh
-//! time and in each F5 ray step.
+//! Cost with the mod on: one `u64` compare per frame here, one `bool` test per block at mesh
+//! time, one packed-id compare in each F5 ray step (no other view casts those rays). Off: two
+//! more compares per block at mesh time and in each F5 ray step.
 
-use mc_data::BlockState;
+use mc_data::{BlockId, BlockState};
 use mc_math::{BlockPos, DVec3};
 use mc_render::terrain::MeshSettings;
 use mc_world::World;
@@ -66,8 +68,39 @@ impl Client {
     }
 }
 
-/// The third-person camera's distance from the eye.
+/// `minecraft:web`.
+const WEB: BlockId = BlockId(30);
+
+/// The third-person camera's distance from the eye, as the client places it.
 ///
+/// **A deliberate difference from vanilla:** a cobweb is air to the camera. Vanilla's rays stop at
+/// it as at any block ([`orient_camera_distance`] is that form), so a web beside the player, or
+/// the one they are stuck in, pulls the camera into their head. Everything else keeps treating a
+/// web as the block it is: the crosshair and the outline, melee hits, movement, the slowdown and
+/// every packet.
+///
+/// `hide_tall_grass` (the Tall Grass mod off) also lets the rays pass through the grass the mesher
+/// does not draw.
+pub(crate) fn third_person_camera_distance(
+    world: &World,
+    eye: DVec3,
+    yaw: f32,
+    pitch: f32,
+    third_person_view: u8,
+    hide_tall_grass: bool,
+) -> f64 {
+    let view = third_person_view;
+    if hide_tall_grass {
+        orient_camera_distance(world, eye, yaw, pitch, view, |world, state, pos| {
+            state.block() == WEB || hidden_tall_grass(world, state, pos)
+        })
+    } else {
+        orient_camera_distance(world, eye, yaw, pitch, view, |_, state, _| {
+            state.block() == WEB
+        })
+    }
+}
+
 /// java: `EntityRenderer.orientCamera:665-704`, the F5 branch outside the debug camera,
 /// transcribed operation for operation so the result is bit-identical:
 ///
@@ -81,15 +114,14 @@ impl Client {
 ///   bounds ([`interact::raytrace_blocks_except`]); the hit distance is `Vec3.distanceTo`,
 ///   whose square root goes through `float`.
 ///
-/// `hide_tall_grass` (the Tall Grass mod off) lets the rays pass through the grass the mesher
-/// does not draw; `false` is vanilla and runs no extra test at all.
-pub(crate) fn third_person_camera_distance(
+/// `except` marks the blocks the rays pass through; `|_, _, _| false` is vanilla.
+fn orient_camera_distance(
     world: &World,
     eye: DVec3,
     yaw: f32,
     pitch: f32,
     third_person_view: u8,
-    hide_tall_grass: bool,
+    except: impl Fn(&World, BlockState, BlockPos) -> bool,
 ) -> f64 {
     const PI: f32 = std::f32::consts::PI;
     // `thirdPersonDistanceTemp + (thirdPersonDistance - thirdPersonDistanceTemp) * partialTicks`
@@ -110,11 +142,7 @@ pub(crate) fn third_person_camera_distance(
         let f5 = f64::from((((i >> 2) & 1) * 2 - 1) as f32 * 0.1_f32);
         let start = DVec3::new(eye.x + f3, eye.y + f4, eye.z + f5);
         let end = DVec3::new(eye.x - d4 + f3 + f5, eye.y - d6 + f4, eye.z - d5 + f5);
-        let hit = if hide_tall_grass {
-            interact::raytrace_blocks_except(world, start, end, hidden_tall_grass)
-        } else {
-            interact::raytrace_blocks_except(world, start, end, |_, _, _| false)
-        };
+        let hit = interact::raytrace_blocks_except(world, start, end, &except);
         if let Some(hit) = hit {
             let d7 = vec3_distance_to(hit.hit_vec, eye);
             if d7 < d3 {
@@ -272,8 +300,13 @@ mod tests {
         third_person_camera_distance(world, c.eye, c.yaw, c.pitch, c.view, hide)
     }
 
+    /// `EntityRenderer.orientCamera` as it is.
+    fn vanilla_distance(world: &World, c: &Config) -> f64 {
+        orient_camera_distance(world, c.eye, c.yaw, c.pitch, c.view, |_, _, _| false)
+    }
+
     /// Parity: every scene and every block's sweep reproduces the real 1.8.9 `orientCamera`
-    /// distance bit for bit.
+    /// distance bit for bit, in the form without this client's pass-through.
     #[test]
     fn the_f5_camera_matches_the_real_1_8_9_classes_bit_for_bit() {
         let r = reference();
@@ -286,7 +319,7 @@ mod tests {
                 bench.set(&r.scenes[scene].1);
                 placed = Some(scene);
             }
-            let ours = distance(&bench.world, &r.configs[cfg], false);
+            let ours = vanilla_distance(&bench.world, &r.configs[cfg]);
             if ours.to_bits() != java.to_bits() {
                 wrong.push(format!(
                     "{} config {cfg} {:?}: java {java}, mc-rs {ours}",
@@ -298,7 +331,7 @@ mod tests {
             let world = bench.set(&r.scenes[scene].1);
             let mut hash = FNV_START;
             for c in &r.configs {
-                fnv(&mut hash, distance(world, c, false));
+                fnv(&mut hash, vanilla_distance(world, c));
             }
             if hash != java {
                 wrong.push(format!("scene {}: hash differs", r.scenes[scene].0));
@@ -310,7 +343,7 @@ mod tests {
             for &meta in metas {
                 let world = bench.set(&[(origin, BlockState::new(BlockId(*id), meta))]);
                 for c in &r.configs {
-                    fnv(&mut hash, distance(world, c, false));
+                    fnv(&mut hash, vanilla_distance(world, c));
                 }
             }
             if hash != *java {
@@ -456,6 +489,210 @@ mod tests {
             third_person_camera_distance(world, eye, 0.0, 0.0, 1, true),
             4.0
         );
+    }
+
+    const WEB_POS: BlockPos = BlockPos { x: 0, y: 64, z: 0 };
+
+    fn web() -> BlockState {
+        mc_data::block_by_name("web").expect("web").default_state()
+    }
+
+    /// The F5 camera passes through cobwebs: behind the player, on the ray's way to a wall and
+    /// around the player's own head, in both views. Vanilla's rays stop at them.
+    #[test]
+    fn the_f5_camera_passes_through_cobwebs() {
+        assert_eq!(web().block(), BlockId(30));
+        let r = reference();
+        let mut bench = Bench::new();
+        let mut stopped = 0;
+        for (i, c) in r.configs.iter().enumerate() {
+            let world = bench.set(&[(WEB_POS, web())]);
+            stopped += usize::from(vanilla_distance(world, c) < 4.0);
+            for hide in [false, true] {
+                assert_eq!(
+                    distance(world, c, hide),
+                    4.0,
+                    "config {i}, hidden grass {hide}"
+                );
+            }
+        }
+        assert!(
+            stopped >= 40,
+            "control: vanilla's rays stop at the web on most configurations ({stopped})"
+        );
+
+        // A player stuck in a web: every ray starts inside its cube, and vanilla's leave it at
+        // the far side, less than a block away.
+        let eye = DVec3::new(0.5, 64.5, 0.5);
+        let world = bench.set(&[(WEB_POS, web())]);
+        for (view, pitch) in [(1, 0.0), (2, 0.0), (1, 60.0), (2, -60.0)] {
+            let inside = Config {
+                view,
+                yaw: 25.0,
+                pitch,
+                eye,
+            };
+            assert!(vanilla_distance(world, &inside) < 1.0);
+            assert_eq!(distance(world, &inside, false), 4.0, "{view} {pitch}");
+        }
+    }
+
+    /// A block behind the web still stops the camera, exactly where it would without the web;
+    /// and only `minecraft:web` is passed through: every other block alone gives vanilla's
+    /// distance, bit for bit.
+    #[test]
+    fn the_f5_camera_stops_at_everything_but_cobwebs() {
+        let r = reference();
+        let mut bench = Bench::new();
+        let stone = BlockState::new(BlockId(1), 0);
+        // A web cube of 3x3x3 inside a hollow stone cube, the stone alone, and the two together.
+        let mut webs = Vec::new();
+        let mut walls = Vec::new();
+        for x in -2..=2_i32 {
+            for y in -2..=2_i32 {
+                for z in -2..=2_i32 {
+                    let pos = BlockPos::new(x, 64 + y, z);
+                    if x.abs() == 2 || y.abs() == 2 || z.abs() == 2 {
+                        walls.push((pos, stone));
+                    } else {
+                        webs.push((pos, web()));
+                    }
+                }
+            }
+        }
+        let mut both = walls.clone();
+        both.extend(webs.iter().copied());
+        let mut stopped = 0;
+        for (i, c) in r.configs.iter().enumerate() {
+            let wall_only = distance(bench.set(&walls), c, false);
+            let with_webs = distance(bench.set(&both), c, false);
+            assert_eq!(with_webs.to_bits(), wall_only.to_bits(), "config {i}");
+            stopped += usize::from(with_webs < 4.0);
+        }
+        assert!(
+            stopped >= 40,
+            "the stone stops the camera behind the webs ({stopped})"
+        );
+        for state in mc_data::legal_states().filter(|s| s.block() != web().block()) {
+            let world = bench.set(&[(WEB_POS, state)]);
+            for c in r.configs.iter().step_by(7) {
+                assert_eq!(
+                    distance(world, c, false).to_bits(),
+                    vanilla_distance(world, c).to_bits(),
+                    "{state:?}"
+                );
+            }
+        }
+    }
+
+    /// The Tall Grass switch and the cobwebs do not know of each other: grass is passed through
+    /// only with the mod off, webs always.
+    #[test]
+    fn cobwebs_and_hidden_grass_pass_the_camera_each_on_its_own_terms() {
+        let mut bench = Bench::new();
+        let grass = BlockState::new(BlockId(31), 1);
+        let eye = DVec3::new(0.5, 64.5, 3.0);
+        let behind =
+            |world: &World, hide| third_person_camera_distance(world, eye, 0.0, 0.0, 1, hide);
+        // The web in front of the grass, then the grass in front of the web.
+        for [near, far] in [[web(), grass], [grass, web()]] {
+            let world = bench.set(&[
+                (BlockPos::new(0, 64, 1), near),
+                (BlockPos::new(0, 64, 0), far),
+            ]);
+            assert_eq!(behind(world, true), 4.0, "both passed through");
+            let face = if near == grass { 1.9 } else { 0.9 };
+            let visible = behind(world, false);
+            assert!(
+                (visible - (3.0 - face)).abs() < 0.02,
+                "visible grass at z {face} still stops it: {visible}"
+            );
+        }
+        // Webs alone, with the mod on and off.
+        let world = bench.set(&[(BlockPos::new(0, 64, 1), web())]);
+        assert_eq!(behind(world, false), 4.0);
+        assert_eq!(behind(world, true), 4.0);
+    }
+
+    /// Through the live seam: `place_camera` in both F5 views stands four blocks off with a web
+    /// in the way, and nothing else learns to see through webs: the crosshair's ray still lands
+    /// on the web, with vanilla's selection box.
+    #[test]
+    fn the_placed_f5_camera_ignores_the_web_and_the_crosshair_does_not() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        let (handle, to_game, _to_net) = crate::net::NetHandle::new_pair();
+        let mut session =
+            crate::session::Session::new(handle, crate::session::JoinSettings::default());
+        to_game
+            .try_send(crate::net::ToGame::Packet(
+                mc_protocol::play::S2CPlay::JoinGame(mc_protocol::play::s2c::JoinGame {
+                    entity_id: 1,
+                    hardcore_mode: false,
+                    game_mode: 0,
+                    dimension: 0,
+                    difficulty: 2,
+                    max_players: 20,
+                    level_type: "default".into(),
+                    reduced_debug_info: false,
+                }),
+            ))
+            .expect("channel");
+        session.poll(16);
+        session.tick(&mc_physics::state::MoveInput::default());
+        let mut world = fixture::blank_world(1);
+        // Webs all round the player's head, one block away on every side, and one where the
+        // back view's camera comes to stand.
+        for pos in [
+            BlockPos::new(0, 65, -4),
+            BlockPos::new(0, 65, 2),
+            BlockPos::new(0, 65, -2),
+            BlockPos::new(2, 65, 0),
+            BlockPos::new(-2, 65, 0),
+        ] {
+            world.set_block(pos, web());
+        }
+        session.state_mut().world = world;
+        let feet = DVec3::new(0.5, 64.0, 0.5);
+        {
+            let predictor = session.predictor_mut().expect("JoinGame builds a player");
+            predictor.state.set_position(feet);
+            predictor.state.prev_pos = feet;
+            predictor.state.pitch = 0.0;
+        }
+        client.session = Some(session);
+        let mut camera = mc_render::Camera::default();
+        for view in [1_u8, 2] {
+            for yaw in [0.0_f32, 90.0, 180.0, -90.0] {
+                let predictor = client
+                    .session
+                    .as_mut()
+                    .and_then(crate::session::Session::predictor_mut)
+                    .expect("player");
+                predictor.state.yaw = yaw;
+                client.third_person_view = view;
+                client.place_camera(&mut camera, 1.0);
+                let eye = feet + DVec3::new(0.0, 1.62, 0.0);
+                let distance = (camera.pos - eye).length();
+                assert!(
+                    (distance - 4.0).abs() < 1.0e-6,
+                    "view {view}, yaw {yaw}: {distance} blocks off"
+                );
+                // A camera inside a web is not a camera inside a wall.
+                client.update_third_person_obstruction(&camera);
+                assert!(!client.third_person_obstructed, "view {view}, yaw {yaw}");
+            }
+        }
+        // The crosshair, along the same line.
+        let world = client.session.as_ref().expect("session").world();
+        let eye = feet + DVec3::new(0.0, 1.62, 0.0);
+        let hit = interact::raytrace_blocks(world, eye, eye + DVec3::new(0.0, 0.0, 4.5))
+            .and_then(interact::RayTrace::as_block)
+            .expect("the crosshair lands on the web");
+        assert_eq!(hit.pos, BlockPos::new(0, 65, 2));
+        let outline = mc_render::terrain::selected_bounding_box(world, hit.pos, web());
+        assert_eq!((outline.min.z, outline.max.z), (2.0, 3.0));
     }
 
     /// Cactus: rays (the crosshair's and the camera's) meet the full cube, because vanilla's

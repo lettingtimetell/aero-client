@@ -1,0 +1,24 @@
+{
+  "name": "item_frame_place_fill_rotate",
+  "about": "An item frame placed on a wall (C08; the client takes the frame from the hand), the server's S0E 71 at the wall block with its direction and the frame's watcher; filled with a sword (C02 INTERACT; the server's S1C item and the emptied hand), rotated twice (C02 INTERACT, S1C rotation), the item knocked out (swing, C02 ATTACK, S1C empty) and the frame broken (C02 ATTACK, S13).",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 389}, {"slot": 37, "item": 276}],
+  "watchEntities": [300],
+  "steps": [
+    {"hold": 2},
+    {"note": "place the frame on the wall", "tap": ["use"], "hold": 2},
+    {"note": "the server spawns it", "in": [{"itemFrame": [300, 8, 65, 11, 2]}, {"metadata": 300, "values": [[0, 0, 0], [1, 1, 300], [2, 5], [3, 0, 0]]}, {"slot": 36}], "hold": 2},
+    {"note": "the sword", "tap": ["hotbar2"], "hold": 2},
+    {"note": "fill the frame", "tap": ["use"], "hold": 2},
+    {"in": [{"metadata": 300, "values": [[2, 5, 276, 1, 0]]}, {"slot": 37}], "hold": 2},
+    {"note": "rotate", "tap": ["use"], "hold": 2},
+    {"in": [{"metadata": 300, "values": [[3, 0, 1]]}], "hold": 2},
+    {"note": "rotate again", "tap": ["use"], "hold": 2},
+    {"in": [{"metadata": 300, "values": [[3, 0, 2]]}], "hold": 2},
+    {"note": "knock the sword out", "tap": ["attack"], "hold": 2},
+    {"in": [{"metadata": 300, "values": [[2, 5]]}], "hold": 2},
+    {"note": "break the frame", "tap": ["attack"], "hold": 2},
+    {"in": [{"destroy": [300]}], "hold": 3}
+  ]
+}

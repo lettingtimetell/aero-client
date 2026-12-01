@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 64] = [
+pub static ALL: [&ModDescriptor; 67] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -52,6 +52,8 @@ pub static ALL: [&ModDescriptor; 64] = [
     &mods::toggle_sprint::DESCRIPTOR,
     &mods::zoom::DESCRIPTOR,
     &mods::dynamic_fov::DESCRIPTOR,
+    // 2026-11-28.
+    &mods::view_bobbing::DESCRIPTOR,
     &mods::modern_keybinds::DESCRIPTOR,
     &mods::chat_macros::DESCRIPTOR,
     &mods::raw_input::DESCRIPTOR,
@@ -62,9 +64,12 @@ pub static ALL: [&ModDescriptor; 64] = [
     &mods::scoreboard::DESCRIPTOR,
     &mods::chat::DESCRIPTOR,
     &mods::auto_gg::DESCRIPTOR,
+    &mods::discord_presence::DESCRIPTOR,
     &mods::tab_list::DESCRIPTOR,
     &mods::titles::DESCRIPTOR,
     &mods::action_bar::DESCRIPTOR,
+    // 2026-11-28.
+    &mods::held_item_name::DESCRIPTOR,
     &mods::scrollable_tooltips::DESCRIPTOR,
     &mods::centered_inventory::DESCRIPTOR,
     &mods::independent_gui::DESCRIPTOR,
@@ -134,14 +139,15 @@ mod tests {
     /// motion, F11 borderless, and the vanilla features named as switches: fog, the vignette, tall
     /// grass, and dynamic FOV, once called "No Dynamic FOV").
     /// The Aero title screen is the one non-vanilla mod that defaults on: it is the client's title
-    /// screen, with the vanilla one kept as the off switch.
+    /// screen, always on (`settings::ALWAYS_ON`).
     /// Every other mod defaults off.
     ///
     /// `sky`, `stuck_arrows` and `modern_keybinds` joined the list later.
     /// 256-character chat remains on by default as an option inside Chat.
     /// `background_fps` changes nothing while the game has the focus: it only lowers the frame
-    /// rate while the window is in the background.
-    const DEFAULT_ON: [&str; 11] = [
+    /// rate while the window is in the background. `held_item_name` is vanilla's item name above
+    /// the hotbar, named as a switch.
+    const DEFAULT_ON: [&str; 12] = [
         "raw_input",
         "borderless_fullscreen",
         "fog",
@@ -153,7 +159,19 @@ mod tests {
         "stuck_arrows",
         "modern_keybinds",
         "background_fps",
+        "held_item_name",
     ];
+
+    /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is
+    /// off until the player switches it on: on, it shares what the player does with Discord.
+    #[test]
+    fn discord_rich_presence_is_in_the_catalog_and_off_by_default() {
+        let descriptor = find("discord_presence").expect("Discord Rich Presence is in the catalog");
+        assert_eq!(descriptor.name, "Discord Rich Presence");
+        assert!(!descriptor.default_enabled, "it shares data: opt-in");
+        assert_eq!(descriptor.category, Category::Interface);
+        assert!(descriptor.options.is_empty() && descriptor.hud_elements.is_empty());
+    }
 
     #[test]
     fn every_mod_is_off_by_default_except_the_ones_that_are_vanilla_or_todays_behaviour() {
@@ -164,6 +182,17 @@ mod tests {
                 "{}: only {DEFAULT_ON:?} may default on",
                 descriptor.id
             );
+        }
+    }
+
+    /// A mod the player cannot switch off is in the catalog and on by default, so every store
+    /// holds it on from the start.
+    #[test]
+    fn the_mods_that_are_always_on_exist_and_default_on() {
+        assert_eq!(crate::settings::ALWAYS_ON, ["aero_title"]);
+        for id in crate::settings::ALWAYS_ON {
+            let descriptor = find(id).unwrap_or_else(|| panic!("{id} is not in the catalog"));
+            assert!(descriptor.default_enabled, "{id} defaults on");
         }
     }
 

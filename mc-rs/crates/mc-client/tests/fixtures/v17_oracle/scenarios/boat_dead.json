@@ -1,0 +1,22 @@
+{
+  "name": "boat_dead",
+  "about": "The player dies in a boat the client moves and the boat drifts on: the body stays seated until it is removed (deathTime 20), then the boat drops it where it is; the boat goes on, and the player respawns.",
+  "world": "boat_lake",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 63.6, 5.0, 0.0, 0.0, 0]},
+    {"health": [20.0, 10, 5.0]}
+  ],
+  "watchEntities": [700],
+  "steps": [
+    {"hold": 2},
+    {"note": "seated", "in": [{"attach": [77, 700]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "hold": 3},
+    {"look": [0.0, 0.0], "keys": ["forward"], "hold": 10},
+    {"note": "dead on the seat of a boat that drifts on: at deathTime 20 the boat lets the body go", "in": [{"health": [0.0, 10, 5.0]}], "hold": 4},
+    {"in": [{"velocity": [0.2, 0.0, 0.2], "entity": 700}], "hold": 8},
+    {"in": [{"velocity": [0.2, 0.0, 0.2], "entity": 700}], "hold": 8},
+    {"in": [{"velocity": [0.2, 0.0, 0.2], "entity": 700}], "hold": 8},
+    {"in": [{"velocity": [0.2, 0.0, 0.2], "entity": 700}], "hold": 8},
+    {"note": "respawned in the same world", "in": [{"respawn": [0, 0]}, {"health": [20.0, 20, 5.0]}, {"posLook": [8.5, 64.0, 1.5, 0.0, 0.0]}], "hold": 6}
+  ]
+}

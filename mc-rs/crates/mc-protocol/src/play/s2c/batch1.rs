@@ -605,8 +605,9 @@ pub struct SpawnMob {
     /// Body pitch.
     pub pitch: Angle,
     /// Head yaw (independent of body yaw — e.g. a zombie looking sideways while walking
-    /// straight).
-    pub head_pitch: Angle,
+    /// straight): java's field is called `headPitch` but holds `rotationYawHead`
+    /// (`S0FPacketSpawnMob` constructor).
+    pub head_yaw: Angle,
     /// Fixed-point velocity, true units/tick is `component as f64 / 8000.0`.
     pub velocity_x: i16,
     /// Fixed-point velocity Y.
@@ -628,7 +629,7 @@ impl Packet for SpawnMob {
         let z = buf.read_i32()?;
         let yaw = buf.read_angle()?;
         let pitch = buf.read_angle()?;
-        let head_pitch = buf.read_angle()?;
+        let head_yaw = buf.read_angle()?;
         let velocity_x = buf.read_i16()?;
         let velocity_y = buf.read_i16()?;
         let velocity_z = buf.read_i16()?;
@@ -641,7 +642,7 @@ impl Packet for SpawnMob {
             z,
             yaw,
             pitch,
-            head_pitch,
+            head_yaw,
             velocity_x,
             velocity_y,
             velocity_z,
@@ -657,7 +658,7 @@ impl Packet for SpawnMob {
         buf.write_i32(self.z);
         buf.write_angle(self.yaw);
         buf.write_angle(self.pitch);
-        buf.write_angle(self.head_pitch);
+        buf.write_angle(self.head_yaw);
         buf.write_i16(self.velocity_x);
         buf.write_i16(self.velocity_y);
         buf.write_i16(self.velocity_z);
@@ -1061,7 +1062,7 @@ mod tests {
             z: -320,
             yaw: Angle(10),
             pitch: Angle(20),
-            head_pitch: Angle(30),
+            head_yaw: Angle(30),
             velocity_x: 0,
             velocity_y: 0,
             velocity_z: 0,

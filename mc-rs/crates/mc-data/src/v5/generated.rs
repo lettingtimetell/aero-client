@@ -1076,8 +1076,8 @@ const V5_META_REMAP: [Option<[u8; 16]>; 256] = [
     Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
     // 2 grass
     Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-    // 3 dirt
-    Some([0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    // 3 dirt: 1 is plain dirt (java17 BlockDirt.getIcon, getDamageValue)
+    Some([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
     // 4 cobblestone
     Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
     // 5 planks

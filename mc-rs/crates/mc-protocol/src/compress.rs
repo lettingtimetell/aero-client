@@ -23,18 +23,22 @@
 //! pipeline. That is why [`CompressionCodec::disabled`] is a distinct state and not "threshold
 //! = 0": a threshold of zero means *compress everything, still with the VarInt header*, which is
 //! a different wire format from *no compression layer*.
+//!
+//! # The deflater
+//!
+//! Outbound payloads are deflated by [`mc_zlib`], the zlib `java.util.zip.Deflater` runs, so a
+//! compressed frame is byte for byte the one vanilla's `NettyCompressionEncoder` writes
+//! (`tests/compression_java18.rs` compares them with the real class's output). Inbound frames are
+//! inflated by `flate2`: every valid zlib stream inflates the same.
 
 use bytes::BytesMut;
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Decompress, FlushDecompress};
 
 use crate::{PacketBuffer, ProtoError};
 
 /// The largest decompressed payload the client will accept, matching vanilla's own ceiling.
 /// java: `NettyCompressionDecoder.decode` — "larger than protocol maximum of 2097152"
 pub const MAX_DECOMPRESSED_LEN: i32 = 2 * 1024 * 1024;
-
-/// java: `NettyCompressionEncoder` — `private final byte[] buffer = new byte[8192]`
-const DEFLATE_SCRATCH: usize = 8192;
 
 /// The compression half of the pipeline: absent, or enabled with a threshold.
 ///
@@ -45,7 +49,11 @@ const DEFLATE_SCRATCH: usize = 8192;
 pub struct CompressionCodec {
     /// `None` = the handler is not in the pipeline at all.
     threshold: Option<usize>,
-    deflate: Compress,
+    /// Made for the first payload that is compressed. (Vanilla makes its `Deflater` when
+    /// `SetCompression` installs the encoder; nothing on the wire differs.)
+    deflate: Option<mc_zlib::Deflater>,
+    /// The last frame's zlib stream, kept so later frames reuse its allocation.
+    deflated: Vec<u8>,
     inflate: Decompress,
 }
 
@@ -70,9 +78,10 @@ impl CompressionCodec {
     pub fn disabled() -> CompressionCodec {
         CompressionCodec {
             threshold: None,
+            deflate: None,
+            deflated: Vec::new(),
             // `true` selects the zlib container (header + Adler-32 trailer), which is what
             // java.util.zip.Deflater/Inflater produce by default (`nowrap = false`).
-            deflate: Compress::new(Compression::default(), true),
             inflate: Decompress::new(true),
         }
     }
@@ -177,28 +186,25 @@ impl CompressionCodec {
     }
 
     fn deflate_into(&mut self, input: &[u8], out: &mut BytesMut) -> Result<(), ProtoError> {
-        self.deflate.reset();
-        let mut scratch = [0u8; DEFLATE_SCRATCH];
-        loop {
-            let consumed = self.deflate.total_in() as usize;
-            let before_out = self.deflate.total_out();
-            let status = self
-                .deflate
-                .compress(&input[consumed..], &mut scratch, FlushCompress::Finish)
-                .map_err(|e| ProtoError::Zlib(e.to_string()))?;
-            let produced = (self.deflate.total_out() - before_out) as usize;
-            out.extend_from_slice(&scratch[..produced]);
-            match status {
-                Status::StreamEnd => return Ok(()),
-                Status::Ok | Status::BufError => {
-                    if produced == 0 && self.deflate.total_in() as usize == consumed {
-                        // No input consumed and no output produced: without this guard a zlib
-                        // stall would spin forever.
-                        return Err(ProtoError::Zlib("deflate made no progress".to_owned()));
-                    }
-                }
+        let zlib = |e: mc_zlib::DeflateError| ProtoError::Zlib(e.to_string());
+        let deflate = match &mut self.deflate {
+            Some(deflate) => deflate,
+            slot @ None => {
+                slot.insert(mc_zlib::Deflater::new(mc_zlib::Format::Zlib).map_err(zlib)?)
             }
-        }
+        };
+        // java: `deflater.setInput(abyte, 0, i); deflater.finish(); while
+        // (!deflater.finished()) { ... deflater.deflate(this.buffer) ... } deflater.reset()`.
+        // The same zlib writes the same stream in one call into room for all of it; the 8 KiB
+        // buffer only splits the output. The stream goes to a buffer reused across frames (no
+        // per-frame allocation or zero-fill), then into `out`, which the caller sized for the
+        // payload.
+        self.deflated.clear();
+        deflate
+            .compress_to_vec(input, &mut self.deflated)
+            .map_err(zlib)?;
+        out.extend_from_slice(&self.deflated);
+        Ok(())
     }
 
     fn inflate_java_sized(

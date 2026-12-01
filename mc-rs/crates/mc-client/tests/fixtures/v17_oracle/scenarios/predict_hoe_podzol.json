@@ -1,0 +1,11 @@
+{
+  "name": "predict_hoe_podzol",
+  "about": "A hoe on podzol (dirt metadata 2): 1.7.10's ItemHoe.onItemUse takes dirt of any metadata and returns true on the client (a swing, no second C08); 1.8.9 leaves podzol alone and falls back to the untargeted C08.",
+  "world": "predict",
+  "spawn": [18.5, 64.0, 0.5, 0.0, 45.0],
+  "setup": [{"slot": 36, "item": 291}],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

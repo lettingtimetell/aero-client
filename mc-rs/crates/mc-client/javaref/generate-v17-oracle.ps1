@@ -8,14 +8,16 @@
 # deobfuscated 1.7.10 client sources, compiled by this script against Mojang's 1.7.10 libraries, with
 # LWJGL's Display/Mouse/Keyboard/Sys replaced by the stubs in javaref/v17stubs (compiled over an
 # UNSEALED copy of the LWJGL jar: the real jar is `Sealed: true`). It plays every scenario in
-# tests/fixtures/v17_oracle/scenarios and writes one result file per scenario, plus the shared
-# inbound packet table, to tests/fixtures/v17_oracle/java17.
+# tests/fixtures/v17_oracle/scenarios and writes one self-contained result file per scenario (its
+# frames, send sites and inbound packets) to tests/fixtures/v17_oracle/java17.
 #
 # Unless -No189 is given, the same scenarios then run on the 1.8.9 harness (V17Cross189Ref.java,
 # reusing MovementDiffRef's harness and the recompiled classes in MCP-919-main/bin/minecraft, as
 # generate-movement-diff.ps1 does), and V17CompareRef.java writes <Work>/compare.md: per scenario,
 # every state field and packet that differs between the two versions. The 1.8.9 results stay in
-# the work directory.
+# the work directory, except that an unfiltered run refreshes every 1.8.9 recording already kept
+# in tests/fixtures/v17_oracle/java18 (the ones the client's 1.8.9 tests replay; to add one, copy
+# its file there once).
 #
 #   -Vanilla17   Mojang's 1.7.10 files in launcher layout (versions/1.7.10/1.7.10.jar and
 #                libraries/), checked against the sha1s in 1.7.10.json. Required: this or
@@ -29,7 +31,9 @@
 #                2.0-beta9; without this file the script writes a config with the same `${...}`
 #                message filter into the work directory.
 #   -Filter      only the scenarios whose name contains this text (writes to <Work>/java17 unless
-#                -Out17 is given: a filtered run is not the committed fixture).
+#                -Out17 is given). A filtered run writes only those scenarios' files and leaves
+#                the others in its output folder alone, so -Out17 pointed at the committed
+#                fixture records new scenarios without touching the rest.
 #   -Rebuild     recompile the 1.7.10 sources (otherwise reused from the work directory).
 #   -Jdk         a JDK home (developed against Temurin 8); default $env:JAVA_HOME, else PATH.
 #
@@ -144,6 +148,12 @@ if ($Log4jConfig) {
     [System.IO.File]::WriteAllText($Log4jConfig, $xml, (New-Object System.Text.ASCIIEncoding))
 }
 $log4j = "-Dlog4j.configurationFile=$($Log4jConfig -replace '\\', '/')"
+# Every identity hash code is the same, so a HashSet of objects without their own hashCode (the
+# slots a drag crosses) iterates in a fixed order, on every run and whatever scenarios ran before.
+# Vanilla's order follows the identity hashes, so any order is one a real client can produce; a
+# fixed one keeps each recording the same however the scenario set grows. JDK 9 and later accept
+# the flag only after the unlock flag; JDK 8 accepts both.
+$hashing = @('-XX:+UnlockExperimentalVMOptions', '-XX:hashCode=2')
 
 # ---------------------------------------------------------------- 1.7.10
 $libs17 = Get-ChildItem (Join-Path $Vanilla17 'libraries') -Recurse -Filter *.jar |
@@ -192,13 +202,13 @@ if (-not $Out17) {
         $Out17 = Join-Path $crate 'tests\fixtures\v17_oracle\java17'
     }
 }
-if (Test-Path $Out17) { Get-ChildItem $Out17 -Filter *.json | Remove-Item -Force }
+if (-not $Filter -and (Test-Path $Out17)) { Get-ChildItem $Out17 -Filter *.json | Remove-Item -Force }
 Write-Host "== V17OracleRef -> $Out17 =="
 Push-Location $Work
 try {
     $args17 = @($scenarios, $Out17)
     if ($Filter) { $args17 += $Filter }
-    Invoke-Checked 'V17OracleRef' { & $java -Xmx1g $log4j -cp "$classes17;$cp17" V17OracleRef @args17 }
+    Invoke-Checked 'V17OracleRef' { & $java -Xmx1g $hashing $log4j -cp "$classes17;$cp17" V17OracleRef @args17 }
 } finally {
     Pop-Location
 }
@@ -227,10 +237,11 @@ $cp189 = (@((Join-Path $Mcp189 'bin\minecraft'), $lwjgl189) + $libs189 + @($jar1
 $classes189 = Join-Path $Work 'classes189'
 if (Test-Path $classes189) { Remove-Item -Recurse -Force $classes189 }
 New-Item -ItemType Directory -Force -Path $classes189 | Out-Null
-Write-Host '== javac MovementDiffRef + V17Scenario + V17Cross189Ref =='
+Write-Host '== javac MovementDiffRef + V17Scenario + V17Cross189Ref + V17Cross189Kinds =='
 Invoke-Checked 'javac (V17Cross189Ref)' {
     & $javac -nowarn -encoding UTF-8 -cp $cp189 -d $classes189 (Join-Path $here 'MovementDiffRef.java') `
-        (Join-Path $here 'V17Scenario.java') (Join-Path $here 'V17Cross189Ref.java')
+        (Join-Path $here 'V17Scenario.java') (Join-Path $here 'V17Cross189Ref.java') `
+        (Join-Path $here 'V17Cross189Kinds.java')
 }
 
 $out18 = Join-Path $Work 'java18'
@@ -240,10 +251,23 @@ Push-Location $Work
 try {
     $args18 = @($scenarios, $out18)
     if ($Filter) { $args18 += $Filter }
-    Invoke-Checked 'V17Cross189Ref' { & $java -Xmx1g $log4j -cp "$classes189;$cp189" V17Cross189Ref @args18 }
+    Invoke-Checked 'V17Cross189Ref' { & $java -Xmx1g $hashing $log4j -cp "$classes189;$cp189" V17Cross189Ref @args18 }
     $report = Join-Path $Work 'compare.md'
     Invoke-Checked 'V17CompareRef' { & $java -cp "$classes17;$cp17" V17CompareRef $Out17 $out18 $report }
 } finally {
     Pop-Location
+}
+
+# The 1.8.9 recordings kept with the fixtures follow this run (an unfiltered one only).
+$kept18 = Join-Path $crate 'tests\fixtures\v17_oracle\java18'
+if (-not $Filter -and (Test-Path $kept18)) {
+    foreach ($kept in Get-ChildItem $kept18 -Filter *.json) {
+        $fresh = Join-Path $out18 $kept.Name
+        if (-not (Test-Path $fresh)) {
+            throw "$($kept.Name) in $kept18 has no scenario any more"
+        }
+        Copy-Item -Force $fresh $kept.FullName
+    }
+    Write-Host "== refreshed the 1.8.9 recordings in $kept18 =="
 }
 Write-Host "ok: $Out17, comparison in $(Join-Path $Work 'compare.md')"

@@ -1,0 +1,40 @@
+{
+  "name": "boat_rider",
+  "about": "The rider: jumping, sprinting and sneaking on the seat (C0C only; the rider's own travel starts from rest every tick), eating and looking about while the boat turns, swings, slots and the inventory, hurt and knocked back, creative flight, death on the seat, a respawn in the same world (off the boat), and a change of world while riding.",
+  "world": "boat_lake",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 63.6, 5.0, 0.0, 0.0, 0]},
+    {"slot": 36, "item": 297, "count": 5},
+    {"slot": 37, "item": 276},
+    {"health": [20.0, 10, 5.0]}
+  ],
+  "watchEntities": [700],
+  "steps": [
+    {"hold": 2},
+    {"note": "seated", "in": [{"attach": [77, 700]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "hold": 3},
+    {"note": "jump held on the seat, under water to the waist", "look": [0.0, 0.0], "keys": ["jump"], "hold": 6},
+    {"note": "row and jump, sprint key", "keys": ["forward", "jump", "sprint"], "hold": 8},
+    {"note": "row with the sneak key down", "keys": ["forward", "sneak"], "hold": 4},
+    {"note": "eat while rowing", "keys": ["forward", "use"], "hold": 10},
+    {"keys": ["forward"], "hold": 3},
+    {"note": "turn on the seat", "look": [40.0, 10.0], "keys": ["forward"], "hold": 6},
+    {"look": [120.0, -30.0], "keys": ["left"], "hold": 6},
+    {"look": [200.0, 60.0], "keys": ["back", "right"], "hold": 6},
+    {"note": "swing, change the slot, open and close the inventory", "tap": ["attack"], "hold": 2},
+    {"tap": ["hotbar2"], "hold": 2},
+    {"tap": ["inventory"], "hold": 2},
+    {"tap": ["esc"], "hold": 2},
+    {"note": "hurt", "keys": ["forward"], "in": [{"health": [12.0, 10, 5.0]}, {"velocity": [0.2, 0.3, 0.1]}], "hold": 4},
+    {"note": "creative flight while seated", "keys": ["forward"], "in": [{"abilities": [4, 0.05, 0.1]}], "hold": 2},
+    {"tap": ["jump"], "hold": 1},
+    {"tap": ["jump"], "hold": 3},
+    {"keys": ["jump"], "hold": 4},
+    {"keys": ["sneak"], "hold": 6},
+    {"in": [{"abilities": [0, 0.05, 0.1]}], "hold": 3},
+    {"note": "dead on the seat", "keys": ["forward"], "in": [{"health": [0.0, 10, 5.0]}], "hold": 6},
+    {"note": "respawned in the same world: off the boat, which the client still moves", "in": [{"respawn": [0, 0]}, {"health": [20.0, 20, 5.0]}, {"posLook": [8.5, 64.0, 1.5, 0.0, 0.0]}], "hold": 6},
+    {"note": "in again, then the world changes", "in": [{"attach": [77, 700]}], "keys": ["forward"], "hold": 4},
+    {"in": [{"respawn": [-1, 0]}, {"world": true}, {"posLook": [8.5, 64.0, 1.5, 0.0, 0.0]}], "hold": 5}
+  ]
+}

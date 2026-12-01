@@ -754,14 +754,15 @@ mod tests {
         assert_eq!(horse.slots()[0].role, SlotRole::HorseSaddle);
         assert!(horse.slots()[0].is_item_valid(&stack(329, 1))); // saddle
         assert!(!horse.slots()[0].is_item_valid(&stack(276, 1))); // sword
-        assert!(!horse.slots()[1].is_item_valid(&stack(310, 1))); // unresolved entity state
+        assert!(!horse.slots()[1].is_item_valid(&stack(419, 1))); // unresolved entity state
         assert!(!horse.slots()[1].can_be_hovered());
 
         horse.set_horse_can_wear_armor(true);
-        assert!(horse.slots()[1].is_item_valid(&stack(310, 1))); // ordinary horse
+        assert!(horse.slots()[1].is_item_valid(&stack(419, 1))); // ordinary horse
+        assert!(!horse.slots()[1].is_item_valid(&stack(310, 1))); // player armour
         assert!(horse.slots()[1].can_be_hovered());
         horse.set_horse_can_wear_armor(false);
-        assert!(!horse.slots()[1].is_item_valid(&stack(310, 1)));
+        assert!(!horse.slots()[1].is_item_valid(&stack(419, 1)));
         assert!(!horse.slots()[1].can_be_hovered());
         // Java's `getSlotAtPosition` still finds this cell for clicks; only the hover paint is
         // suppressed by `Slot.canBeHovered`.
@@ -784,12 +785,19 @@ mod tests {
         assert_eq!(horse.slot_stack(0).map(|s| s.item_id), Some(saddle_id));
 
         horse.set_horse_can_wear_armor(true);
-        horse.set_slot_contents(18, Some(stack(310, 1))); // next player slot
+        horse.set_slot_contents(18, Some(stack(419, 1))); // next player slot
         horse
             .transfer_stack_in_slot(18)
             .expect("armour should transfer");
-        assert_eq!(horse.slot_stack(1).map(|s| s.item_id), Some(310));
+        assert_eq!(horse.slot_stack(1).map(|s| s.item_id), Some(419));
         assert!(horse.slot_stack(2).is_none());
+
+        // Player armour is not horse armour: it goes into the chest.
+        horse.set_slot_contents(19, Some(stack(310, 1)));
+        horse
+            .transfer_stack_in_slot(19)
+            .expect("the helmet should transfer");
+        assert_eq!(horse.slot_stack(2).map(|s| s.item_id), Some(310));
     }
 
     #[test]
@@ -834,10 +842,21 @@ mod tests {
         assert!(merchant_recipes_from_plugin(buf.as_slice()).is_err());
     }
 
+    /// The result is the trade's own output: any write to a merchant slot resets the trade
+    /// (`InventoryMerchant.markDirty`), so the window holds the stack its offer makes.
     #[test]
     fn merchant_shift_click_routes_result_reverse_and_buys_forward() {
         let mut merchant = merchant_container(4);
-        merchant.set_slot_contents(2, Some(stack(388, 3)));
+        merchant.set_merchant_recipe(Some(MerchantRecipe {
+            buy_a: stack(265, 1),
+            buy_b: None,
+            sell: stack(388, 3),
+            uses: 0,
+            max_uses: 7,
+            disabled: false,
+        }));
+        merchant.set_slot_contents(0, Some(stack(265, 1)));
+        assert_eq!(merchant.slot_stack(2), Some(&stack(388, 3)));
         let result = merchant.click(2, 0, 1, false);
         assert_eq!(result.clicked_item, Some(stack(388, 3)));
         assert_eq!(merchant.slot_stack(38), Some(&stack(388, 3)));

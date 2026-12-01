@@ -1195,7 +1195,7 @@ mod tests {
                 z: fixed(2.5),
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -1264,7 +1264,7 @@ mod tests {
             z: fixed(2.5),
             yaw: Angle(0),
             pitch: Angle(0),
-            head_pitch: Angle(0),
+            head_yaw: Angle(0),
             velocity_x: 0,
             velocity_y: 0,
             velocity_z: 0,
@@ -1366,7 +1366,7 @@ mod tests {
                     z: 96,
                     yaw: Angle(0),
                     pitch: Angle(0),
-                    head_pitch: Angle(0),
+                    head_yaw: Angle(0),
                     velocity_x: 0,
                     velocity_y: 0,
                     velocity_z: 0,
@@ -1403,6 +1403,50 @@ mod tests {
         client.show_screen(None);
         client.handle_game_input(&raw, &mut keys);
         assert!(!keys.is_down(keys::RIGHT));
+    }
+
+    /// Windows sends one key-up for two held Shift keys, for the second one let go. Sneaking on
+    /// Left Shift, Right Shift (the menu key) opens the mod menu, Left Shift goes up first (no
+    /// key-up), then Right Shift (its key-up), and the menu closes: no Shift is down, so nothing
+    /// may press sneak again. The shell's held keys kept Left Shift down, and Modern Keybinds
+    /// pressed sneak again at the first tick back with no key held. java: LWJGL's
+    /// `WindowsKeyboard.poll` releases a Shift key the OS reports up, and `runTick` hands that
+    /// event to `KeyBinding.setKeyBindState` (`Minecraft.java:1904-1907`).
+    #[test]
+    fn on_windows_two_shift_keys_let_go_in_the_mod_menu_do_not_sneak_again() {
+        if !cfg!(windows) {
+            return;
+        }
+        let Some((mut client, _dir, _to_net, _to_game)) = client_in_game() else {
+            return;
+        };
+        let mut keys = client.settings.keys.clone();
+        let mut raw = InputState::new();
+        held(&mut raw, &mut keys, KeyCode::ShiftLeft);
+        client.handle_raw_key(KeyCode::ShiftLeft, true, false, None);
+        client.handle_game_input(&raw, &mut keys);
+        assert!(keys.is_down(keys::SNEAK), "control: Left Shift sneaks");
+        // Right Shift, the menu key, opens the mod menu; no binding sees its press.
+        raw.on_key(KeyCode::ShiftRight, true, false);
+        client.handle_raw_key(KeyCode::ShiftRight, true, false, None);
+        assert!(matches!(client.ui, Ui::ModMenu(_)), "the menu key opens it");
+        client.handle_game_input(&raw, &mut keys);
+        assert!(!keys.is_down(keys::SNEAK), "the menu unpressed sneak");
+        // Left Shift goes up first: Windows sends nothing. Then Right Shift: its key-up.
+        raw.on_key(KeyCode::ShiftRight, false, false);
+        client.handle_raw_key(KeyCode::ShiftRight, false, false, None);
+        client.close_mod_menu(std::time::Instant::now());
+        assert!(matches!(client.ui, Ui::InGame));
+        client.handle_game_input(&raw, &mut keys);
+        assert!(
+            !keys.is_down(keys::SNEAK),
+            "no Shift is held, yet Modern Keybinds re-pressed sneak"
+        );
+        assert!(!raw.key_down(KeyCode::ShiftLeft), "the held keys: no Shift");
+        assert!(
+            !client.keyboard.modifiers().shift,
+            "the raw keyboard: no Shift"
+        );
     }
 
     // ---- Eating stops mining ---------------------------

@@ -59,6 +59,69 @@ impl Aabb {
         Aabb::from_bounds(min.x, min.y, min.z, max.x, max.y, max.z)
     }
 
+    /// Build a box from the six values as given, without re-ordering them.
+    ///
+    /// 1.7.10's `AxisAlignedBB` re-orders nothing: `getBoundingBox` and `setBounds` assign the
+    /// values they get, and `addCoord`, `expand` and `getOffsetBoundingBox` build their results
+    /// the same way (java17 `util/AxisAlignedBB.java:13-90`), where 1.8.9's constructor sorts each
+    /// axis ([`Aabb::from_bounds`]). So the box of an entity whose size is negative stays inside
+    /// out in 1.7.10: it meets no other box and a scan over it visits no block.
+    #[inline]
+    #[must_use]
+    pub const fn from_bounds_as_given(
+        x1: f64,
+        y1: f64,
+        z1: f64,
+        x2: f64,
+        y2: f64,
+        z2: f64,
+    ) -> Aabb {
+        Aabb {
+            min: DVec3::new(x1, y1, z1),
+            max: DVec3::new(x2, y2, z2),
+        }
+    }
+
+    /// [`Aabb::add_coord`] without re-ordering the result ([`Aabb::from_bounds_as_given`]).
+    #[must_use]
+    pub fn add_coord_as_given(&self, x: f64, y: f64, z: f64) -> Aabb {
+        let mut grown = *self;
+        for (delta, min, max) in [
+            (x, &mut grown.min.x, &mut grown.max.x),
+            (y, &mut grown.min.y, &mut grown.max.y),
+            (z, &mut grown.min.z, &mut grown.max.z),
+        ] {
+            if delta < 0.0 {
+                *min += delta;
+            } else if delta > 0.0 {
+                *max += delta;
+            }
+        }
+        grown
+    }
+
+    /// [`Aabb::expand`] without re-ordering the result ([`Aabb::from_bounds_as_given`]).
+    #[inline]
+    #[must_use]
+    pub fn expand_as_given(&self, x: f64, y: f64, z: f64) -> Aabb {
+        let by = DVec3::new(x, y, z);
+        Aabb {
+            min: self.min - by,
+            max: self.max + by,
+        }
+    }
+
+    /// [`Aabb::offset`] without re-ordering the result ([`Aabb::from_bounds_as_given`]).
+    #[inline]
+    #[must_use]
+    pub fn offset_as_given(&self, x: f64, y: f64, z: f64) -> Aabb {
+        let by = DVec3::new(x, y, z);
+        Aabb {
+            min: self.min + by,
+            max: self.max + by,
+        }
+    }
+
     /// Build a box from two block positions without reordering their corners.
     ///
     /// This deliberately differs from [`Aabb::from_bounds`]: vanilla's
@@ -654,5 +717,47 @@ mod tests {
                 .is_none(),
             "an open ray remains a miss"
         );
+    }
+
+    /// 1.7.10's boxes are not re-ordered: one of negative size stays inside out through every
+    /// operation, meets nothing and holds nothing; 1.8.9's form of each sorts it into a real box.
+    #[test]
+    fn a_box_as_given_stays_inside_out() {
+        let inside_out = Aabb::from_bounds_as_given(24.1, 121.0, 24.1, -24.1, 66.0, -24.1);
+        assert_eq!(inside_out.min, DVec3::new(24.1, 121.0, 24.1));
+        assert_eq!(inside_out.max, DVec3::new(-24.1, 66.0, -24.1));
+        let player = Aabb::from_bounds(-0.3, 66.0, -0.3, 0.3, 67.8, 0.3);
+        let results = [
+            inside_out.add_coord_as_given(0.5, -0.5, 0.25),
+            inside_out.expand_as_given(0.3, 0.3, 0.3),
+            inside_out.offset_as_given(1.0, -2.0, 3.0),
+        ];
+        for bb in results {
+            assert!(bb.min.x > bb.max.x && bb.min.y > bb.max.y && bb.min.z > bb.max.z);
+            assert!(!bb.intersects_with(&player) && !player.intersects_with(&bb));
+            assert!(!bb.is_vec_inside(DVec3::new(0.0, 80.0, 0.0)));
+        }
+        assert!(inside_out.expand(0.3, 0.3, 0.3).intersects_with(&player));
+        assert!(inside_out.offset(0.0, 0.0, 0.0).intersects_with(&player));
+        assert_eq!(
+            inside_out.add_coord_as_given(0.5, -0.5, 0.25),
+            Aabb::from_bounds_as_given(24.1, 120.5, 24.1, -23.6, 66.0, -23.85),
+        );
+    }
+
+    /// For a box that is in order the two forms are the same box, bit for bit.
+    #[test]
+    fn a_box_in_order_is_the_same_as_given() {
+        let boxes = [
+            Aabb::from_bounds(0.2, 64.0, -0.3, 0.8, 65.8, 0.3),
+            Aabb::from_bounds(-17.7, 0.1, 3.0, -17.1, 2.0, 3.0),
+        ];
+        for bb in boxes {
+            for (x, y, z) in [(0.1, -0.2, 0.3), (-0.5, 0.0, -0.25), (0.0, 0.0, 0.0)] {
+                assert_eq!(bb.add_coord_as_given(x, y, z), bb.add_coord(x, y, z));
+                assert_eq!(bb.offset_as_given(x, y, z), bb.offset(x, y, z));
+            }
+            assert_eq!(bb.expand_as_given(0.3, 0.1, 0.2), bb.expand(0.3, 0.1, 0.2));
+        }
     }
 }

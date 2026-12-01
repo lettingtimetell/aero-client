@@ -41,7 +41,8 @@ use mc_render::{DepthAttachment, Gpu, RenderPhase};
 
 use crate::font::{FontData, FontTexture};
 use crate::widget::draw::{DrawBatch, DrawList, UiBlend, UiCull, UiDepth, UiTexture, UiVertex};
-use crate::widget::scaled::ScaledResolution;
+use crate::widget::fractional::{FractionalParts, FractionalUi, TextureFacts};
+use crate::widget::scaled::{has_fractional_scales, ScaledResolution};
 use crate::UiError;
 
 const SHADER: &str = r#"
@@ -247,7 +248,7 @@ fn ui_ring_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MC_W18_OB_UI_RING").is_none_or(|value| value != "0"))
 }
 
-fn blend_state_for(kind: UiBlend) -> wgpu::BlendState {
+pub(super) fn blend_state_for(kind: UiBlend) -> wgpu::BlendState {
     match kind {
         UiBlend::Alpha => wgpu::BlendState::ALPHA_BLENDING,
         UiBlend::Invert => wgpu::BlendState {
@@ -299,7 +300,7 @@ fn blend_state_for(kind: UiBlend) -> wgpu::BlendState {
 
 /// Colour channels written by one CPU draw-batch descriptor.
 #[must_use]
-fn write_mask_for(kind: UiBlend) -> wgpu::ColorWrites {
+pub(super) fn write_mask_for(kind: UiBlend) -> wgpu::ColorWrites {
     match kind {
         UiBlend::Alpha | UiBlend::Invert | UiBlend::Glint | UiBlend::Disabled => {
             wgpu::ColorWrites::ALL
@@ -567,6 +568,20 @@ pub struct UiRenderer {
     depth_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     uploaded_vertices: usize,
+    /// For the pipelines of [`Self::fractional`].
+    uniform_layout: wgpu::BindGroupLayout,
+    attach_depth: bool,
+    /// Pixels per GUI pixel and the target's size, of the last [`Self::set_resolution`].
+    pixel_scale: f64,
+    view: (i32, i32),
+    /// The resolution's scale is not a whole number of pixels.
+    fractional_scale: bool,
+    /// Parts of the list are drawn at such a scale although the resolution's is whole
+    /// ([`UiPhase::set_mixed_scales`]).
+    mixed_scales: bool,
+    /// How such a list is drawn; `None` until [`UiPhase::prewarm_fractional_scales`] or the first
+    /// one.
+    fractional: Option<Box<FractionalUi>>,
     /// R1-18: retained CPU staging for [`Self::upload_vertices`]; reused every frame.
     vertex_scratch: Vec<u8>,
     depth_scratch: Vec<u8>,
@@ -977,6 +992,13 @@ impl UiRenderer {
             depth_buffer,
             vertex_capacity,
             uploaded_vertices: 0,
+            uniform_layout,
+            attach_depth,
+            pixel_scale: 1.0,
+            view: (1, 1),
+            fractional_scale: false,
+            mixed_scales: false,
+            fractional: None,
             vertex_scratch: Vec::new(),
             depth_scratch: Vec::new(),
             diagnostics_enabled: false,
@@ -1442,9 +1464,13 @@ impl UiRenderer {
         location: &ResourceLocation,
     ) -> Result<(), UiError> {
         let location = location.clone();
-        let resource = assets
-            .resource(&location)
-            .map_err(|e| UiError::FontAsset(location.to_string(), e))?;
+        // A font sheet through `font_texture_resource`: the default pack's
+        // unicode page comes from the lowest pack, every other sheet from the winning one.
+        let resource = match key {
+            UiTexture::Font(texture) => crate::font::font_texture_resource(assets, *texture),
+            _ => assets.resource(&location),
+        }
+        .map_err(|e| UiError::FontAsset(location.to_string(), e))?;
         // Refused (missing) when the device cannot hold it.
         let img = mc_assets::decode_texture_png(&resource.data)
             .map_err(|e| UiError::FontTexture {
@@ -1554,11 +1580,114 @@ impl UiRenderer {
             }
         }
         gpu.queue.write_buffer(&self.uniform_buffer, 0, &bytes);
+        self.pixel_scale = res.pixel_scale();
+        self.view = res.display_size();
+        self.fractional_scale = res.is_fractional();
+        if let Some(fractional) = &self.fractional {
+            fractional.set_view(gpu, self.view);
+        }
+    }
+
+    /// Whether lists go through [`super::fractional`]: some of what they show is at a scale that
+    /// is not a whole number of pixels.
+    fn draws_fractionally(&self) -> bool {
+        self.fractional_scale || self.mixed_scales
+    }
+
+    /// What lists at a fractional scale are drawn with.
+    fn new_fractional(&self, gpu: &Gpu) -> Box<FractionalUi> {
+        let fractional = FractionalUi::new(
+            gpu,
+            &FractionalParts {
+                uniform_layout: &self.uniform_layout,
+                texture_layout: &self.texture_layout,
+                attach_depth: self.attach_depth,
+            },
+        );
+        fractional.set_view(gpu, self.view);
+        Box::new(fractional)
+    }
+
+    /// [`Self::upload_vertices`] at a fractional scale. No run of the rebuilt list crosses source
+    /// vertex `split`.
+    fn upload_fractional(&mut self, gpu: &Gpu, list: &DrawList, split: Option<usize>) {
+        self.uploaded_vertices = list.vertices().len();
+        if self.uploaded_vertices == 0 {
+            return;
+        }
+        let mut fractional = self
+            .fractional
+            .take()
+            .unwrap_or_else(|| self.new_fractional(gpu));
+        let textures = &self.textures;
+        let bytes = fractional.upload(gpu, list, self.pixel_scale, split, |texture| {
+            textures.get(texture).map_or(
+                TextureFacts {
+                    size: (1, 1),
+                    smooth: false,
+                },
+                |entry| TextureFacts {
+                    size: (entry.width, entry.height),
+                    smooth: entry.options.blur,
+                },
+            )
+        });
+        self.fractional = Some(fractional);
+        if self.diagnostics_enabled {
+            self.diagnostic_stats.vertex_upload_bytes = self
+                .diagnostic_stats
+                .vertex_upload_bytes
+                .saturating_add(bytes as u64);
+        }
+    }
+
+    /// [`Self::draw_vertex_range`] at a fractional scale.
+    fn draw_fractional(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        list: &DrawList,
+        vertices: &std::ops::Range<usize>,
+    ) -> u64 {
+        let (Some(fractional), Some(fallback)) = (
+            self.fractional.as_deref(),
+            self.textures.get(&UiTexture::Solid),
+        ) else {
+            return 0;
+        };
+        let calls = fractional.draw(
+            pass,
+            list,
+            vertices,
+            &self.uniform_bind_group,
+            |batch| self.batch_pipeline(batch),
+            |batch| {
+                &self
+                    .textures
+                    .get(&batch.texture)
+                    .unwrap_or(fallback)
+                    .bind_group
+            },
+        );
+        if self.diagnostics_enabled {
+            calls
+        } else {
+            0
+        }
     }
 
     /// Upload a frame's vertices, growing the buffer if needed.
     pub fn upload_vertices(&mut self, gpu: &Gpu, list: &DrawList) {
+        self.upload_list(gpu, list, None);
+    }
+
+    /// [`Self::upload_vertices`] of a list that [`Self::draw_vertex_range`] draws in two, split at
+    /// vertex `split`.
+    fn upload_list(&mut self, gpu: &Gpu, list: &DrawList, split: Option<usize>) {
         mc_core::profile_scope!("ui.upload_vertices");
+        if self.draws_fractionally() {
+            self.upload_fractional(gpu, list, split);
+            return;
+        }
         let count = list.vertices().len();
         debug_assert_eq!(list.depths().len(), count);
         self.uploaded_vertices = count;
@@ -1635,6 +1764,9 @@ impl UiRenderer {
         if self.uploaded_vertices == 0 {
             return 0;
         }
+        if self.draws_fractionally() {
+            return self.draw_fractional(pass, list, &(0..usize::MAX));
+        }
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.depth_buffer.slice(..));
@@ -1687,6 +1819,9 @@ impl UiRenderer {
     ) -> u64 {
         if self.uploaded_vertices == 0 {
             return 0;
+        }
+        if self.draws_fractionally() {
+            return self.draw_fractional(pass, list, &vertices);
         }
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
@@ -1967,17 +2102,50 @@ impl UiPhase {
         }
     }
 
-    /// Change the `guiScale` setting or the unicode flag, recomputing the resolution.
+    /// Change the `guiScale` setting or the unicode flag, recomputing the resolution (on the
+    /// monitor of the last [`Self::set_resolution`]).
     pub fn set_scale_options(&mut self, gui_scale: i32, unicode: bool) {
         self.gui_scale = gui_scale;
         self.unicode = unicode;
         let (w, h) = self.resolution.display_size();
-        self.set_resolution(ScaledResolution::new(
+        self.set_resolution(ScaledResolution::on_monitor(
             w.max(0) as u32,
             h.max(0) as u32,
             gui_scale,
             unicode,
+            self.resolution.monitor_height(),
         ));
+    }
+
+    /// Whether the next lists hold a surface drawn at a fractional scale although the
+    /// resolution's own scale is whole: an inventory at a GUI scale of its own, on a 1440-line
+    /// monitor whose Large is 4 pixels a GUI pixel and whose Normal is 8/3. Such a list is drawn
+    /// as at a fractional scale, where whole-scale parts look the same as ever.
+    pub fn set_mixed_scales(&mut self, mixed: bool) {
+        self.renderer.mixed_scales = mixed;
+    }
+
+    /// The last [`Self::set_mixed_scales`].
+    #[must_use]
+    pub fn mixed_scales(&self) -> bool {
+        self.renderer.mixed_scales
+    }
+
+    /// Build what the fractional scales draw with now, if a GUI on a monitor `monitor_height`
+    /// pixels high has such scales ([`has_fractional_scales`]). Otherwise the first frame that
+    /// draws at one builds its eleven pipelines on the main thread: with an inventory at a scale
+    /// of its own, the frame that opens it. Nothing on any other monitor, and nothing when they
+    /// exist already.
+    pub fn prewarm_fractional_scales(&mut self, gpu: &Gpu, monitor_height: u32) {
+        if has_fractional_scales(monitor_height) && self.renderer.fractional.is_none() {
+            self.renderer.fractional = Some(self.renderer.new_fractional(gpu));
+        }
+    }
+
+    /// Whether what the fractional scales draw with exists.
+    #[must_use]
+    pub fn has_fractional_pipelines(&self) -> bool {
+        self.renderer.fractional.is_some()
     }
 
     /// Hand over this frame's geometry. The previous frame's list is cleared and kept as the
@@ -2169,7 +2337,7 @@ impl RenderPhase for UiPhase {
             self.renderer.set_resolution(gpu, &self.resolution);
             self.resolution_dirty = false;
         }
-        self.renderer.upload_vertices(gpu, &self.list);
+        self.renderer.upload_list(gpu, &self.list, self.split);
         if self.list.is_empty() {
             return;
         }
@@ -2190,11 +2358,12 @@ impl RenderPhase for UiPhase {
     }
 
     fn resize(&mut self, _gpu: &Gpu, width: u32, height: u32) {
-        self.set_resolution(ScaledResolution::new(
+        self.set_resolution(ScaledResolution::on_monitor(
             width,
             height,
             self.gui_scale,
             self.unicode,
+            self.resolution.monitor_height(),
         ));
     }
 }
@@ -2235,6 +2404,109 @@ impl RenderPhase for UiScreenPhase {
     ) {
         mc_core::profile_scope!("ui.record_screen");
         self.0.borrow_mut().record_tail(gpu, enc, view);
+    }
+}
+
+#[cfg(test)]
+mod fractional_scale_tests {
+    use super::*;
+
+    fn headless() -> Option<Gpu> {
+        use mc_render::{GpuOptions, RenderError};
+
+        let options = GpuOptions {
+            vsync: false,
+            sample_count: 1,
+            low_power: false,
+        };
+        match Gpu::headless(64, 64, options) {
+            Ok(gpu) => Some(gpu),
+            Err(RenderError::NoAdapter) => {
+                eprintln!("SKIP: no wgpu adapter available on this machine");
+                None
+            }
+            Err(error) => panic!("headless context creation failed: {error}"),
+        }
+    }
+
+    /// A whole scale never touches the fractional path: nothing of it exists until a fractional
+    /// scale is drawn, and afterwards a whole one uploads and draws what it always did.
+    #[test]
+    fn a_whole_scale_costs_nothing() {
+        let Some(gpu) = headless() else { return };
+        let mut phase = UiPhase::new(&gpu, 64, 64, 1, false);
+        phase.set_diagnostics_enabled(true);
+        let mut list = DrawList::new();
+        list.rect(1, 1, 5, 5, 0xFFFF_FFFF);
+        list.rect(7, 1, 9, 5, 0xFFFF_FFFF);
+        let mut uploaded = |lines: u32, mixed: bool| {
+            let resolution = ScaledResolution::on_monitor(lines * 16 / 9, lines, 1, false, lines);
+            phase.renderer.set_resolution(&gpu, &resolution);
+            phase.set_mixed_scales(mixed);
+            phase.begin_diagnostic_frame();
+            phase.renderer.upload_vertices(&gpu, &list);
+            let stats = phase.diagnostic_stats().expect("diagnostics are on");
+            (
+                phase.renderer.fractional.is_some(),
+                stats.vertex_upload_bytes,
+                stats.depth_upload_bytes,
+            )
+        };
+        let (plain, depths) = (12 * UiVertex::SIZE as u64, 48);
+        for lines in [1080, 2160, 4320, 540 * 6] {
+            assert_eq!(uploaded(lines, false), (false, plain, depths), "{lines}");
+        }
+        // Two quads, an instance each.
+        for lines in [1440, 720, 768, 900, 1200, 1600, 1079] {
+            assert_eq!(uploaded(lines, false), (true, 104, 0), "{lines}");
+        }
+        assert_eq!(uploaded(1080, false), (true, plain, depths));
+        assert_eq!(uploaded(1080, true), (true, 104, 0));
+        assert_eq!(uploaded(1080, false), (true, plain, depths));
+    }
+
+    /// A window that was too small for its monitor is on that monitor all the same: once it grows
+    /// (or its setting changes) the monitor's sizes are back.
+    #[test]
+    fn a_window_that_was_too_small_for_its_monitor_grows_back_into_its_sizes() {
+        let Some(gpu) = headless() else { return };
+        let on_4k = |w, h, gui_scale| ScaledResolution::on_monitor(w, h, gui_scale, false, 2160);
+        let mut phase = UiPhase::new(&gpu, 64, 64, 2, false);
+        phase.set_resolution(on_4k(600, 400, 2));
+        assert_eq!(phase.resolution().scaled_width(), 600);
+        phase.set_scale_options(3, false);
+        assert_eq!(phase.resolution(), on_4k(600, 400, 3));
+        phase.resize(&gpu, 3840, 2160);
+        assert_eq!(phase.resolution(), on_4k(3840, 2160, 3));
+        assert_eq!(phase.resolution().scaled_width(), 640);
+    }
+
+    /// A monitor with fractional scales has their pipelines before a frame draws at one (the first
+    /// inventory at a scale of its own, in a GUI whose scale is whole); one without never has them.
+    #[test]
+    fn the_pipelines_of_fractional_scales_are_built_before_the_first_frame_that_needs_them() {
+        let Some(gpu) = headless() else { return };
+        for lines in [1080, 2160, 3240, 4320] {
+            let mut phase = UiPhase::new(&gpu, 64, 64, 1, false);
+            phase.prewarm_fractional_scales(&gpu, lines);
+            assert!(!phase.has_fractional_pipelines(), "{lines} lines");
+        }
+        for lines in [600, 720, 768, 900, 1079, 1081, 1200, 1440, 1600, 2880] {
+            let mut phase = UiPhase::new(&gpu, 64, 64, 1, false);
+            assert!(!phase.has_fractional_pipelines());
+            phase.prewarm_fractional_scales(&gpu, lines);
+            assert!(phase.has_fractional_pipelines(), "{lines} lines");
+            // A frame at such a scale, and another prewarm, find them there.
+            let built =
+                |phase: &UiPhase| phase.renderer.fractional.as_deref().map(std::ptr::from_ref);
+            let first = built(&phase);
+            let mut list = DrawList::new();
+            list.rect(1, 1, 5, 5, 0xFFFF_FFFF);
+            phase.set_mixed_scales(true);
+            phase.renderer.upload_vertices(&gpu, &list);
+            phase.prewarm_fractional_scales(&gpu, lines);
+            assert_eq!(built(&phase), first, "{lines} lines");
+        }
     }
 }
 

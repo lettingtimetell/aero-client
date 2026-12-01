@@ -1,0 +1,19 @@
+{
+  "name": "window_beacon",
+  "about": "A beacon: right-click, the S2D/S30/cursor S2F, an S2F per filled slot and the level and effect S31s a vanilla server sends (a full pyramid); the power buttons appear once the levels are known; a primary and a secondary effect chosen with their buttons, an iron ingot paid into the slot (one only), the confirm button sends C17 MC|Beacon with both effects and closes the window without a C0D.",
+  "world": "workshop",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 265, "count": 4}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the beacon", "look": [0.0, 35.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [7, 7, 1], "title": "container.beacon"}, {"windowItems": [7, 37], "items": [[28, 265, 4]]}, {"slot": -1, "window": -1}, {"slot": 28, "window": 7, "item": 265, "count": 4}, {"windowProperty": [7, 0, 4]}, {"windowProperty": [7, 1, 0]}, {"windowProperty": [7, 2, 0]}], "hold": 2},
+    {"note": "primary: speed", "button": 1, "hold": 2},
+    {"note": "secondary: regeneration", "button": 778, "hold": 2},
+    {"note": "pay one iron ingot", "click": [{"slot": 28, "button": 0}], "hold": 1},
+    {"click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"click": [{"slot": 28, "button": 0}], "hold": 2},
+    {"note": "confirm: MC|Beacon, closed locally", "button": -1, "hold": 3}
+  ]
+}

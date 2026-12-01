@@ -73,6 +73,10 @@ pub(crate) struct PickupEffect {
     pub target_previous: DVec3,
     /// Collector's current feet position for this effect's target lerp.
     pub target_current: DVec3,
+    /// How far above the collector's feet the source flies to: `EntityPickupFX`'s `yOffs`,
+    /// `0.5F` from java18 `handleCollectItem`, plus the collector's `posY` above its feet (none
+    /// in 1.8.9; a 1.7.10 session's differs, `app/particles_v5.rs`).
+    pub lift: f64,
     /// `EntityPickupFX.age`; starts at zero and is incremented once per client tick.
     pub age: u32,
 }
@@ -88,6 +92,7 @@ impl PickupEffect {
             source,
             target_previous,
             target_current,
+            lift: 0.5,
             age: 0,
         }
     }
@@ -104,14 +109,14 @@ pub(crate) fn tick_pickup_effects(effects: &mut Vec<PickupEffect>) {
 /// The world-space position `EntityPickupFX.renderParticle` submits for one frame.
 ///
 /// Java uses the source's captured position and a quadratic interpolation to the collector's
-/// interpolated position, with a `+0.5F` Y lift.  The source is never sampled again after the
-/// packet handler removes it.
+/// interpolated position, with a Y lift ([`PickupEffect::lift`]).  The source is never sampled
+/// again after the packet handler removes it.
 #[must_use]
 pub(crate) fn pickup_effect_position(effect: &PickupEffect, partial_ticks: f32) -> DVec3 {
     let partial = f64::from(partial_ticks);
     let target = effect.target_previous
         + (effect.target_current - effect.target_previous) * partial
-        + DVec3::new(0.0, 0.5, 0.0);
+        + DVec3::new(0.0, effect.lift, 0.0);
     // Java stores this intermediate as a float (`float f`), then promotes `f * f` to double
     // for each source coordinate. Keep that rounding boundary; doing the whole calculation as
     // f64 moves a few ulps at non-integral partial ticks.
@@ -310,6 +315,9 @@ fn armor_stand_render_distance_base(bounds: Aabb) -> f64 {
 }
 
 fn tracked_render_bounds(world: &World, tracked: &TrackedEntity, position: DVec3) -> Aabb {
+    if tracked.lost_box {
+        return tracked.bounding_box(world);
+    }
     let (width, height) = tracked.dimensions();
     let fallback = || crate::app::interact::size_bounding_box(position, width, height);
     match tracked.kind.entity_type() {
@@ -350,7 +358,8 @@ fn entity_list_section(position: DVec3) -> mc_math::ChunkSectionPos {
 /// java: `RenderGlobal.renderEntities` iterates `renderInfos` and each section's entity list, so an
 /// entity in a section the walk did not reach is never considered at all. The list follows the
 /// tick position, not the interpolated one. The local vehicle stays exempt: it sits around the
-/// camera, and drawing it from a section the walk missed costs one entity.
+/// camera, and drawing it from a section the walk missed costs one entity. A 1.7.10 connection's
+/// entities are not listed by section at all ([`drawn_from_any_section`]).
 #[must_use]
 pub(crate) fn entity_section_reached(
     render: &RenderStack,
@@ -359,10 +368,19 @@ pub(crate) fn entity_section_reached(
     is_local_vehicle: bool,
 ) -> bool {
     is_local_vehicle
+        || drawn_from_any_section(tracked)
         || render
             .terrain
             .borrow()
             .section_reached_by_walk(entity_list_section(tracked.render_position(world, 1.0)))
+}
+
+/// Whether `tracked` is drawn whatever section it stands in. java17: `RenderGlobal.renderEntities`
+/// (`client/renderer/RenderGlobal.java:436-457`) walks the world's whole entity list, so only an
+/// entity's own range and box decide. A line of floating text needs that: its horse stands 55
+/// blocks above the text it draws, in a section that is rarely in view.
+fn drawn_from_any_section(tracked: &TrackedEntity) -> bool {
+    tracked.v5.is_some()
 }
 
 /// What the living-entity pass may draw for one entity, given the section gate.
@@ -405,6 +423,11 @@ pub(crate) fn should_render_tracked(
     partial_ticks: f32,
     force_visible: bool,
 ) -> bool {
+    // java17 `isInRangeToRenderDist` compares the distance with the box's size, and nothing is
+    // nearer than NaN; java18 falls back to a fixed range.
+    if tracked.lost_box && tracked.v5.is_some() {
+        return false;
+    }
     let position = tracked.render_position(world, partial_ticks);
     let bounds = tracked_render_bounds(world, tracked, position);
     let ignore_frustum = tracked.kind == TrackedKind::FishingBobber
@@ -2879,7 +2902,11 @@ fn item_frame_render_position(
     // fallback for synthetic/malformed records without that marker; it preserves the Java
     // constructor's block-centre transform instead of treating a raw wire corner as a pose.
     if world.ecs.get::<&ItemFrameFacing>(tracked.entity).is_ok() {
-        return position;
+        // A 1.7.10 frame is drawn against its wall too (`tracker_v5`).
+        return crate::sync::entities::tracker_v5::item_frame_render_pose_v5(
+            tracked, position, facing,
+        )
+        .unwrap_or(position);
     }
     let anchor = BlockPos::from_vec3(position);
     let (dx, _, dz) = facing.offset();
@@ -6675,6 +6702,59 @@ mod tests {
                 .abs_diff_eq(mc_math::Vec3::X, 1e-5),
             "the packet yaw controls the outer turn even when data says East"
         );
+    }
+
+    /// java17 `RenderItemFrame.doRender` (`:43-52`) draws a frame at the centre of the block in
+    /// front of its wall, as java18 does. A 1.7.10 `S0E` hangs the frame 0.5625 out of the wall
+    /// the packet names, 1/32 past the 1.8.9 pose of that block, and the renderer's position is
+    /// that 1.8.9 pose in every direction.
+    #[test]
+    fn a_1_7_10_item_frame_is_drawn_from_the_1_8_9_pose_of_its_block() {
+        use mc_protocol::v5::{s2c as s2c5, S2CPlay5};
+
+        let wall = BlockPos::new(10, 64, 20);
+        for direction in 0..4 {
+            let mut state = ClientState::default();
+            state.world.load_empty_chunk(wall.chunk_pos());
+            let packet = S2CPlay5::SpawnObject(s2c5::SpawnObject {
+                entity_id: 90,
+                object_type: 71,
+                x: wall.x * 32,
+                y: wall.y * 32,
+                z: wall.z * 32,
+                pitch: Angle::from_degrees(0.0),
+                yaw: Angle::from_degrees(0.0),
+                data: direction,
+                velocity: None,
+            });
+            crate::sync::dispatch_v5::apply_v5(&mut state, packet, &mut Vec::new()).expect("apply");
+            let tracked = state.entities.get(90).expect("item-frame generation");
+            let facing = state
+                .world
+                .ecs
+                .get::<&ItemFrameFacing>(tracked.entity)
+                .expect("type 71 facing marker")
+                .0;
+            let position = tracked.render_position(&state.world, 1.0);
+            let front = wall.offset(facing, 1);
+            let (dx, _, dz) = facing.offset();
+            let pose = mc_math::DVec3::new(
+                f64::from(front.x) + 0.5 - f64::from(dx) * 0.46875,
+                f64::from(front.y) + 0.5,
+                f64::from(front.z) + 0.5 - f64::from(dz) * 0.46875,
+            );
+            assert_ne!(position, pose, "{facing:?}: the 1.7.10 pose");
+            let drawn = item_frame_render_position(&state.world, tracked, position, facing);
+            assert_eq!(drawn, pose, "{facing:?}");
+
+            // The control: a 1.8.9 frame is drawn from its own pose.
+            let mut state = ClientState::default();
+            spawn(&mut state, object(90, 71, direction));
+            let tracked = state.entities.get(90).expect("item-frame generation");
+            let position = tracked.render_position(&state.world, 1.0);
+            let drawn = item_frame_render_position(&state.world, tracked, position, facing);
+            assert_eq!(drawn, position, "{facing:?}: 1.8.9");
+        }
     }
 
     /// `data` used to be read for the minecart variant and then dropped. A falling block

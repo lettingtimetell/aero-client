@@ -16,11 +16,14 @@ pub mod coordinates;
 pub mod cps;
 pub mod crosshair;
 pub mod custom_sky;
+pub mod discord_presence;
 pub mod dynamic_fov;
 pub mod fire_height;
 pub mod fog;
 pub mod fps;
 pub mod fullbright;
+// 2026-11-28: vanilla's item name above the hotbar, as a switch.
+pub mod held_item_name;
 pub mod independent_gui;
 pub mod item_info;
 pub mod keystrokes;
@@ -38,6 +41,8 @@ pub mod spotify;
 pub mod tall_grass;
 pub mod time_changer;
 pub mod toggle_sprint;
+// 2026-11-28: how strongly the view bobs.
+pub mod view_bobbing;
 pub mod vignette;
 pub mod waypoints;
 pub mod zoom;

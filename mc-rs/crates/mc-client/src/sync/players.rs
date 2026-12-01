@@ -15,6 +15,7 @@ use mc_ui::font::component::ChatComponent;
 use uuid::Uuid;
 
 use crate::app::appearance::{decode_textures_property, ProfileTextures};
+use crate::app::own_profile_v5::OwnTextures;
 use crate::error::ClientError;
 
 /// The signature verdict and decoded payload of one profile's `textures` property, worked out at
@@ -361,6 +362,9 @@ pub struct PlayerList {
     /// lists never share a value and a cache keyed on it cannot confuse a reconnect's fresh list
     /// with the old one. `0` only for a list nothing was ever applied to.
     revision: u64,
+    /// The local player of a 1.7.10 session and its account's own textures. Not a row: a 1.7.10
+    /// tab list has no profiles (`app/own_profile_v5.rs`). Never set in a 1.8.9 session.
+    own: Option<(Uuid, OwnTextures)>,
 }
 
 impl PlayerList {
@@ -404,6 +408,25 @@ impl PlayerList {
     #[must_use]
     pub fn get_by_username(&self, username: &str) -> Option<&PlayerInfo> {
         self.entries.values().find(|info| info.username == username)
+    }
+
+    /// Give the local player of a 1.7.10 session (`uuid`, the one the server knows it by) its
+    /// account's own textures.
+    pub(crate) fn set_own_textures(&mut self, uuid: Uuid, textures: OwnTextures) {
+        self.own = Some((uuid, textures));
+    }
+
+    /// Whether the local player has its account's own textures here, or a read that will give
+    /// them ([`PlayerList::set_own_textures`]).
+    pub(crate) fn has_own_textures(&self) -> bool {
+        self.own.is_some()
+    }
+
+    /// The local player's `textures` property and what it says, if `uuid` is that player's and
+    /// its account's own textures are known ([`PlayerList::set_own_textures`]).
+    pub(crate) fn own_profile(&self, uuid: Uuid) -> Option<(&str, Arc<ProfileTextures>)> {
+        let (_, textures) = self.own.as_ref().filter(|(local, _)| *local == uuid)?;
+        textures.profile()
     }
 
     /// How many players are listed.

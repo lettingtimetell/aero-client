@@ -24,7 +24,7 @@ use mc_render::post::overlay::{FireOverlayStyle, FIRST_PERSON_FIRE_ALPHA};
 use mc_render::post::OverlayPhase;
 use mc_render::sky::LightmapParams;
 use mc_render::terrain::SelectionStyle;
-use mc_ui::modvisual::{CustomCrosshair, ShinyPotsArea};
+use mc_ui::modvisual::{CrosshairStyle, CustomCrosshair, ShinyPotsArea};
 
 use super::super::Client;
 
@@ -111,6 +111,13 @@ impl M4State {
                 color: (s.choice("crosshair", "color_mode") == crosshair::COLOR_MODE_CUSTOM)
                     .then(|| s.color("crosshair", "color")),
                 show_in_f5: s.bool("crosshair", "show_in_f5"),
+                // The style and the Star's or image's scale.
+                style: match s.choice("crosshair", crosshair::STYLE) {
+                    crosshair::STYLE_STAR => CrosshairStyle::Star,
+                    crosshair::STYLE_IMAGE => CrosshairStyle::Image,
+                    _ => CrosshairStyle::Cross,
+                },
+                scale: s.f32("crosshair", crosshair::SCALE).round() as i32,
             }
         }));
         self.shiny_pots.set(s.enabled("shiny_pots").then(|| {
@@ -213,6 +220,9 @@ impl Client {
         let m4 = self.m4_synced();
         let (custom_crosshair, glint_area) = (m4.crosshair.get(), m4.shiny_pots.get());
         self.hud.custom_crosshair = custom_crosshair;
+        // The Image style's picture (`None` unless it is chosen and its
+        // file is usable) and the settings row's clicks.
+        self.hud.custom_crosshair_image = self.w28_crosshair_image(custom_crosshair);
         mc_ui::modvisual::set_shiny_pots(glint_area);
     }
 }
@@ -299,6 +309,8 @@ mod tests {
                 dot: false,
                 color: None,
                 show_in_f5: true,
+                style: CrosshairStyle::Cross,
+                scale: 1,
             })
         );
         assert_eq!(state.shiny_pots.get(), Some(ShinyPotsArea::ItemBox));
@@ -310,6 +322,15 @@ mod tests {
         settings.set_f32("time_changer", "time", 0.0);
         state.sync(&settings);
         assert_eq!(state.crosshair.get().unwrap().color, Some(0x80FF_0000));
+        // The style and scale reach the snapshot.
+        settings.set_choice("crosshair", crosshair::STYLE, crosshair::STYLE_STAR);
+        settings.set_f32("crosshair", crosshair::SCALE, 2.0);
+        state.sync(&settings);
+        let star = state.crosshair.get().unwrap();
+        assert_eq!((star.style, star.scale), (CrosshairStyle::Star, 2));
+        settings.set_choice("crosshair", crosshair::STYLE, crosshair::STYLE_IMAGE);
+        state.sync(&settings);
+        assert_eq!(state.crosshair.get().unwrap().style, CrosshairStyle::Image);
         assert_eq!(state.shiny_pots.get(), Some(ShinyPotsArea::WholeSlot));
         assert!((state.fire.get().unwrap().style.alpha - 0.45).abs() < 1e-6);
         assert_eq!(state.time_of_day.get(), Some(18_000), "midnight");

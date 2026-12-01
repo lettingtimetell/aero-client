@@ -121,7 +121,7 @@ pub struct GameSettings {
     pub saturation: f32,
     /// `renderDistance`, in chunks. Drives the camera's far plane.
     pub render_distance_chunks: i32,
-    /// `guiScale`: 0 = auto, 1..3 = fixed.
+    /// `guiScale`: 1 = small, 2 = normal, 3 = large, 0 = extra large (vanilla's auto).
     pub gui_scale: i32,
     /// `particles`: 0 = all, 1 = decreased, 2 = minimal.
     pub particles: i32,

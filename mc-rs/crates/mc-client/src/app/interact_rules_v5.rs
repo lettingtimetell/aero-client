@@ -20,10 +20,16 @@ use super::{
     EntityHit, HitResult, Pickable, PlayerController, RayTrace, RAYTRACE_STEPS,
 };
 
-/// java17: `EntityPlayer.getEyeHeight()` (`EntityPlayer.java:842-845`). The 1.7.10 local player's
-/// `posY` is already its eye (`minY + 1.62F - ySize`), so this is only the extra height
-/// `Entity.isInsideOfMaterial` adds on top of it.
-pub const PLAYER_EYE_HEIGHT_ABOVE_POS_Y: f32 = 0.12;
+// The local predictions of 1.7.10's block and item callbacks (placement metadata, doors, cake,
+// hoe, dye, snow, slabs, the item ray of buckets and boats, block activations).
+#[path = "prediction_rules_v5.rs"]
+mod prediction;
+pub use prediction::*;
+
+// What a middle click picks from a block: `Minecraft.middleClickMouse`'s block branch.
+#[path = "pick_block_v5.rs"]
+mod pick_block;
+pub use pick_block::pick_block_item;
 
 /// The `C08PacketPlayerBlockPlacement` hit offsets as 1.7.10 computes them.
 ///
@@ -260,35 +266,11 @@ pub fn player_relative_hardness(state: BlockState, context: DigContext, on_groun
 
 /// java17: `Entity.isInsideOfMaterial(Material.water)` (`Entity.java:977-995`) for the local
 /// player, whose `posY` is the eye and whose `getEyeHeight()` is `0.12F`: the test point is
-/// 0.12 above the 1.8.9 one (java18 `Entity.isInsideOfMaterial`, `Entity.java:1196-1214`).
-///
-/// ```text
-/// double y = posY + (double)getEyeHeight();
-/// int by = floor_float((float)floor_double(y));
-/// block = getBlock(floor(posX), by, floor(posZ));
-/// if (material == water)
-///     return y < (double)((float)(by + 1) - (getLiquidHeightPercent(meta) - 0.11111111F));
-/// ```
+/// 0.12 above the 1.8.9 one (java18 `Entity.isInsideOfMaterial`, `Entity.java:1196-1214`). The
+/// same test as the HUD's and the overlay's ([`mc_physics::v5::eye::is_inside_of_material`]).
 #[must_use]
 pub fn is_inside_of_water(world: &World, pos_x: f64, pos_y: f64, pos_z: f64) -> bool {
-    let y = pos_y + f64::from(PLAYER_EYE_HEIGHT_ABOVE_POS_Y);
-    // `floor_float((float)floor_double(y))`: the same integer for every reachable height.
-    let block_y = mc_math::floor_f64(y);
-    let pos = BlockPos::new(
-        mc_math::floor_f64(pos_x),
-        block_y,
-        mc_math::floor_f64(pos_z),
-    );
-    let state = world.block_at(pos);
-    if state.props().material != Material::Water {
-        return false;
-    }
-    // java17: `BlockLiquid.getLiquidHeightPercent` (`BlockLiquid.java:66-74`).
-    let meta = i32::from(state.meta());
-    let level = if meta >= 8 { 0 } else { meta };
-    let percent = (level + 1) as f32 / 9.0 - 0.111_111_11_f32;
-    let surface = (block_y + 1) as f32 - percent;
-    y < f64::from(surface)
+    mc_physics::v5::eye::is_inside_of_material(world, pos_x, pos_y, pos_z, Material::Water)
 }
 
 /// java17: `World.rayTraceBlocks(start, end, false, false, true)`, the flags
@@ -303,7 +285,9 @@ pub fn raytrace_blocks(world: &World, start: DVec3, end: DVec3) -> Option<RayTra
 /// The walk is 1.8.9's ([`super::raytrace_blocks_with_options`]) without the zero-step tweak:
 /// 1.8.9 turns a `0.0` step parameter into `-1.0E-4` on every axis (java18 `World.java:997-1010`),
 /// 1.7.10 compares the raw parameters (java17 `World.java:1023-1043`). Two blocks also trace
-/// differently: see [`collision_ray_trace_for_state_v5`].
+/// differently: see [`collision_ray_trace_for_state_v5`]; and a moving block's collision box,
+/// which `ignore_block_without_bounding_box` asks for, comes from its tile entity
+/// ([`collision_box_present`]).
 #[must_use]
 pub fn raytrace_blocks_with_options(
     world: &World,
@@ -331,7 +315,7 @@ pub fn raytrace_blocks_with_options(
     let mut cursor = start;
     let mut pos = BlockPos::new(lx, ly, lz);
     let state = world.block_at(pos);
-    let has_collision_box = !state.props().collision.is_empty();
+    let has_collision_box = collision_box_present(world, state, pos);
     if (!ignore_block_without_bounding_box || has_collision_box)
         && can_collide_check(state, stop_on_liquid)
     {
@@ -414,7 +398,7 @@ pub fn raytrace_blocks_with_options(
         lz = mc_math::floor_f64(cursor.z) - i32::from(face == Facing::South);
         pos = BlockPos::new(lx, ly, lz);
         let state = world.block_at(pos);
-        let has_collision_box = !state.props().collision.is_empty();
+        let has_collision_box = collision_box_present(world, state, pos);
         if !ignore_block_without_bounding_box || has_collision_box {
             if can_collide_check(state, stop_on_liquid) {
                 if let Some(hit) = collision_ray_trace_for_state_v5(world, state, pos, cursor, end)
@@ -433,6 +417,19 @@ pub fn raytrace_blocks_with_options(
     return_last_uncollidable_block
         .then_some(last_uncollidable)
         .flatten()
+}
+
+/// java17 `getCollisionBoundingBoxFromPool(..) != null`, what the walk asks a block for its
+/// `ignoreBlockWithoutBoundingBox` flag (`World.java:952`, `:1122`; arrows and a full bucket set
+/// it). A block a piston is moving answers from its tile entity
+/// (`BlockPistonMoving.getCollisionBoundingBoxFromPool`, `BlockPistonMoving.java:115-134`): the
+/// carried block's box, none without a tile entity or for a carried block without a box, the
+/// rules [`World::piston_collision_box`] follows. Every other block answers from its state.
+fn collision_box_present(world: &World, state: BlockState, pos: BlockPos) -> bool {
+    if state.block().0 == 36 {
+        return world.piston_collision_box(pos).is_some();
+    }
+    !state.props().collision.is_empty()
 }
 
 /// `Block.collisionRayTrace` with the two 1.7.10 shapes that differ from 1.8.9's:
@@ -586,7 +583,7 @@ pub fn pick(
             continue;
         }
         let f1 = f64::from(candidate.border_size);
-        let box_ = candidate.bounds.expand(f1, f1, f1);
+        let box_ = candidate.bounds.expand_as_given(f1, f1, f1);
         let point = intercept(box_, eye, entity_end);
         if box_.is_vec_inside(eye) {
             // java17: `if (0.0D < var12 || var12 == 0.0D)`, always true for a distance.
@@ -668,6 +665,59 @@ pub fn hanging_bounding_box(pos: DVec3, direction: i32, width_px: i32, height_px
             f64::from(y + half_y + inset),
             f64::from(z + half_z + inset),
         ),
+    }
+}
+
+/// The box (`Entity.boundingBox`) a 1.7.10 entity `entity` of `kind` has at `pos`: the one
+/// 1.7.10's crosshair picks (`EntityRenderer.getMouseOver`), its item use meets, and its arrows
+/// and fishing hooks meet, inflated by `0.3F` (java17 `EntityArrow.java:240`,
+/// `EntityFishHook.java:247`).
+///
+/// java17: item frames and paintings use `EntityHanging.setDirection`'s box
+/// ([`hanging_bounding_box`]) around their position, with 1.7.10's item frame size of 9 pixels
+/// (`EntityItemFrame.java:58-66`). Every other entity has the box it keeps, `kept`: a moved
+/// boat's or mob's, a resized mob's off-centre one ([`crate::sync::TrackedEntity::bounding_box`]),
+/// which `setPosition` built unless the client moved or resized it. A leash knot keeps the
+/// `setSize(0.5F, 0.5F)` box `setPosition` builds (`EntityLeashKnot.java:21-25`, `setDirection`
+/// is empty), unlike 1.8.9's constructor box. A frame or painting whose facing or art is not
+/// known yet has `kept` too, and so does one a move or teleport placed: `setPosition` built its
+/// box anew from that size (`entity/Entity.java:249-257`; no hanging class overrides it or
+/// `setPositionAndRotation2`).
+#[must_use]
+pub fn entity_bounding_box(
+    world: &World,
+    entity: mc_world::Entity,
+    kind: Option<EntityType>,
+    pos: DVec3,
+    kept: Aabb,
+) -> Aabb {
+    if matches!(kind, Some(EntityType::ItemFrame | EntityType::Painting))
+        && world
+            .ecs
+            .get::<&crate::sync::entities::tracker_v5::HangingMovedV5>(entity)
+            .is_ok()
+    {
+        return kept;
+    }
+    match kind {
+        Some(EntityType::ItemFrame) => world
+            .ecs
+            .get::<&crate::app::entrender::ObjectData>(entity)
+            .ok()
+            .map_or(kept, |data| hanging_bounding_box(pos, data.0, 9, 9)),
+        Some(EntityType::Painting) => world
+            .ecs
+            .get::<&crate::app::entrender::Hanging>(entity)
+            .ok()
+            .map_or(kept, |hanging| {
+                hanging_bounding_box(
+                    pos,
+                    hanging.facing.horizontal_index().map_or(0, i32::from),
+                    hanging.art.size_x,
+                    hanging.art.size_y,
+                )
+            }),
+        _ => kept,
     }
 }
 
@@ -921,89 +971,6 @@ pub fn item_block_target(world: &World, hit_pos: BlockPos, side: Facing) -> (Blo
     }
 }
 
-/// java17: `ItemBlock.onItemUse` (`ItemBlock.java:42-92`) decides by `canPlaceEntityOnSide` in
-/// the cell [`item_block_target`] chooses, for a non-empty stack. `delegate` is the 1.8.9
-/// `ItemBlock` model's result for the same cell ([`super::item_block_delegate_use`]); where the
-/// two rule sets disagree ([`can_place_entity_on_side`]) 1.7.10's answer stands, a placement
-/// 1.8.9 refused taking 1.8.9's `onBlockPlaced` state.
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn item_block_use(
-    world: &World,
-    hit_pos: BlockPos,
-    clicked_side: Facing,
-    hit_y: f64,
-    yaw: f64,
-    stack: &ItemStack,
-    blocking: &[Aabb],
-    delegate: super::BlockUseResult,
-) -> super::BlockUseResult {
-    use super::BlockUseResult as Use;
-    let Some(placing) = placed_block(stack) else {
-        return delegate;
-    };
-    let (target, side) = item_block_target(world, hit_pos, clicked_side);
-    let placed =
-        stack.count != 0 && can_place_entity_on_side(world, placing, target, side, blocking);
-    match delegate {
-        // `NotApplicable`: an `ItemBlock` only 1.7.10 has (liquids, fire, portals, cocoa, crops,
-        // double slabs), which the 1.8.9 model does not know.
-        Use::Rejected | Use::NotApplicable if placed => Use::Consumed {
-            placement: Some(super::BlockUsePlacement {
-                pos: target,
-                state: BlockState::new(
-                    placing,
-                    super::item_block_placed_metadata(
-                        world, target, side, hit_y, yaw, stack, placing,
-                    ),
-                ),
-            }),
-            decrement_stack: true,
-        },
-        Use::NotApplicable
-        | Use::Consumed { .. }
-        | Use::ConsumedPair { .. }
-        | Use::ConsumedMany { .. }
-            if !placed =>
-        {
-            Use::Rejected
-        }
-        other => other,
-    }
-}
-
-/// java17: `ItemDoor.onItemUse` (`ItemDoor.java:23-62`): a top face only, the door always one
-/// cell up, and the door's `canPlaceBlockAt` there ([`can_place_block_on_side_v5`]). 1.8.9 puts
-/// the door into a replaceable clicked block instead (java18 `ItemDoor.onItemUse`). The halves
-/// are 1.8.9's ([`super::door_item_use`]) when it builds them in the same cell; otherwise the
-/// door is placed and the server's block changes draw it.
-#[must_use]
-pub fn door_item_use(
-    world: &World,
-    hit_pos: BlockPos,
-    side: Facing,
-    yaw: f64,
-    held: &ItemStack,
-) -> super::BlockUseResult {
-    use super::BlockUseResult as Use;
-    let Some(door) = super::door_item_block(held) else {
-        return Use::NotApplicable;
-    };
-    let target = hit_pos.up();
-    if side != Facing::Up || !can_place_block_on_side_v5(world, door, target, Facing::Up) {
-        return Use::Rejected;
-    }
-    let halves = super::door_item_use(world, hit_pos, side, yaw, held, true);
-    if matches!(&halves, Use::ConsumedPair { placements, .. } if placements[0].pos == target) {
-        halves
-    } else {
-        Use::Consumed {
-            placement: None,
-            decrement_stack: true,
-        }
-    }
-}
-
 /// The held stack and facts the shared entity classifiers
 /// ([`super::entity_interaction_consumed_with_facts`], [`super::entity_local_interaction`],
 /// [`super::horse_mount_intent`]) need in order to answer
@@ -1068,6 +1035,25 @@ pub fn child_breeding_declined(
     !(kind == Some(EntityType::Wolf)
         && facts.wolf_tamed == Some(true)
         && facts.wolf_hurt == Some(true))
+}
+
+/// [`super::finished_food_stats`] with 1.7.10's item table: `ItemFood.onItemUseFinish` adds the
+/// eaten item's heal and saturation (java17 `FoodStats.addStats`, `util/FoodStats.java:18-27`),
+/// and 1.7.10 gives the carrot 4 and the baked potato 6 (`item/Item.java:215`, `:217`; java18 3
+/// and 5).
+#[must_use]
+pub fn finished_food_stats(
+    stack: &ItemStack,
+    food_level: i32,
+    saturation: f32,
+) -> Option<super::FinishedFoodStats> {
+    let id = mc_data::ItemId(u16::try_from(stack.item_id).ok()?);
+    super::added_food_stats(
+        mc_data::v5::try_item_props_v5(id)?,
+        stack,
+        food_level,
+        saturation,
+    )
 }
 
 fn is_adventure(game_mode: GameMode) -> bool {
@@ -1585,7 +1571,13 @@ mod tests {
             super::super::BlockUseResult::Rejected,
             "negative control: 1.8.9"
         );
-        let v5 = item_block_use(&world, snow, Facing::Up, 1.0, 0.0, &torch, &[], delegate);
+        let placer = PlacerV5 {
+            yaw: 0.0,
+            pos: DVec3::new(8.5, 66.62, 5.5),
+            y_offset: 1.62,
+        };
+        let hit = DVec3::new(0.5, 1.0, 0.5);
+        let v5 = item_block_use(&world, snow, Facing::Up, hit, &placer, &torch, &[]);
         assert!(
             matches!(
                 v5,
@@ -1736,6 +1728,50 @@ mod tests {
         assert_eq!(v5.map(|hit| hit.pos), Some(pos), "the shifted upper half");
         assert!(v47.is_none(), "negative control: 1.8.9 returns null for 36");
         assert_eq!(ray(64.25).0, None, "the slab's own lower half is empty now");
+    }
+
+    #[test]
+    fn a_moving_block_has_a_box_for_traces_that_skip_boxless_blocks_only_with_its_tile_entity() {
+        // java17 `BlockPistonMoving.getCollisionBoundingBoxFromPool` (`BlockPistonMoving.java:
+        // 115-134`): stone pushed east, half way, has the stone's box, so the arrow's
+        // `ignoreBlockWithoutBoundingBox` trace stops on the shifted stone's east face; without
+        // the tile entity there is no box and the trace passes. The real 1.7.10 classes
+        // (`javaref/RayTraceV17Ref.java`, `moving_arrow`, `moving_no_tile_arrow`) agree.
+        let pos = BlockPos::new(0, 64, 0);
+        let mut world = world_at(pos);
+        world.set_block(pos, state("piston_extension", 0));
+        let (start, end) = (DVec3::new(2.0, 64.5, 0.5), DVec3::new(-1.0, 64.5, 0.5));
+        let arrow = |world: &World| {
+            raytrace_blocks_with_options(world, start, end, false, true, false)
+                .and_then(RayTrace::as_block)
+        };
+        assert_eq!(arrow(&world), None, "no tile entity, no box");
+        world.set_tile_entity(
+            pos,
+            mc_world::TileEntity {
+                kind: mc_world::TileKind::Piston,
+                data: mc_world::TileData::Piston(mc_world::tileent::PistonState {
+                    piston_state: state("stone", 0),
+                    facing: Facing::East,
+                    extending: true,
+                    should_head_be_rendered: false,
+                    progress: 0.5,
+                    last_progress: 0.5,
+                }),
+            },
+        );
+        assert_eq!(
+            arrow(&world),
+            Some(BlockHit {
+                pos,
+                face: Facing::East,
+                hit_vec: DVec3::new(0.5, 64.5, 0.5),
+            })
+        );
+        let v47 =
+            super::super::raytrace_blocks_with_options(&world, start, end, false, true, false)
+                .and_then(RayTrace::as_block);
+        assert!(v47.is_none(), "negative control: 1.8.9 returns null for 36");
     }
 
     #[test]
@@ -1891,5 +1927,44 @@ mod tests {
             assert!(ticks < 100);
         }
         assert_eq!(ticks, 19, "negative control: 1.8.9's fatigue factor");
+    }
+
+    /// java17's crosshair never meets an inside-out box (`getEntitiesWithinAABB`'s
+    /// `intersectsWith`, `isVecInside` and `calculateIntercept` all fail), however near its centre
+    /// the eye is. The same box put in order would hold the eye and be picked.
+    #[test]
+    fn a_box_of_negative_size_is_never_picked() {
+        let world = World::new();
+        let eye = DVec3::new(0.0, 67.62, 0.0);
+        let pickable = |bounds| Pickable {
+            network_id: 1,
+            bounds,
+            border_size: 0.1,
+            collidable: true,
+        };
+        let pick_one = |bounds| {
+            let look = DVec3::new(0.0, 0.0, 1.0);
+            pick(&world, eye, look, 4.5, false, None, [pickable(bounds)])
+        };
+        for (half, height) in [(-24.1, -55.1), (-0.35, -0.8)] {
+            let inside_out = Aabb::from_bounds_as_given(
+                -half,
+                67.9,
+                2.0 - half,
+                half,
+                67.9 + height,
+                2.0 + half,
+            );
+            let picked = pick_one(inside_out);
+            assert!(
+                !matches!(picked, Some(HitResult::Entity(_))),
+                "{half}: {picked:?}"
+            );
+            let sorted = Aabb::new(inside_out.min, inside_out.max);
+            assert!(
+                matches!(pick_one(sorted), Some(HitResult::Entity(_))),
+                "{half}"
+            );
+        }
     }
 }

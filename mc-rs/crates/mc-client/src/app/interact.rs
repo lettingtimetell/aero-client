@@ -420,8 +420,9 @@ pub fn raytrace_blocks_with_options(
 /// `false`) that `EntityRenderer.orientCamera` casts its F5 rays with. It returns block hits
 /// only: with `returnLastUncollidableBlock` false a miss is `null`.
 ///
-/// `except` lets the ray pass through blocks as if they were air (the Tall Grass mod's hidden
-/// grass). With `|_, _, _| false` the test compiles away and this is vanilla.
+/// `except` lets the ray pass through blocks as if they were air: the F5 camera's pass through
+/// cobwebs, and through the grass the Tall Grass mod hides. With `|_, _, _| false` the test
+/// compiles away and this is vanilla.
 #[must_use]
 pub fn raytrace_blocks_except(
     world: &World,
@@ -662,12 +663,21 @@ pub fn boat_item_use(
         hit.pos
     };
     // EntityBoat(World, x+.5, y+1, z+.5) after setSize(1.5F, .6F), followed by Java's
-    // `expand(-.1, -.1, -.1)` collision query.
+    // `expand(-.1, -.1, -.1)` collision query. `Entity.setPosition` adds the float height,
+    // `(double)0.6F`, not the double 0.6 (java18 `Entity.java:375-383`; java17 builds the same
+    // top, `Entity.java:249-257`); the half width 0.75 is exact either way.
     let x = f64::from(spawn_block.x) + 0.5;
     let y = f64::from(spawn_block.y) + 1.0;
     let z = f64::from(spawn_block.z) + 0.5;
-    let boat = Aabb::from_bounds(x - 0.75, y, z - 0.75, x + 0.75, y + 0.6, z + 0.75)
-        .expand(-0.1, -0.1, -0.1);
+    let boat = Aabb::from_bounds(
+        x - 0.75,
+        y,
+        z - 0.75,
+        x + 0.75,
+        y + f64::from(0.6_f32),
+        z + 0.75,
+    )
+    .expand(-0.1, -0.1, -0.1);
     // `World.getCollidingBoundingBoxes(newBoat, boatBox)` calls the boat's
     // `getCollisionBox(other)`, which returns every nearby entity's exact bounding box.
     if spawn_entities
@@ -1170,10 +1180,10 @@ pub struct EntityInteractionFacts {
     /// carrot/apple are the breeding exception). The attribute is not an entity watcher, so the
     /// driver supplies this as a derived fact and partial fixtures may leave it unknown.
     pub horse_hurt: Option<bool>,
-    /// `EntityHorse`'s client-local temper field. It is not on the wire; the tracker keeps the
-    /// generation-owned value so untamed horse feed can reproduce the local temper gate without
-    /// borrowing server authority.
-    pub horse_temper: Option<i32>,
+    /// `EntityAgeable.getGrowingAge() == 0` (watcher index 12): an adult that is not on its
+    /// breeding cooldown. `EntityHorse.interact` starts love from a golden carrot or apple only
+    /// then, whatever the private `inLove` timer holds.
+    pub growing_age_zero: Option<bool>,
     /// `EntityMinecartFurnace.posX/Y/Z` at the interaction edge. The furnace cart's client
     /// `interactFirst` body always records the cart-minus-player horizontal vector, even when the
     /// held item is not coal; keeping the coordinates optional avoids manufacturing that private
@@ -1185,6 +1195,9 @@ pub struct EntityInteractionFacts {
     /// separate from the legacy `base.creative` compatibility field because the live controller
     /// owns its capability bit independently of the game-mode label after an S39 correction.
     pub furnace_minecart_creative: Option<bool>,
+    /// A zombie's `isVillager() && isPotionActive(Potion.weakness)` at the click edge, the gate
+    /// of `EntityZombie.interact`'s golden-apple cure.
+    pub zombie_villager_weakened: Option<bool>,
 }
 
 /// The rider relationship needed by the client half of an empty minecart and an adult horse.
@@ -1601,6 +1614,7 @@ fn animal_breeding_item(kind: Option<EntityType>, item_id: Option<i16>) -> bool 
 /// entity's age/love gate. `EntityPlayer.interactWith` invokes this method before any server
 /// response, so the selected survival stack really does change locally. The eventual child,
 /// love state and status-18 packet remain server-authoritative and are deliberately not faked.
+/// A hurt tamed wolf eating its meat (`EntityWolf.interact`) sets neither timer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnimalFeedInteraction {
     /// `EntityAnimal.setInLove(player)`'s local 600-tick timer.
@@ -1687,6 +1701,21 @@ pub fn animal_feed_interaction(
 ) -> Option<AnimalFeedInteraction> {
     if !animal_breeding_item(kind, held.map(|stack| stack.item_id)) {
         return None;
+    }
+    // java18 `EntityWolf.interact` (`EntityWolf.java:390-413`; java17 `:320-343`): a tamed wolf
+    // whose watched health (index 18) is below 20 eats its meat and returns before
+    // `EntityAnimal.interact`, so the stack shrinks but no love timer or happy particles start.
+    // Its local `heal` changes only the watched health at index 6, which the client never shows
+    // for a wolf (the tail follows index 18, written by the server alone).
+    if kind == Some(EntityType::Wolf)
+        && facts.wolf_tamed == Some(true)
+        && facts.wolf_hurt == Some(true)
+    {
+        return Some(AnimalFeedInteraction {
+            starts_in_love: false,
+            happy_particles: false,
+            decrement_stack: !facts.base.creative,
+        });
     }
     if facts.base.child {
         return Some(AnimalFeedInteraction {
@@ -1787,6 +1816,9 @@ pub fn mooshroom_shears_interaction(
         && !facts.base.child
 }
 
+/// java: `EntityHorse.getMaxTemper()` (java18 `EntityHorse.java:676-679`, java17 `:617-620`).
+const HORSE_MAX_TEMPER: i32 = 100;
+
 /// Java's horse feed table. The tuple is `(heal, growth, temper increase)`; the values are the
 /// 1.8.9 `EntityHorse.interact` literals, not server attribute snapshots.
 fn horse_feed_values(item_id: Option<i16>) -> Option<(f32, i32, i32)> {
@@ -1804,14 +1836,16 @@ fn horse_feed_values(item_id: Option<i16>) -> Option<(f32, i32, i32)> {
 /// The client-local part of `EntityHorse.interact` for feed/chest. Armor, saddle and mounting
 /// retain their existing C02/S1B paths. `growth` is a positive `addGrowth` amount for a child;
 /// `heal` is applied against the local watched health when the horse is hurt; `temper_increase`
-/// advances the generation-owned private temper field.
+/// is the food's temper value, which the tracker adds to the generation-owned private temper
+/// field with Java's clamp.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HorseItemInteraction {
     /// `EntityHorse.addGrowth(j)` amount; zero for adults.
     pub growth: i32,
     /// The local `heal(f)` amount when the hurt gate was true.
     pub heal: f32,
-    /// The client-local `setInLove` edge for tame adults fed golden carrot/apple.
+    /// The client-local `setInLove` edge for a tame horse at growing age 0 (never on its breeding
+    /// cooldown) fed a golden carrot or apple.
     pub starts_in_love: bool,
     /// The client-local `increaseTemper(k)` amount.
     pub temper_increase: i32,
@@ -1876,8 +1910,8 @@ pub fn furnace_minecart_interaction(
 
 /// Classify horse food/chest mutations that happen before the server correction. A tame adult's
 /// ordinary food only consumes when the local health is below max; otherwise Java falls through
-/// to the mount branch. Untamed horses have the client constructor's temper-zero field, so their
-/// wheat/sugar/apple/golden-food temper path is locally available even without a wire field.
+/// to the mount branch. An untamed horse always eats wheat, sugar, an apple or golden food: the
+/// temper gate tests the food's temper value, never the horse's private temper.
 #[must_use]
 pub fn horse_item_interaction(
     kind: Option<EntityType>,
@@ -1897,9 +1931,12 @@ pub fn horse_item_interaction(
     if let Some((heal, growth, temper)) = horse_feed_values(item_id) {
         let adult = !facts.base.child;
         let tame = facts.horse_tame == Some(true);
-        let golden_breeding_food =
-            matches!(item_id, Some(GOLDEN_CARROT_ITEM_ID | GOLDEN_APPLE_ITEM_ID));
-        let mut active = false;
+        // java18 `EntityHorse.java:888`, `:900` (java17 `:799`, `:811`): a golden carrot or apple
+        // starts love only for `isTame() && getGrowingAge() == 0`, so never on the cooldown.
+        let starts_in_love = tame
+            && matches!(item_id, Some(GOLDEN_CARROT_ITEM_ID | GOLDEN_APPLE_ITEM_ID))
+            && facts.growing_age_zero == Some(true);
+        let mut active = starts_in_love;
         let mut applied_heal = 0.0;
         if facts.horse_hurt == Some(true) && heal > 0.0 {
             active = true;
@@ -1908,24 +1945,21 @@ pub fn horse_item_interaction(
         if !adult && growth > 0 {
             active = true;
         }
-        if adult && tame && golden_breeding_food {
-            active = true;
-        }
-        // `k > 0 && (flag || !isTame()) && k < getMaxTemper()`. The private temper field starts
-        // at zero on a network-created horse and is retained in the tracker after local clicks.
-        let temper_now = facts.horse_temper.unwrap_or(0).clamp(0, 100);
-        let temper_delta = if temper > 0 && (active || !tame) && temper_now < 100 {
-            temper.min(100 - temper_now)
+        // java18 `EntityHorse.java:919` (java17 `:830`): `k > 0 && (flag || !isTame()) && k <
+        // getMaxTemper()` tests the food's temper value `k`, not the horse's temper, and
+        // `increaseTemper(k)` clamps the private field when the tracker applies it (`:358-363`).
+        let temper_increase = if temper > 0 && (active || !tame) && temper < HORSE_MAX_TEMPER {
+            temper
         } else {
             0
         };
-        active |= temper_delta > 0;
+        active |= temper_increase > 0;
         if active {
             return Some(HorseItemInteraction {
                 growth: if !adult { growth } else { 0 },
                 heal: applied_heal,
-                starts_in_love: adult && tame && golden_breeding_food,
-                temper_increase: temper_delta,
+                starts_in_love,
+                temper_increase,
                 chest: false,
                 decrement_stack: !facts.base.creative,
             });
@@ -2359,11 +2393,22 @@ pub fn entity_interaction_consumed_with_facts(
     }
 
     // IMob has `allowLeashing() == false`, so the base EntityLiving interactFirst cannot consume
-    // a lead for these rows. Keep Zombie's golden-apple conversion unresolved: villager,
-    // weakness, and conversion state are not all watched here.
+    // a lead for these rows.
     match kind {
         Some(EntityType::Creeper) => return Some(false),
         Some(EntityType::Zombie) if item_id != Some(GOLDEN_APPLE_ITEM_ID) => return Some(false),
+        // `EntityZombie.interact` takes a golden apple of metadata 0 from a villager zombie under
+        // weakness only (java17 `entity/monster/EntityZombie.java:514-541`, java18 `:616-643`),
+        // after `interactFirst` has cleared a leash the player holds.
+        Some(EntityType::Zombie) => {
+            if leashed_to_local_player(facts) {
+                return Some(true);
+            }
+            if held.is_some_and(|stack| stack.damage != 0) {
+                return Some(false);
+            }
+            return facts.zombie_villager_weakened;
+        }
         Some(
             EntityType::Skeleton
             | EntityType::Spider
@@ -2425,10 +2470,37 @@ pub fn entity_interaction_consumed_with_facts(
         return Some(result);
     }
 
-    // The remaining EntityLiving classes (bat, squid, golems, etc.) have no client-consuming
-    // override.  Their lead branch was decided above; all other held items remain unresolved
-    // because the corresponding private subtype state is not represented here.
+    // EntityBat, EntitySlime, EntitySquid, EntitySnowman and EntityIronGolem have no `interact`
+    // of their own (the bat's `EntityAmbientCreature.interact` returns false): past the lead
+    // branch above, `EntityLiving.interactFirst` (java17 `entity/EntityLiving.java:992-1022`,
+    // java18 `:1091-1131`) consumes the click only to clear a leash the player holds, whatever
+    // the hand holds. Otherwise `rightClickMouse` goes on to use the held item.
+    if matches!(
+        kind,
+        Some(
+            EntityType::Bat
+                | EntityType::Slime
+                | EntityType::Squid
+                | EntityType::SnowMan
+                | EntityType::VillagerGolem
+        )
+    ) {
+        return Some(leashed_to_local_player(facts));
+    }
+
+    // The rest (the generic `Mob` and `Monster` rows, an animal's breeding item while its
+    // readiness is unknown) stays unresolved.
     None
+}
+
+/// Whether the clicked entity is leashed to the clicking player: `EntityLiving.interactFirst`'s
+/// first branch, which clears the leash and consumes the click whatever the hand holds (java17
+/// `entity/EntityLiving.java:994-998`, java18 `:1093-1097`).
+fn leashed_to_local_player(facts: EntityInteractionFacts) -> bool {
+    facts
+        .leashed_to
+        .zip(facts.local_player_entity_id)
+        .is_some_and(|(holder, player)| holder == player)
 }
 
 /// java: `Entity.getCollisionBorderSize()` (`:2036`) and its two overrides.
@@ -2820,6 +2892,7 @@ pub fn pick_block_item(world: &World, pos: BlockPos) -> Option<PickedItem> {
 
     // java: the virtual `Block.getItem(world, pos)` overrides. Values are vanilla 1.8.9 item
     // registry ids; keeping these here avoids making a second item-name lookup in the hot path.
+    // Lit redstone ore has no override and no item, so the table's `None` picks nothing.
     let item_id = match block {
         26 => 355, // BlockBed
         34 => {
@@ -2852,7 +2925,7 @@ pub fn pick_block_item(world: &World, pos: BlockPos) -> Option<PickedItem> {
         93 | 94 => 356,         // BlockRedstoneRepeater
         55 => 331,              // BlockRedstoneWire -> redstone dust
         62 => 61,               // lit furnace -> furnace
-        74 | 124 => 123,        // lit redstone ore/lamp share their unlit item
+        124 => 123,             // BlockRedstoneLight: the lit lamp picks the unlit one
         75 => 76,               // unlit redstone torch -> redstone torch
         99 => 39,               // BlockHugeMushroom -> brown mushroom
         100 => 40,              // BlockHugeMushroom -> red mushroom
@@ -2886,8 +2959,10 @@ pub fn pick_block_item(world: &World, pos: BlockPos) -> Option<PickedItem> {
     let metadata = match block {
         // BlockStone / BlockDirt / BlockPlanks / BlockSand / BlockSandStone and the other enum
         // variant blocks use their state metadata directly.
-        1 | 3 | 5 | 6 | 12 | 24 | 31 | 35 | 37 | 38 | 95 | 97 | 98 | 139 | 159 | 160 | 168
-        | 171 | 179 => i16::from(state.meta()),
+        1 | 3 | 5 | 12 | 24 | 31 | 35 | 37 | 38 | 95 | 97 | 98 | 139 | 159 | 160 | 168 | 171
+        | 179 => i16::from(state.meta()),
+        // BlockSapling.damageDropped is the TYPE alone; the stage bit (8) is not item metadata.
+        6 => i16::from(state.meta() & 7),
         // Log/leaf state metadata carries an axis/decay bit alongside the item variant.
         17 | 18 | 161 | 162 => i16::from(state.meta() & 3),
         // Sponge's only item subtype is the wet bit.
@@ -3482,9 +3557,9 @@ pub fn can_place_block_on_side(
     // java: `ItemSlab.canPlaceBlockOnSide` runs *instead of* `ItemBlock`'s and only calls `super`
     // at the end — with the **original** `blockpos`, not the offset one.
     if let Some(single) = slab_block(stack) {
-        let variant = i32::from(stack.damage) & 7;
+        let variant = slab_stack_variant(single, stack.damage);
         let existing = world.block_at(hit_pos);
-        if existing.props().block == single && i32::from(existing.meta() & 7) == variant {
+        if existing.props().block == single && existing.meta() & 7 == variant {
             // java: `boolean flag = getValue(HALF) == TOP` — meta bit 3.
             let top = existing.meta() & 8 != 0;
             if (side == Facing::Up && !top) || (side == Facing::Down && top) {
@@ -3492,7 +3567,7 @@ pub fn can_place_block_on_side(
             }
         }
         let neighbour = world.block_at(hit_pos.relative(side));
-        if neighbour.props().block == single && i32::from(neighbour.meta() & 7) == variant {
+        if neighbour.props().block == single && neighbour.meta() & 7 == variant {
             return true;
         }
         // Falls through to `super.canPlaceBlockOnSide(worldIn, blockpos, side, player, stack)`.
@@ -3525,6 +3600,21 @@ fn slab_block(stack: &ItemStack) -> Option<mc_data::BlockId> {
     match stack.item_id {
         44 | 126 | 182 => u16::try_from(stack.item_id).ok().map(mc_data::BlockId),
         _ => None,
+    }
+}
+
+/// java18 `ItemSlab`'s `singleSlab.getVariant(stack)` as the slab's variant metadata, which its
+/// packet gate, merges and placement all compare (`ItemSlab.java:59`, `:90`, `:108-131`): the
+/// stone slab's eight variants are `damage & 7` (`BlockStoneSlab.java:69-72`), a wooden slab's
+/// `BlockPlanks.EnumType.byMetadata(damage & 7)` maps 6 and 7 to oak (`BlockWoodSlab.java:70-73`,
+/// `BlockPlanks.java:118-126`), and the red sandstone slab has one variant
+/// (`BlockStoneSlabNew.java:78-81`, `:163`, `:192-200`).
+fn slab_stack_variant(single: mc_data::BlockId, damage: i16) -> u8 {
+    let low = damage as u8 & 7;
+    match single.0 {
+        126 if low >= 6 => 0,
+        182 => 0,
+        _ => low,
     }
 }
 
@@ -4407,7 +4497,21 @@ pub fn finished_food_stats(
     saturation: f32,
 ) -> Option<FinishedFoodStats> {
     let id = u16::try_from(stack.item_id).ok()?;
-    let props = mc_data::item_props(mc_data::ItemId(id));
+    added_food_stats(
+        mc_data::item_props(mc_data::ItemId(id)),
+        stack,
+        food_level,
+        saturation,
+    )
+}
+
+/// [`finished_food_stats`] with `props`, the eaten stack's row of the session's item table.
+fn added_food_stats(
+    props: &mc_data::ItemProps,
+    stack: &ItemStack,
+    food_level: i32,
+    saturation: f32,
+) -> Option<FinishedFoodStats> {
     if !props.registered || props.kind != mc_data::ItemKind::Food {
         return None;
     }
@@ -5612,7 +5716,11 @@ pub fn dye_item_use(
     {
         return BlockUseResult::Rejected;
     }
-    match held.damage & 15 {
+    // java18 `ItemDye.onItemUse` decides by `EnumDyeColor.byDyeDamage(stack.getMetadata())`
+    // (`ItemDye.java:51`), which maps a damage outside 0..=15 to black (`EnumDyeColor.java:65-73`):
+    // only 15 is bone meal and only 3 is cocoa. java17 compares the raw damage with 15 and 3
+    // (`ItemDye.java:54`, `:66`), the same answer for every damage.
+    match mc_data::item::dye_color_by_dye_damage(i32::from(held.damage)).dye_damage {
         15 if bonemeal_can_grow(world, hit_pos) => BlockUseResult::Consumed {
             placement: None,
             decrement_stack: false,
@@ -5933,7 +6041,7 @@ pub fn slab_item_use(
         return BlockUseResult::Rejected;
     }
 
-    let variant = held.damage as u8 & 7;
+    let variant = slab_stack_variant(single, held.damage);
     let existing = world.block_at(hit_pos);
     if existing.block() == single
         && existing.meta() & 7 == variant
@@ -6097,7 +6205,10 @@ pub fn item_block_delegate_use(
     } else if reed_placing.is_some() {
         0
     } else if matches!(placing.0, 44 | 126 | 182) {
-        let mut meta = held.damage as u8 & 7;
+        // `BlockSlab.onBlockPlaced` starts from `getStateFromMeta(damage)`, whose variant is
+        // decoded like `ItemSlab`'s (`BlockWoodSlab.java:92-102`,
+        // `BlockStoneSlabNew.java:100-112`).
+        let mut meta = slab_stack_variant(placing, held.damage);
         if side == Facing::Down || (side != Facing::Up && hit_y > 0.5) {
             meta |= 8;
         }
@@ -6319,10 +6430,13 @@ fn item_block_placed_metadata(
             Facing::North => 4,
             Facing::Up => 5,
         },
-        // Command blocks and huge mushrooms both discard the ItemBlock metadata in their
-        // onBlockPlaced callback.  Command-block UI/permission activation is dispatched by the
-        // controller; this arm is the ordinary placement result.
-        99 | 100 | 137 => 0,
+        // BlockHugeMushroom.onBlockPlaced returns the default state, ALL_OUTSIDE (metadata 14),
+        // whatever the item metadata (java18 `BlockHugeMushroom.java:25`, `:75-78`, `:114`).
+        99 | 100 => placing.default_state().meta(),
+        // BlockCommandBlock.onBlockPlaced returns its default state, TRIGGERED false (metadata
+        // 0). Command-block UI/permission activation is dispatched by the controller; this arm
+        // is the ordinary placement result.
+        137 => 0,
         // Lever's orientation enum stores eight mount combinations, with the horizontal values
         // matching the vanilla metadata codec and vertical mounts using the placer's yaw axis.
         69 => match side {
@@ -6346,8 +6460,9 @@ fn item_block_placed_metadata(
             Facing::East => 1,
         },
         // BlockChest/BlockFurnace/BlockEnderChest onBlockPlacedBy rewrites FACING to the
-        // placer's opposite horizontal direction on the client as well.
-        54 | 61 | 130 | 146 => horizontal_opposite.index(),
+        // placer's opposite horizontal direction on the client as well. The lit furnace has
+        // its own ItemBlock (java18 `Item.java:631`) and the same BlockFurnace callbacks.
+        54 | 61 | 62 | 130 | 146 => horizontal_opposite.index(),
         // BlockHopper.onBlockPlaced stores the clicked face's opposite, except that a top click
         // is forced down.  ENABLED defaults true, so there is no bit eight here.
         154 => {
@@ -6359,8 +6474,9 @@ fn item_block_placed_metadata(
         }
         // BlockFenceGate stores horizontalIndex and starts closed/unpowered.
         107 | 183..=187 => horizontal.horizontal_index().unwrap_or(0),
-        // BlockPumpkin (the lit form has no item) stores horizontalIndex directly.
-        86 => horizontal_opposite.horizontal_index().unwrap_or(0),
+        // BlockPumpkin stores horizontalIndex directly, for the pumpkin and for the jack
+        // o'lantern, which has its own ItemBlock (java18 `Item.java:653`, `:657`).
+        86 | 91 => horizontal_opposite.horizontal_index().unwrap_or(0),
         // BlockQuartz changes only the pillar variant (metadata 2) according to the clicked
         // face's axis; chiseled/default variants collapse to their corresponding default state.
         155 => match held.damage {
@@ -6416,7 +6532,9 @@ fn item_block_placed_metadata(
         // BlockTorch's state codec maps EAST/WEST/SOUTH/NORTH to 1..4 and both vertical values
         // to the standing torch metadata 5.  The support gate normally makes the clicked face
         // valid; the fallback scan is Java's `EnumFacing.Plane.HORIZONTAL` order (N-E-S-W).
-        50 => {
+        // The redstone torch's ItemBlock (java18 `Item.java:639`) places BlockRedstoneTorch,
+        // which inherits all of this from BlockTorch.
+        50 | 76 => {
             let top_support = target.down();
             // java: `BlockTorch.canPlaceOn` - `block instanceof BlockFence` covers every fence
             // (85, 113 and the 1.8 wood fences 188..=192), plus glass, wall and stained glass.
@@ -9409,6 +9527,90 @@ mod tests {
         );
     }
 
+    /// `EntityLiving.interactFirst` (java17 `entity/EntityLiving.java:992-1022`, java18
+    /// `:1091-1131`) consumes a click on a bat, slime, squid, snow golem or iron golem only to
+    /// clear a leash the clicking player holds, whatever the hand holds (a held lead is the lead
+    /// branch's): none of them has an `interact` of its own (the bat's
+    /// `EntityAmbientCreature.interact` returns false). A zombie takes only a golden apple of
+    /// metadata 0, and only as a villager under weakness (`EntityZombie.interact`, java17
+    /// `entity/monster/EntityZombie.java:514-541`, java18 `:616-643`). Every other click is
+    /// declined, so `rightClickMouse` goes on to use the held item.
+    #[test]
+    fn mobs_without_an_interaction_decline_every_click_but_their_holders() {
+        use mc_data::EntityType as E;
+
+        let ordinary = EntityInteractionFacts {
+            local_player_entity_id: Some(7),
+            ..EntityInteractionFacts::default()
+        };
+        let held_by_player = EntityInteractionFacts {
+            leashed_to: Some(7),
+            ..ordinary
+        };
+        let held_by_other = EntityInteractionFacts {
+            leashed_to: Some(8),
+            ..ordinary
+        };
+        let items = [
+            Some(stack("diamond_sword", 1)),
+            Some(stack("bow", 1)),
+            Some(stack("ender_pearl", 2)),
+            Some(stack("golden_apple", 1)),
+            Some(stack("bread", 1)),
+            None,
+        ];
+        for kind in [E::Bat, E::Slime, E::Squid, E::SnowMan, E::VillagerGolem] {
+            for held in &items {
+                let consumed = |facts| {
+                    entity_interaction_consumed_with_facts(Some(kind), held.as_ref(), facts)
+                };
+                assert_eq!(consumed(ordinary), Some(false), "{kind:?} {held:?}");
+                assert_eq!(consumed(held_by_other), Some(false), "{kind:?} {held:?}");
+                assert_eq!(consumed(held_by_player), Some(true), "{kind:?} {held:?}");
+            }
+        }
+
+        let apple = stack("golden_apple", 1);
+        let enchanted_apple = ItemStack {
+            damage: 1,
+            ..apple.clone()
+        };
+        let weakened = EntityInteractionFacts {
+            zombie_villager_weakened: Some(true),
+            ..ordinary
+        };
+        let not_weakened = EntityInteractionFacts {
+            zombie_villager_weakened: Some(false),
+            ..ordinary
+        };
+        let zombie = |held: &ItemStack, facts| {
+            entity_interaction_consumed_with_facts(Some(E::Zombie), Some(held), facts)
+        };
+        assert_eq!(zombie(&apple, weakened), Some(true), "the cure");
+        assert_eq!(zombie(&apple, not_weakened), Some(false));
+        assert_eq!(
+            zombie(&enchanted_apple, weakened),
+            Some(false),
+            "metadata 1"
+        );
+        assert_eq!(
+            zombie(
+                &apple,
+                EntityInteractionFacts {
+                    leashed_to: Some(7),
+                    ..not_weakened
+                }
+            ),
+            Some(true),
+            "a leash the player holds is cleared first"
+        );
+        assert_eq!(
+            zombie(&apple, ordinary),
+            None,
+            "an unknown villager or weakness keeps the conservative answer"
+        );
+    }
+
     /// FW2-LEAD-RELATION-PREDICTION: the client reaches `EntityLiving.interactFirst`'s lead
     /// branch before subtype/item overrides.  A valid passive target attaches to the local
     /// player, a local-held leash clears without consuming another lead, and invalid/tamed-owner
@@ -10690,7 +10892,7 @@ mod tests {
             horse_tame: Some(true),
             horse_type: Some(0),
             horse_hurt: Some(true),
-            horse_temper: Some(0),
+            growing_age_zero: Some(true),
             rideable_occupancy: RideableOccupancy::Empty,
             ..EntityInteractionFacts::default()
         };
@@ -10976,6 +11178,49 @@ mod tests {
         let air = BlockState::AIR;
         world.set_block(pos, air);
         assert_eq!(pick_block_item(&world, pos), None);
+    }
+
+    /// java18 `BlockSapling.damageDropped` (`BlockSapling.java:212-215`) is the sapling's TYPE,
+    /// so a growing sapling (stage bit 8) picks the plain sapling of its type. Lit redstone ore
+    /// keeps `Block.getItem`'s default (`Block.java:1121-1124`), and `Item.registerItems`
+    /// registers no item for it (`Item.java:638` registers the unlit ore only), so
+    /// `middleClickMouse` returns at `item == null` (`Minecraft.java:2521-2524`); the lit lamp's
+    /// own override still picks the lamp. java17 agrees on all three
+    /// (`BlockSapling.damageDropped`: `clamp(meta & 7, 0, 5)`; `Item.registerItems` excludes
+    /// `lit_redstone_ore`).
+    #[test]
+    fn block_pick_of_a_growing_sapling_is_its_type_and_lit_redstone_ore_has_no_item() {
+        let pos = BlockPos::new(2, 64, 2);
+        let mut world = world_of(&[(pos, "sapling")]);
+        let sapling = mc_data::block_by_name("sapling").expect("sapling");
+        for (meta, item_meta) in [(1, 1), (9, 1), (8, 0), (13, 5), (5, 5)] {
+            world.set_block(pos, BlockState::new(sapling, meta));
+            assert_eq!(
+                pick_block_item(&world, pos),
+                Some(PickedItem {
+                    item_id: 6,
+                    metadata: item_meta,
+                    meta_specific: true,
+                }),
+                "sapling {meta}"
+            );
+        }
+
+        let block = |name| mc_data::block_by_name(name).expect(name);
+        world.set_block(pos, BlockState::new(block("lit_redstone_ore"), 0));
+        assert_eq!(pick_block_item(&world, pos), None);
+        for (name, item_id) in [("redstone_ore", 73), ("lit_redstone_lamp", 123)] {
+            world.set_block(pos, BlockState::new(block(name), 0));
+            assert_eq!(
+                pick_block_item(&world, pos),
+                Some(PickedItem {
+                    item_id,
+                    metadata: 0,
+                    meta_specific: false,
+                }),
+                "{name}"
+            );
+        }
     }
 
     /// W-MOUSE / F-P1-client-01-7: entity picks are creative-only and preserve the exact
@@ -12117,6 +12362,52 @@ mod tests {
         );
     }
 
+    /// java18 `ItemDye.onItemUse` decides by `EnumDyeColor.byDyeDamage(stack.getMetadata())`
+    /// (`ItemDye.java:51`), and `byDyeDamage` maps a damage outside 0..=15 to black
+    /// (`EnumDyeColor.java:65-73`), which does nothing on a block: the click is not consumed, so
+    /// the untargeted C08 follows. Masking the damage to its low four bits made 31 or -1 bone
+    /// meal and 19 cocoa beans. java17 compares the raw damage with 15 and 3 (`ItemDye.java:54`,
+    /// `:66`): the same answers.
+    #[test]
+    fn dye_damage_outside_the_sixteen_colours_is_black_and_does_nothing_on_blocks() {
+        let crop = BlockPos::new(9, 64, 9);
+        let mut immature = world_of(&[(crop, "minecraft:wheat")]);
+        immature.set_block(crop, BlockState::new(mc_data::BlockId(59), 6));
+        let support = BlockPos::new(8, 64, 8);
+        let mut jungle = world_of(&[(support, "minecraft:log")]);
+        jungle.set_block(support, BlockState::new(mc_data::BlockId(17), 3));
+        let dye = |damage| ItemStack {
+            damage,
+            ..stack("dye", 2)
+        };
+        for damage in [31, 47, -1, -17] {
+            assert_eq!(
+                dye_item_use(&immature, crop, Facing::Up, &dye(damage), true),
+                BlockUseResult::Rejected,
+                "damage {damage} is black dye, not bone meal"
+            );
+        }
+        for damage in [19, 35, -13] {
+            assert_eq!(
+                dye_item_use(&jungle, support, Facing::East, &dye(damage), true),
+                BlockUseResult::Rejected,
+                "damage {damage} is black dye, not cocoa beans"
+            );
+        }
+        // Controls: bone meal (15) and cocoa beans (3) keep their branches.
+        assert!(matches!(
+            dye_item_use(&immature, crop, Facing::Up, &dye(15), true),
+            BlockUseResult::Consumed { .. }
+        ));
+        assert!(matches!(
+            dye_item_use(&jungle, support, Facing::East, &dye(3), true),
+            BlockUseResult::Consumed {
+                placement: Some(_),
+                decrement_stack: true,
+            }
+        ));
+    }
+
     #[test]
     fn flint_uses_java_portal_size_for_both_axes_and_rejects_bad_frames() {
         let framed = |x_axis: bool, width: i32, height: i32| {
@@ -13128,6 +13419,309 @@ mod tests {
         assert_eq!(placement.state.meta(), 5, "java: FACING=UP on a BlockFence");
     }
 
+    /// java18: `BlockHugeMushroom.onBlockPlaced` returns `getDefaultState()`, ALL_OUTSIDE
+    /// (metadata 14), whatever the item metadata (`BlockHugeMushroom.java:25`, `:75-78`,
+    /// `:114`). The arm placed metadata 0, ALL_INSIDE (pores on every face), until the server's
+    /// S23. The command block, which shared that arm, keeps its TRIGGERED=false default, 0.
+    #[test]
+    fn huge_mushroom_items_place_the_all_outside_default_state() {
+        let floor = BlockPos::new(8, 64, 8);
+        let world = world_of(&[(floor, "minecraft:stone")]);
+        for (name, block) in [("brown_mushroom_block", 99), ("red_mushroom_block", 100)] {
+            for damage in [0, 5] {
+                let held = ItemStack {
+                    damage,
+                    ..stack(name, 1)
+                };
+                let BlockUseResult::Consumed {
+                    placement: Some(placement),
+                    decrement_stack: true,
+                } = item_block_delegate_use(&world, floor, Facing::Up, 1.0, 0.0, &held, true, &[])
+                else {
+                    panic!("{name} is placed on the floor");
+                };
+                assert_eq!(placement.pos, floor.up());
+                assert_eq!(
+                    placement.state,
+                    BlockState::new(mc_data::BlockId(block), 14),
+                    "{name} with item damage {damage}"
+                );
+            }
+        }
+        let command_block = stack("command_block", 1);
+        let BlockUseResult::Consumed {
+            placement: Some(placement),
+            ..
+        } = item_block_delegate_use(
+            &world,
+            floor,
+            Facing::Up,
+            1.0,
+            0.0,
+            &command_block,
+            true,
+            &[],
+        )
+        else {
+            panic!("a command block is placed");
+        };
+        assert_eq!(placement.state, BlockState::new(mc_data::BlockId(137), 0));
+    }
+
+    /// java18 `Item.java:631`, `:639`, `:657` register ItemBlocks for the lit furnace, the
+    /// redstone torch and the jack o'lantern, whose blocks take `BlockFurnace`'s, `BlockTorch`'s
+    /// (`BlockRedstoneTorch` extends it) and `BlockPumpkin`'s placement callbacks. They fell to
+    /// the raw item metadata (0): a jack o'lantern always facing south, a lit furnace and a
+    /// redstone torch with no legal state at all (read as air) until the server's S23.
+    #[test]
+    fn lit_furnace_redstone_torch_and_jack_o_lantern_take_their_blocks_placement_state() {
+        let floor = BlockPos::new(8, 64, 8);
+        let target = floor.up();
+        let world = world_of(&[
+            (floor, "minecraft:stone"),
+            (target.north(), "minecraft:stone"),
+        ]);
+        // Yaw 90 faces west: the pumpkins and furnaces face the placer, east. A pumpkin stores
+        // the horizontal index (east 3), a furnace the facing index (east 5).
+        for (name, block, meta) in [
+            ("pumpkin", 86, 3),
+            ("lit_pumpkin", 91, 3),
+            ("furnace", 61, 5),
+            ("lit_furnace", 62, 5),
+        ] {
+            let BlockUseResult::Consumed {
+                placement: Some(placement),
+                ..
+            } = item_block_delegate_use(
+                &world,
+                floor,
+                Facing::Up,
+                1.0,
+                90.0,
+                &stack(name, 1),
+                true,
+                &[],
+            )
+            else {
+                panic!("{name} is placed");
+            };
+            assert_eq!(
+                placement.state,
+                BlockState::new(mc_data::BlockId(block), meta),
+                "{name}"
+            );
+            assert!(placement.state.is_legal(), "{name}");
+        }
+        // On the south face of the wall north of the cell a torch hangs facing south (metadata
+        // 3); on the floor it stands (5). The redstone torch inherits both.
+        for (name, block) in [("torch", 50), ("redstone_torch", 76)] {
+            let held = stack(name, 1);
+            let BlockUseResult::Consumed {
+                placement: Some(wall),
+                ..
+            } = item_block_delegate_use(
+                &world,
+                target.north(),
+                Facing::South,
+                0.5,
+                0.0,
+                &held,
+                true,
+                &[],
+            )
+            else {
+                panic!("{name} on the wall is placed");
+            };
+            assert_eq!(wall.pos, target);
+            assert_eq!(
+                wall.state,
+                BlockState::new(mc_data::BlockId(block), 3),
+                "{name} on the wall"
+            );
+            assert!(wall.state.is_legal(), "{name} on the wall");
+            let BlockUseResult::Consumed {
+                placement: Some(standing),
+                ..
+            } = item_block_delegate_use(&world, floor, Facing::Up, 1.0, 0.0, &held, true, &[])
+            else {
+                panic!("{name} on the floor is placed");
+            };
+            assert_eq!(
+                standing.state,
+                BlockState::new(mc_data::BlockId(block), 5),
+                "{name} on the floor"
+            );
+        }
+    }
+
+    /// java18 `EntityWolf.interact` (`EntityWolf.java:390-413`; java17 `:320-343`): a tamed wolf
+    /// whose watched health is below 20 eats its favourite meat and returns before
+    /// `EntityAnimal.interact`. The stack shrinks (survival), and neither the love timer nor a
+    /// puppy's happy particles start, whatever the breeding gate says.
+    #[test]
+    fn a_hurt_tamed_wolf_eats_meat_without_love_or_happy_particles() {
+        use mc_data::EntityType as E;
+
+        let meat = stack("porkchop", 3);
+        let eat = |decrement_stack| {
+            Some(EntityLocalInteraction::AnimalFeed(AnimalFeedInteraction {
+                starts_in_love: false,
+                happy_particles: false,
+                decrement_stack,
+            }))
+        };
+        let hurt_tamed = EntityInteractionFacts {
+            wolf_tamed: Some(true),
+            wolf_hurt: Some(true),
+            animal_breeding_ready: Some(true),
+            ..EntityInteractionFacts::default()
+        };
+        assert_eq!(
+            entity_local_interaction(Some(E::Wolf), Some(&meat), hurt_tamed),
+            eat(true)
+        );
+        // Already in love (or on the cooldown): still eaten, and no fallback C08.
+        let in_love = EntityInteractionFacts {
+            animal_breeding_ready: Some(false),
+            ..hurt_tamed
+        };
+        assert_eq!(
+            entity_local_interaction(Some(E::Wolf), Some(&meat), in_love),
+            eat(true)
+        );
+        assert_eq!(
+            entity_interaction_consumed_with_facts(Some(E::Wolf), Some(&meat), in_love),
+            Some(true)
+        );
+        let puppy = EntityInteractionFacts {
+            base: EntityInteractionState {
+                child: true,
+                ..EntityInteractionState::default()
+            },
+            ..hurt_tamed
+        };
+        assert_eq!(
+            entity_local_interaction(Some(E::Wolf), Some(&meat), puppy),
+            eat(true)
+        );
+        let creative = EntityInteractionFacts {
+            base: EntityInteractionState {
+                creative: true,
+                ..EntityInteractionState::default()
+            },
+            ..hurt_tamed
+        };
+        assert_eq!(
+            entity_local_interaction(Some(E::Wolf), Some(&meat), creative),
+            eat(false)
+        );
+        // Controls: at full health, or untamed, the meat reaches EntityAnimal's love branch.
+        for facts in [
+            EntityInteractionFacts {
+                wolf_hurt: Some(false),
+                ..hurt_tamed
+            },
+            EntityInteractionFacts {
+                wolf_tamed: Some(false),
+                ..hurt_tamed
+            },
+        ] {
+            assert_eq!(
+                entity_local_interaction(Some(E::Wolf), Some(&meat), facts),
+                Some(EntityLocalInteraction::AnimalFeed(AnimalFeedInteraction {
+                    starts_in_love: true,
+                    happy_particles: false,
+                    decrement_stack: true,
+                }))
+            );
+        }
+    }
+
+    /// java18 `EntityHorse.interact`: golden food starts love only for `isTame() &&
+    /// getGrowingAge() == 0` (`EntityHorse.java:888`, `:900`; java17 `:799`, `:811`), and the
+    /// temper gate `k > 0 && (flag || !isTame()) && k < getMaxTemper()` (`:919`; java17 `:830`)
+    /// tests the food's temper value `k`, never the horse's own temper.
+    #[test]
+    fn horse_love_needs_age_zero_and_temper_food_always_passes_its_gate() {
+        use mc_data::EntityType as E;
+
+        let tame_adult = EntityInteractionFacts {
+            horse_tame: Some(true),
+            horse_type: Some(0),
+            horse_hurt: Some(false),
+            growing_age_zero: Some(true),
+            sneaking: Some(false),
+            rideable_occupancy: RideableOccupancy::Empty,
+            ..EntityInteractionFacts::default()
+        };
+        let carrot = stack("golden_carrot", 2);
+        assert_eq!(
+            horse_item_interaction(Some(E::EntityHorse), Some(&carrot), tame_adult),
+            Some(HorseItemInteraction {
+                starts_in_love: true,
+                temper_increase: 5,
+                decrement_stack: true,
+                ..HorseItemInteraction::default()
+            })
+        );
+        assert!(!horse_mount_intent(Some(&carrot), tame_adult));
+        // On the breeding cooldown at full health nothing takes the carrot: the click mounts.
+        let cooldown = EntityInteractionFacts {
+            growing_age_zero: Some(false),
+            ..tame_adult
+        };
+        assert_eq!(
+            horse_item_interaction(Some(E::EntityHorse), Some(&carrot), cooldown),
+            None
+        );
+        assert!(horse_mount_intent(Some(&carrot), cooldown));
+        // Hurt on the cooldown: healed, and the heal lets the temper gate pass; still no love.
+        assert_eq!(
+            horse_item_interaction(
+                Some(E::EntityHorse),
+                Some(&carrot),
+                EntityInteractionFacts {
+                    horse_hurt: Some(true),
+                    ..cooldown
+                }
+            ),
+            Some(HorseItemInteraction {
+                heal: 4.0,
+                temper_increase: 5,
+                decrement_stack: true,
+                ..HorseItemInteraction::default()
+            })
+        );
+        // An untamed adult eats every temper food: the prediction carries `k` and the tracker
+        // clamps the private temper at 100 when it applies it.
+        let untamed = EntityInteractionFacts {
+            horse_tame: Some(false),
+            ..tame_adult
+        };
+        for (name, temper) in [
+            ("wheat", 3),
+            ("sugar", 3),
+            ("apple", 3),
+            ("golden_carrot", 5),
+            ("golden_apple", 10),
+        ] {
+            assert_eq!(
+                horse_item_interaction(Some(E::EntityHorse), Some(&stack(name, 2)), untamed),
+                Some(HorseItemInteraction {
+                    temper_increase: temper,
+                    decrement_stack: true,
+                    ..HorseItemInteraction::default()
+                }),
+                "{name}"
+            );
+        }
+        // Hay has no temper value: an untamed adult at full health does not eat it.
+        assert_eq!(
+            horse_item_interaction(Some(E::EntityHorse), Some(&stack("hay_block", 2)), untamed),
+            None
+        );
+    }
+
     /// java: `World.canBlockBePlaced` tests `blockIn.getCollisionBoundingBox(this,
     /// pos, blockIn.getDefaultState())` against every live `preventEntitySpawning` entity, the
     /// local player included. The gate used `BlockState::new(block, 0)`, and metadata zero is not
@@ -13803,6 +14397,99 @@ mod tests {
             &other,
             &[]
         ));
+    }
+
+    /// java18 `ItemSlab` decides by `singleSlab.getVariant(stack)` in its packet gate, its two
+    /// merges and its placement (`ItemSlab.java:59-80`, `:86-106`, `:108-131`). A wooden slab's
+    /// variant is `BlockPlanks.EnumType.byMetadata(damage & 7)`, which maps 6 and 7 to oak
+    /// (`BlockWoodSlab.java:70-73`, `BlockPlanks.java:118-126`); the red sandstone slab has one
+    /// variant whatever the damage (`BlockStoneSlabNew.java:78-81`, `:163`, `:192-200`); and the
+    /// fallback `BlockSlab.onBlockPlaced` decodes the damage the same way
+    /// (`BlockWoodSlab.java:92-102`, `BlockStoneSlabNew.java:100-112`). The raw `damage & 7` left
+    /// a damage-6 wooden slab unmerged with an oak slab and placed it as 126:6, which is not a
+    /// state. The stone slab's eight variants are all `damage & 7` (`BlockStoneSlab.java:69-72`).
+    #[test]
+    fn slab_items_decode_their_variant_like_their_block() {
+        let floor = BlockPos::new(0, 64, 0);
+        let slab_pos = floor.up();
+        for (single, double, damage) in [
+            (126_u16, 125_u16, 6_i16),
+            (126, 125, 7),
+            (126, 125, 14),
+            (182, 181, 1),
+            (182, 181, 5),
+        ] {
+            let mut world = world_of(&[
+                (floor, "minecraft:stone"),
+                (slab_pos.up(), "minecraft:stone"),
+            ]);
+            world.set_block(slab_pos, BlockState::new(mc_data::BlockId(single), 0));
+            let held = ItemStack {
+                item_id: single as i16,
+                count: 4,
+                damage,
+                nbt: None,
+            };
+            // The packet gate answers in place: the cell above is stone, so the plain
+            // `ItemBlock` fallback would refuse.
+            assert!(
+                can_place_block_on_side(&world, slab_pos, Facing::Up, &held, &[]),
+                "{single}:{damage} gate"
+            );
+            assert_eq!(
+                slab_item_use(&world, slab_pos, Facing::Up, &held, true, &[]),
+                BlockUseResult::Consumed {
+                    placement: Some(BlockUsePlacement {
+                        pos: slab_pos,
+                        state: BlockState::new(mc_data::BlockId(double), 0),
+                    }),
+                    decrement_stack: true,
+                },
+                "{single}:{damage} merge"
+            );
+            let bare = world_of(&[(floor, "minecraft:stone")]);
+            let BlockUseResult::Consumed {
+                placement: Some(placed),
+                ..
+            } = item_block_delegate_use(&bare, floor, Facing::Up, 1.0, 0.0, &held, true, &[])
+            else {
+                panic!("{single}:{damage} is placed");
+            };
+            assert_eq!(
+                placed.state,
+                BlockState::new(mc_data::BlockId(single), 0),
+                "{single}:{damage} placed"
+            );
+            assert!(placed.state.is_legal(), "{single}:{damage} placed");
+        }
+        // Controls: the stone slab's damage 6 is nether brick, a variant of its own.
+        let mut world = world_of(&[
+            (floor, "minecraft:stone"),
+            (slab_pos.up(), "minecraft:stone"),
+        ]);
+        world.set_block(slab_pos, BlockState::new(mc_data::BlockId(44), 0));
+        let nether_brick = ItemStack {
+            damage: 6,
+            ..stack("stone_slab", 4)
+        };
+        assert!(!can_place_block_on_side(
+            &world,
+            slab_pos,
+            Facing::Up,
+            &nether_brick,
+            &[]
+        ));
+        world.set_block(slab_pos, BlockState::new(mc_data::BlockId(44), 6));
+        assert_eq!(
+            slab_item_use(&world, slab_pos, Facing::Up, &nether_brick, true, &[]),
+            BlockUseResult::Consumed {
+                placement: Some(BlockUsePlacement {
+                    pos: slab_pos,
+                    state: BlockState::new(mc_data::BlockId(43), 6),
+                }),
+                decrement_stack: true,
+            }
+        );
     }
 
     /// java: `WorldBorder.contains(BlockPos)` (`:34`).
@@ -15320,6 +16007,36 @@ mod tests {
             boat_item_use(&world, eye, 0.0, 0.0, &boat, &[], &[], Some(edge)),
             None,
             "an inside boat sees the world border's outside-block stone substitution"
+        );
+    }
+
+    /// java18 `ItemBoat.onItemRightClick` tests the new boat's box contracted by 0.1
+    /// (`ItemBoat.java:89-92`), and `Entity.setPosition` builds its top from the float height,
+    /// `y + (double)0.6F` (`Entity.java:375-383`, `EntityBoat.java:42`), a little above `y + 0.6`.
+    /// So the contracted top is just above `y + 0.5`, and an upper slab in the box's footprint
+    /// (its bottom exactly half a block up) blocks the boat under the strict intersection
+    /// (`AxisAlignedBB.java:233-236`). java17 builds the same box (`ItemBoat.java:89-92`,
+    /// `EntityBoat.java:39-40`, `:70-73`, `Entity.java:249-257`: the yOffset cancels).
+    #[test]
+    fn an_upper_slab_half_a_block_up_blocks_the_boat_like_vanilla() {
+        let (mut world, water) = source_water_world();
+        let eye = DVec3::new(0.5, 64.5, 0.5);
+        let boat = item("boat");
+        // The contracted box spans x -0.15..1.15 around the spawn cell, so the cell east of it
+        // is in the footprint, off the liquid ray.
+        let beside = water.up().east();
+        world.set_block(beside, BlockState::new(mc_data::BlockId(44), 8));
+        assert_eq!(
+            boat_item_use(&world, eye, 0.0, 0.0, &boat, &[], &[], None),
+            None,
+            "the upper slab's bottom is below the boat's float top"
+        );
+        // Control: the same slab one cell further east is outside the footprint.
+        world.set_block(beside, BlockState::AIR);
+        world.set_block(beside.east(), BlockState::new(mc_data::BlockId(44), 8));
+        assert_eq!(
+            boat_item_use(&world, eye, 0.0, 0.0, &boat, &[], &[], None),
+            Some(water)
         );
     }
 

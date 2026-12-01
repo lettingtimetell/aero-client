@@ -1,0 +1,13 @@
+{
+  "name": "mobs_snow_golem_snow",
+  "about": "A remote snow golem lays snow on a 1.7.10 client itself (java17 EntitySnowman.onLivingUpdate has no client check): standing on the edge world's platform (y 67, where the plains are cold enough), it covers its feet block with a snow layer the client writes into its own world, so a use aimed beside the golem at that block targets the layer (C08 at the layer, face 1), not the stone under it.",
+  "world": "edge",
+  "spawn": [23.1, 67.0, 9.0, 0.0, 0.0],
+  "setup": [{"spawnMob": [695, 97, 23.5, 67.0, 11.5, 0.0]}],
+  "watchEntities": [695],
+  "steps": [
+    {"hold": 3},
+    {"note": "aim at the golem's feet block, beside the golem", "look": [0.0, 35.45], "hold": 2},
+    {"tap": ["use"], "hold": 2}
+  ]
+}

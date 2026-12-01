@@ -1,0 +1,226 @@
+workbench	server_result_cleared	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	server_result_cleared	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	server_result_cleared	put 2 3,2,0	-	-	3,1,0 3,2,0 - - - - - - -	-
+workbench	server_result_replaced	put 0 264,1,0	264,1,0	-	- - - - - - - - -	-
+workbench	server_result_replaced	put 1 5,1,0	143,1,0	-	5,1,0 - - - - - - - -	-
+workbench	server_result_replaced	put 4 5,1,0	280,4,0	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	predicted_then_server	put 1 5,1,0	143,1,0	-	5,1,0 - - - - - - - -	-
+workbench	predicted_then_server	put 4 5,1,0	280,4,0	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	predicted_then_server	put 0 264,1,0	264,1,0	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	predicted_then_server	put 1 3,1,0	-	-	3,1,0 - - 5,1,0 - - - - -	-
+workbench	server_result_emptied	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	server_result_emptied	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	server_result_emptied	put 1 -	-	-	- - - - - - - - -	-
+workbench	clicks_elsewhere	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	clicks_elsewhere	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	clicks_elsewhere	put 10 1,10,0	264,1,0	-	3,1,0 - - - - - - - -	10:1,10,0
+workbench	clicks_elsewhere	click 10	264,1,0	1,10,0	3,1,0 - - - - - - - -	-
+workbench	clicks_elsewhere	click 11	264,1,0	-	3,1,0 - - - - - - - -	11:1,10,0
+workbench	clicks_elsewhere	click -999	264,1,0	-	3,1,0 - - - - - - - -	11:1,10,0
+workbench	clicks_elsewhere	shift 11	264,1,0	-	3,1,0 - - - - - - - -	37:1,10,0
+workbench	clicks_elsewhere	swap 12 0	264,1,0	-	3,1,0 - - - - - - - -	12:1,10,0
+workbench	merge_into_grid	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	merge_into_grid	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	merge_into_grid	put 10 3,5,0	264,1,0	-	3,1,0 - - - - - - - -	10:3,5,0
+workbench	merge_into_grid	click 10	264,1,0	3,5,0	3,1,0 - - - - - - - -	-
+workbench	merge_into_grid	click 1	264,1,0	-	3,6,0 - - - - - - - -	-
+workbench	part_of_a_grid_stack_shifted	fill 1,64,0	-	-	- - - - - - - - -	10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	part_of_a_grid_stack_shifted	put 10 3,60,0	-	-	- - - - - - - - -	10:3,60,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	part_of_a_grid_stack_shifted	put 1 3,10,0	-	-	3,10,0 - - - - - - - -	10:3,60,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	part_of_a_grid_stack_shifted	put 0 264,1,0	264,1,0	-	3,10,0 - - - - - - - -	10:3,60,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	part_of_a_grid_stack_shifted	shift 1	264,1,0	-	3,6,0 - - - - - - - -	10:3,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	half_picked_up	put 1 3,4,0	-	-	3,4,0 - - - - - - - -	-
+workbench	half_picked_up	put 0 264,1,0	264,1,0	-	3,4,0 - - - - - - - -	-
+workbench	half_picked_up	right 1	-	3,2,0	3,2,0 - - - - - - - -	-
+workbench	whole_picked_up	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	whole_picked_up	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	whole_picked_up	click 1	-	3,1,0	- - - - - - - - -	-
+workbench	dragged_onto_grid_stack	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	dragged_onto_grid_stack	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	dragged_onto_grid_stack	put 10 3,4,0	264,1,0	-	3,1,0 - - - - - - - -	10:3,4,0
+workbench	dragged_onto_grid_stack	click 10	264,1,0	3,4,0	3,1,0 - - - - - - - -	-
+workbench	dragged_onto_grid_stack	drag 1	-	-	3,5,0 - - - - - - - -	-
+workbench	double_click_takes_from_grid	put 1 3,10,0	-	-	3,10,0 - - - - - - - -	-
+workbench	double_click_takes_from_grid	put 0 264,1,0	264,1,0	-	3,10,0 - - - - - - - -	-
+workbench	double_click_takes_from_grid	put 10 3,60,0	264,1,0	-	3,10,0 - - - - - - - -	10:3,60,0
+workbench	double_click_takes_from_grid	click 10	264,1,0	3,60,0	3,10,0 - - - - - - - -	-
+workbench	double_click_takes_from_grid	double 10	-	3,64,0	3,6,0 - - - - - - - -	-
+workbench	one_placed_into_grid	put 1 5,1,0	143,1,0	-	5,1,0 - - - - - - - -	-
+workbench	one_placed_into_grid	put 0 264,1,0	264,1,0	-	5,1,0 - - - - - - - -	-
+workbench	one_placed_into_grid	put 10 5,4,0	264,1,0	-	5,1,0 - - - - - - - -	10:5,4,0
+workbench	one_placed_into_grid	click 10	264,1,0	5,4,0	5,1,0 - - - - - - - -	-
+workbench	one_placed_into_grid	right 4	280,4,0	5,3,0	5,1,0 - - 5,1,0 - - - - -	-
+workbench	number_keys_on_grid	put 1 5,1,0	143,1,0	-	5,1,0 - - - - - - - -	-
+workbench	number_keys_on_grid	put 0 264,1,0	264,1,0	-	5,1,0 - - - - - - - -	-
+workbench	number_keys_on_grid	put 37 5,1,0	264,1,0	-	5,1,0 - - - - - - - -	37:5,1,0
+workbench	number_keys_on_grid	swap 4 0	280,4,0	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	number_keys_on_grid	put 0 264,1,0	264,1,0	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	number_keys_on_grid	swap 4 0	143,1,0	-	5,1,0 - - - - - - - -	37:5,1,0
+workbench	whole_grid_stack_shifted	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	whole_grid_stack_shifted	put 0 264,1,0	264,1,0	-	3,1,0 - - - - - - - -	-
+workbench	whole_grid_stack_shifted	shift 1	-	-	- - - - - - - - -	10:3,1,0
+workbench	server_emptied_match	put 1 5,1,0	143,1,0	-	5,1,0 - - - - - - - -	-
+workbench	server_emptied_match	put 4 5,1,0	280,4,0	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	server_emptied_match	put 0 -	-	-	5,1,0 - - 5,1,0 - - - - -	-
+workbench	server_emptied_match	put 10 1,10,0	-	-	5,1,0 - - 5,1,0 - - - - -	10:1,10,0
+workbench	server_emptied_match	click 10	-	1,10,0	5,1,0 - - 5,1,0 - - - - -	-
+workbench	server_result_taken	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	-
+workbench	server_result_taken	put 0 264,2,0	264,2,0	-	3,1,0 - - - - - - - -	-
+workbench	server_result_taken	click 0	-	264,2,0	3,1,0 - - - - - - - -	-
+workbench	server_result_part_shifted	fill 1,64,0	-	-	- - - - - - - - -	10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_part_shifted	put 10 264,63,0	-	-	- - - - - - - - -	10:264,63,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_part_shifted	put 1 3,1,0	-	-	3,1,0 - - - - - - - -	10:264,63,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_part_shifted	put 0 264,2,0	264,2,0	-	3,1,0 - - - - - - - -	10:264,63,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_part_shifted	shift 0	-	-	3,1,0 - - - - - - - -	10:264,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_taken_from_stacks	put 1 3,3,0	-	-	3,3,0 - - - - - - - -	-
+workbench	server_result_taken_from_stacks	put 2 3,1,0	-	-	3,3,0 3,1,0 - - - - - - -	-
+workbench	server_result_taken_from_stacks	put 4 3,5,0	-	-	3,3,0 3,1,0 - 3,5,0 - - - - -	-
+workbench	server_result_taken_from_stacks	put 0 264,1,0	264,1,0	-	3,3,0 3,1,0 - 3,5,0 - - - - -	-
+workbench	server_result_taken_from_stacks	click 0	-	264,1,0	3,0,0 3,1,0 - 3,0,0 - - - - -	37:3,6,0
+workbench	zero_sized_stack_crafts	put 1 5,2,0	143,1,0	-	5,2,0 - - - - - - - -	-
+workbench	zero_sized_stack_crafts	put 2 3,1,0	-	-	5,2,0 3,1,0 - - - - - - -	-
+workbench	zero_sized_stack_crafts	put 0 264,1,0	264,1,0	-	5,2,0 3,1,0 - - - - - - -	-
+workbench	zero_sized_stack_crafts	click 0	-	264,1,0	5,0,0 3,1,0 - - - - - - -	37:5,1,0
+workbench	zero_sized_stack_crafts	click 10	-	-	5,0,0 3,1,0 - - - - - - -	10:264,1,0 37:5,1,0
+workbench	zero_sized_stack_crafts	put 2 -	143,1,0	-	5,0,0 - - - - - - - -	10:264,1,0 37:5,1,0
+workbench	zero_sized_stack_crafts	click 0	-	143,1,0	- - - - - - - - -	10:264,1,0 37:5,1,0
+workbench	server_result_taken_in_creative	creative	-	-	- - - - - - - - -	-
+workbench	server_result_taken_in_creative	fill 1,64,0	-	-	- - - - - - - - -	10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_taken_in_creative	put 1 3,3,0	-	-	3,3,0 - - - - - - - -	10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_taken_in_creative	put 0 264,1,0	264,1,0	-	3,3,0 - - - - - - - -	10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	server_result_taken_in_creative	click 0	-	264,1,0	3,0,0 - - - - - - - -	10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0 45:1,64,0
+workbench	double_click_takes_zero_sized	put 1 3,0,0	-	-	3,0,0 - - - - - - - -	-
+workbench	double_click_takes_zero_sized	put 4 3,0,0	-	-	3,0,0 - - 3,0,0 - - - - -	-
+workbench	double_click_takes_zero_sized	put 0 264,1,0	264,1,0	-	3,0,0 - - 3,0,0 - - - - -	-
+workbench	double_click_takes_zero_sized	put 11 3,0,0	264,1,0	-	3,0,0 - - 3,0,0 - - - - -	11:3,0,0
+workbench	double_click_takes_zero_sized	put 12 3,5,0	264,1,0	-	3,0,0 - - 3,0,0 - - - - -	11:3,0,0 12:3,5,0
+workbench	double_click_takes_zero_sized	put 10 3,5,0	264,1,0	-	3,0,0 - - 3,0,0 - - - - -	10:3,5,0 11:3,0,0 12:3,5,0
+workbench	double_click_takes_zero_sized	click 10	264,1,0	3,5,0	3,0,0 - - 3,0,0 - - - - -	11:3,0,0 12:3,5,0
+workbench	double_click_takes_zero_sized	double 10	-	3,10,0	- - - - - - - - -	-
+workbench	double_click_after_hand_back	put 1 3,3,0	-	-	3,3,0 - - - - - - - -	-
+workbench	double_click_after_hand_back	put 4 3,5,0	-	-	3,3,0 - - 3,5,0 - - - - -	-
+workbench	double_click_after_hand_back	put 0 264,1,0	264,1,0	-	3,3,0 - - 3,5,0 - - - - -	-
+workbench	double_click_after_hand_back	click 0	-	264,1,0	3,0,0 - - 3,0,0 - - - - -	37:3,6,0
+workbench	double_click_after_hand_back	click 11	-	-	3,0,0 - - 3,0,0 - - - - -	11:264,1,0 37:3,6,0
+workbench	double_click_after_hand_back	put 10 3,5,0	-	-	3,0,0 - - 3,0,0 - - - - -	10:3,5,0 11:264,1,0 37:3,6,0
+workbench	double_click_after_hand_back	click 10	-	3,5,0	3,0,0 - - 3,0,0 - - - - -	11:264,1,0 37:3,6,0
+workbench	double_click_after_hand_back	double 10	-	3,11,0	- - - - - - - - -	11:264,1,0
+workbench	negative_stack_shifted	put 10 3,0,0	-	-	- - - - - - - - -	10:3,0,0
+workbench	negative_stack_shifted	put 11 3,5,0	-	-	- - - - - - - - -	10:3,0,0 11:3,5,0
+workbench	negative_stack_shifted	click 10	-	3,0,0	- - - - - - - - -	11:3,5,0
+workbench	negative_stack_shifted	right 11	-	3,-1,0	- - - - - - - - -	11:3,6,0
+workbench	negative_stack_shifted	click 1	-	-	3,-1,0 - - - - - - - -	11:3,6,0
+workbench	negative_stack_shifted	shift 1	-	-	3,-1,0 - - - - - - - -	11:3,6,0
+player	server_result_cleared	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	server_result_cleared	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	server_result_cleared	put 2 3,2,0	-	-	3,1,0 3,2,0 - -	-
+player	server_result_replaced	put 0 264,1,0	264,1,0	-	- - - -	-
+player	server_result_replaced	put 1 5,1,0	143,1,0	-	5,1,0 - - -	-
+player	server_result_replaced	put 3 5,1,0	280,4,0	-	5,1,0 - 5,1,0 -	-
+player	predicted_then_server	put 1 5,1,0	143,1,0	-	5,1,0 - - -	-
+player	predicted_then_server	put 3 5,1,0	280,4,0	-	5,1,0 - 5,1,0 -	-
+player	predicted_then_server	put 0 264,1,0	264,1,0	-	5,1,0 - 5,1,0 -	-
+player	predicted_then_server	put 1 3,1,0	-	-	3,1,0 - 5,1,0 -	-
+player	server_result_emptied	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	server_result_emptied	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	server_result_emptied	put 1 -	-	-	- - - -	-
+player	clicks_elsewhere	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	clicks_elsewhere	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	clicks_elsewhere	put 9 1,10,0	264,1,0	-	3,1,0 - - -	9:1,10,0
+player	clicks_elsewhere	click 9	264,1,0	1,10,0	3,1,0 - - -	-
+player	clicks_elsewhere	click 10	264,1,0	-	3,1,0 - - -	10:1,10,0
+player	clicks_elsewhere	click -999	264,1,0	-	3,1,0 - - -	10:1,10,0
+player	clicks_elsewhere	shift 10	264,1,0	-	3,1,0 - - -	36:1,10,0
+player	clicks_elsewhere	swap 11 0	264,1,0	-	3,1,0 - - -	11:1,10,0
+player	merge_into_grid	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	merge_into_grid	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	merge_into_grid	put 9 3,5,0	264,1,0	-	3,1,0 - - -	9:3,5,0
+player	merge_into_grid	click 9	264,1,0	3,5,0	3,1,0 - - -	-
+player	merge_into_grid	click 1	264,1,0	-	3,6,0 - - -	-
+player	part_of_a_grid_stack_shifted	fill 1,64,0	-	-	- - - -	9:1,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	part_of_a_grid_stack_shifted	put 9 3,60,0	-	-	- - - -	9:3,60,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	part_of_a_grid_stack_shifted	put 1 3,10,0	-	-	3,10,0 - - -	9:3,60,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	part_of_a_grid_stack_shifted	put 0 264,1,0	264,1,0	-	3,10,0 - - -	9:3,60,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	part_of_a_grid_stack_shifted	shift 1	264,1,0	-	3,6,0 - - -	9:3,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	half_picked_up	put 1 3,4,0	-	-	3,4,0 - - -	-
+player	half_picked_up	put 0 264,1,0	264,1,0	-	3,4,0 - - -	-
+player	half_picked_up	right 1	-	3,2,0	3,2,0 - - -	-
+player	whole_picked_up	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	whole_picked_up	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	whole_picked_up	click 1	-	3,1,0	- - - -	-
+player	dragged_onto_grid_stack	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	dragged_onto_grid_stack	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	dragged_onto_grid_stack	put 9 3,4,0	264,1,0	-	3,1,0 - - -	9:3,4,0
+player	dragged_onto_grid_stack	click 9	264,1,0	3,4,0	3,1,0 - - -	-
+player	dragged_onto_grid_stack	drag 1	-	-	3,5,0 - - -	-
+player	double_click_takes_from_grid	put 1 3,10,0	-	-	3,10,0 - - -	-
+player	double_click_takes_from_grid	put 0 264,1,0	264,1,0	-	3,10,0 - - -	-
+player	double_click_takes_from_grid	put 9 3,60,0	264,1,0	-	3,10,0 - - -	9:3,60,0
+player	double_click_takes_from_grid	click 9	264,1,0	3,60,0	3,10,0 - - -	-
+player	double_click_takes_from_grid	double 9	-	3,64,0	3,6,0 - - -	-
+player	one_placed_into_grid	put 1 5,1,0	143,1,0	-	5,1,0 - - -	-
+player	one_placed_into_grid	put 0 264,1,0	264,1,0	-	5,1,0 - - -	-
+player	one_placed_into_grid	put 9 5,4,0	264,1,0	-	5,1,0 - - -	9:5,4,0
+player	one_placed_into_grid	click 9	264,1,0	5,4,0	5,1,0 - - -	-
+player	one_placed_into_grid	right 3	280,4,0	5,3,0	5,1,0 - 5,1,0 -	-
+player	number_keys_on_grid	put 1 5,1,0	143,1,0	-	5,1,0 - - -	-
+player	number_keys_on_grid	put 0 264,1,0	264,1,0	-	5,1,0 - - -	-
+player	number_keys_on_grid	put 36 5,1,0	264,1,0	-	5,1,0 - - -	36:5,1,0
+player	number_keys_on_grid	swap 3 0	280,4,0	-	5,1,0 - 5,1,0 -	-
+player	number_keys_on_grid	put 0 264,1,0	264,1,0	-	5,1,0 - 5,1,0 -	-
+player	number_keys_on_grid	swap 3 0	143,1,0	-	5,1,0 - - -	36:5,1,0
+player	whole_grid_stack_shifted	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	whole_grid_stack_shifted	put 0 264,1,0	264,1,0	-	3,1,0 - - -	-
+player	whole_grid_stack_shifted	shift 1	-	-	- - - -	9:3,1,0
+player	server_emptied_match	put 1 5,1,0	143,1,0	-	5,1,0 - - -	-
+player	server_emptied_match	put 3 5,1,0	280,4,0	-	5,1,0 - 5,1,0 -	-
+player	server_emptied_match	put 0 -	-	-	5,1,0 - 5,1,0 -	-
+player	server_emptied_match	put 9 1,10,0	-	-	5,1,0 - 5,1,0 -	9:1,10,0
+player	server_emptied_match	click 9	-	1,10,0	5,1,0 - 5,1,0 -	-
+player	server_result_taken	put 1 3,1,0	-	-	3,1,0 - - -	-
+player	server_result_taken	put 0 264,2,0	264,2,0	-	3,1,0 - - -	-
+player	server_result_taken	click 0	-	264,2,0	3,1,0 - - -	-
+player	server_result_part_shifted	fill 1,64,0	-	-	- - - -	9:1,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_part_shifted	put 9 264,63,0	-	-	- - - -	9:264,63,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_part_shifted	put 1 3,1,0	-	-	3,1,0 - - -	9:264,63,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_part_shifted	put 0 264,2,0	264,2,0	-	3,1,0 - - -	9:264,63,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_part_shifted	shift 0	-	-	3,1,0 - - -	9:264,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_taken_from_stacks	put 1 3,3,0	-	-	3,3,0 - - -	-
+player	server_result_taken_from_stacks	put 2 3,1,0	-	-	3,3,0 3,1,0 - -	-
+player	server_result_taken_from_stacks	put 3 3,5,0	-	-	3,3,0 3,1,0 3,5,0 -	-
+player	server_result_taken_from_stacks	put 0 264,1,0	264,1,0	-	3,3,0 3,1,0 3,5,0 -	-
+player	server_result_taken_from_stacks	click 0	-	264,1,0	3,0,0 3,1,0 3,0,0 -	36:3,6,0
+player	zero_sized_stack_crafts	put 1 5,2,0	143,1,0	-	5,2,0 - - -	-
+player	zero_sized_stack_crafts	put 2 3,1,0	-	-	5,2,0 3,1,0 - -	-
+player	zero_sized_stack_crafts	put 0 264,1,0	264,1,0	-	5,2,0 3,1,0 - -	-
+player	zero_sized_stack_crafts	click 0	-	264,1,0	5,0,0 3,1,0 - -	36:5,1,0
+player	zero_sized_stack_crafts	click 9	-	-	5,0,0 3,1,0 - -	9:264,1,0 36:5,1,0
+player	zero_sized_stack_crafts	put 2 -	143,1,0	-	5,0,0 - - -	9:264,1,0 36:5,1,0
+player	zero_sized_stack_crafts	click 0	-	143,1,0	- - - -	9:264,1,0 36:5,1,0
+player	server_result_taken_in_creative	creative	-	-	- - - -	-
+player	server_result_taken_in_creative	fill 1,64,0	-	-	- - - -	9:1,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_taken_in_creative	put 1 3,3,0	-	-	3,3,0 - - -	9:1,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_taken_in_creative	put 0 264,1,0	264,1,0	-	3,3,0 - - -	9:1,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	server_result_taken_in_creative	click 0	-	264,1,0	3,0,0 - - -	9:1,64,0 10:1,64,0 11:1,64,0 12:1,64,0 13:1,64,0 14:1,64,0 15:1,64,0 16:1,64,0 17:1,64,0 18:1,64,0 19:1,64,0 20:1,64,0 21:1,64,0 22:1,64,0 23:1,64,0 24:1,64,0 25:1,64,0 26:1,64,0 27:1,64,0 28:1,64,0 29:1,64,0 30:1,64,0 31:1,64,0 32:1,64,0 33:1,64,0 34:1,64,0 35:1,64,0 36:1,64,0 37:1,64,0 38:1,64,0 39:1,64,0 40:1,64,0 41:1,64,0 42:1,64,0 43:1,64,0 44:1,64,0
+player	double_click_takes_zero_sized	put 1 3,0,0	-	-	3,0,0 - - -	-
+player	double_click_takes_zero_sized	put 3 3,0,0	-	-	3,0,0 - 3,0,0 -	-
+player	double_click_takes_zero_sized	put 0 264,1,0	264,1,0	-	3,0,0 - 3,0,0 -	-
+player	double_click_takes_zero_sized	put 10 3,0,0	264,1,0	-	3,0,0 - 3,0,0 -	10:3,0,0
+player	double_click_takes_zero_sized	put 11 3,5,0	264,1,0	-	3,0,0 - 3,0,0 -	10:3,0,0 11:3,5,0
+player	double_click_takes_zero_sized	put 9 3,5,0	264,1,0	-	3,0,0 - 3,0,0 -	9:3,5,0 10:3,0,0 11:3,5,0
+player	double_click_takes_zero_sized	click 9	264,1,0	3,5,0	3,0,0 - 3,0,0 -	10:3,0,0 11:3,5,0
+player	double_click_takes_zero_sized	double 9	-	3,10,0	- - - -	-
+player	double_click_after_hand_back	put 1 3,3,0	-	-	3,3,0 - - -	-
+player	double_click_after_hand_back	put 3 3,5,0	-	-	3,3,0 - 3,5,0 -	-
+player	double_click_after_hand_back	put 0 264,1,0	264,1,0	-	3,3,0 - 3,5,0 -	-
+player	double_click_after_hand_back	click 0	-	264,1,0	3,0,0 - 3,0,0 -	36:3,6,0
+player	double_click_after_hand_back	click 10	-	-	3,0,0 - 3,0,0 -	10:264,1,0 36:3,6,0
+player	double_click_after_hand_back	put 9 3,5,0	-	-	3,0,0 - 3,0,0 -	9:3,5,0 10:264,1,0 36:3,6,0
+player	double_click_after_hand_back	click 9	-	3,5,0	3,0,0 - 3,0,0 -	10:264,1,0 36:3,6,0
+player	double_click_after_hand_back	double 9	-	3,11,0	- - - -	10:264,1,0
+player	negative_stack_shifted	put 9 3,0,0	-	-	- - - -	9:3,0,0
+player	negative_stack_shifted	put 10 3,5,0	-	-	- - - -	9:3,0,0 10:3,5,0
+player	negative_stack_shifted	click 9	-	3,0,0	- - - -	10:3,5,0
+player	negative_stack_shifted	right 10	-	3,-1,0	- - - -	10:3,6,0
+player	negative_stack_shifted	click 1	-	-	3,-1,0 - - -	10:3,6,0
+player	negative_stack_shifted	shift 1	-	-	3,-1,0 - - -	10:3,6,0

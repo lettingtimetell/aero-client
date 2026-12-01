@@ -195,6 +195,34 @@ pub fn merge_screen_events(
     events
 }
 
+/// Whose keyboard rules [`RawKeyboard`] follows: the build host's in the client; any of them in
+/// a test, so each branch runs on every host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardOs {
+    /// While both Shift keys are down, Windows sends no key-up for the first one released, and
+    /// one key-up, naming the second, when that goes up. A Shift key-up therefore means both are
+    /// up, and [`RawKeyboard::push`] releases both, as the shell's held keys and bindings do
+    /// ([`mc_render::input::shift_released_with`], which also says what LWJGL does in each
+    /// version); releasing only the one it names kept the other held, so every later click was a
+    /// shift-click.
+    Windows,
+    /// Command is `GuiScreen`'s control key.
+    MacOs,
+    /// Each key reports its own release.
+    Other,
+}
+
+impl KeyboardOs {
+    /// The build host's.
+    const HOST: KeyboardOs = if cfg!(target_os = "macos") {
+        KeyboardOs::MacOs
+    } else if cfg!(windows) {
+        KeyboardOs::Windows
+    } else {
+        KeyboardOs::Other
+    };
+}
+
 /// Keyboard **edges** and modifier state, fed by [`mc_render::ShellApp::on_key_event`].
 ///
 /// # What this replaced
@@ -263,20 +291,44 @@ impl RawKeyboard {
         }
     }
 
-    /// Forget every held modifier and drop anything queued but not yet drained.
+    /// Forget every held modifier and drop anything queued but not yet drained: the window lost
+    /// focus.
     ///
-    /// java: `KeyBinding.unPressAllKeys` on focus loss. Also called when a screen opens, so a
-    /// key physically still held across the transition cannot deliver a stale edge to whatever
-    /// just opened.
+    /// This is 1.8.9's LWJGL (2.9.4): `WindowsDisplay.appActivate(false)` on `WM_KILLFOCUS` runs
+    /// `WindowsKeyboard.releaseAll`, and focus coming back restores no key, so one still held
+    /// counts again from its next key-down (a repeat or a new press), as here, where the shell
+    /// drops the presses winit synthesizes before it reports the focus. 1.7.10's LWJGL (2.9.1)
+    /// releases nothing on focus loss and, on `WM_SETFOCUS`, only the keys the OS then reports up
+    /// (`WindowsKeyboard.fireLostKeyEvents`); both versions get 2.9.4's rule here.
     pub fn clear(&mut self) {
         self.held_mods.clear();
+        self.queued.clear();
+    }
+
+    /// Drop the presses queued but not yet drained and keep the held modifiers: a screen opened.
+    ///
+    /// A key still down stays down, as in LWJGL: `Minecraft.displayGuiScreen` never touches the
+    /// keyboard (`setIngameNotInFocus` unpresses the bindings and ungrabs the mouse, java18
+    /// `client/Minecraft.java:1470-1478`, java17 `:1286-1294`), and `GuiScreen.isShiftKeyDown`
+    /// reads the key state live (java18 `client/gui/GuiScreen.java:752-755`, java17 `:353-356`).
+    /// So a Shift held as a window opens shift-clicks in it (`GuiContainer.mouseClicked`, java18
+    /// `client/gui/inventory/GuiContainer.java:416`, java17 `:368`).
+    ///
+    /// Dropping the queued presses is the client's own rule: the ungrab discards only LWJGL's
+    /// queued mouse events, never a key event. For a screen the game's keyboard loop opens, the
+    /// keys before it were read by that loop anyway (and the one that opened it must not reach
+    /// it); a window the server opens would be handed, in vanilla, the keys typed since the last
+    /// tick, and the client drops those too (see the notes on what is not modelled in
+    /// `app/screen_phase.rs`).
+    pub fn drop_queued(&mut self) {
         self.queued.clear();
     }
 
     /// Record one raw keyboard event. Called from [`mc_render::ShellApp::on_key_event`].
     ///
     /// Every event updates the modifier state — including releases and repeats — so
-    /// [`RawKeyboard::modifiers`] is always current. Every **press** that maps to an LWJGL
+    /// [`RawKeyboard::modifiers`] is always current; on Windows a Shift key-up releases both
+    /// Shift keys (see `KeyboardOs::Windows`). Every **press** that maps to an LWJGL
     /// scancode is queued, including OS auto-repeat; the screen dispatcher admits repeats only
     /// for screens where vanilla enables LWJGL repeat events. Nothing in the GUI layer acts on a
     /// key-up, exactly as `GuiScreen.keyTyped` is only called for `getEventKeyState()`.
@@ -304,7 +356,7 @@ impl RawKeyboard {
             repeat,
             typed,
             sequence,
-            cfg!(target_os = "macos"),
+            KeyboardOs::HOST,
         );
     }
 
@@ -315,7 +367,7 @@ impl RawKeyboard {
         repeat: bool,
         typed: Option<char>,
         sequence: u64,
-        macos: bool,
+        os: KeyboardOs,
     ) {
         if matches!(
             code,
@@ -332,6 +384,10 @@ impl RawKeyboard {
                 self.held_mods.insert(code);
             } else {
                 self.held_mods.remove(&code);
+                let windows = os == KeyboardOs::Windows;
+                if let Some(other) = mc_render::input::shift_released_with(code, windows) {
+                    self.held_mods.remove(&other);
+                }
             }
         }
         if !pressed {
@@ -340,7 +396,7 @@ impl RawKeyboard {
         let Some(lwjgl) = lwjgl_of_keycode(code) else {
             return;
         };
-        let mods = self.modifiers_for_platform(macos);
+        let mods = self.modifiers_for_platform(os == KeyboardOs::MacOs);
         self.queued.push(KeyPress {
             sequence,
             code,
@@ -362,7 +418,12 @@ impl RawKeyboard {
     ) {
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
-        self.push_with_sequence_for_platform(code, pressed, false, typed, sequence, macos);
+        let os = if macos {
+            KeyboardOs::MacOs
+        } else {
+            KeyboardOs::Other
+        };
+        self.push_with_sequence_for_platform(code, pressed, false, typed, sequence, os);
     }
 
     /// Take every press queued since the last call, oldest first.
@@ -372,8 +433,8 @@ impl RawKeyboard {
 
     /// Queue `presses`, taken earlier by [`Self::drain_presses`], again ahead of anything queued
     /// since, oldest first, and leave `presses` empty. The held modifiers stay as they are; each
-    /// press keeps the snapshot it was queued with. A 1.7.10 session takes a frame's presses at
-    /// the frame and hands them back at its tick (`app/send_sites_v5.rs`).
+    /// press keeps the snapshot it was queued with. A live session takes a frame's presses at
+    /// the frame and hands them back at its tick (`app/screen_phase.rs`).
     pub(crate) fn requeue_presses(&mut self, presses: &mut Vec<KeyPress>) {
         self.queued.splice(0..0, presses.drain(..));
     }
@@ -930,8 +991,8 @@ mod tests {
         assert_eq!(raw.drain_presses()[0].typed, None);
     }
 
-    /// `clear` drops both the modifier state and anything queued but not yet drained — e.g. a
-    /// screen opening mid-frame must not deliver a stale press to whatever just opened.
+    /// `clear` (the focus went) drops both the modifier state and anything queued but not yet
+    /// drained.
     #[test]
     fn clear_forgets_modifiers_and_drops_the_queue() {
         let mut raw = RawKeyboard::new();
@@ -940,6 +1001,66 @@ mod tests {
         raw.clear();
         assert!(!raw.modifiers().shift);
         assert!(raw.drain_presses().is_empty());
+    }
+
+    /// A screen opening drops what is queued, so no stale press reaches the new screen, and keeps
+    /// the keys still down: `displayGuiScreen` leaves LWJGL's key state alone in both versions.
+    #[test]
+    fn drop_queued_keeps_the_held_modifiers() {
+        let mut raw = RawKeyboard::new();
+        raw.push(KeyCode::ShiftRight, true, false, None);
+        raw.push(KeyCode::AltLeft, true, false, None);
+        raw.push(KeyCode::KeyE, true, false, Some('e'));
+        raw.drop_queued();
+        assert!(raw.drain_presses().is_empty(), "no stale press");
+        let held = raw.modifiers_for_platform(false);
+        assert!(held.shift && held.alt && !held.ctrl, "{held:?}");
+        raw.push(KeyCode::ShiftRight, false, false, None);
+        assert!(!raw.modifiers().shift, "its key-up still counts");
+    }
+
+    /// On Windows a Shift key-up (sent only once both keys are up) releases both Shift keys; on
+    /// the other systems each key's own key-up releases it alone.
+    #[test]
+    fn only_windows_releases_both_shift_keys_on_one_key_up() {
+        let both = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        for os in [KeyboardOs::Windows, KeyboardOs::MacOs, KeyboardOs::Other] {
+            for up in both {
+                let mut raw = RawKeyboard::new();
+                for code in both {
+                    raw.push_with_sequence_for_platform(code, true, false, None, 0, os);
+                }
+                raw.push_with_sequence_for_platform(up, false, false, None, 0, os);
+                let still_down = raw.modifiers_for_platform(os == KeyboardOs::MacOs).shift;
+                assert_eq!(still_down, os != KeyboardOs::Windows, "{os:?}, {up:?} up");
+            }
+        }
+        assert_eq!(cfg!(windows), KeyboardOs::HOST == KeyboardOs::Windows);
+    }
+
+    /// The Windows rule lets go of Shift and nothing else: Control, Alt and the Windows keys
+    /// held while both Shift keys go up are still held (each reports its own key-up there).
+    #[test]
+    fn windows_one_shift_key_up_keeps_control_alt_and_super() {
+        let both = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        let os = KeyboardOs::Windows;
+        for (other, read) in [
+            (KeyCode::ControlLeft, 0),
+            (KeyCode::ControlRight, 0),
+            (KeyCode::AltLeft, 1),
+            (KeyCode::AltRight, 1),
+            (KeyCode::SuperLeft, 2),
+            (KeyCode::SuperRight, 2),
+        ] {
+            let mut raw = RawKeyboard::new();
+            for code in std::iter::once(other).chain(both) {
+                raw.push_with_sequence_for_platform(code, true, false, None, 0, os);
+            }
+            raw.push_with_sequence_for_platform(KeyCode::ShiftLeft, false, false, None, 0, os);
+            let pc = raw.modifiers_for_platform(false);
+            let held = [pc.ctrl, pc.alt, raw.modifiers_for_platform(true).ctrl][read];
+            assert!(!pc.shift && held, "{other:?} after both Shift keys: {pc:?}");
+        }
     }
 
     #[test]

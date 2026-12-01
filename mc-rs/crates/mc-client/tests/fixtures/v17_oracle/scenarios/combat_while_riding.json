@@ -1,0 +1,17 @@
+{
+  "name": "combat_while_riding",
+  "about": "Attacks while riding a pig: a player ahead is hit; looking down through the pig, the pick skips the ridden entity and the click and the held attack go to the ground.",
+  "world": "field",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"spawnLiving": [690, 90, 8.5, 64.0, 10.5, 0.0], "meta": [[16, 0, 1]]}, {"slot": 36, "item": 276}],
+  "steps": [
+    {"hold": 2},
+    {"note": "the server seats the player", "in": [{"attach": [77, 690]}, {"posLook": [8.5, 64.0, 8.5, 0.0, 0.0]}], "hold": 3},
+    {"note": "a player ahead", "in": [{"spawnPlayer": [200, 8.5, 64.0, 13.0, 180.0, 0.0], "name": "Target"}], "hold": 2},
+    {"tap": ["attack"], "hold": 2},
+    {"note": "look down through the pig", "look": [0.0, 75.0], "hold": 2},
+    {"tap": ["attack"], "hold": 2},
+    {"note": "hold attack on the ground below", "keys": ["attack"], "hold": 4},
+    {"hold": 3}
+  ]
+}

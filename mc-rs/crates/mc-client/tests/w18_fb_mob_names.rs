@@ -48,10 +48,9 @@ const SETTLE: usize = 4;
 /// The row's distance in front of the viewer (z).
 const ROW_Z: f64 = -12.0;
 
-const DEFAULTS: &str = r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#;
-const NAMETAGS_ONLY: &str = r#"{"format":1,"mods":{"aero_title":{"enabled":false},
-    "nametags":{"enabled":true}}}"#;
-const ALWAYS: &str = r#"{"format":1,"mods":{"aero_title":{"enabled":false},
+const DEFAULTS: &str = r#"{"format":1,"mods":{}}"#;
+const NAMETAGS_ONLY: &str = r#"{"format":1,"mods":{"nametags":{"enabled":true}}}"#;
+const ALWAYS: &str = r#"{"format":1,"mods":{
     "nametags":{"enabled":true,"options":{"always_mob_names":true}}}}"#;
 
 fn capture() -> Option<PathBuf> {

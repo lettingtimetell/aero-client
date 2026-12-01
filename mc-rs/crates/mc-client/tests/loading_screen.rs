@@ -173,16 +173,6 @@ fn the_progress_screen_is_presented_while_the_assets_are_still_loading() {
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // The Aero Title Screen mod (on by default) draws its own loading screen (the logo and a
-    // progress bar) over this one. This test is about vanilla's progress screen, so it turns the
-    // mod off, which keeps vanilla's exactly (the Aero screen has its own tests in
-    // `app/mods/tw_loading.rs`). The earlier "Loading screen" option (and its "Classic" choice,
-    // used here before) is retired.
-    std::fs::write(
-        dir.path().join("mc-rs-mods.json"),
-        r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#,
-    )
-    .expect("write the mod settings");
     let Some(config) = config(dir.path(), "Dev") else {
         eprintln!("skip: no vanilla jar in this checkout");
         return;
@@ -191,6 +181,11 @@ fn the_progress_screen_is_presented_while_the_assets_are_still_loading() {
     // Only the pack stack, the language and the font — the window opens after this, not after
     // the model bake.
     let mut client = Client::new_deferred(config).expect("boot");
+    // The Aero Title Screen mod (always on) draws its own loading screen (the logo and a
+    // progress bar) over this one. This test is about vanilla's progress screen (still what a
+    // `--replay` start shows), so it asks for vanilla's screens, which keeps vanilla's exactly
+    // (the Aero screen has its own tests in `app/mods/tw_loading.rs`).
+    client.vanilla_title_screen_for_tests();
     client.settings.gui_scale = 1;
     assert!(client.is_loading());
     assert!(

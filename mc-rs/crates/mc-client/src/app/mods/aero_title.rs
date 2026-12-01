@@ -1,11 +1,13 @@
 //! The Aero title screen's client half (`aero-title-2026-11-07`): the `aero_title` mod,
-//! on by default.
+//! always on (the player cannot switch it off: `mc_mods::settings::ALWAYS_ON`).
 //!
-//! While the mod is on and the title screen (`Ui::MainMenu`) is up, the client draws
+//! While the title screen (`Ui::MainMenu`) is up, the client draws
 //! [`mc_ui::screens::aero_title`] instead of vanilla's `MainMenuScreen`, over the block
 //! greenhouse (`mc_render::menu_scene`). Vanilla's screen object stays in `Ui::MainMenu`
-//! untouched, so every path that opens, leaves or returns to the title screen is vanilla's, and
-//! turning the mod off brings vanilla's title screen back exactly.
+//! untouched, so every path that opens, leaves or returns to the title screen is vanilla's.
+//! Vanilla's own title screen (its panorama, its buttons, its 30 FPS) is shown only to tests
+//! whose subject it is ([`Client::vanilla_title_screen_for_tests`]); vanilla's loading screen
+//! still shows for `--replay` and diagnostic starts.
 //!
 //! # Hooks in `driver.rs` (one line each)
 //! * `fields` / `init`: [`AeroTitleState`] in `Client::aero`.
@@ -41,12 +43,11 @@
 //! The choice, the launch's pick and the Glass/Shore wrapper are in `nw_menu.rs`.
 //!
 //! # Cost
-//! Mod off, or any screen but the title screen: `build_aero_title` is a `bool`, an enum and an
+//! Any screen but the title screen: `build_aero_title` is a `bool`, an enum and an
 //! `Option` test (plus, while a world is loaded and the greenhouse was never prewarmed, two more
 //! field tests), the input hooks an `Option` test, the frame-cap hook an enum test, and the three
 //! slots are three disabled phases (one `RefCell` borrow and an `Option` test each). Nothing
-//! allocates, locks, hashes or formats. The vanilla title screen (mod off) is drawn by the same
-//! code as before, at vanilla's 30 FPS.
+//! allocates, locks, hashes or formats.
 //!
 //! On the title screen: the greenhouse's own cost (the report), the title UI's glass pass
 //! (the Shift+Tab menu's shader over the whole frame plus a six-level mip chain), a few hundred
@@ -341,6 +342,9 @@ pub(crate) struct AeroTitleState {
     /// The updater's side of the title screen: its thread while "Check for
     /// updates" is on in a portable install, and the card's view (`w21_updater.rs`).
     pub(crate) update: super::w21_updater::UpdateUi,
+    /// Tests only: vanilla's title screen instead of this one
+    /// ([`Client::vanilla_title_screen_for_tests`]). The game never sets it.
+    vanilla_for_tests: bool,
 }
 
 /// The scene, out of the phase list while the title screen is away.
@@ -391,6 +395,7 @@ impl Default for AeroTitleState {
             menu: nw_menu::MenuState::default(),
             finish_off: false,
             update: super::w21_updater::UpdateUi::default(),
+            vanilla_for_tests: false,
         }
     }
 }
@@ -406,7 +411,8 @@ impl std::fmt::Debug for AeroTitleState {
 }
 
 impl AeroTitleState {
-    /// Whether the mod is on, re-read only when the settings changed.
+    /// Whether the mod is on (always, unless a test asked for vanilla's title screen), re-read
+    /// only when the settings changed.
     fn enabled(&self, settings: &mc_mods::ModSettings) -> bool {
         let generation = settings.generation();
         if self.seen.get() != generation {
@@ -414,7 +420,7 @@ impl AeroTitleState {
             self.enabled.set(settings.enabled("aero_title"));
             self.logo.set(LogoStyle::from_settings(settings));
         }
-        self.enabled.get()
+        self.enabled.get() && !self.vanilla_for_tests
     }
 
     /// The "Logo style" option (cached like `enabled`): the loading screen draws the logo in it
@@ -516,6 +522,17 @@ impl Client {
     #[must_use]
     pub fn aero_title_scene_builds(&self) -> u64 {
         self.aero.scene_builds
+    }
+
+    /// Tests only: show vanilla's title screen instead of the Aero one the game always shows,
+    /// from the next frame on (called before the first, the Aero scene is never built; called
+    /// before a deferred start's `install_loading_ui`, the loading screen is vanilla's too). For
+    /// tests whose subject is vanilla's own screen: its buttons at vanilla's coordinates, its
+    /// panorama, a still frame to compare byte for byte. Nothing in the client calls it.
+    #[doc(hidden)]
+    pub fn vanilla_title_screen_for_tests(&mut self) {
+        self.aero.vanilla_for_tests = true;
+        self.tw_loading_unplan();
     }
 
     /// On the Aero title screen, the monitor's refresh rate (the user's
@@ -1213,8 +1230,12 @@ mod client_tests {
         client.handle_screen_input(&mut input, SIZE.0, SIZE.1);
     }
 
+    /// The title screen is the Aero one, always: switching the mod off changes nothing. Vanilla's
+    /// title screen is still there for the tests whose subject it is
+    /// ([`Client::vanilla_title_screen_for_tests`]), exactly as before: its panorama, its 30 FPS,
+    /// the slots empty, the scene parked, the sky and the fog back.
     #[test]
-    fn the_title_screen_is_aero_by_default_and_vanillas_when_the_mod_is_off() {
+    fn the_title_screen_is_aeros_and_the_mod_cannot_be_switched_off() {
         let Some(gpu) = gpu(SIZE) else { return };
         let Some((mut client, _dir)) = offline_client() else {
             return;
@@ -1259,8 +1280,15 @@ mod client_tests {
         client.monitor_refresh_changed(Some(143_856));
         assert_eq!(client.effective_frame_cap(&settings, false), Some(144));
 
-        // Off: vanilla's title screen, its panorama and its 30 FPS, and the slots are empty.
-        client.mods.settings.set_enabled("aero_title", false);
+        // The mod cannot be switched off: the next frame is the Aero title screen again.
+        assert!(!client.mods.settings.set_enabled("aero_title", false));
+        client.build_ui(&gpu, 0.0);
+        assert!(ui_slot_filled(&client), "still the Aero title screen");
+        assert!(client.aero.live.is_some() && client.aero.parked.is_none());
+        assert_eq!(client.effective_frame_cap(&settings, true), Some(144));
+
+        // Vanilla's title screen (tests only): its panorama and its 30 FPS, the slots empty.
+        client.vanilla_title_screen_for_tests();
         client.build_ui(&gpu, 0.0);
         assert!(!ui_slot_filled(&client));
         assert!(
@@ -1273,16 +1301,7 @@ mod client_tests {
         assert!(!render.sky.with(|phase| phase.hidden), "the sky is back");
         assert!(render.fog.with(|phase| phase.visible), "and the fog");
         assert_eq!(client.effective_frame_cap(&settings, true), Some(30));
-        // And back on: the parked greenhouse comes back, it is not built again.
-        client.mods.settings.set_enabled("aero_title", true);
-        client.build_ui(&gpu, 0.0);
-        assert!(ui_slot_filled(&client));
-        assert!(client.aero.parked.is_none());
-        assert_eq!(
-            client.aero_title_scene_builds(),
-            1,
-            "built once, then reused"
-        );
+        assert_eq!(client.aero_title_scene_builds(), 1, "built once");
     }
 
     /// The leak follow-up: the greenhouse is built once, parked (not dropped) while the
@@ -1304,9 +1323,11 @@ mod client_tests {
         };
         frame(&mut client, &mut gpu, &mut phases);
         assert_eq!(client.aero_title_scene_builds(), 1);
-        // Away: parked with its memory.
-        client.mods.settings.set_enabled("aero_title", false);
+        // Away (the Options screen): parked with its memory.
+        client.handle_action(AeroButton::Options.action());
+        assert!(matches!(client.ui, Ui::Options(_)));
         frame(&mut client, &mut gpu, &mut phases);
+        assert!(client.aero.live.is_none() && !ui_slot_filled(&client));
         let parked = client.aero.parked.as_ref().expect("parked");
         assert!(!parked.released && !parked.scene.gpu_memory_released());
         // A while later the big GPU memory goes back; the scene stays.
@@ -1315,8 +1336,10 @@ mod client_tests {
         let parked = client.aero.parked.as_ref().expect("still parked");
         assert!(parked.released && parked.scene.gpu_memory_released());
         // Back: the same scene, rebuilt on its first frame, not built again.
-        client.mods.settings.set_enabled("aero_title", true);
+        client.show_screen(None);
+        assert!(matches!(client.ui, Ui::MainMenu(_)));
         frame(&mut client, &mut gpu, &mut phases);
+        assert!(ui_slot_filled(&client) && client.aero.parked.is_none());
         assert_eq!(client.aero_title_scene_builds(), 1);
         let live = client.aero.live.as_ref().expect("the title screen is live");
         assert!(!live
@@ -1761,7 +1784,7 @@ mod client_tests {
                 started.elapsed() / 200
             };
             let aero = build_ui(&mut client);
-            client.mods.settings.set_enabled("aero_title", false);
+            client.vanilla_title_screen_for_tests();
             let vanilla = build_ui(&mut client);
             eprintln!("build_ui CPU per frame: Aero title {aero:?}, vanilla title {vanilla:?}");
         }
@@ -1914,7 +1937,7 @@ mod client_tests {
     /// layer; a change switches the scene on the next frame and parks the old one (a switch back
     /// reuses it, built once); leaving the title screen parks the scene and stops its clock;
     /// a minute away gives its screen-sized memory back, and it is rebuilt on return; the frame
-    /// cap stays the monitor's rate; the mod off is vanilla's title screen.
+    /// cap stays the monitor's rate.
     #[test]
     fn each_menu_scene_draws_behind_the_title_and_the_option_switches_it_live() {
         let Some(mut gpu) = gpu(SIZE) else { return };
@@ -1987,7 +2010,7 @@ mod client_tests {
         assert_eq!(backdrop_kind(&client), Some(MenuKind::Glass));
         assert_eq!(client.aero_title_scene_builds(), 3, "reused");
 
-        // Away (the mod off: vanilla's title screen): parked with its clock stopped.
+        // Away (the Options screen): parked with its clock stopped.
         for _ in 0..3 {
             let _ = render(&mut client, &mut gpu, &mut phases);
         }
@@ -2001,7 +2024,7 @@ mod client_tests {
                 .map(|scene| scene.clock())
         };
         let before = clock(&mut client).expect("the glass is up");
-        client.mods.settings.set_enabled("aero_title", false);
+        client.handle_action(AeroButton::Options.action());
         let _ = render(&mut client, &mut gpu, &mut phases);
         assert!(client.aero.live.is_none());
         assert_eq!(
@@ -2010,7 +2033,7 @@ mod client_tests {
         );
         assert!(!background_filled(&client));
         std::thread::sleep(Duration::from_millis(120));
-        client.mods.settings.set_enabled("aero_title", true);
+        client.show_screen(None);
         let _ = render(&mut client, &mut gpu, &mut phases);
         assert_eq!(backdrop_kind(&client), Some(MenuKind::Glass));
         assert_eq!(
@@ -2025,13 +2048,13 @@ mod client_tests {
         );
 
         // A minute away: the screen-sized memory goes back; the scene is rebuilt on return.
-        client.mods.settings.set_enabled("aero_title", false);
+        client.handle_action(AeroButton::Options.action());
         let _ = render(&mut client, &mut gpu, &mut phases);
         client.aero.parked.as_mut().expect("parked").since -= super::PARKED_RELEASE_AFTER;
         let _ = render(&mut client, &mut gpu, &mut phases);
         let parked = client.aero.parked.as_ref().expect("still parked");
         assert!(parked.released && parked.scene.gpu_memory_released());
-        client.mods.settings.set_enabled("aero_title", true);
+        client.show_screen(None);
         let back = render(&mut client, &mut gpu, &mut phases);
         assert!(!client
             .aero

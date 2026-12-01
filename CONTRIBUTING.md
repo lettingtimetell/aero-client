@@ -35,7 +35,10 @@ run from the repository root unless a step says `cd mc-rs`.
   sends `Aero` in the `MC|Brand` message where vanilla sends `vanilla`. And typed chat (the chat
   box, the sleep screen's, macros) is sent up to 256
   characters, always, where vanilla cuts at 100; a server's `run_command` click keeps vanilla's
-  100.
+  100. Three differences in what it shows are deliberate too: the Aero title screen, an F5 camera
+  that passes through cobwebs, and a GUI scale that follows the monitor's height. In 1.7.10 mode
+  the same rule goes for vanilla 1.7.10's packets and game logic (cited as `java17:`), and code
+  for 1.7.10 must not change what the client does in 1.8.9.
 - **No regressions in ms/frame.** Performance is measured in milliseconds per frame, not FPS. A
   change on a hot path (the frame loop, meshing, entity rendering, packet handling) must not raise
   the mean, the p99 or input-to-present; show a before/after measurement (section 8). A feature
@@ -297,14 +300,15 @@ committed, so building and testing need no Java:
 
 The `generate*.ps1` and `*.sh` scripts are kept as the record of how each data set was made; the
 tests that read the data name them. Running one needs its Java source, which is not published, and
-the decompiled, recompiled vanilla 1.8.9 workspace at `MCP-919-main\` (git-ignored). The Python
+the decompiled, recompiled vanilla 1.8.9 workspace at `MCP-919-main\` (git-ignored); the ones that
+record vanilla 1.7.10 need its classes and files (their headers say which). The Python
 generators run from the committed data alone.
 
 ## 10. Sign-in
 
 Players sign in inside the client, on its own **Accounts** screen: the account corner at the top
-right of the title screen, Options > Accounts..., or the mod menu's Aero Title Screen > Accounts
-(so it also works with the vanilla title screen). **Add account** > **Sign in with Microsoft**
+right of the title screen, Options > Accounts..., or the mod menu's Aero Title Screen > Accounts.
+**Add account** > **Sign in with Microsoft**
 starts a device-code sign-in: the screen shows a code and an **Open page** button, the player
 enters the code on Microsoft's own page in their browser, and the client then signs in to Xbox
 Live and Minecraft's services and checks that the account owns Minecraft: Java Edition. The
@@ -316,8 +320,9 @@ recently.
 **Builds.** The Microsoft sign-in needs an Azure application (client) ID compiled in:
 `AERO_MSA_CLIENT_ID` in the environment of `cargo build` (it is never written in the source).
 Without it, "Add account" says that sign-in is not set up in this build. For development,
-`MC_RS_MSA_CLIENT_ID=<id>` (or `{"client_id": "<id>"}` in `auth.json` in the config folder)
-overrides the built-in ID at run time. Minecraft's services accept an Azure application only after
+`MC_RS_MSA_CLIENT_ID=<id>` overrides the built-in ID at run time, and a build without one also
+reads `{"client_id": "<id>"}` from `auth.json` in the config folder (a build with its own ID
+ignores that file). Minecraft's services accept an Azure application only after
 Mojang has approved it; until then sign-in stops at "Invalid app registration" (HTTP 403), and the
 client says so.
 
@@ -464,7 +469,7 @@ has ever been run.
 
 ## 12. Releases and updates
 
-No release has been published yet. The client's updater (`mc-rs/crates/mc-update`) reads the
+The client's updater (`mc-rs/crates/mc-update`) reads the
 latest release of one GitHub repository (`mc_update::DEFAULT_REPO`; a build can name another with
 `AERO_UPDATE_REPO=owner/name`) at most once per launch and every 6 hours, only in a packaged
 portable install and while "Check for updates" is on in the Aero title screen's options. It skips
@@ -572,5 +577,5 @@ wording or images from other game clients or mods.
 
 Report a security problem privately, as README.md describes in "Reporting security problems"
 (GitHub's private vulnerability reporting on the repository's Security tab), never in a public
-issue or pull request. A client that merely behaves unlike vanilla 1.8.9 is an ordinary bug: open
+issue or pull request. A client that merely behaves unlike vanilla is an ordinary bug: open
 an issue for it.

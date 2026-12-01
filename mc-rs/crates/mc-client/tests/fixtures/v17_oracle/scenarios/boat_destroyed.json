@@ -1,0 +1,33 @@
+{
+  "name": "boat_destroyed",
+  "about": "S13 and the boats' boxes: a removed entity stays in its chunk's list until World.updateEntities comes to it, so in the tick after the packet the player (first in the list) still stands on and walks against a boat the server took away, and so do the boats listed before it; a boat with the same id replaced under the player; boats the client moves against removed ones.",
+  "world": "boat_shore",
+  "spawn": [8.5, 64.0, 3.0, 0.0, 20.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 64.0, 5.0, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 4.5, 63.6, 11.0, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 12.5, 63.6, 11.0, 0.0, 0.0, 0]},
+    {"spawnObject": [703, 1, 12.5, 64.3, 11.0, 0.0, 0.0, 0]},
+    {"spawnObject": [704, 1, 4.5, 64.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [705, 1, 4.5, 64.0, 4.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702, 703, 704, 705, 706],
+  "steps": [
+    {"hold": 2},
+    {"note": "set on the boat on the shore", "in": [{"posLook": [8.5, 64.65, 5.0, 0.0, 20.0]}], "hold": 4},
+    {"note": "it is taken away under the player: the dead boat still carries it that tick", "in": [{"destroy": [700]}], "hold": 5},
+    {"note": "a new one with the same id replaces one under the player", "in": [{"spawnObject": [700, 1, 8.5, 64.0, 5.0, 0.0, 0.0, 0]}, {"posLook": [8.5, 64.65, 5.0, 0.0, 20.0]}], "hold": 4},
+    {"in": [{"spawnObject": [700, 1, 12.5, 64.0, 5.0, 0.0, 0.0, 0]}], "hold": 4},
+    {"note": "walking into a boat's side as it goes", "in": [{"posLook": [11.2, 64.0, 5.0, -90.0, 20.0]}], "keys": ["back"], "hold": 2},
+    {"look": [-90.0, 20.0], "keys": ["forward"], "hold": 4},
+    {"in": [{"destroy": [700]}], "keys": ["forward"], "hold": 4},
+    {"note": "boats the client moves: 702 under 703, 704 against 705", "in": [{"attach": [77, 702]}, {"attach": [77, 703]}, {"attach": [77, 704]}, {"attach": [77, 705]}, {"attach": [77, -1]}, {"posLook": [8.5, 64.0, 3.0, 0.0, 20.0]}], "hold": 8},
+    {"in": [{"velocity": [0.0, 0.0, 0.3], "entity": 704}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, 0.3], "entity": 704}, {"destroy": [702, 705]}], "hold": 5},
+    {"note": "a boat between others in the list goes as a later one pushes", "in": [{"velocity": [0.0, 0.0, -0.3], "entity": 704}, {"spawnObject": [706, 1, 4.5, 64.0, 1.0, 0.0, 0.0, 0]}], "hold": 3},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 704}], "hold": 2},
+    {"in": [{"velocity": [0.0, 0.0, -0.3], "entity": 704}, {"destroy": [706]}], "hold": 3},
+    {"note": "standing on a boat in the water as it goes, with a click at it", "in": [{"posLook": [4.5, 64.21, 11.0, 0.0, 60.0]}], "hold": 3},
+    {"tap": ["attack"], "in": [{"destroy": [701]}], "hold": 6}
+  ]
+}

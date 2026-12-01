@@ -15,6 +15,8 @@
 //! - **Crafting**: `SlotCrafting.onPickupFromSlot` puts a container item (the empty bucket of a
 //!   water, lava or milk bucket) in the player's inventory first, then in the emptied grid slot,
 //!   else drops it ([`Container::pickup_craft_result_v5`]).
+//! - **Villager trades**: an offered stack pays by item and count alone
+//!   ([`merchant_stack_matches_v5`]); the rest of the trade window is shared (`merchant.rs`).
 //!
 //! The predicted results matter on the wire: they are the `clicked_item` of the next `C0E` and
 //! decide whether the server accepts it.
@@ -24,10 +26,9 @@ use mc_protocol::play::s2c;
 use mc_version::GameVersion;
 
 use super::{
-    add_stored_enchantment, all_registered, clear_custom_name, enchantment_can_apply,
-    enchantment_entry, enchantment_map, input_has_custom_name, java_is_blank, known_or_empty,
-    registered_stack, set_custom_name, stack_repair_cost, Container, ContainerKind, MerchantRecipe,
-    ENCHANTED_BOOK_ID,
+    add_stored_enchantment, clear_custom_name, enchantment_can_apply, enchantment_entry,
+    enchantment_map, input_has_custom_name, java_is_blank, known_or_empty, registered_stack,
+    set_custom_name, stack_repair_cost, Container, ContainerKind, ENCHANTED_BOOK_ID,
 };
 use crate::screens::container::stack_ext::{self, ItemStack};
 
@@ -306,6 +307,9 @@ impl Container {
             return;
         };
         self.predicted_craft = None;
+        // Those `decrStackSize` calls are the grid writes that give the result slot the manager's
+        // result; with an empty grid there are none.
+        let grid_written = self.items[start..end].iter().any(Option::is_some);
         for grid in start..end {
             let Some(stack) = self.items[grid].as_mut() else {
                 continue;
@@ -336,7 +340,9 @@ impl Container {
                 self.renew_item_identity(grid);
             }
         }
-        self.recompute_craft_result();
+        if grid_written {
+            self.recompute_craft_result();
+        }
     }
 
     /// java17: `InventoryPlayer.storePartialItemStack` (`entity/player/InventoryPlayer.java:222-245`)
@@ -369,138 +375,6 @@ impl Container {
 /// colour for its wool offer.
 pub(super) fn merchant_stack_matches_v5(input: &ItemStack, required: &ItemStack) -> bool {
     input.item_id == required.item_id && input.count >= required.count
-}
-
-/// A 1.7.10 merchant window's trade state: the client's `MerchantRecipeList`, the selected offer
-/// (`InventoryMerchant.currentRecipeIndex`) and the offer the last reset found
-/// (`InventoryMerchant.currentRecipe`).
-#[derive(Debug, Clone, PartialEq, Default)]
-pub(super) struct MerchantV5 {
-    /// The offers `MC|TrList` delivered; `None` before any (`getRecipes` is null then).
-    offers: Option<Vec<MerchantRecipe>>,
-    /// The selected offer's index.
-    selected: usize,
-    /// The offer whose result the output slot shows, as it was found: `currentRecipe` is that
-    /// list's object, which a new list leaves in place.
-    current: Option<MerchantRecipe>,
-}
-
-impl MerchantV5 {
-    /// java17 `MerchantRecipeList.canRecipeBeUsed` (`:21-42`): with an offer past the first
-    /// selected, that offer alone; with the first selected (or an index past the list), the
-    /// first offer of the whole list that `first` and `second` pay for, disabled or not.
-    fn can_recipe_be_used(&self, first: &ItemStack, second: Option<&ItemStack>) -> Option<usize> {
-        let offers = self.offers.as_deref()?;
-        let pays = |offer: &MerchantRecipe| {
-            merchant_stack_matches_v5(first, &offer.buy_a)
-                && match (&offer.buy_b, second) {
-                    (None, None) => true,
-                    (Some(wanted), Some(second)) => merchant_stack_matches_v5(second, wanted),
-                    _ => false,
-                }
-        };
-        if self.selected > 0 && self.selected < offers.len() {
-            return pays(&offers[self.selected]).then_some(self.selected);
-        }
-        offers.iter().position(pays)
-    }
-}
-
-/// `MerchantRecipe.isRecipeDisabled`: used up (the decoded `MC|TrList` marks a disabled offer).
-fn offer_disabled(offer: &MerchantRecipe) -> bool {
-    offer.disabled || offer.uses >= offer.max_uses
-}
-
-impl Container {
-    /// The whole offer list and the selected offer of a 1.7.10 merchant window, then the reset a
-    /// page change runs (`InventoryMerchant.setCurrentRecipeIndex:207-211`). 1.7.10 does not
-    /// test the selected offer alone: with the first one selected it takes the first offer of
-    /// the list the inputs pay for (`canRecipeBeUsed`), so a later page's trade shows on the
-    /// first page.
-    pub fn set_merchant_offers_v5(&mut self, offers: &[MerchantRecipe], selected: usize) {
-        if self.kind != ContainerKind::Merchant {
-            return;
-        }
-        self.merchant_v5 = MerchantV5 {
-            offers: Some(offers.to_vec()),
-            selected,
-            current: None,
-        };
-        self.merchant_recipe = offers.get(selected).cloned();
-        self.recompute_merchant_result_v5();
-    }
-
-    /// A new offer list for a 1.7.10 merchant window, taken as java17 takes one: `MC|TrList`
-    /// only replaces the list (`NetHandlerPlayClient.handleCustomPayload:1407-1421` ->
-    /// `NpcMerchant.setRecipes`, `entity/NpcMerchant.java:34-37`), so the output and the offer
-    /// it came from stay until the next slot or page change resets them. `selected` is the page
-    /// the screen keeps.
-    pub fn receive_merchant_offers_v5(&mut self, offers: &[MerchantRecipe], selected: usize) {
-        if self.kind != ContainerKind::Merchant {
-            return;
-        }
-        self.merchant_v5.offers = Some(offers.to_vec());
-        self.merchant_v5.selected = selected;
-        self.merchant_recipe = offers.get(selected).cloned();
-    }
-
-    /// java17: `InventoryMerchant.resetRecipeAndSlots` (`inventory/InventoryMerchant.java:149-
-    /// 200`): the inputs in slot order (the second alone when the first is empty), then swapped;
-    /// an offer found but disabled counts as none. Before any offer list the output stays.
-    pub(super) fn recompute_merchant_result_v5(&mut self) {
-        // As in 1.8.9 mode: a stack the item table does not know is shown, never simulated.
-        if !all_registered(self.version, &self.items[..2]) {
-            return;
-        }
-        let (first, second) = match (self.items[0].clone(), self.items[1].clone()) {
-            (None, second) => (second, None),
-            inputs => inputs,
-        };
-        self.merchant_v5.current = None;
-        let Some(first) = first else {
-            self.items[2] = None;
-            return;
-        };
-        let Some(offers) = self.merchant_v5.offers.as_deref() else {
-            return;
-        };
-        let usable = |a: &ItemStack, b: Option<&ItemStack>| {
-            self.merchant_v5
-                .can_recipe_be_used(a, b)
-                .filter(|&index| !offer_disabled(&offers[index]))
-        };
-        let found = usable(&first, second.as_ref()).or_else(|| {
-            second
-                .as_ref()
-                .and_then(|second| usable(second, Some(&first)))
-        });
-        let current = found.map(|index| offers[index].clone());
-        self.items[2] = current.as_ref().map(|offer| offer.sell.clone());
-        self.merchant_v5.current = current;
-    }
-
-    /// java17: `SlotMerchantResult.onPickupFromSlot` (`:51-79`): the offer the output came from
-    /// (`getCurrentRecipe`) is paid in either orientation (`doTrade`, the same as 1.8.9's) and
-    /// the emptied inputs re-run the reset. The trade uses nothing up: the client's merchant
-    /// ignores `useRecipe` (`entity/NpcMerchant.java:39`, where 1.8.9 calls
-    /// `incrementToolUses`), so an offer is used up only when the server's next list says so.
-    pub(super) fn pickup_merchant_result_v5(&mut self) {
-        let Some(offer) = self.merchant_v5.current.clone() else {
-            return;
-        };
-        if !(self.merchant_do_trade(&offer, 0, 1) || self.merchant_do_trade(&offer, 1, 0)) {
-            return;
-        }
-        for input in 0..2 {
-            if self.items[input]
-                .as_ref()
-                .is_some_and(|stack| stack.count <= 0)
-            {
-                self.items[input] = None;
-            }
-        }
-        self.recompute_merchant_result_v5();
-    }
 }
 
 /// An enchantment 1.7.10 registers (`Enchantment.enchantmentsList[id] != null`).

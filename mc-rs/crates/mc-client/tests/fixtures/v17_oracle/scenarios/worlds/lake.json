@@ -1,0 +1,9 @@
+{
+  "about": "Still water five deep (top face y = 64) over a stone bed, chunk columns -1..1 (x and z in [-16, 31]), with a stone dock (x 6..10, z 2..6) level with the water.",
+  "chunks": [-1, 1],
+  "boxes": [
+    [-16, 55, -16, 31, 58, 31, 1],
+    [-16, 59, -16, 31, 63, 31, 9],
+    [6, 59, 2, 10, 63, 6, 1]
+  ]
+}

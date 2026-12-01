@@ -48,6 +48,8 @@ mod world;
 #[cfg(test)]
 mod captures;
 #[cfg(test)]
+mod fuzz;
+#[cfg(test)]
 mod tests;
 
 use mc_math::BlockPos;
@@ -89,18 +91,22 @@ pub fn apply_v5(
 
         // ---- the connection and the local player ----
         // java17 NHPC.handleJoinGame (:229-242) = java18 (:277-292) less the reduced-debug flag
-        // and the difficulty option. The C15 + MC|Brand replies are `Session::react_to`'s.
+        // and the difficulty option. The C15 + MC|Brand replies are `Session::react_to`'s. The
+        // new world's absent columns are 1.7.10's, air whatever is written into them.
         S2CPlay5::JoinGame(join) => {
             dispatch::apply(state, lower_join_game(join), events)?;
+            state.world.set_absent_columns_hold_blocks(false);
             entity::seed_player_skin_parts(&mut state.local.metadata);
             Ok(())
         }
         // java17 NHPC.handleRespawn (:849-865) = java18 (:1056-1073), except that the new player
         // starts from a fresh watcher (java17 `Minecraft.setDimensionAndSpawnPlayer`,
         // `client/Minecraft.java:2202-2232`, copies nothing; java18 copies the old player's,
-        // `Minecraft.java:2445-2447`): not sprinting, not burning, full air.
+        // `Minecraft.java:2445-2447`): not sprinting, not burning, full air. A new world's absent
+        // columns are air, as after S01.
         S2CPlay5::Respawn(respawn) => {
             dispatch::apply(state, lower_respawn(respawn), events)?;
+            state.world.set_absent_columns_hold_blocks(false);
             state.local.metadata = Metadata::new();
             entity::seed_player_skin_parts(&mut state.local.metadata);
             Ok(())
@@ -236,10 +242,10 @@ pub fn apply_v5(
             dispatch::apply(state, entity::lower_entity_properties(properties), events)
         }
         // java17 NHPC.handleUseBed (:721-724) -> `sleepInBedAt`, java18 (:903-907) -> `trySleep`:
-        // the same bed. The local player's 1.7.10 bed pose (`yOffset` 0.2 with `posY = y +
-        // 0.9375`, java17 `EntityPlayer.sleepInBedAt:1198-1284`) is the session's
-        // (`session/movement_v5.rs`); a remote sleeper keeps 1.8.9's box, 0.05 lower. The y is a
-        // signed byte in 1.7.10's packet.
+        // the same bed. The 1.7.10 bed pose (`yOffset` 0.2 with `posY = y + 0.9375`, java17
+        // `EntityPlayer.sleepInBedAt:1198-1284`) is the session's for the local player
+        // (`session/movement_v5.rs`) and the tracker's for a remote one
+        // (`sync/entities/tracker_v5.rs`). The y is a signed byte in 1.7.10's packet.
         S2CPlay5::UseBed(bed) => dispatch::apply(
             state,
             S2CPlay::UseBed(s2c::UseBed {

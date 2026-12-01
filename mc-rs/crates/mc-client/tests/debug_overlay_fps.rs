@@ -201,15 +201,15 @@ fn the_fps_line_reports_the_shells_counter_rather_than_a_hardcoded_zero() {
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    // vanilla's title screen: this measures the frame counter on its frames
-    // (the Aero one builds its greenhouse on its first frame).
-    common::vanilla_title_screen(dir.path());
     let Some(config) = config(dir.path(), "Dev") else {
         eprintln!("skipping: the real assets are not present");
         return;
     };
 
     let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+    // vanilla's title screen: this measures the frame counter on its frames
+    // (the Aero one builds its greenhouse on its first frame).
+    common::vanilla_title_screen(&mut client);
     let mut phases = PhaseList::new();
     client.install(&gpu, &mut phases, WIDTH, HEIGHT);
     let mut camera = mc_client::app::driver::menu_camera();

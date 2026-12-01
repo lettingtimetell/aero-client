@@ -121,6 +121,13 @@ impl StepSound {
         mc_data::block_info(mc_data::block_props(self.state).block).step_sound_volume * 0.15
     }
 
+    /// java: the thump of a hard landing, `stepSound.getVolume() * 0.5F` (java18
+    /// `EntityLivingBase.fall:1170`, java17 `:998`).
+    #[must_use]
+    pub fn landing_volume(self) -> f32 {
+        mc_data::block_info(mc_data::block_props(self.state).block).step_sound_volume * 0.5
+    }
+
     /// java: `playStepSound` passes `stepSound.getFrequency()` unscaled.
     #[must_use]
     pub fn pitch(self) -> f32 {

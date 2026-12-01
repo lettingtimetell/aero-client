@@ -259,10 +259,10 @@ fn a_real_capture_replays_clean_when_one_exists() {
     for path in &captures {
         let name = path.file_name().unwrap_or(path.as_os_str());
         let capture = Capture::read_file(path).expect("read the real capture");
-        assert_eq!(
-            capture.meta.protocol,
-            mc_protocol::PROTOCOL_VERSION,
-            "{name:?}: a capture of a different protocol cannot be replayed by these decoders"
+        assert!(
+            mc_version::GameVersion::from_protocol(capture.meta.protocol).is_some(),
+            "{name:?}: protocol {} is neither 1.8.9's nor 1.7.10's",
+            capture.meta.protocol
         );
         let report = Replayer::new(&capture).run();
         println!("real capture {name:?}: {}", report.summary());

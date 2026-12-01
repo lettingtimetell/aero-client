@@ -87,16 +87,11 @@ pub enum SlotRole {
     Beacon,
     /// `ContainerHorseInventory` slot 0: saddle-only insertion.
     HorseSaddle,
-    /// `ContainerHorseInventory` slot 1. `can_wear` is the tracked entity's
-    /// `EntityHorse.canWearArmor()` result.
+    /// `ContainerHorseInventory` slot 1: from a mount that can wear armour, exactly the three
+    /// horse armours. `can_wear` is the tracked entity's `EntityHorse.canWearArmor()` result.
+    /// java18: `ContainerHorseInventory.<init>` (`:27-37`) and `EntityHorse.isArmorItem`
+    /// (`:1801-1804`); 1.7.10's slot is the same (java17 `:32-34`, `:1647-1650`).
     HorseArmor {
-        /// Whether this mount accepts armour.
-        can_wear: bool,
-    },
-    /// 1.7.10's `ContainerHorseInventory` slot 1: the same `canWearArmor()` gate, then exactly
-    /// the three horse armours (java17 `ContainerHorseInventory.<init>`, `:32-34`, and
-    /// `EntityHorse.func_146085_a`, `:1647-1650`).
-    HorseArmorV5 {
         /// Whether this mount accepts armour.
         can_wear: bool,
     },
@@ -135,21 +130,15 @@ impl SlotRole {
             SlotRole::EnchantLapis => is_lapis(stack),
             SlotRole::Beacon => is_beacon_payment(stack),
             SlotRole::HorseSaddle => stack_ext::props(stack).name == "minecraft:saddle",
-            SlotRole::HorseArmor { can_wear } => {
-                can_wear && stack_ext::props(stack).armor_material.is_some()
-            }
             // Iron (417), golden (418) and diamond (419) horse armour.
-            SlotRole::HorseArmorV5 { can_wear } => can_wear && matches!(stack.item_id, 417..=419),
+            SlotRole::HorseArmor { can_wear } => can_wear && matches!(stack.item_id, 417..=419),
         }
     }
 
     /// java: `Slot.canBeHovered`. This is intentionally independent from click hit-testing.
     #[must_use]
     pub const fn can_be_hovered(self) -> bool {
-        !matches!(
-            self,
-            SlotRole::HorseArmor { can_wear: false } | SlotRole::HorseArmorV5 { can_wear: false }
-        )
+        !matches!(self, SlotRole::HorseArmor { can_wear: false })
     }
 }
 
@@ -492,8 +481,28 @@ mod tests {
         assert_eq!(saddle.item_stack_limit(&saddle_stack), 1);
 
         let armour = Slot::new(1, 0, 0).with_role(SlotRole::HorseArmor { can_wear: false });
-        assert!(!armour.is_item_valid(&stack("diamond_helmet", 0)));
+        assert!(!armour.is_item_valid(&stack("diamond_horse_armor", 0)));
         assert!(!armour.can_be_hovered());
+
+        // java18 `EntityHorse.isArmorItem`: the three horse armours, never player armour.
+        let armour = Slot::new(1, 0, 0).with_role(SlotRole::HorseArmor { can_wear: true });
+        assert!(armour.can_be_hovered());
+        for horse_armour in [
+            "iron_horse_armor",
+            "golden_horse_armor",
+            "diamond_horse_armor",
+        ] {
+            assert!(
+                armour.is_item_valid(&stack(horse_armour, 0)),
+                "{horse_armour}"
+            );
+        }
+        for player_armour in ["diamond_helmet", "iron_chestplate", "golden_leggings"] {
+            assert!(
+                !armour.is_item_valid(&stack(player_armour, 0)),
+                "{player_armour}"
+            );
+        }
     }
 
     #[test]

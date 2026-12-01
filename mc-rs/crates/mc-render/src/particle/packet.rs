@@ -386,8 +386,11 @@ pub fn add_block_destroy_effects(
 /// be density/range gated or otherwise changed by this helper.
 ///
 /// The random coordinates follow the 1.8.9 implementation exactly.  The two free axes are
-/// sampled from the state's render bounds after leaving a `0.1` margin; the struck axis is put
-/// just outside the actual face by that same margin.  `EntityDiggingFX.multiplyVelocity(0.2F)`
+/// sampled from the block's bounds after leaving a `0.1` margin; the struck axis is put just
+/// outside the actual face by that same margin.  Java reads the six mutable `Block` fields, which
+/// hold what the crosshair's ray set on this very block (`collisionRayTrace` ->
+/// `setBlockBoundsBasedOnState`): the half of a double chest, a connected fence or pane, a door.
+/// `EntityDiggingFX.multiplyVelocity(0.2F)`
 /// and `multipleParticleScaleBy(0.6F)` are applied after construction, so the inherited
 /// constructor jitter still consumes the normal `ParticleSystem` Java RNG stream.
 ///
@@ -411,30 +414,25 @@ pub fn add_block_hit_effects(
     };
 
     const MARGIN: f64 = 0.1;
-    let bounds = props.bounds;
+    let bounds = crate::terrain::overlay::block_bounds(world, pos, state);
+    let (min, max) = (bounds.min - pos.to_vec3(), bounds.max - pos.to_vec3());
     // The tint reads no RNG, so computing it before the position draws keeps vanilla's order of
     // draws: three position doubles, then the digging constructor's jitter.
     let tint = crate::terrain::tint::digging_tint_from_color_multiplier(world, state, pos);
     let make = |rng: &mut JavaRandom| {
-        let mut x = f64::from(pos.x)
-            + rng.next_f64() * (bounds.max_x - bounds.min_x - 2.0 * MARGIN)
-            + MARGIN
-            + bounds.min_x;
-        let mut y = f64::from(pos.y)
-            + rng.next_f64() * (bounds.max_y - bounds.min_y - 2.0 * MARGIN)
-            + MARGIN
-            + bounds.min_y;
-        let mut z = f64::from(pos.z)
-            + rng.next_f64() * (bounds.max_z - bounds.min_z - 2.0 * MARGIN)
-            + MARGIN
-            + bounds.min_z;
+        let mut x =
+            f64::from(pos.x) + rng.next_f64() * (max.x - min.x - 2.0 * MARGIN) + MARGIN + min.x;
+        let mut y =
+            f64::from(pos.y) + rng.next_f64() * (max.y - min.y - 2.0 * MARGIN) + MARGIN + min.y;
+        let mut z =
+            f64::from(pos.z) + rng.next_f64() * (max.z - min.z - 2.0 * MARGIN) + MARGIN + min.z;
         match face {
-            Facing::Down => y = f64::from(pos.y) + bounds.min_y - MARGIN,
-            Facing::Up => y = f64::from(pos.y) + bounds.max_y + MARGIN,
-            Facing::North => z = f64::from(pos.z) + bounds.min_z - MARGIN,
-            Facing::South => z = f64::from(pos.z) + bounds.max_z + MARGIN,
-            Facing::West => x = f64::from(pos.x) + bounds.min_x - MARGIN,
-            Facing::East => x = f64::from(pos.x) + bounds.max_x + MARGIN,
+            Facing::Down => y = f64::from(pos.y) + min.y - MARGIN,
+            Facing::Up => y = f64::from(pos.y) + max.y + MARGIN,
+            Facing::North => z = f64::from(pos.z) + min.z - MARGIN,
+            Facing::South => z = f64::from(pos.z) + max.z + MARGIN,
+            Facing::West => x = f64::from(pos.x) + min.x - MARGIN,
+            Facing::East => x = f64::from(pos.x) + max.x + MARGIN,
         }
         let spawn_pos = DVec3::new(x, y, z);
         let mut particle = spawn::digging(rng, spawn_pos, DVec3::ZERO, icon, tint, false, pos);
@@ -481,7 +479,34 @@ pub fn apply(
     // `apply`nothing could notice that the `|` was missing here, so an explosion or
     // firework a server marked long-distance was still culled at 16 blocks.
     let ignore_range = info.ignore_range || packet.long_distance;
+    spawn_packet(system, world, cam_pos, packet, ignore_range, icons);
+}
 
+/// [`apply`] with the caller's range rule: `ignore_range` says whether the packet's particles
+/// skip the 16-block and particle-setting checks, for a game version whose rule is not this type
+/// table's. A particle id the table does not know spawns nothing, as in [`apply`].
+pub fn apply_with_range(
+    system: &mut ParticleSystem,
+    world: &World,
+    cam_pos: DVec3,
+    packet: &S2APacketParticles,
+    ignore_range: bool,
+    icons: &dyn IconLookup,
+) {
+    if type_by_id(packet.particle_id).is_some() {
+        spawn_packet(system, world, cam_pos, packet, ignore_range, icons);
+    }
+}
+
+/// The spawn attempts of a packet whose range rule is decided.
+fn spawn_packet(
+    system: &mut ParticleSystem,
+    world: &World,
+    cam_pos: DVec3,
+    packet: &S2APacketParticles,
+    ignore_range: bool,
+    icons: &dyn IconLookup,
+) {
     if packet.count == 0 {
         let speed = DVec3::new(
             f64::from(packet.speed * packet.offset.x),

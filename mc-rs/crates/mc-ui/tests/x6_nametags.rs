@@ -138,7 +138,7 @@ fn render_at(
     phases.clear_color = CLEAR;
     phases.insert(PhaseOrder::UI, Box::new(phase));
     let frame = gpu.acquire().expect("acquire offscreen frame");
-    phases.render(gpu, frame.view(), &cam, 0.0);
+    phases.render(gpu, frame.view(), cam, 0.0);
     frame.present(&gpu.queue);
     gpu.read_pixels().expect("read back")
 }

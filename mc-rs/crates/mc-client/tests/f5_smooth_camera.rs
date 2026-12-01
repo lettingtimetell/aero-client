@@ -494,7 +494,7 @@ fn f5_riding_camera_and_body_follow_the_vehicle_smoothly() {
         z: 96,
         yaw: Angle(0),
         pitch: Angle(0),
-        head_pitch: Angle(0),
+        head_yaw: Angle(0),
         velocity_x: 0,
         velocity_y: 0,
         velocity_z: 0,

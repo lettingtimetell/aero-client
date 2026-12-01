@@ -284,6 +284,7 @@ impl Client {
         let Some(state) = session.predictor().map(|predictor| predictor.state) else {
             return;
         };
+        let vehicle_fall_at = session.vehicle_fall_at();
 
         let feet = state.pos;
 
@@ -319,13 +320,15 @@ impl Client {
         // the "a liquid with nothing on top is silent" rule are already applied by `mc-physics`;
         // `StepSound::sound_name` carries `Block.SoundType.getStepSound()`'s one override.
         if let Some(step) = state.step_sound {
-            self.play_step_sound(step, feet, 1.0, 1.0);
+            self.play_step_sound(step, feet, step.volume(), step.pitch());
         }
 
         // java: `EntityLivingBase.fall` (`:1151`) — the fall grunt, then the ground block's own
         // step sound at `volume * 0.5F, pitch * 0.75F`. Both are inside `if (i > 0)`, i.e. only
         // when the fall actually hurt, which is why a two-block drop is silent.
+        // A vehicle's fall reaches its rider where it sat before the vehicle moved.
         if let Some(damage) = state.predicted_fall_damage {
+            let feet = vehicle_fall_at.unwrap_or(feet);
             self.play_sound(PlayRequest {
                 event: mc_assets::ResourceLocation::minecraft(fall_sound_for(damage)),
                 volume: 1.0,
@@ -343,27 +346,22 @@ impl Client {
             if let Some(session) = self.session.as_ref() {
                 let block = session.state().world.block_at(ground);
                 if mc_data::block_props(block).material != mc_data::Material::Air {
-                    self.play_step_sound(
-                        StepSound {
-                            pos: ground,
-                            state: block,
-                        },
-                        feet,
-                        0.5,
-                        0.75,
-                    );
+                    let thump = StepSound {
+                        pos: ground,
+                        state: block,
+                    };
+                    self.play_step_sound(thump, feet, thump.landing_volume(), thump.pitch() * 0.75);
                 }
             }
         }
     }
 
-    /// One `playStepSound`-shaped call. `volume_scale`/`pitch_scale` are `1.0`/`1.0` for a
-    /// footstep and `0.5`/`0.75` for the block thump `EntityLivingBase.fall` adds on landing.
+    /// One `playStepSound`-shaped call, at the volume and pitch its caller gives the block's sound.
     fn play_step_sound(&mut self, step: StepSound, at: mc_math::DVec3, volume: f32, pitch: f32) {
         self.play_sound(PlayRequest {
             event: mc_assets::ResourceLocation::minecraft(step.sound_name()),
-            volume: step.volume() * volume,
-            pitch: step.pitch() * pitch,
+            volume,
+            pitch,
             position: Some(at),
             attenuation: mc_audio::AttenuationType::Linear,
             repeat: false,

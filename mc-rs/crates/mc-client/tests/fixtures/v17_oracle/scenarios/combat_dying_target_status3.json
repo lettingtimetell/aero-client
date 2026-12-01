@@ -1,0 +1,16 @@
+{
+  "name": "combat_dying_target_status3",
+  "about": "A target player dies by entity status 3 alone, its watched health still 20: handleHealthUpdate sets the health to 0 and EntityPlayer.onDeath shrinks the box to 0.2 at its feet, so a click at its body only swings and a click at its feet hits (C02) until death time 20 removes it; then the click digs the floor.",
+  "world": "arena",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}],
+  "steps": [
+    {"in": [{"spawnPlayer": [200, 8.5, 64.0, 11.0, 180.0, 0.0], "name": "Target"}], "hold": 2},
+    {"note": "a hit while alive", "tap": ["attack"], "hold": 2},
+    {"note": "it dies", "in": [{"status": 3, "entity": 200}], "hold": 1},
+    {"note": "a click at its body", "tap": ["attack"], "hold": 2},
+    {"note": "a click at its feet", "look": [0.0, 31.3], "tap": ["attack"], "hold": 2},
+    {"note": "wait out the death", "hold": 18},
+    {"note": "removed: the floor", "tap": ["attack"], "hold": 3}
+  ]
+}

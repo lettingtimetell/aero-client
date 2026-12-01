@@ -1842,6 +1842,7 @@ impl HorseAnim {
         HorseRenderState {
             horse_type,
             adult,
+            foal_size: FOAL_SIZE,
             saddled,
             chested,
             ridden,
@@ -1856,6 +1857,9 @@ impl HorseAnim {
     }
 }
 
+/// java: 1.8.9's `EntityHorse.getHorseSize()` of a foal.
+pub const FOAL_SIZE: f32 = 0.5;
+
 /// Horse facts that `ModelHorse.setLivingAnimations` and `ModelHorse.render` read from the
 /// entity.  The booleans/variant are watched state; the three floats are the client-local,
 /// interpolated springs carried by [`HorseAnim`].
@@ -1865,6 +1869,10 @@ pub struct HorseRenderState {
     pub horse_type: i32,
     /// java: `EntityHorse.isAdultHorse()`.
     pub adult: bool,
+    /// java: `EntityHorse.getHorseSize()` of a foal: [`FOAL_SIZE`] in 1.8.9; in 1.7.10 it follows
+    /// the growing age, and an age far below that of a newborn makes it negative, which draws the
+    /// foal hundreds of blocks away.
+    pub foal_size: f32,
     /// java: `EntityHorse.isHorseSaddled()`.
     pub saddled: bool,
     /// java: `EntityHorse.isChested()`.
@@ -1888,6 +1896,7 @@ impl HorseRenderState {
         Self {
             horse_type: p.entity.variant,
             adult: !p.entity.child,
+            foal_size: FOAL_SIZE,
             saddled: false,
             chested: false,
             ridden: false,
@@ -1904,6 +1913,7 @@ impl Default for HorseRenderState {
         Self {
             horse_type: 0,
             adult: true,
+            foal_size: FOAL_SIZE,
             saddled: false,
             chested: false,
             ridden: false,
@@ -2576,7 +2586,7 @@ impl HorseModel {
             }
             self.model.emit_part(q.head, p.scale, base, out);
         } else {
-            let horse_size = 0.5;
+            let horse_size = state.foal_size;
             let legs_base = base
                 * Mat4::from_scale(Vec3::new(horse_size, 0.5 + horse_size * 0.5, horse_size))
                 * Mat4::from_translation(Vec3::new(0.0, 0.95 * (1.0 - horse_size), 0.0));
@@ -3978,6 +3988,7 @@ mod tests {
         let state = HorseRenderState {
             horse_type: 2,
             adult: true,
+            foal_size: FOAL_SIZE,
             saddled: true,
             chested: true,
             ridden: true,

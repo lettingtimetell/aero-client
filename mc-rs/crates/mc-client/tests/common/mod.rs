@@ -553,16 +553,11 @@ pub fn config(game_dir: &std::path::Path, username: &str) -> Option<ClientConfig
     config.version_jar.as_ref()?.is_file().then_some(config)
 }
 
-/// Start the client in `game_dir` on vanilla's title screen: write a mod settings file with the
-/// Aero title screen (`aero_title`, on by default) switched off, the way
-/// `modwave_m3_controls.rs` switches a mod on. For tests that click, draw or byte-compare the
-/// vanilla title screen. Call it before `Client::new`, on a scratch game dir only.
-pub fn vanilla_title_screen(game_dir: &std::path::Path) {
-    std::fs::write(
-        game_dir.join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#,
-    )
-    .expect("write the scratch mod settings");
+/// Put `client` on vanilla's title screen instead of the Aero one (the `aero_title` mod, always
+/// on in the game), through its tests-only hook. For tests that click, draw or byte-compare the
+/// vanilla title screen. Call it right after `Client::new`, before the first frame.
+pub fn vanilla_title_screen(client: &mut Client) {
+    client.vanilla_title_screen_for_tests();
 }
 
 /// Poll, tick and render one frame, exactly as the shell would.

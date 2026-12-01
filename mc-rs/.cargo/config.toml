@@ -10,3 +10,11 @@ jobs = 4
 # so it keeps its sound. A run that really needs the speakers can set MC_NO_AUDIO=0 in its own
 # environment, which wins over this default.
 MC_NO_AUDIO = "1"
+# mc-zlib's deflate must be the zlib bundled in libz-sys: on Windows libz-sys would otherwise link
+# a zlib vcpkg finds on the machine first (`static` or not). vcpkg-rs skips its "zlib" port when
+# this is set; libz-sys is the only crate in the build that asks vcpkg for anything.
+VCPKGRS_NO_ZLIB = "1"
+# Discord Rich Presence stays off for the same reason: a `cargo run` or a test client must not
+# show "Playing Aero Client" on the profile of whoever is signed in to the Discord app here. A
+# run that wants it sets MC_NO_DISCORD=0, which wins over this default.
+MC_NO_DISCORD = "1"

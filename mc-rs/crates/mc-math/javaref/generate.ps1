@@ -21,3 +21,8 @@ $fixtures = Join-Path (Split-Path -Parent $here) "tests/fixtures"
 
 & java -cp $out MathRefGen $tables $fixtures
 if ($LASTEXITCODE -ne 0) { throw "MathRefGen failed" }
+
+& javac -d $out (Join-Path $here "StrictAtan2RefGen.java")
+if ($LASTEXITCODE -ne 0) { throw "javac failed" }
+& java -cp $out StrictAtan2RefGen $fixtures
+if ($LASTEXITCODE -ne 0) { throw "StrictAtan2RefGen failed" }

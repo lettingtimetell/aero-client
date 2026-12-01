@@ -18,10 +18,12 @@ program for that feature set and target; build-script and development dependenci
 compile-time procedural macros (code generators that run during the build and are not part of
 the program), are left out. For each crate: name, version, licence expression (from
 `cargo metadata`) and the text of every LICENSE*, LICENCE*, COPYING*, NOTICE*, UNLICENSE and
-COPYRIGHT* file in its package folder, plus a licence file the manifest names. Identical texts are
-printed once and referred to by number. A crate under a licence that asks the distributor to say
-where its source is (MPL-2.0, LGPL, GPL, EPL, CDDL) also gets a source line (its crates.io page for
-the exact version). Then the licence of the bundled Inter typeface, the notice of the fdlibm
+COPYRIGHT* file in its package folder, plus a licence file the manifest names; a crate that compiles
+a C library from source it bundles (BUNDLED_C) also names that library and its own licence file
+inside the package. Identical texts are printed once and referred to by number. A crate under a
+licence that asks the distributor to say where its source is (MPL-2.0, LGPL, GPL, EPL, CDDL) also
+gets a source line (its crates.io page for the exact version). Then the licence of the bundled
+Inter typeface, the notice of the fdlibm
 routine the client's StrictMath-compatible logarithm is transliterated from (read from the comment
 beside that function in mc-math), and the notices of shader code that follows published code
 (the notice files listed in SHADER_NOTICES, beside the shaders). A missing notice stops the
@@ -52,6 +54,18 @@ FDLIBM_SOURCE = WORKSPACE / "crates/mc-math/src/math_helper.rs"
 SHADER_NOTICES = [
     WORKSPACE / "crates/mc-render/src/post/NOTICE-ambient-occlusion.txt",
 ]
+# Crates that compile a C library from the source they bundle, by crate name: the library, its
+# licence file and the header that names its version (with the pattern reading it), inside the
+# package, where the top-level scan does not look. A listed crate without them stops the script.
+# libz-sys compiles zlib (the workspace enables its `static` and `stock-zlib` features) for
+# mc-zlib.
+BUNDLED_C = {
+    "libz-sys": ("zlib", "src/zlib/LICENSE", "src/zlib/zlib.h", r'#define ZLIB_VERSION "([^"]+)"'),
+    # The client links mimalloc's 2.x line (its `v2` feature); the header encodes the version as
+    # major, then two digits of minor, then two of patch (20302 is 2.3.2).
+    "libmimalloc-sys": ("mimalloc", "c_src/mimalloc/v2/LICENSE", "c_src/mimalloc/v2/include/mimalloc.h",
+                        r"#define MI_MALLOC_VERSION (\d+?)(\d{2})(\d{2})\b"),
+}
 NOTICE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)", re.IGNORECASE)
 # Licences whose terms ask whoever distributes the program to tell recipients where the source of
 # the licensed code is (MPL-2.0 section 3.2(a), and the copyleft families).
@@ -113,6 +127,27 @@ def licence_files(package_dir: Path, named: str | None) -> list[tuple[str, str]]
             found.setdefault(path.relative_to(package_dir.resolve()).as_posix(),
                              normalized(path.read_bytes()))
     return sorted(found.items(), key=lambda kv: kv[0].lower())
+
+
+def bundled_c(pkg: dict) -> tuple[str, str, str] | None:
+    """For a crate in BUNDLED_C: (the library and its version, its licence file name, the
+    normalized licence text). None for any other crate."""
+    spec = BUNDLED_C.get(pkg["name"])
+    if spec is None:
+        return None
+    library, licence_rel, header_rel, version_re = spec
+    package_dir = Path(pkg["manifest_path"]).parent
+    licence, header = package_dir / licence_rel, package_dir / header_rel
+    if not licence.is_file() or not header.is_file():
+        sys.exit(f"{pkg['name']} {pkg['version']}: no {licence_rel} or {header_rel} for the "
+                 f"{library} it compiles")
+    version = re.search(version_re, header.read_text(encoding="utf-8", errors="replace"))
+    if not version:
+        sys.exit(f"{pkg['name']} {pkg['version']}: cannot read the version of its {library}")
+    # One group is the version as written; several are its numbered parts.
+    parts = version.groups()
+    text = parts[0] if len(parts) == 1 else ".".join(str(int(part)) for part in parts)
+    return f"{library} {text}", licence_rel, normalized(licence.read_bytes())
 
 
 def inter_licences() -> list[str]:
@@ -210,18 +245,29 @@ def main() -> int:
     bodies: list[str] = []
     users: list[list[str]] = []
     entries = []
+    contains: dict[str, str] = {}      # package id -> the bundled C library line
+
+    def text_number(body: str, user: str) -> int:
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if digest not in texts:
+            texts[digest] = len(bodies) + 1
+            bodies.append(body)
+            users.append([])
+        users[texts[digest] - 1].append(user)
+        return texts[digest]
+
     for pkg in crates:
         files = licence_files(Path(pkg["manifest_path"]).parent, pkg.get("license_file"))
         refs = []
         for file_name, body in files:
-            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-            if digest not in texts:
-                texts[digest] = len(bodies) + 1
-                bodies.append(body)
-                users.append([])
-            number = texts[digest]
-            users[number - 1].append(f"{pkg['name']} {pkg['version']}")
+            number = text_number(body, f"{pkg['name']} {pkg['version']}")
             refs.append(f"{file_name} [text {number}]")
+        bundled = bundled_c(pkg)
+        if bundled:
+            library, licence_rel, body = bundled
+            number = text_number(body, f"{library} (in {pkg['name']} {pkg['version']})")
+            contains[pkg["id"]] = (f"{library} (C), compiled from the package's source: "
+                                   f"{licence_rel} [text {number}]")
         named = pkg.get("license_file")
         licence = pkg.get("license") or (f"see {named}" if named else "not stated")
         entries.append((pkg, licence, refs, []))
@@ -252,10 +298,10 @@ def main() -> int:
         "version 3 of the License, or (at your option) any later version (GPL-3.0-or-later).",
         "Copyright (C) 2026 pvps and contributors. The licence text is app\\LICENSE.txt.",
         "",
-        "Aero Client's program (app\\mc-client.exe) also contains open-source Rust libraries, the",
-        "Inter typeface, a math routine derived from fdlibm, shader code that follows published",
-        "code and the Discord logo. Each keeps its own licence; their licence and notice texts",
-        "follow.",
+        "Aero Client's program (app\\mc-client.exe) also contains open-source Rust libraries (one",
+        "of them compiles the zlib C library into it), the Inter typeface, a math routine derived",
+        "from fdlibm, shader code that follows published code and the Discord logo. Each keeps its",
+        "own licence; their licence and notice texts follow.",
         "Compile-time code generators (procedural macros) that run during the build and are not",
         "part of the program are not listed.",
         "",
@@ -285,6 +331,8 @@ def main() -> int:
             out.append("  Files: none in the published package"
                        + "".join(f"; {ref}" for ref in standard_refs)
                        + (f"; source: {source}" if source else ""))
+        if pkg["id"] in contains:
+            out.append(f"  Contains: {contains[pkg['id']]}")
         where = source_line(pkg)
         if where:
             out.append(f"  Source code: {where}")

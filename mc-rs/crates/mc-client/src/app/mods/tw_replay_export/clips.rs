@@ -100,10 +100,8 @@ impl Client {
             .get(settings.choice("replay", ids::CLIP_FPS))
             .and_then(|label| label.parse().ok())
             .unwrap_or(60);
-        let (width, height) = resolution_for_choice(
-            settings.choice("replay", ids::CLIP_RESOLUTION),
-            self.tw_export.window,
-        );
+        let resolution = settings.choice("replay", ids::CLIP_RESOLUTION);
+        let (width, height) = resolution_for_choice(resolution, self.tw_export.window);
         let target = replay_mod::CLIP_MAX_SIZE_BYTES
             .get(settings.choice("replay", ids::CLIP_MAX_SIZE))
             .copied()
@@ -114,6 +112,7 @@ impl Client {
             end,
             width,
             height,
+            window_size: resolution == 0,
             fps: FrameRate::whole(fps),
             codec: VideoCodec::H264,
             target,

@@ -1,0 +1,25 @@
+{
+  "name": "window_crafting_table",
+  "about": "A crafting table: right-click, S2D (Crafting, provided), S30, the cursor S2F and an S2F per filled slot; a log into the grid (the client predicts the planks), the result taken (C0E slot 0 with the predicted stack), four planks placed one by one into a 2x2 (a predicted crafting table), the result shift-clicked (mode 1); closed with Escape.",
+  "world": "room",
+  "spawn": [5.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 17, "count": 2}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the crafting table", "look": [0.0, 35.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [3, 1, 9], "title": "Crafting", "provided": true}, {"windowItems": [3, 46], "items": [[37, 17, 2]]}, {"slot": -1, "window": -1}, {"slot": 37, "window": 3, "item": 17, "count": 2}], "hold": 2},
+    {"note": "a log into the grid", "click": [{"slot": 37, "button": 1}], "hold": 1},
+    {"click": [{"slot": 1, "button": 0}], "hold": 1},
+    {"note": "take the planks", "click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [3, 1, true]}, {"transaction": [3, 2, true]}, {"transaction": [3, 3, true]}], "hold": 1},
+    {"note": "one plank into each of a 2x2", "click": [{"slot": 1, "button": 1}], "hold": 1},
+    {"click": [{"slot": 2, "button": 1}], "hold": 1},
+    {"click": [{"slot": 4, "button": 1}], "hold": 1},
+    {"click": [{"slot": 5, "button": 1}], "hold": 1},
+    {"note": "shift-click the crafting table out", "keys": ["sneak"], "hold": 1},
+    {"keys": ["sneak"], "click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [3, 4, true]}, {"transaction": [3, 5, true]}, {"transaction": [3, 6, true]}, {"transaction": [3, 7, true]}, {"transaction": [3, 8, true]}], "hold": 1},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 3}
+  ]
+}

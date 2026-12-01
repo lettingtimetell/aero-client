@@ -1,0 +1,7 @@
+{
+  "about": "A stone pillar (2..4, 60..63, 2..4) in chunk column 0 x 0, nothing else.",
+  "chunks": [0, 0, 0, 0],
+  "boxes": [
+    [2, 60, 2, 4, 63, 4, 1]
+  ]
+}

@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use mc_assets::{bake_all, install, ResourceLocation, ResourceManager, ZipResourcePack};
 use mc_data::item_by_name;
 use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
-use mc_ui::modvisual::{set_shiny_pots, CustomCrosshair, ShinyPotsArea};
+use mc_ui::modvisual::{
+    set_shiny_pots, CrosshairImage, CrosshairStyle, CustomCrosshair, ShinyPotsArea, STAR_PATTERN,
+};
 use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::screens::container::render::draw_item_in_slot;
 use mc_ui::screens::container::stack_ext::ItemStack;
@@ -114,6 +116,8 @@ fn custom(color: Option<u32>) -> CustomCrosshair {
         dot: false,
         color,
         show_in_f5: true,
+        style: CrosshairStyle::Cross,
+        scale: 1,
     }
 }
 
@@ -216,6 +220,76 @@ fn the_custom_crosshair_keeps_vanillas_gates_and_its_third_person_switch() {
     hud.custom_crosshair = Some(custom(None));
     let f5 = crosshair_list(&hud, f5_state);
     assert_eq!(f5.vertices(), first_person.vertices());
+}
+
+/// The Star style reaches the framebuffer as exactly its pattern, inverted
+/// over the backdrop like vanilla's sprite, at one and two GUI pixels per star pixel.
+#[test]
+fn the_star_inverts_exactly_its_pattern_on_screen() {
+    let Some(mut gpu) = gpu() else { return };
+    let rm = ResourceManager::new();
+    let (cx, cy) = (W as i32 / 2, H as i32 / 2);
+    let backdrop = [0x33, 0x66, 0x99];
+    let inverted = [0xFF - 0x33, 0xFF - 0x66, 0xFF - 0x99];
+    for scale in [1, 2] {
+        let mut hud = Hud::default();
+        hud.custom_crosshair = Some(CustomCrosshair {
+            style: CrosshairStyle::Star,
+            scale,
+            ..custom(None)
+        });
+        let frame = render(
+            &mut gpu,
+            &rm,
+            None,
+            crosshair_list(&hud, CrosshairState::default()),
+        );
+        let start = (cx - (scale - 1) / 2, cy - (scale - 1) / 2);
+        for y in 0..H as i32 {
+            for x in 0..W as i32 {
+                let (px, py) = (
+                    (x - start.0).div_euclid(scale),
+                    (y - start.1).div_euclid(scale),
+                );
+                let drawn = (-5..=5).contains(&px)
+                    && (-5..=5).contains(&py)
+                    && STAR_PATTERN[(py + 5) as usize].as_bytes()[(px + 5) as usize] == b'#';
+                let want = if drawn { inverted } else { backdrop };
+                assert_eq!(at(&frame, x, y), want, "({x}, {y}) at scale {scale}");
+            }
+        }
+    }
+}
+
+/// A custom image reaches the framebuffer in its own colors, alpha blended.
+#[test]
+fn a_custom_image_draws_its_own_pixels_on_screen() {
+    let Some(mut gpu) = gpu() else { return };
+    let rm = ResourceManager::new();
+    let (cx, cy) = (W as i32 / 2, H as i32 / 2);
+    // 3 x 1: opaque red, transparent, opaque green.
+    let rgba = [255, 0, 0, 255, 9, 9, 9, 0, 0, 255, 0, 255];
+    let image = CrosshairImage::from_rgba(3, 1, &rgba).expect("3 x 1");
+    let mut hud = Hud::default();
+    hud.custom_crosshair = Some(CustomCrosshair {
+        style: CrosshairStyle::Image,
+        ..custom(None)
+    });
+    hud.custom_crosshair_image = Some(std::sync::Arc::new(image));
+    let frame = render(
+        &mut gpu,
+        &rm,
+        None,
+        crosshair_list(&hud, CrosshairState::default()),
+    );
+    assert_eq!(at(&frame, cx - 1, cy), [255, 0, 0]);
+    assert_eq!(at(&frame, cx, cy), [0x33, 0x66, 0x99]);
+    assert_eq!(at(&frame, cx + 1, cy), [0, 255, 0]);
+    let changed = (0..H as i32)
+        .flat_map(|y| (0..W as i32).map(move |x| (x, y)))
+        .filter(|&(x, y)| at(&frame, x, y) != [0x33, 0x66, 0x99])
+        .count();
+    assert_eq!(changed, 2);
 }
 
 // ---- Shiny Pots ---------------------------------------------------------------------------

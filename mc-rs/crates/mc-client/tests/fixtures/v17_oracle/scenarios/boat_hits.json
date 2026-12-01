@@ -1,0 +1,39 @@
+{
+  "name": "boat_hits",
+  "about": "Hitting, boarding and placing boats: a hit on an empty boat, the server's rock values, sprint hits (the client's copy takes the knockback of an attackEntityFrom that returns true) on an empty boat and on one the client moves, a right click boarding, picks from the seat, a right click on a boat another player rides, boat items used on water.",
+  "world": "boat_shore",
+  "spawn": [8.5, 64.0, 7.5, 0.0, 40.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, 63.6, 9.6, 90.0, 0.0, 0]},
+    {"slot": 36, "item": 276},
+    {"slot": 37, "item": 333},
+    {"slot": 38, "item": 333, "count": 1},
+    {"heldItem": 0}
+  ],
+  "watchEntities": [700, 701, 702, 703],
+  "steps": [
+    {"hold": 2},
+    {"note": "hit an empty boat", "look": [0.0, 40.0], "hold": 2},
+    {"tap": ["attack"], "hold": 3},
+    {"note": "the server's rock: time since hit, direction, damage", "in": [{"metadata": 700, "values": [[17, 2, 10], [18, 2, -1], [19, 3, 70.0]]}], "hold": 4},
+    {"note": "sprint up to it and hit: it takes the knockback", "look": [12.7, 32.0], "keys": ["forward", "sprint"], "in": [{"posLook": [9.2, 64.0, 5.6, 12.7, 32.0]}], "hold": 5},
+    {"keys": ["forward", "sprint"], "tap": ["attack"], "hold": 1},
+    {"keys": ["forward"], "hold": 8},
+    {"note": "the client moves the boat: a sprint hit again", "in": [{"attach": [77, 700]}, {"attach": [77, -1]}, {"teleport": [700, 8.5, 63.6, 9.6, 0.0, 0.0]}, {"velocity": [0.0, 0.0, 0.0], "entity": 700}, {"posLook": [8.0, 64.0, 5.6, -12.3, 35.0]}], "look": [-12.3, 35.0], "keys": ["forward", "sprint"], "hold": 5},
+    {"keys": ["forward", "sprint"], "tap": ["attack"], "hold": 1},
+    {"keys": ["forward"], "hold": 8},
+    {"note": "with a knockback sword, standing", "in": [{"destroy": [700]}, {"spawnObject": [703, 1, 8.5, 63.6, 9.6, 0.0, 0.0, 0]}, {"posLook": [8.5, 64.0, 7.5, 17.0, 40.0]}], "look": [17.0, 40.0], "hold": 3},
+    {"tap": ["attack"], "hold": 4},
+    {"note": "right-click it from the shore", "in": [{"destroy": [703]}, {"spawnObject": [701, 1, 8.5, 63.6, 9.6, 0.0, 0.0, 0]}, {"posLook": [8.5, 64.0, 7.5, 0.0, 40.0]}], "hold": 3},
+    {"tap": ["use"], "hold": 3},
+    {"note": "the server seats the player; the seat's own boat is picked only with no other hit", "in": [{"attach": [77, 701]}, {"posLook": [8.5, 64.0, 7.0, 0.0, 30.0]}], "hold": 3},
+    {"look": [0.0, 80.0], "tap": ["attack"], "hold": 3},
+    {"tap": ["use"], "hold": 3},
+    {"note": "dropped off; a remote player takes the boat: a right click on it is consumed", "in": [{"posLook": [8.5, 64.0, 7.5, 0.0, 40.0]}, {"attach": [77, -1]}, {"posLook": [8.5, 64.0, 7.5, 0.0, 40.0]}, {"spawnPlayer": [200, 8.5, 64.0, 9.6, 180.0, 0.0], "name": "Target"}, {"headLook": [200, 180.0]}, {"attach": [200, 701]}, {"teleport": [701, 8.5, 63.6, 9.6, 0.0, 0.0]}], "hold": 10},
+    {"look": [0.0, 45.0], "tap": ["use"], "hold": 4},
+    {"note": "place a boat on the water", "in": [{"destroy": [701, 200]}, {"posLook": [8.5, 64.0, 7.5, 30.0, 45.0]}], "tap": ["hotbar2"], "hold": 3},
+    {"look": [30.0, 45.0], "tap": ["use"], "hold": 4},
+    {"note": "and where one is in the way, then beside it", "in": [{"spawnObject": [702, 1, 8.5, 64.0, 9.5, 0.0, 0.0, 0]}], "look": [0.0, 55.0], "tap": ["hotbar3"], "hold": 3},
+    {"look": [-50.0, 55.0], "tap": ["use"], "hold": 4}
+  ]
+}

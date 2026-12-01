@@ -1,0 +1,29 @@
+{
+  "name": "boat_drops",
+  "about": "Boats the client moves itself (the player mounts each of sixteen and gets off, so none is empty any more) fall from six blocks onto one block kind each: webs (two high, and one at the box's edge), soul sand, slabs, carpet, snow layers (cleared), farmland, a fence, lily pads on water (broken), lava, a cactus, a portal's blocks, stairs, a pressure plate and tripwire, an end portal's blocks. Nothing else of them moves the boat but webs (the next move is a quarter across and a twentieth down, the motion stopped) and soul sand (0.4 of the motion a cell).",
+  "world": "boat_drops",
+  "spawn": [29.5, 64.0, 12.5, 90.0, 20.0],
+  "setup": [
+    {"spawnObject": [700, 1, 2.5, 70.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 7.5, 70.25, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 12.5, 70.5, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [703, 1, 17.5, 70.75, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [704, 1, 22.5, 71.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [705, 1, 27.5, 71.25, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [706, 1, 2.5, 71.5, 7.5, 0.0, 0.0, 0]},
+    {"spawnObject": [707, 1, 7.5, 71.75, 7.5, 0.0, 0.0, 0]},
+    {"spawnObject": [708, 1, 12.5, 72.0, 7.5, 0.0, 0.0, 0]},
+    {"spawnObject": [709, 1, 17.5, 72.25, 7.5, 0.0, 0.0, 0]},
+    {"spawnObject": [710, 1, 22.5, 72.5, 7.5, 0.0, 0.0, 0]},
+    {"spawnObject": [711, 1, 27.5, 72.75, 7.5, 0.0, 0.0, 0]},
+    {"spawnObject": [712, 1, 2.5, 73.0, 12.5, 0.0, 0.0, 0]},
+    {"spawnObject": [713, 1, 7.5, 73.25, 12.5, 0.0, 0.0, 0]},
+    {"spawnObject": [714, 1, 12.5, 73.5, 12.5, 0.0, 0.0, 0]},
+    {"spawnObject": [715, 1, 17.5, 73.75, 12.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710, 711, 712, 713, 714, 715],
+  "steps": [
+    {"hold": 2},
+    {"note": "mount every boat in turn and get off", "in": [{"attach": [77, 700]}, {"attach": [77, 701]}, {"attach": [77, 702]}, {"attach": [77, 703]}, {"attach": [77, 704]}, {"attach": [77, 705]}, {"attach": [77, 706]}, {"attach": [77, 707]}, {"attach": [77, 708]}, {"attach": [77, 709]}, {"attach": [77, 710]}, {"attach": [77, 711]}, {"attach": [77, 712]}, {"attach": [77, 713]}, {"attach": [77, 714]}, {"attach": [77, 715]}, {"attach": [77, -1]}, {"posLook": [29.5, 64.0, 12.5, 90.0, 20.0]}], "hold": 45}
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "predict_door_on_snow",
+  "about": "A wooden door on an eight-layer snow layer: 1.7.10's ItemDoor.onItemUse puts it one cell up and BlockDoor.canPlaceBlockAt takes 1.7.10's solid top (eight layers), so both halves are predicted (lower metadata 1 for yaw 0, upper 8); 1.8.9's solid top is seven layers and it refuses the door.",
+  "world": "predict",
+  "spawn": [18.5, 64.0, 4.5, 0.0, 17.2],
+  "setup": [{"slot": 36, "item": 324}],
+  "watch": [[18, 65, 6], [18, 66, 6]],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

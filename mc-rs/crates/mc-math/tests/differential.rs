@@ -413,6 +413,38 @@ fn math_helper_trig_and_roots() {
     println!("trig/roots: {n} records bit-exact");
 }
 
+/// `strict_atan2` against `StrictMath.atan2` (`javaref/StrictAtan2RefGen.java`, which also
+/// checks that `Math.atan2` gives the same bits on a warmed-up JVM). The table `atan2` is the
+/// negative control: the fixture must tell the two apart.
+#[test]
+fn strict_atan2_is_java_strict_math() {
+    let mut fx = Fixture::open("strict_atan2", "dd>d");
+    let mut table_differs = 0;
+    for i in 0..fx.count {
+        let y = fx.f64();
+        let x = fx.f64();
+        let want = fx.f64();
+        eq_f64(
+            "strict_atan2",
+            i,
+            &format!("{y:?}, {x:?}"),
+            mh::strict_atan2(y, x),
+            want,
+        );
+        if y.is_finite() && x.is_finite() && mh::atan2(y, x).to_bits() != want.to_bits() {
+            table_differs += 1;
+        }
+    }
+    let count = fx.count;
+    fx.finish();
+    assert!(
+        table_differs > count / 2,
+        "the table atan2 matched StrictMath on {} of {count} records",
+        count - table_differs
+    );
+    println!("strict_atan2: {count} records bit-exact");
+}
+
 #[test]
 fn math_helper_rounding() {
     let mut n = 0;

@@ -250,7 +250,7 @@ impl Client {
     }
 
     /// Whether [`Client::x2_chat_click`] would take a click on `style`, without acting (the
-    /// 1.7.10 screen phase keeps these clicks in the frame, `app/send_sites_v5.rs`).
+    /// screen phase keeps these clicks in the frame, `app/screen_phase.rs`).
     pub(crate) fn x2_takes_chat_click(style: Option<&ResolvedStyle>, shift: bool) -> bool {
         !shift
             && style
@@ -864,9 +864,9 @@ mod tests {
         eprintln!("[COPY] click handled in {click_ms:.2} ms (provisional); chat: {newest:?}");
     }
 
-    /// A 1.7.10 session's screen pass asks [`Client::x2_takes_chat_click`] whether a chat click
-    /// is one of the client's own links before it keeps the click in the frame
-    /// (`app/send_sites_v5.rs`), so the copy must answer what [`Client::x2_chat_click`] then
+    /// The screen pass asks [`Client::x2_takes_chat_click`] whether a chat click is one of the
+    /// client's own links before it keeps the click in the frame
+    /// (`app/screen_phase.rs`), so the copy must answer what [`Client::x2_chat_click`] then
     /// does: for no style, a style without a click and every click action, each with and
     /// without shift. The links name a file that does not exist, so nothing opens or copies.
     #[test]

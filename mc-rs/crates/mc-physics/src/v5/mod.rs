@@ -22,6 +22,7 @@
 //! `yOffset2`, and the `sendMotionUpdates` bookkeeping.
 
 pub mod collision;
+pub mod eye;
 pub mod movement;
 pub mod player;
 pub mod predictor;

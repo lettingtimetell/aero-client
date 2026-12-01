@@ -11,6 +11,13 @@
 //!   info, vanilla's held-item name timer, the arrows carried and the held item's total.
 //! * **Keystrokes labels**: the movement bindings' key names, checked at 20 Hz and republished
 //!   only when a binding changed.
+//! * **Held Item Name** (`held_item_name`, 2026-11-28): off, vanilla's item name
+//!   above the hotbar is not drawn (`Hud::hide_held_item_name`, set every frame by
+//!   [`Client::m1_frame`]).
+//! * **Replays** (2026-11-28): a recording keeps every press the counter would count, whatever
+//!   mods are on; while a replay is watched the viewer's presses count for nothing, a replayed
+//!   tick's hit goes into the replay's own list, and the counters show the recorded player's
+//!   (`tw_replay_play/mhud.rs`).
 //!
 //! The hooks are one line each: [`Client::m1_mouse_press`],
 //! [`Client::m1_note_attack`], [`Client::m1_tick`], [`Client::m1_frame`] in `driver.rs`, and
@@ -37,8 +44,8 @@ use super::super::{Client, Ui};
 /// A press leaves the CPS count once it is this old.
 const CPS_WINDOW_MS: u64 = 1000;
 /// Ring capacity per button: far above any human click rate. When full, the oldest press is
-/// overwritten.
-const RING: usize = 64;
+/// overwritten. A replay's counter keeps the same cap.
+pub(crate) const RING: usize = 64;
 /// Vanilla's arrow item.
 const ARROW: i16 = 262;
 /// The player container's 36 main inventory slots: 27 storage, then the 9 hotbar slots.
@@ -97,6 +104,9 @@ pub(crate) struct M1State {
     keystrokes_on: bool,
     /// `coordinates` or the gear mods: the per-frame facts are gathered.
     frame_on: bool,
+    /// `held_item_name` is off: vanilla's item name above the hotbar is not
+    /// drawn.
+    hide_item_name: bool,
     /// Attack, use.
     clicks: [ClickRing; 2],
     /// Counted attack and use presses since start (`HudData::click_presses`).
@@ -130,6 +140,7 @@ impl M1State {
         self.reach_on = settings.enabled("reach_display");
         self.gear_on = settings.enabled("armor_status") || settings.enabled("item_info");
         self.frame_on = self.gear_on || settings.enabled("coordinates");
+        self.hide_item_name = !settings.enabled("held_item_name");
         if !self.keystrokes_on {
             // Rebuilt from the bindings when keystrokes comes back on.
             self.move_inputs = None;
@@ -162,6 +173,16 @@ impl M1State {
     fn record(&mut self, slot: usize, at_ms: u64) {
         self.clicks[slot].push(at_ms);
         self.presses[slot] = self.presses[slot].wrapping_add(1);
+    }
+
+    /// `moved` recorded presses a replay passed: they move the press count
+    /// Keystrokes watches as live presses do, so the count never jumps back when a replay opens
+    /// or closes. Returns the count.
+    pub(crate) fn replay_presses(&mut self, moved: [u64; 2]) -> [u64; 2] {
+        for (presses, moved) in self.presses.iter_mut().zip(moved) {
+            *presses = presses.wrapping_add(moved);
+        }
+        self.presses
     }
 
     /// Copy this frame's M1 numbers into `data`. Called from `fill_hud_data`, after `data.now_ms` is set, only while a HUD element is enabled.
@@ -233,9 +254,17 @@ impl Client {
     /// A physical mouse press, `at_ms` on the input clock. Counted when no
     /// screen is open (vanilla: an open screen consumes mouse events before the bindings see
     /// them) and the button is what attack or use is bound to.
+    ///
+    /// A recording keeps each such press whatever mods are on (a replay's CPS
+    /// counter shows them). While a replay is watched (under `Ui::InGame`) the viewer's presses
+    /// are not the recorded player's and count for nothing.
     pub(crate) fn m1_mouse_press(&mut self, button: u16, at_ms: u64) {
         self.m1.sync(&self.mods.settings);
-        if !self.m1.clicks_on || !matches!(self.ui, Ui::InGame) {
+        if self.tw_play.playback.is_some() || !matches!(self.ui, Ui::InGame) {
+            return;
+        }
+        let recording = self.mh_recording();
+        if !self.m1.clicks_on && !recording {
             return;
         }
         use mc_render::input::keys as bind;
@@ -250,13 +279,22 @@ impl Client {
         };
         let now_ms = self.started.elapsed().as_millis() as u64;
         let at_ms = self.m1.stamp(at_ms, now_ms);
-        self.m1.record(slot, at_ms);
+        if self.m1.clicks_on {
+            self.m1.record(slot, at_ms);
+        }
+        if recording {
+            self.mh_capture_click(slot as u8, at_ms);
+        }
     }
 
     /// `click_mouse` attacks the entity this tick's pick hit at `hit_vec`.
+    ///
+    /// In a replay the hit is the recorded player's: it goes into the replay's
+    /// own list on replay time, whatever mods are on (the viewer's last hit stays theirs).
     pub(crate) fn m1_note_attack(&mut self, hit_vec: DVec3) {
         self.m1.sync(&self.mods.settings);
-        if !self.m1.reach_on {
+        let replaying = self.tw_play.playback.is_some();
+        if !self.m1.reach_on && !replaying {
             return;
         }
         // The eye `update_hit_result` cast the pick from (`getMouseOver(1.0F)`). The player has
@@ -268,8 +306,13 @@ impl Client {
         else {
             return;
         };
+        let distance = reach_distance(eye, hit_vec);
+        if replaying {
+            self.mh_replay_note_reach(distance);
+            return;
+        }
         self.m1.reach = Some(HudReach {
-            distance: reach_distance(eye, hit_vec),
+            distance,
             at_ms: self.started.elapsed().as_millis() as u64,
         });
     }
@@ -298,6 +341,9 @@ impl Client {
     /// `Client::frame` before `build_ui`, so `publish` copies this frame's values.
     pub(crate) fn m1_frame(&mut self) {
         self.m1.sync(&self.mods.settings);
+        // Every frame, so a replay's checkpoint restore (which copies the
+        // `Hud`) cannot leave an old value behind.
+        self.hud.hide_held_item_name = self.m1.hide_item_name;
         if !self.m1.frame_on {
             return;
         }

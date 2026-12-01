@@ -1,0 +1,13 @@
+{
+  "about": "Still water five deep (top face y = 64) over stone, chunk columns 0 x 0..1, with a stone dock at z 0..1; a row of webs on the surface at z = 9, two rows two high at z 14..15, a single web in the top water layer at (9, 63, 19) and one on the surface at (9, 64, 22).",
+  "chunks": [0, 0, 0, 1],
+  "boxes": [
+    [0, 57, 0, 15, 58, 31, 1],
+    [0, 59, 0, 15, 63, 31, 9],
+    [0, 59, 0, 15, 63, 1, 1],
+    [0, 64, 9, 15, 64, 9, 30],
+    [0, 64, 14, 15, 65, 15, 30],
+    [9, 63, 19, 9, 63, 19, 30],
+    [9, 64, 22, 9, 64, 22, 30]
+  ]
+}

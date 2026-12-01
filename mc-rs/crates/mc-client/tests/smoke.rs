@@ -586,6 +586,11 @@ fn the_login_screen_is_driven_by_the_client_and_shows_a_typed_failure() {
         return;
     };
     config.login = mc_client::app::config::LoginMode::Microsoft;
+    // Microsoft mode reads the per-user sign-in folder (`%APPDATA%\mc-rs\config`: the stored
+    // accounts and `auth.json`). This test gets its own empty one, set before anything below
+    // reads it, so it never opens or decrypts an account stored on the machine running it. The
+    // binary's other tests are offline and never read it.
+    std::env::set_var(mc_auth::config::CONFIG_DIR_ENV, dir.path().join("auth"));
     // The skip has to ask the same question `login_device_code` does. It used to test only
     // `MC_RS_MSA_CLIENT_ID`, but `AuthConfig::load` falls back to `%APPDATA%\mc-rs\config\
     // auth.json` — and once `mc-launcher` wrote a real client id there (2026-08-16) this test

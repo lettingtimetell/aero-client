@@ -396,3 +396,185 @@ fn the_font_loads_through_the_resource_manager_and_the_locations_resolve() {
     assert!(rm.contains(&ResourceLocation::minecraft("font/glyph_sizes.bin")));
     assert!(FontRenderer::load(&rm, false, false).is_ok());
 }
+
+/// "Unicode font for symbols": with the real 1.8.9 sheet, the symbols `˄ ˅ ˂ ˃ ▲ ▼` come
+/// from the unicode pages 02 and 25 with or without the setting (vanilla draws every
+/// character outside the 256-character table from the unicode font), at their real widths;
+/// and as vanilla's sheet draws every table character (only NUL and the space are empty),
+/// the setting changes no width and no glyph.
+#[test]
+fn the_examples_are_unicode_glyphs_and_the_real_sheet_is_unchanged_by_the_setting() {
+    use mc_ui::font::{FontTexture, TextMesh};
+    let mut off = require!(font(false), "jars/versions/1.8.9/1.8.9.jar");
+    let mut on = require!(font(false), "jars/versions/1.8.9/1.8.9.jar");
+    on.set_unicode_symbols(true);
+    let examples = "\u{2c4}\u{2c5}\u{2c2}\u{2c3}\u{25b2}\u{25bc}";
+    for font in [&mut off, &mut on] {
+        let mut mesh = TextMesh::new();
+        font.draw_string(&mut mesh, examples, 0.0, 0.0, -1, false);
+        let pages: Vec<_> = mesh.glyphs.iter().map(|glyph| glyph.texture).collect();
+        assert_eq!(
+            pages,
+            [0x02, 0x02, 0x02, 0x02, 0x25, 0x25].map(FontTexture::UnicodePage)
+        );
+        let widths: Vec<i32> = examples.chars().map(|c| font.char_width(c)).collect();
+        assert_eq!(widths, [4, 4, 3, 3, 4, 4]);
+    }
+    let empty: Vec<usize> = (0..256)
+        .filter(|&i| !off.data().ascii_cell_inked(i))
+        .collect();
+    assert_eq!(
+        empty,
+        [25, 26, 27, 28, 29, 30, 31, 32, 255],
+        "only NUL and the space"
+    );
+    let text: String = FONT_CHARS.chars().collect();
+    for unit in text.encode_utf16() {
+        assert_eq!(on.unit_width(unit), off.unit_width(unit), "{unit:#x}");
+    }
+    let (mut a, mut b) = (TextMesh::new(), TextMesh::new());
+    off.draw_string(&mut a, &text, 0.0, 0.0, -1, true);
+    on.draw_string(&mut b, &text, 0.0, 0.0, -1, true);
+    assert_eq!(a, b);
+}
+
+/// "Unicode font for symbols" draws a symbol exactly as the vanilla Language screen's Force
+/// Unicode Font does: the same unicode page and cell (the jar's `unicode_page_XX.png` and
+/// `glyph_sizes.bin`), position, width, shadow and bold copy, in every style, for every character
+/// the sheet lacks and the unicode font has. Symbol shadows is on, as it is by default. With the
+/// setting off the glyphs are the same and only the shadow and the bold step differ (the control).
+#[test]
+fn symbols_are_drawn_exactly_as_with_the_force_unicode_font_setting() {
+    use mc_ui::font::TextMesh;
+    let mut forced = require!(font(true), "jars/versions/1.8.9/1.8.9.jar");
+    let mut symbols = require!(font(false), "jars/versions/1.8.9/1.8.9.jar");
+    symbols.set_symbol_shadows(true);
+    symbols.set_unicode_symbols(true);
+    let mut off = require!(font(false), "jars/versions/1.8.9/1.8.9.jar");
+    off.set_symbol_shadows(true);
+    let draw = |font: &mut FontRenderer, text: &str, shadow: bool| {
+        let mut mesh = TextMesh::new();
+        let end = font.draw_string(&mut mesh, text, 3.0, 5.0, 0x7FD4_5A21, shadow);
+        (mesh, end)
+    };
+    let (mut compared, mut different_when_off) = (0, 0);
+    for unit in 0x80..=u16::MAX {
+        let Some(c) = char::from_u32(u32::from(unit)) else {
+            continue;
+        };
+        if mc_ui::font::font_char_index(unit) != -1 || forced.unit_width(unit) == 0 {
+            continue;
+        }
+        assert_eq!(
+            symbols.unit_width(unit),
+            forced.unit_width(unit),
+            "{unit:#x}"
+        );
+        let styles: &[&str] = if unit % 16 == 0 {
+            &[
+                "",
+                "\u{a7}l",
+                "\u{a7}o",
+                "\u{a7}n",
+                "\u{a7}m",
+                "\u{a7}l\u{a7}o",
+            ]
+        } else {
+            &["", "\u{a7}l"]
+        };
+        for style in styles {
+            let text = format!("{style}{c}");
+            for shadow in [false, true] {
+                let want = draw(&mut forced, &text, shadow);
+                let got = draw(&mut symbols, &text, shadow);
+                assert_eq!(got, want, "{unit:#x} {style:?} shadow {shadow}");
+                compared += 1;
+                different_when_off += usize::from(draw(&mut off, &text, shadow) != want);
+            }
+        }
+    }
+    assert!(compared > 50_000, "only {compared} comparisons");
+    assert!(
+        different_when_off > 10_000,
+        "off should differ in the shadow and the bold step: {different_when_off}"
+    );
+}
+
+/// "Unicode font for symbols" with a resource pack that ships its own `unicode_page_25.png`:
+/// the 1.8.9 page with the cells of `▲ ▼` cleared. Vanilla (the setting off) draws them from
+/// the pack's page, blank; with the setting on they come from the jar's page, while `●`, which
+/// the pack's page still draws, keeps the pack's glyph. The scan reads the pack stack itself.
+#[test]
+fn a_packs_blank_unicode_cells_fall_back_to_the_default_page() {
+    use mc_ui::font::{font_texture_resource, FontTexture, TextMesh, UnicodeFallback};
+    let jar = require!(manager(), "jars/versions/1.8.9/1.8.9.jar");
+    let page = mc_ui::font::unicode_page_location(0x25);
+    let jar_page = jar.load(&page).expect("the jar's page 25");
+    let mut img = image::load_from_memory(&jar_page)
+        .expect("decode")
+        .to_rgba8();
+    let cell = img.width() / 16;
+    for code in [0xB2u32, 0xBC] {
+        for y in 0..cell {
+            for x in 0..cell {
+                let (px, py) = ((code % 16) * cell + x, (code / 16) * cell + y);
+                img.put_pixel(px, py, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let font_dir = dir
+        .path()
+        .join("assets")
+        .join("minecraft")
+        .join("textures")
+        .join("font");
+    std::fs::create_dir_all(&font_dir).expect("mkdir");
+    img.save(font_dir.join("unicode_page_25.png"))
+        .expect("write the pack's page");
+    let pack_page = std::fs::read(font_dir.join("unicode_page_25.png")).expect("read back");
+    let mut rm = manager().expect("the jar");
+    rm.push_pack(Box::new(
+        mc_assets::FolderResourcePack::open(dir.path()).expect("the folder pack"),
+    ));
+
+    // Each sheet's resource: the winning pack's page, and the lowest pack's.
+    let top = font_texture_resource(&rm, FontTexture::UnicodePage(0x25)).expect("top");
+    assert_eq!(top.data, pack_page);
+    let default = font_texture_resource(&rm, FontTexture::DefaultUnicodePage(0x25)).expect("jar");
+    assert_eq!(default.data, jar_page);
+
+    let fallback = UnicodeFallback::load(&rm);
+    assert!(fallback.takes_default(0x25B2) && fallback.takes_default(0x25BC));
+    assert!(
+        !fallback.takes_default(0x25CF),
+        "the pack's page still draws it"
+    );
+    assert!(
+        !fallback.takes_default(0x02C4),
+        "page 02 is the jar's alone"
+    );
+
+    let mut font = FontRenderer::new(FontData::load(&rm).expect("font"), false, false);
+    let sheets = |font: &mut FontRenderer, text: &str| {
+        let mut mesh = TextMesh::new();
+        font.draw_string(&mut mesh, text, 0.0, 0.0, -1, false);
+        mesh.glyphs
+            .iter()
+            .map(|glyph| glyph.texture)
+            .collect::<Vec<_>>()
+    };
+    let text = "\u{25b2}\u{25bc}\u{25cf}";
+    assert_eq!(sheets(&mut font, text), [FontTexture::UnicodePage(0x25); 3]);
+    font.set_unicode_symbols(true);
+    font.set_unicode_fallback(rm.generation(), fallback);
+    assert_eq!(
+        sheets(&mut font, text),
+        [
+            FontTexture::DefaultUnicodePage(0x25),
+            FontTexture::DefaultUnicodePage(0x25),
+            FontTexture::UnicodePage(0x25),
+        ]
+    );
+    assert_eq!(font.string_width("\u{25b2}\u{25bc}"), 4 + 4);
+}

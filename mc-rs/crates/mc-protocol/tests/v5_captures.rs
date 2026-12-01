@@ -125,7 +125,7 @@ fn every_captured_frame_decodes_and_re_encodes() {
     assert!(!files.is_empty(), "no .mc5cap files in MC_V5_CAPTURES_DIR");
 
     let mut seen: BTreeMap<(u8, bool, i32), usize> = BTreeMap::new();
-    let (mut frames, mut relaxed) = (0usize, 0usize);
+    let mut frames = 0usize;
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         for (index, record) in read_capture(&fs::read(path).expect("capture"))
@@ -140,8 +140,7 @@ fn every_captured_frame_decodes_and_re_encodes() {
             let (id, bytes, trailing) =
                 decode(record).unwrap_or_else(|e| panic!("{label}: decode failed: {e}"));
             assert_eq!(trailing, 0, "{label} id {id:#04x}: trailing bytes");
-            relaxed +=
-                v5_support::assert_wire_eq(&format!("{label} id {id:#04x}"), &bytes, &record.frame);
+            v5_support::assert_wire_eq(&format!("{label} id {id:#04x}"), &bytes, &record.frame);
             *seen
                 .entry((record.state, record.serverbound, id))
                 .or_default() += 1;
@@ -154,8 +153,7 @@ fn every_captured_frame_decodes_and_re_encodes() {
         .map(|(_, _, id)| *id)
         .collect();
     println!(
-        "{} captures, {frames} frames, {} distinct (state, direction, id), {} clientbound play ids, \
-         {relaxed} gzip blobs equal after inflating",
+        "{} captures, {frames} frames, {} distinct (state, direction, id), {} clientbound play ids",
         files.len(),
         seen.len(),
         play_s2c.len()

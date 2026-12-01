@@ -410,7 +410,7 @@ impl Packet for PlayerBlockPlacement {
     fn write(&self, buf: &mut PacketBuffer) {
         buf.write_block_pos(self.position);
         buf.write_u8(self.placed_block_direction);
-        buf.write_item_stack(self.stack.as_ref());
+        buf.write_item_stack_outbound(self.stack.as_ref());
         buf.write_u8(self.cursor_x);
         buf.write_u8(self.cursor_y);
         buf.write_u8(self.cursor_z);
@@ -691,7 +691,7 @@ impl Packet for ClickWindow {
         buf.write_u8(self.used_button);
         buf.write_i16(self.action_number);
         buf.write_u8(self.mode);
-        buf.write_item_stack(self.clicked_item.as_ref());
+        buf.write_item_stack_outbound(self.clicked_item.as_ref());
     }
 }
 
@@ -750,7 +750,7 @@ impl Packet for CreativeInventoryAction {
 
     fn write(&self, buf: &mut PacketBuffer) {
         buf.write_i16(self.slot_id);
-        buf.write_item_stack(self.stack.as_ref());
+        buf.write_item_stack_outbound(self.stack.as_ref());
     }
 }
 

@@ -235,7 +235,7 @@ impl CollisionBorder {
 /// This compatibility wrapper omits entity boxes. Use [`collision_boxes_in_with_entities`] when
 /// a caller has entity-tracker candidates.
 pub fn collision_boxes_in(w: &World, mask: &Aabb, out: &mut Vec<Aabb>) {
-    collision_boxes_in_impl(w, mask, None, None, out);
+    collision_boxes_in_impl(w, mask, None, None, false, out);
 }
 
 /// [`collision_boxes_in`] with Java's physical world-border substitution.
@@ -252,7 +252,14 @@ pub fn collision_boxes_in_with_border(
     entity_inside_border: bool,
     out: &mut Vec<Aabb>,
 ) {
-    collision_boxes_in_impl(w, mask, Some((border, entity_inside_border)), None, out);
+    collision_boxes_in_impl(
+        w,
+        mask,
+        Some((border, entity_inside_border)),
+        None,
+        false,
+        out,
+    );
 }
 
 /// [`collision_boxes_in_with_entities`] with Java's physical world-border substitution and the
@@ -283,9 +290,10 @@ pub fn collision_boxes_in_with_border_and_entities(
         mask,
         Some((border, entity_inside_border)),
         Some((entity_x, entity_z, outside_border)),
+        false,
         out,
     );
-    append_entity_collision_boxes(mask, entities, out);
+    append_entity_collision_boxes(mask, &mask.expand(0.25, 0.25, 0.25), entities, out);
 }
 
 /// java: `World.isValid`'s horizontal bound, `-30000000 <= x < 30000000` (same for z).
@@ -344,6 +352,8 @@ fn collision_boxes_in_impl(
     mask: &Aabb,
     border: Option<(CollisionBorder, bool)>,
     entity_border: Option<(f64, f64, &mut bool)>,
+    // The mover is a boat: lily pads add nothing (`collision_boxes_in_for_boat`).
+    boat: bool,
     out: &mut Vec<Aabb>,
 ) {
     let x0 = floor_f64(mask.min.x);
@@ -418,7 +428,7 @@ fn collision_boxes_in_impl(
                     // Air has no collision shape, no neighbour dependence and no tile entity
                     // (`air_has_no_collision_boxes` pins it); on void maps it is nearly every
                     // cell.
-                    if state != BlockState::AIR {
+                    if state != BlockState::AIR && !(boat && state.block().0 == LILY_PAD_ID) {
                         add_block_boxes_for(w, pos, state, mask, out);
                     }
                 }
@@ -439,21 +449,56 @@ pub fn collision_boxes_in_with_entities(
     entities: &[EntityCollisionCandidate],
     out: &mut Vec<Aabb>,
 ) {
-    collision_boxes_in_impl(w, mask, None, None, out);
+    collision_boxes_in_impl(w, mask, None, None, false, out);
 
-    append_entity_collision_boxes(mask, entities, out);
+    append_entity_collision_boxes(mask, &mask.expand(0.25, 0.25, 0.25), entities, out);
 }
 
-pub(crate) fn append_entity_collision_boxes(
+/// [`collision_boxes_in_with_entities`] for a moving boat: `BlockLilyPad.addCollisionBoxesToList`
+/// adds no box when the colliding entity is an `EntityBoat` (java18 `block/BlockLilyPad.java:
+/// 28-34`; java17 `:30-36`), so a boat passes over lily pads. Every other block and entity box is
+/// the ordinary query's, the world border's stone included when the caller has a `border`
+/// ([`collision_boxes_in_with_border_and_entities`], with the boat's own position and latch).
+pub fn collision_boxes_in_for_boat(
+    w: &World,
     mask: &Aabb,
+    border: Option<(CollisionBorder, DVec3, &mut bool)>,
     entities: &[EntityCollisionCandidate],
     out: &mut Vec<Aabb>,
 ) {
-    let query = mask.expand(0.25, 0.25, 0.25);
+    match border {
+        Some((border, position, outside_border)) => {
+            let inside = border.entity_inside(position.x, position.z, *outside_border);
+            collision_boxes_in_impl(
+                w,
+                mask,
+                Some((border, inside)),
+                Some((position.x, position.z, outside_border)),
+                true,
+                out,
+            );
+        }
+        None => collision_boxes_in_impl(w, mask, None, None, true, out),
+    }
+    append_entity_collision_boxes(mask, &mask.expand(0.25, 0.25, 0.25), entities, out);
+}
+
+/// The lily pad's block id, the one block whose collision depends on the colliding entity being
+/// a boat ([`collision_boxes_in_for_boat`]).
+pub(crate) const LILY_PAD_ID: u16 = 111;
+
+/// The entity half of `World.getCollidingBoundingBoxes`: `query` is `mask` grown by 0.25, the box
+/// of its entity query.
+pub(crate) fn append_entity_collision_boxes(
+    mask: &Aabb,
+    query: &Aabb,
+    entities: &[EntityCollisionCandidate],
+    out: &mut Vec<Aabb>,
+) {
     for entity in entities {
         if entity.excluded
             || entity.relation == EntityCollisionRelation::SelfEntity
-            || !entity.query_box.intersects_with(&query)
+            || !entity.query_box.intersects_with(query)
         {
             continue;
         }
@@ -1410,6 +1455,32 @@ mod tests {
             STONE,
             BlockState::new(block_by_name("stone").expect("stone"), 0)
         );
+    }
+
+    /// java: `BlockLilyPad.addCollisionBoxesToList` (`block/BlockLilyPad.java:28-34`) adds its
+    /// thin box for every colliding entity but a boat; nothing else changes for the boat.
+    #[test]
+    fn a_boat_meets_no_lily_pad_box() {
+        assert_eq!(
+            block_by_name("waterlily"),
+            Some(mc_data::BlockId(LILY_PAD_ID))
+        );
+        let w = world_with(&[
+            (BlockPos::new(0, 64, 0), "waterlily", 0),
+            (BlockPos::new(1, 64, 0), "stone", 0),
+        ]);
+        let mask = Aabb::from_bounds(-0.5, 63.5, -0.5, 2.5, 65.5, 1.5);
+        let (mut generic, mut boat) = (Vec::new(), Vec::new());
+        collision_boxes_in_with_entities(&w, &mask, &[], &mut generic);
+        collision_boxes_in_for_boat(&w, &mask, None, &[], &mut boat);
+        assert_eq!(
+            generic,
+            vec![
+                Aabb::from_bounds(0.0, 64.0, 0.0, 1.0, 64.015625, 1.0),
+                Aabb::from_bounds(1.0, 64.0, 0.0, 2.0, 65.0, 1.0),
+            ]
+        );
+        assert_eq!(boat, generic[1..], "the stone stays");
     }
 
     /// The gather skips air cells without consulting `add_block_boxes_for`.

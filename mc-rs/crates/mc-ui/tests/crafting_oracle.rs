@@ -7,8 +7,8 @@
 //! the recipes that take any, a mutation of each of those grids (an item changed, removed, added
 //! or tagged), the special recipes with their tags (dyed leather, fireworks, written books, maps,
 //! repairs), and random grids. A container of the version must show exactly Java's result in its
-//! result slot: item, count, damage and tag. Where the 1.7.10 manager throws, a 1.7.10 container
-//! shows no result.
+//! result slot: item, count, damage and tag. Where a manager throws (which would crash the
+//! client), a container of its version shows no result.
 
 use std::path::PathBuf;
 
@@ -163,47 +163,6 @@ fn report(mismatches: &[(&Case, Option<ItemStack>)]) -> String {
     )
 }
 
-/// The three ways this client's 1.8.9 prediction differs from java18 today, on grids no vanilla
-/// item set makes. They are 1.8.9 behaviour and stay as they are here; each is named by the
-/// java18 rule the prediction misses.
-fn known_1_8_9_difference(case: &Case, got: &Option<ItemStack>) -> Option<&'static str> {
-    let has = |item_id: i16, rule: &dyn Fn(&ItemStack) -> bool| {
-        case.slots
-            .iter()
-            .flatten()
-            .any(|stack| stack.item_id == item_id && rule(stack))
-    };
-    match (&case.expected, got) {
-        // `RecipeFireworks.matches`: a fade's result is a copy of the charge, damage included.
-        (Expected::Result(Some(want)), Some(got))
-            if want.item_id == 402
-                && want.damage != 0
-                && *got
-                    == (ItemStack {
-                        damage: 0,
-                        ..want.clone()
-                    }) =>
-        {
-            Some("a fade keeps the charge's damage")
-        }
-        // `RecipesMapExtending`: the pattern's paper has damage 0.
-        (Expected::Result(None), Some(got))
-            if got.item_id == 358 && has(339, &|paper| paper.damage != 0) =>
-        {
-            Some("map extending wants paper of damage 0")
-        }
-        // `RecipeBookCloning.getCraftingResult`: `getTagCompound().copy()` throws without a tag.
-        (Expected::Throws(thrown), Some(got))
-            if thrown == "NullPointerException"
-                && got.item_id == 387
-                && has(387, &|book| book.nbt.is_none()) =>
-        {
-            Some("a written book without a tag throws")
-        }
-        _ => None,
-    }
-}
-
 #[test]
 fn every_1_7_10_grid_crafts_what_the_1_7_10_crafting_manager_returns() {
     let fixture = read_fixture("crafting_1_7_10.txt");
@@ -212,22 +171,52 @@ fn every_1_7_10_grid_crafts_what_the_1_7_10_crafting_manager_returns() {
     assert!(wrong.is_empty(), "{}", report(&wrong));
 }
 
-/// 1.8.9 mode matches java18 on every grid except three known 1.8.9 differences (see
-/// [`known_1_8_9_difference`]), each of which the fixture still exercises.
 #[test]
 fn every_1_8_9_grid_crafts_what_the_1_8_9_crafting_manager_returns() {
     let fixture = read_fixture("crafting_1_8_9.txt");
     assert!(fixture.cases.len() > 5000, "the whole fixture");
     let wrong = mismatches(GameVersion::V1_8_9, &fixture);
-    let (known, unknown): (Vec<_>, Vec<_>) = wrong
-        .into_iter()
-        .partition(|(case, got)| known_1_8_9_difference(case, got).is_some());
-    assert!(unknown.is_empty(), "{}", report(&unknown));
-    let kinds: std::collections::BTreeSet<_> = known
-        .iter()
-        .filter_map(|(case, got)| known_1_8_9_difference(case, got))
-        .collect();
-    assert_eq!(kinds.len(), 3, "the known differences seen: {kinds:?}");
+    assert!(wrong.is_empty(), "{}", report(&wrong));
+}
+
+/// The 1.8.9 grids that once told this client's prediction from java18's are still in the
+/// fixture: a fade of a damaged charge (java18 `RecipeFireworks.matches:190-191` copies the
+/// charge), damaged paper around a map (`RecipesMapExtending:14` wants paper of damage 0), and a
+/// written book without a tag (`RecipeBookCloning.getCraftingResult:85-88` throws).
+#[test]
+fn the_1_8_9_fixture_holds_the_special_recipe_edges() {
+    let fixture = read_fixture("crafting_1_8_9.txt");
+    let item = |stack: &Option<ItemStack>| stack.as_ref().map(|stack| stack.item_id);
+    // Only a fade copies a charge; a new star has damage 0.
+    let damaged_fade = fixture.cases.iter().any(|case| match &case.expected {
+        Expected::Result(Some(want)) => want.item_id == 402 && want.damage != 0,
+        _ => false,
+    });
+    let damaged_paper = fixture.cases.iter().any(|case| {
+        let around_a_map = case.side == 3
+            && case
+                .slots
+                .iter()
+                .enumerate()
+                .all(|(slot, stack)| item(stack) == Some(if slot == 4 { 358 } else { 339 }));
+        let damaged = case
+            .slots
+            .iter()
+            .flatten()
+            .any(|stack| stack.item_id == 339 && stack.damage != 0);
+        around_a_map && damaged && case.expected == Expected::Result(None)
+    });
+    let untagged_book = fixture.cases.iter().any(|case| {
+        case.expected == Expected::Throws("NullPointerException".to_owned())
+            && case
+                .slots
+                .iter()
+                .flatten()
+                .any(|stack| stack.item_id == 387 && stack.nbt.is_none())
+    });
+    assert!(damaged_fade, "a fade of a damaged charge");
+    assert!(damaged_paper, "damaged paper around a map");
+    assert!(untagged_book, "a written book without a tag");
 }
 
 /// The negative control: 1.8.9's rules miss the 1.7.10 results on hundreds of grids, the door
@@ -285,11 +274,11 @@ fn the_fixtures_cover_tags_throws_and_both_grid_sizes() {
     }
 }
 
-/// java17 `ContainerWorkbench.onCraftMatrixChanged` always writes the manager's result, nothing
-/// included, so a result a server wrote into the slot goes at the next grid change that matches
-/// nothing. 1.8.9 mode keeps such a result until a recipe of its own matches.
+/// `ContainerWorkbench.onCraftMatrixChanged` always writes the manager's result, nothing
+/// included (java17 and java18 `:54-57`), so a result a server wrote into the slot goes at the
+/// next grid change that matches nothing, in both versions.
 #[test]
-fn a_1_7_10_grid_change_clears_a_result_the_server_wrote() {
+fn a_grid_change_clears_a_result_the_server_wrote() {
     let dirt = |count| {
         Some(ItemStack {
             item_id: 3,
@@ -304,10 +293,7 @@ fn a_1_7_10_grid_change_clears_a_result_the_server_wrote() {
         damage: 0,
         nbt: None,
     };
-    for (version, kept) in [
-        (GameVersion::V1_7_10, None),
-        (GameVersion::V1_8_9, Some(&diamond)),
-    ] {
+    for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
         let mut table = layouts::crafting_table_container(1).with_game_version(version);
         table.set_slot_contents(1, dirt(1));
         table.set_slot_contents(0, Some(diamond.clone()));
@@ -315,8 +301,165 @@ fn a_1_7_10_grid_change_clears_a_result_the_server_wrote() {
         table.set_slot_contents(5, dirt(2));
         assert_eq!(
             table.slot_stack(0),
-            kept,
+            None,
             "{version:?}: after a grid change"
         );
     }
+}
+
+/// One step of a crafting result script: a slot write (`put N S`, `fill S` for every inventory
+/// and hotbar slot), `creative` (the player in creative mode from then on, as the screen tells
+/// the container before each click) or a click (`click N`, `right N`, `shift N`, `swap N K`,
+/// `drag N`, `double N`), as `CraftingResultRef` makes it.
+fn run_result_step(window: &mut Container, action: &str, creative: &mut bool) {
+    let words: Vec<&str> = action.split(' ').collect();
+    let slot = || -> i32 { words[1].parse().expect("a slot") };
+    let creative_now = *creative;
+    match words[0] {
+        "put" => window.set_slot_contents(slot() as usize, parse_stack(words[2])),
+        "fill" => {
+            let end = window.slots().len();
+            for index in end - 36..end {
+                window.set_slot_contents(index, parse_stack(words[1]));
+            }
+        }
+        "creative" => {
+            *creative = true;
+            window.set_creative_mode(true);
+        }
+        "click" => {
+            window.slot_click(slot(), 0, 0, creative_now);
+        }
+        "right" => {
+            window.slot_click(slot(), 1, 0, creative_now);
+        }
+        "shift" => {
+            window.slot_click(slot(), 0, 1, creative_now);
+        }
+        "swap" => {
+            let key = words[2].parse().expect("a key");
+            window.slot_click(slot(), key, 2, creative_now);
+        }
+        // A left drag over one slot: start, the slot, end.
+        "drag" => {
+            window.slot_click(-999, 0, 5, creative_now);
+            window.slot_click(slot(), 1, 5, creative_now);
+            window.slot_click(-999, 2, 5, creative_now);
+        }
+        "double" => {
+            window.slot_click(slot(), 0, 6, creative_now);
+        }
+        other => panic!("no action {other}"),
+    }
+}
+
+/// The occupied inventory and hotbar slots as `CraftingResultRef` lists them: `N:id,count,damage`
+/// separated by spaces, or `-`.
+fn inventory_column(window: &Container) -> String {
+    let end = window.slots().len();
+    let held: Vec<String> = (end - 36..end)
+        .filter_map(|slot| {
+            window
+                .slot_stack(slot)
+                .map(|s| format!("{slot}:{},{},{}", s.item_id, s.count, s.damage))
+        })
+        .collect();
+    if held.is_empty() {
+        "-".to_owned()
+    } else {
+        held.join(" ")
+    }
+}
+
+/// The real `ContainerWorkbench` and `ContainerPlayer` of each version, driven through slot
+/// writes and clicks by `tests/javaref/CraftingResultRef.java` (`generate-crafting.ps1`). A grid
+/// write (a server's slot packet, or a click that puts a stack into a grid slot or takes from
+/// one) writes the manager's result, nothing included. A click that leaves the grid alone, or
+/// changes a grid stack in place, leaves a result a server wrote. Taking a result the grid does
+/// not make hands the grid back in 1.8.9 (a larger stack to the inventory, zero-sized in the
+/// grid) and takes one item of each stack in 1.7.10. A double click takes a zero-sized stack of
+/// the cursor's item whole, and a negative stack shift-clicks nowhere. One line per step:
+/// `container, script, action, result, cursor, grid, inventory`.
+#[test]
+fn every_crafting_result_script_runs_as_vanilla_runs_it() {
+    // Every version's differences, reported together.
+    let mut wrong = Vec::new();
+    for (version, name) in [
+        (GameVersion::V1_7_10, "crafting_results_1_7_10.txt"),
+        (GameVersion::V1_8_9, "crafting_results_1_8_9.txt"),
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/crafting")
+            .join(name);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut window: Option<Container> = None;
+        let mut script = String::new();
+        let mut verbs = std::collections::BTreeSet::new();
+        let (mut kept_by_click, mut cleared_by_click) = (0, 0);
+        let mut before: Option<ItemStack> = None;
+        let mut creative = false;
+        for (index, line) in text.lines().enumerate() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 7, "{name} line {}", index + 1);
+            if fields[1] != script {
+                script = fields[1].to_owned();
+                let container = match fields[0] {
+                    "workbench" => layouts::crafting_table_container(1),
+                    "player" => layouts::player_container(0),
+                    other => panic!("no container {other}"),
+                };
+                window = Some(container.with_game_version(version));
+                before = None;
+                creative = false;
+            }
+            let window = window.as_mut().expect("a window");
+            run_result_step(window, fields[2], &mut creative);
+            let grid_end = if fields[0] == "workbench" { 10 } else { 5 };
+            let got = (
+                window.slot_stack(0).cloned(),
+                window.cursor().cloned(),
+                (1..grid_end)
+                    .map(|slot| window.slot_stack(slot).cloned())
+                    .collect::<Vec<_>>(),
+                inventory_column(window),
+            );
+            let want = (
+                parse_stack(fields[3]),
+                parse_stack(fields[4]),
+                fields[5].split(' ').map(parse_stack).collect::<Vec<_>>(),
+                fields[6].to_owned(),
+            );
+            if got != want {
+                wrong.push(format!(
+                    "{name} line {} ({} {}: {}): rust {got:?}, java {want:?}",
+                    index + 1,
+                    fields[0],
+                    script,
+                    fields[2],
+                ));
+            }
+            let verb = fields[2].split(' ').next().expect("an action");
+            verbs.insert(verb.to_owned());
+            // A diamond in the result slot is always a server's: no recipe makes one here.
+            let server_result =
+                |stack: &Option<ItemStack>| stack.as_ref().is_some_and(|s| s.item_id == 264);
+            if !matches!(verb, "put" | "fill" | "creative") && server_result(&before) {
+                kept_by_click += usize::from(server_result(&want.0));
+                cleared_by_click += usize::from(!server_result(&want.0));
+            }
+            before = want.0;
+        }
+        assert_eq!(
+            verbs.into_iter().collect::<Vec<_>>(),
+            ["click", "creative", "double", "drag", "fill", "put", "right", "shift", "swap"],
+            "{name}: every action"
+        );
+        assert!(
+            kept_by_click >= 16,
+            "{name}: clicks that keep a server's result"
+        );
+        assert!(cleared_by_click >= 16, "{name}: clicks that write the grid");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

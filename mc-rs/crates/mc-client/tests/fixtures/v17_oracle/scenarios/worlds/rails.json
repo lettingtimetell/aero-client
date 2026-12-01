@@ -1,0 +1,8 @@
+{
+  "about": "A straight north-south rail line (x = 8, z 2..45) on a stone floor whose top face is y = 64, chunk columns x 0, z 0..2.",
+  "chunks": [0, 0, 0, 2],
+  "boxes": [
+    [0, 60, 0, 15, 63, 47, 1],
+    [8, 64, 2, 8, 64, 45, 66, 0]
+  ]
+}

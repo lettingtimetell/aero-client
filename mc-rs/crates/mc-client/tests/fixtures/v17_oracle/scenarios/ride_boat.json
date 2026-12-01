@@ -1,0 +1,20 @@
+{
+  "name": "ride_boat",
+  "about": "A boat ridden: right-click from the dock (C02 INTERACT), the server's S1B makes the client simulate the boat itself; riding sends C05 and C0C every tick; W drives the boat, W with strafe turns its thrust, coasting slows it; sneak asks to get off (C0C) and the server drops the player into the water beside the boat as java17's mountEntity(null) does: dismountEntity's S08 while the player still sits (answered with a C06), S1B to -1, the same S08 again (a second C06).",
+  "world": "lake",
+  "spawn": [8.5, 64.0, 6.5, 0.0, 0.0],
+  "setup": [{"spawnObject": [700, 1, 8.5, 63.6, 8.8, 0.0, 0.0, 0]}],
+  "watchEntities": [700],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the boat", "look": [0.0, 45.0], "hold": 2},
+    {"note": "get in", "tap": ["use"], "hold": 1},
+    {"note": "the server seats the player (S1B, then S08 where it holds the player)", "in": [{"attach": [77, 700]}, {"posLook": [8.5, 64.0, 6.5, 0.0, 45.0]}], "hold": 4},
+    {"note": "row forward", "look": [0.0, 0.0], "keys": ["forward"], "hold": 20},
+    {"note": "forward and left", "keys": ["forward", "left"], "hold": 10},
+    {"note": "coast", "hold": 10},
+    {"note": "sneak to get off", "keys": ["sneak"], "hold": 2},
+    {"note": "the server drops the player off: dismountEntity's S08 while seated (the server's rider where the client's was a tick earlier, its feet 0.8 under the boat; every column over water qualifies and the last one wins, x + 1), S1B to -1, the same S08 again", "keys": ["sneak"], "in": [{"posLook": [10.804544644515907, 64.45654721244193, 11.94032285748147, 0.0, 0.0]}, {"attach": [77, -1]}, {"posLook": [10.804544644515907, 64.45654721244193, 11.94032285748147, 0.0, 0.0]}], "hold": 2},
+    {"hold": 10}
+  ]
+}

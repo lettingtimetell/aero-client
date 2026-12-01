@@ -529,7 +529,7 @@ impl PacketFuzzer {
                 z: self.fixed(),
                 yaw: self.angle(),
                 pitch: self.angle(),
-                head_pitch: self.angle(),
+                head_yaw: self.angle(),
                 velocity_x: self.short(),
                 velocity_y: self.short(),
                 velocity_z: self.short(),

@@ -8,7 +8,8 @@
 //! batches need the vanilla jar and are left out without it.
 //!
 //! * Split anywhere (at the HUD's end, inside a batch, at either end of the list) with nothing
-//!   between the halves: byte-identical to one unsplit pass.
+//!   between the halves: byte-identical to one unsplit pass. At a GUI scale that is not whole,
+//!   where the list is drawn rebuilt, split wherever a widget ends.
 //! * With the blur between the halves: the HUD half is blurred, the screen's opaque panel is
 //!   exactly what an unblurred frame shows there.
 //! * Split at 0 (the mod's "Blur HUD" off): the world is blurred, the HUD is not.
@@ -24,7 +25,7 @@ use mc_render::{
     SceneTextures, HEADLESS_FORMAT,
 };
 use mc_ui::font::{FontData, FontRenderer};
-use mc_ui::widget::{DrawList, UiPhase, UiScreenPhase};
+use mc_ui::widget::{DrawList, ScaledResolution, UiPhase, UiScreenPhase};
 
 const W: u32 = 320;
 const H: u32 = 240;
@@ -263,8 +264,26 @@ fn render(
     split: Option<usize>,
     blur: Option<&SharedBlur>,
 ) -> Vec<u8> {
+    render_at(
+        gpu,
+        font,
+        ScaledResolution::new(W, H, 1, false),
+        split,
+        blur,
+    )
+}
+
+/// [`render`] with the GUI at `resolution`.
+fn render_at(
+    gpu: &mut Gpu,
+    font: &mut Option<FontRenderer>,
+    resolution: ScaledResolution,
+    split: Option<usize>,
+    blur: Option<&SharedBlur>,
+) -> Vec<u8> {
     let ui = new_ui(gpu, font);
     let (list, _) = scene(font);
+    ui.borrow_mut().set_resolution(resolution);
     ui.borrow_mut().submit(list);
     ui.borrow_mut().set_split(split);
     let mut phases = PhaseList::new();
@@ -322,6 +341,26 @@ fn a_split_list_draws_exactly_the_pixels_of_one_pass() {
     splits.extend(straddle);
     for at in splits {
         let got = render(&mut gpu, &mut font, Some(at), None);
+        assert!(
+            got == reference,
+            "splitting at vertex {at} of {len} changed the frame"
+        );
+    }
+}
+
+#[test]
+fn a_split_list_draws_the_same_at_a_fractional_scale() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut font = font();
+    let (list, hud_end) = scene(&mut font);
+    let len = list.vertices().len();
+    // 3/4 of a pixel a GUI pixel: the window is too small to be magnified by a taller monitor.
+    let resolution = ScaledResolution::on_monitor(W, H, 1, false, 810);
+    assert!(resolution.is_fractional());
+    let reference = render_at(&mut gpu, &mut font, resolution, None, None);
+    assert!(reference != render(&mut gpu, &mut font, None, None));
+    for at in [0, 6, 30, hud_end, len] {
+        let got = render_at(&mut gpu, &mut font, resolution, Some(at), None);
         assert!(
             got == reference,
             "splitting at vertex {at} of {len} changed the frame"

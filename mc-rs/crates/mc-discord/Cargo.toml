@@ -1,0 +1,25 @@
+[package]
+name        = "mc-discord"
+description = "Discord Rich Presence over the Discord app's local IPC pipe: the activity, its framing and a background worker."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The IPC payloads are JSON. Already in every build of the client; no new crate.
+serde_json.workspace = true
+# Connection changes and Discord's refusals go to the log (never a frame Discord sent: its READY
+# names the player). Already in every build of the client.
+tracing.workspace = true
+# `panic_scope::contain` around the presence's thread, so a bug there ends the presence and not
+# the game. A workspace crate that every build of the client has already.
+mc-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The `link!` import macro of the `windows` crates (a raw-dylib import), for the one kernel32
+# call the standard library lacks (`PeekNamedPipe`) and, in tests, the mock Discord's pipe server.
+# 0.2.1 is already in the graph (windows-core, windows-sys, std's own imports); it has no
+# dependencies and no features, so it adds no crate and changes no other crate's build.
+windows-link = "0.2"

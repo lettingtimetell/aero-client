@@ -214,8 +214,15 @@ fn a_cloned_book_is_one_more_copy_of_the_whole_tag() {
     );
     // java17 throws on a written book without a tag: no result.
     assert_eq!(craft3(slots), None);
-    // 1.8.9 makes one copy per blank book.
-    assert_eq!(craft3_1_8_9(slots), Some(RecipeStack::new(387, 2)));
+    // 1.8.9 makes one copy per blank book (from a tagged book: java18 throws without one too).
+    let mut data = [DynamicSlotData::default(); 9];
+    data[4].book_generation = Some(0);
+    let grid = CraftingGrid::new(3, 3, &slots).unwrap();
+    assert!(matches!(
+        find_matching_vanilla_recipe_dynamic(grid, &data),
+        DynamicRecipeEvaluation::Match(Some(result)) if result.stack == RecipeStack::new(387, 2)
+    ));
+    assert_eq!(craft3_1_8_9(slots), None);
 }
 
 #[test]

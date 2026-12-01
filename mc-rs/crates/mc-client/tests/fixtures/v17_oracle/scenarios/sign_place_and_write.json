@@ -1,0 +1,27 @@
+{
+  "name": "sign_place_and_write",
+  "about": "A sign placed and written, as a vanilla server answers: C08 on the floor, then S36 (the editor opens before the block exists, on a sign of its own), S23 and the new sign's empty S33; lines typed with Enter and Down to move on, the 15-character limit, a backspace; the Done button sends C12 with the four lines; the server's S33. A wall sign closed with Escape.",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 323, "count": 4}],
+  "watch": [[8, 64, 9], [8, 65, 10]],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the floor", "look": [0.0, 60.0], "hold": 2},
+    {"note": "place", "tap": ["use"], "hold": 2},
+    {"note": "the server opens the editor", "in": [{"signEditor": [8, 64, 9]}, {"blockChange": [8, 64, 9, 63, 8]}, {"updateSign": [8, 64, 9], "lines": ["", "", "", ""]}], "hold": 2},
+    {"note": "line 1", "type": "hello", "tap": ["enter"], "hold": 1},
+    {"note": "line 2", "type": "sign", "tap": ["down"], "hold": 1},
+    {"note": "line 3", "type": "line three", "tap": ["down"], "hold": 1},
+    {"note": "line 4: 17 typed, 15 kept, one deleted", "type": "abcdefghijklmnopq", "hold": 1},
+    {"tap": ["backspace"], "hold": 1},
+    {"note": "Done", "button": 0, "hold": 2},
+    {"note": "the server's lines", "in": [{"updateSign": [8, 64, 9], "lines": ["hello", "sign", "line three", "abcdefghijklmn"]}], "hold": 2},
+    {"note": "aim at the wall", "look": [0.0, 0.0], "hold": 2},
+    {"note": "a wall sign", "tap": ["use"], "hold": 2},
+    {"in": [{"signEditor": [8, 65, 10]}, {"blockChange": [8, 65, 10, 68, 2]}, {"updateSign": [8, 65, 10], "lines": ["", "", "", ""]}], "hold": 2},
+    {"type": "wall", "hold": 1},
+    {"note": "closed with Escape", "tap": ["esc"], "hold": 2},
+    {"in": [{"updateSign": [8, 65, 10], "lines": ["wall", "", "", ""]}], "hold": 2}
+  ]
+}

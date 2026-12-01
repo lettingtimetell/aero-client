@@ -23,10 +23,18 @@ use super::super::super::Client;
 
 /// The recording's clock at `time`: its start (Unix milliseconds) plus the replay time.
 /// Pauses are cut out of replay time, so this is the clock the recording client had with its
-/// pauses removed; only differences between two readings matter to the border.
+/// pauses removed; only differences between two readings matter to the border. A
+/// clip reads it as the recording it was cut from did (`ReplayMeta::clock_base`).
 pub(super) fn replay_clock_millis(meta: &ReplayMeta, time: ReplayTime) -> i64 {
+    replay_clock_millis_signed(meta, i64::try_from(time).unwrap_or(i64::MAX))
+}
+
+/// [`replay_clock_millis`] for a time that may be before the file's 0
+/// (a clip's state, applied at the clock its packets had in the recording).
+pub(super) fn replay_clock_millis_signed(meta: &ReplayMeta, time: i64) -> i64 {
     let start = i64::try_from(meta.started_unix_ms).unwrap_or(0);
-    start.saturating_add(i64::try_from(time / 1_000).unwrap_or(i64::MAX))
+    let base = i64::try_from(meta.clock_base).unwrap_or(0);
+    start.saturating_add(base.saturating_add(time).div_euclid(1_000))
 }
 
 impl Client {
@@ -36,7 +44,10 @@ impl Client {
         let Some(playback) = self.tw_play.playback.as_deref() else {
             return;
         };
-        let millis = replay_clock_millis(&playback.meta, time);
+        // A clip's state keeps the clock its packets had.
+        let millis = playback
+            .state_clock
+            .unwrap_or_else(|| replay_clock_millis(&playback.meta, time));
         if let Some(session) = self.session.as_mut() {
             session.state_mut().env.set_replay_clock(Some(millis));
         }

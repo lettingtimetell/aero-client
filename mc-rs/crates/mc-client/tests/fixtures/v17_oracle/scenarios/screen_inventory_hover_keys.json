@@ -1,0 +1,24 @@
+{
+  "name": "screen_inventory_hover_keys",
+  "about": "The keys a container screen reads over the hovered slot: a number key swaps the slot with that hotbar slot (C0E mode 2, also over the hotbar slot itself), the drop key drops one (mode 4) and Ctrl+drop the stack, the drop key over an empty slot and a number key with no slot hovered or with a stack on the cursor do nothing; a middle click on a slot (mode 3); closing with the inventory key.",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 1, "count": 16}, {"slot": 9, "item": 262, "count": 32}, {"slot": 10, "item": 276}, {"slot": 37, "item": 319, "count": 4}],
+  "steps": [
+    {"hold": 2},
+    {"note": "open", "tap": ["inventory"], "hold": 2},
+    {"note": "hotbar 2 over the arrows: swap", "hover": 9, "tap": ["hotbar2"], "hold": 2},
+    {"note": "hotbar 2 over hotbar slot 2 itself", "hover": 37, "tap": ["hotbar2"], "hold": 2},
+    {"note": "drop over the stone: one", "hover": 36, "tap": ["drop"], "hold": 2},
+    {"note": "Ctrl+drop over the stone: the stack", "keys": ["sprint"], "hold": 1},
+    {"keys": ["sprint"], "hover": 36, "tap": ["drop"], "hold": 1},
+    {"hold": 2},
+    {"note": "drop over an empty slot: nothing", "hover": 38, "tap": ["drop"], "hold": 2},
+    {"note": "middle click on the sword: clone (mode 3)", "click": [{"slot": 10, "button": 2}], "hold": 2},
+    {"note": "a number key with no slot hovered: nothing", "hover": -1, "tap": ["hotbar3"], "hold": 2},
+    {"note": "a number key with a stack on the cursor: nothing", "click": [{"slot": 9, "button": 0}], "hold": 2},
+    {"hover": 11, "tap": ["hotbar4"], "hold": 4},
+    {"note": "put it back (past the double-click time)", "click": [{"slot": 9, "button": 0}], "hold": 2},
+    {"note": "close with the inventory key", "tap": ["inventory"], "hold": 3}
+  ]
+}

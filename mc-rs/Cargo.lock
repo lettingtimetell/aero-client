@@ -1668,6 +1668,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libz-sys"
+version = "1.1.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1729,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "mc-assets"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "image",
  "mc-core",
@@ -1745,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "mc-audio"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kira",
  "lewton",
@@ -1760,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "mc-auth"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1784,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "mc-client"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1793,12 +1804,14 @@ dependencies = [
  "clipboard-win",
  "copypasta",
  "dhat",
+ "flate2",
  "image",
  "mc-assets",
  "mc-audio",
  "mc-auth",
  "mc-core",
  "mc-data",
+ "mc-discord",
  "mc-math",
  "mc-media",
  "mc-mods",
@@ -1832,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "mc-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "foldhash",
  "tracing",
@@ -1841,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "mc-data"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mc-core",
  "serde_json",
@@ -1849,8 +1862,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-discord"
+version = "1.1.0"
+dependencies = [
+ "mc-core",
+ "serde_json",
+ "tracing",
+ "windows-link",
+]
+
+[[package]]
 name = "mc-math"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "glam",
  "mc-core",
@@ -1859,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "mc-media"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "image",
  "tracing",
@@ -1870,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mods"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mc-core",
  "mc-version",
@@ -1879,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "mc-nbt"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "mc-core",
@@ -1892,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "mc-parity"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "image",
@@ -1904,6 +1927,7 @@ dependencies = [
  "mc-physics",
  "mc-protocol",
  "mc-render",
+ "mc-version",
  "mc-world",
  "proptest",
  "serde_json",
@@ -1916,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "mc-physics"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mc-core",
  "mc-data",
@@ -1928,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "mc-protocol"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes",
  "bytes",
@@ -1939,6 +1963,7 @@ dependencies = [
  "mc-math",
  "mc-nbt",
  "mc-version",
+ "mc-zlib",
  "proptest",
  "rand 0.8.7",
  "rsa",
@@ -1950,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "mc-render"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1977,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "mc-replay"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "cpal",
@@ -1996,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "mc-shell"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "tempfile",
  "windows",
@@ -2004,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "mc-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -2033,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "mc-update"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "reqwest",
@@ -2051,11 +2076,11 @@ dependencies = [
 
 [[package]]
 name = "mc-version"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "mc-video"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mc-core",
  "mc-render",
@@ -2068,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "mc-world"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "hecs",
@@ -2080,6 +2105,15 @@ dependencies = [
  "proptest",
  "slotmap",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "mc-zlib"
+version = "1.1.0"
+dependencies = [
+ "flate2",
+ "libz-sys",
+ "sha2",
 ]
 
 [[package]]
@@ -4223,6 +4257,12 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

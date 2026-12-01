@@ -1,0 +1,26 @@
+{
+  "name": "window_anvil",
+  "about": "An anvil: right-click, S2D (Repairing, provided), S30, the cursor S2F, an S2F per filled slot and the cost S31 a vanilla server sends, the player's level (S1F); a sword into the first slot (the name field fills and MC|ItemName goes out empty); a key typed before the name field has focus; the field clicked at its right end, a letter typed (MC|ItemName per key), clicked a few pixels in (the cursor lands by font width), another letter, a backspace, a letter; the renamed sword taken (C0E with the predicted stack) and put down; closed with Escape.",
+  "world": "room",
+  "spawn": [12.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 276}, {"experience": [0.0, 30, 1395]}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the anvil", "look": [0.0, 35.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [4, 8, 9], "title": "Repairing", "provided": true}, {"windowItems": [4, 39], "items": [[30, 276, 1]]}, {"slot": -1, "window": -1}, {"slot": 30, "window": 4, "item": 276}, {"windowProperty": [4, 0, 0]}], "hold": 2},
+    {"note": "the sword into the first slot", "click": [{"slot": 30, "button": 0}], "hold": 1},
+    {"click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [4, 1, true]}, {"transaction": [4, 2, true]}], "hold": 1},
+    {"note": "a key before the field has focus", "type": "k", "hold": 1},
+    {"note": "click the field at its right end", "point": [160, 28], "hold": 1},
+    {"type": "x", "hold": 1},
+    {"note": "click 8 pixels into the field", "point": [70, 28], "hold": 1},
+    {"type": "y", "hold": 1},
+    {"tap": ["backspace"], "hold": 1},
+    {"type": "z", "hold": 1},
+    {"note": "take the renamed sword", "click": [{"slot": 2, "button": 0}], "hold": 1},
+    {"click": [{"slot": 30, "button": 0}], "hold": 1},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 3}
+  ]
+}

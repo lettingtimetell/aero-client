@@ -517,7 +517,59 @@ pub static RULES: &[OptionRule] = &[
         Cond::On("desktop_audio"),
         "Needs Record desktop audio on",
     ),
+    // Crosshair: each style shows only its settings.
+    // The Cross sizes its arms and dot; the Star and the image take a scale; an image keeps its
+    // own colors.
+    hide(
+        "crosshair",
+        "length",
+        Cond::ChoiceIn(crate::mods::crosshair::STYLE, &[CROSSHAIR_CROSS]),
+    ),
+    hide(
+        "crosshair",
+        "gap",
+        Cond::ChoiceIn(crate::mods::crosshair::STYLE, &[CROSSHAIR_CROSS]),
+    ),
+    hide(
+        "crosshair",
+        "thickness",
+        Cond::ChoiceIn(crate::mods::crosshair::STYLE, &[CROSSHAIR_CROSS]),
+    ),
+    hide(
+        "crosshair",
+        "dot",
+        Cond::ChoiceIn(crate::mods::crosshair::STYLE, &[CROSSHAIR_CROSS]),
+    ),
+    hide(
+        "crosshair",
+        crate::mods::crosshair::SCALE,
+        Cond::ChoiceIn(
+            crate::mods::crosshair::STYLE,
+            &[CROSSHAIR_STAR, CROSSHAIR_IMAGE],
+        ),
+    ),
+    hide(
+        "crosshair",
+        "color_mode",
+        Cond::ChoiceIn(
+            crate::mods::crosshair::STYLE,
+            &[CROSSHAIR_CROSS, CROSSHAIR_STAR],
+        ),
+    ),
+    hide(
+        "crosshair",
+        "color",
+        Cond::ChoiceIn(
+            crate::mods::crosshair::STYLE,
+            &[CROSSHAIR_CROSS, CROSSHAIR_STAR],
+        ),
+    ),
 ];
+
+/// The crosshair styles, short for the rows above.
+const CROSSHAIR_CROSS: usize = crate::mods::crosshair::STYLE_CROSS;
+const CROSSHAIR_STAR: usize = crate::mods::crosshair::STYLE_STAR;
+const CROSSHAIR_IMAGE: usize = crate::mods::crosshair::STYLE_IMAGE;
 
 /// Named groups.
 pub static GROUPS: &[OptionGroup] = &[
@@ -873,7 +925,15 @@ pub static GROUPS: &[OptionGroup] = &[
     // particle collisions is a performance switch.
     group("particles", "Performance", &["particle_physics"]),
     // Chat: "Symbol shadows" works on all text, with the Chat mod on or off.
-    group("chat", "All text", &[crate::mods::chat::SYMBOL_SHADOWS]),
+    // So does "Unicode font for symbols".
+    group(
+        "chat",
+        "All text",
+        &[
+            crate::mods::chat::SYMBOL_SHADOWS,
+            crate::mods::chat::UNICODE_SYMBOLS,
+        ],
+    ),
     //  Aero Title Screen: "Check for updates" under its own heading, after Main menu and Logo.
     group("aero_title", "Updates", &["check_for_updates"]),
     group("aero_title", "Accounts", &["accounts"]),
@@ -908,12 +968,14 @@ pub static ALWAYS_APPLY: &[(&str, &str)] = &[
     ("replay", "open_viewer"),
     // Symbol shadows apply to all text, with the Chat mod on or off.
     ("chat", crate::mods::chat::SYMBOL_SHADOWS),
+    // So does the unicode font for symbols.
+    ("chat", crate::mods::chat::UNICODE_SYMBOLS),
     // Fog's "Clear water and lava" is read with Fog on or off (its own text
-    // says so; `w4_fog_vignette.rs`), and the Accounts button opens the Accounts screen with the
-    // Aero title screen off (`w21_accounts.rs`). Without them, the settings window told a player
-    // with either mod off that these "apply when you turn it on".
+    // says so; `w4_fog_vignette.rs`). Without it, the settings window told a player with Fog off
+    // that it would "apply when you turn it on". (The Aero title screen's Accounts button was
+    // listed too; the mod is always on now, `settings::ALWAYS_ON`, so none of its settings waits
+    // for it.)
     ("fog", crate::mods::fog::CLEAR_LIQUIDS),
-    ("aero_title", "accounts"),
 ];
 
 /// Whether option `option_id` of `mod_id` works while the mod is off ([`ALWAYS_APPLY`]).
@@ -1455,14 +1517,19 @@ mod tests {
 
     /// The settings that work with their mod off are listed, so the settings
     /// window never says they wait for it: Fog's "Clear water and lava" (the client reads it
-    /// whatever the switch says) and the Accounts button. The Aero title screen's own settings
-    /// (scene, logo, update check) do wait for it.
+    /// whatever the switch says). A mod that is always on (the Aero title screen) is never off,
+    /// so none of its settings is listed.
     #[test]
     fn settings_that_work_with_their_mod_off_are_listed() {
         assert!(applies_while_off("fog", crate::mods::fog::CLEAR_LIQUIDS));
-        assert!(applies_while_off("aero_title", "accounts"));
-        for waits in ["menu_scene", "logo_style", "check_for_updates"] {
-            assert!(!applies_while_off("aero_title", waits), "{waits}");
+        for (mod_id, option_id) in ALWAYS_APPLY {
+            assert!(
+                !crate::settings::is_always_on(mod_id),
+                "{mod_id}.{option_id}: the mod is never off"
+            );
+        }
+        for option in ["accounts", "menu_scene", "logo_style", "check_for_updates"] {
+            assert!(!applies_while_off("aero_title", option), "{option}");
         }
     }
 

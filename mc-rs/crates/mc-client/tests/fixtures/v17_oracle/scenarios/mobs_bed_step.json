@@ -1,0 +1,16 @@
+{
+  "name": "mobs_bed_step",
+  "about": "Zombies knocked into the edge world's step strip on a 1.7.10 client, whose living step height is 0.5: one stops against the side of the bed (0.5625 high; 1.8.9's 0.6 would climb it), one steps onto the bottom slab (0.5 high); then both are knocked again.",
+  "world": "edge",
+  "spawn": [8.5, 64.0, 20.5, 0.0, 0.0],
+  "setup": [
+    {"spawnMob": [670, 54, 12.5, 64.0, 25.0, 0.0]},
+    {"spawnMob": [671, 54, 10.5, 64.0, 25.0, 0.0]}
+  ],
+  "watchEntities": [670, 671],
+  "steps": [
+    {"hold": 3},
+    {"note": "knocked toward the bed and the slab", "in": [{"velocity": [0.0, 0.0, 0.4], "entity": 670}, {"velocity": [0.0, 0.0, 0.4], "entity": 671}], "hold": 15},
+    {"note": "again", "in": [{"velocity": [0.0, 0.1, 0.3], "entity": 670}, {"velocity": [0.0, 0.1, 0.3], "entity": 671}], "hold": 15}
+  ]
+}

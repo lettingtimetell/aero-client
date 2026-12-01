@@ -1,0 +1,16 @@
+{
+  "name": "boat_void",
+  "about": "A boat falls out of the world under its rider: below y -64 it dies in its own update, and the rider, whose turn comes right after, only lets go of it that tick (no packet), then falls on alone; a second boat, left by the player, dies alone.",
+  "world": "boat_void",
+  "spawn": [3.5, 64.0, 3.5, 0.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 8.5, -60.0, 8.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 12.5, -61.0, 8.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701],
+  "steps": [
+    {"hold": 2},
+    {"note": "seated", "in": [{"attach": [77, 701]}, {"attach": [77, 700]}, {"posLook": [8.5, -60.5, 8.5, 0.0, 0.0]}], "hold": 4},
+    {"note": "row in the air", "keys": ["forward", "jump"], "hold": 22}
+  ]
+}

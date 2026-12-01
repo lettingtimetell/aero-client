@@ -1,0 +1,24 @@
+{
+  "name": "mobs_falling_kinds",
+  "about": "The class rules of a 1.7.10 client's mob travel, mobs left in the air over the edge world's floor: a chicken and a blaze fall slowly (x0.6 of a falling motion), a bat (its watched hanging bit clear) falls and keeps 0.6 of its motion, a hanging bat holds its snapped height, a ghast and a squid move only by their motion (no gravity), a wither keeps 0.6 of its motion before its fall, an unsaddled horse and a zombie fall as any mob, and a zombie in the lava pool takes the lava branch. Then a few knocks (S12).",
+  "world": "edge",
+  "spawn": [-3.5, 64.0, 22.5, 0.0, 0.0],
+  "setup": [
+    {"spawnMob": [630, 93, -14.5, 70.0, 28.5, 0.0]},
+    {"spawnMob": [631, 61, -12.5, 70.0, 28.5, 0.0]},
+    {"spawnLiving": [632, 65, -10.5, 70.0, 28.5, 0.0], "meta": [[16, 0, 0]]},
+    {"spawnLiving": [633, 65, -8.5, 70.0, 28.5, 0.0], "meta": [[16, 0, 1]]},
+    {"spawnMob": [634, 56, -3.0, 72.0, 28.5, 0.0]},
+    {"spawnLiving": [635, 100, -14.5, 70.0, 30.5, 0.0], "meta": [[16, 2, 0], [19, 0, 0]]},
+    {"spawnMob": [636, 94, -11.5, 70.0, 30.5, 0.0]},
+    {"spawnMob": [637, 54, -8.5, 70.0, 30.5, 0.0]},
+    {"spawnMob": [638, 54, -0.5, 63.5, 15.5, 0.0]},
+    {"spawnMob": [640, 64, -5.5, 74.0, 30.5, 0.0]}
+  ],
+  "watchEntities": [630, 631, 632, 633, 634, 635, 636, 637, 638, 640],
+  "steps": [
+    {"hold": 3},
+    {"hold": 20},
+    {"note": "knocks", "in": [{"velocity": [0.1, -0.05, 0.0], "entity": 634}, {"velocity": [0.0, 0.0, -0.2], "entity": 636}, {"velocity": [0.0, 0.4, 0.0], "entity": 630}, {"velocity": [0.0, 0.4, 0.0], "entity": 631}, {"velocity": [0.2, 0.3, 0.0], "entity": 632}], "hold": 25}
+  ]
+}

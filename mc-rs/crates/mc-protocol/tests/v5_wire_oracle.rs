@@ -11,9 +11,8 @@
 //! * decoding the Java bytes gives the expected packet and consumes the frame exactly;
 //! * decoding then encoding reproduces the Java bytes.
 //!
-//! Gzip NBT (item stacks, S35) is compared as Java writes it except for the deflate body: the
-//! ten-byte gzip header, the CRC-32/size trailer and the inflated NBT bytes must be identical,
-//! and every byte outside the blob too. Only the compressed body may differ.
+//! Gzip NBT (item stacks, S35) is compared byte for byte like everything else: the deflate data
+//! inside each blob is the JDK's (`mc_zlib`), not only its inflated NBT.
 //!
 //! Chunk packets also check the inflated arrays against what Java's `readPacketData` produced
 //! (`*.inflated.bin`). `decode.tsv` holds hand-written bodies with Java's verdict and Java's own
@@ -40,7 +39,7 @@ use mc_protocol::v5::s2c as s5;
 use mc_protocol::v5::{C2SPlay5, S2CPlay5};
 use mc_protocol::{Angle, ItemStack, Packet, PacketBuffer};
 use uuid::Uuid;
-use v5_support::unhex;
+use v5_support::{assert_wire_eq, unhex};
 
 // ---- fixtures ---------------------------------------------------------------------------------
 
@@ -101,15 +100,6 @@ fn load_frames() -> BTreeMap<String, Frame> {
 }
 
 // ---- comparison ---------------------------------------------------------------------------
-
-/// [`v5_support::assert_wire_eq`], reporting (in `--nocapture` runs) which frames rely on the
-/// deflate-body exemption.
-fn assert_wire_eq(name: &str, ours: &[u8], java: &[u8]) {
-    let relaxed = v5_support::assert_wire_eq(name, ours, java);
-    if relaxed > 0 {
-        println!("{name}: {relaxed} gzip blob(s) equal after inflating");
-    }
-}
 
 fn encode_frame<P: Packet>(packet: &P) -> Vec<u8> {
     let mut buf = PacketBuffer::new();
@@ -213,6 +203,127 @@ fn book() -> ItemStack {
     ItemStack {
         item_id: 387,
         count: 1,
+        damage: 0,
+        nbt: Some(java_order(tag)),
+    }
+}
+
+/// `ItemStack.addEnchantment` appends `{id, lvl}` (both shorts) to the `ench` list.
+fn enchanted_bow() -> ItemStack {
+    let ench = |id: i16, lvl: i16| {
+        let mut e = NbtCompound::new();
+        e.insert("id", Nbt::Short(id));
+        e.insert("lvl", Nbt::Short(lvl));
+        Nbt::Compound(e)
+    };
+    let mut tag = NbtCompound::new();
+    tag.insert(
+        "ench",
+        Nbt::list(vec![ench(48, 5), ench(49, 2), ench(51, 1)]),
+    );
+    ItemStack {
+        item_id: 261,
+        count: 1,
+        damage: 0,
+        nbt: Some(java_order(tag)),
+    }
+}
+
+/// `setStackDisplayName` then `setRepairCost(1)`.
+fn named_helmet() -> ItemStack {
+    let mut display = NbtCompound::new();
+    display.insert("Name", Nbt::String("Helmet of \u{a7}6Gold".into()));
+    let mut tag = NbtCompound::new();
+    tag.insert("display", Nbt::Compound(display));
+    tag.insert("RepairCost", Nbt::Int(1));
+    ItemStack {
+        item_id: 310,
+        count: 1,
+        damage: 5,
+        nbt: Some(java_order(tag)),
+    }
+}
+
+/// Twelve pages of words (2-, 3- and 4-byte UTF-8), each until it holds 200 UTF-16 units.
+fn unicode_book() -> ItemStack {
+    let words = [
+        "Gr\u{fc}\u{df}e",
+        "\u{20ac}uro",
+        "\u{4e2d}\u{6587}",
+        "\u{1f600}",
+        "\u{a7}aGreen",
+        "plain text",
+        "na\u{ef}ve",
+        "\u{3a9}",
+    ];
+    let mut pages = Vec::new();
+    for i in 0..12 {
+        let mut page = String::new();
+        let mut j = 0;
+        while page.encode_utf16().count() < 200 {
+            page.push_str(words[(i + j) % words.len()]);
+            page.push(' ');
+            j += 1;
+        }
+        pages.push(Nbt::String(page));
+    }
+    let mut tag = NbtCompound::new();
+    tag.insert("pages", Nbt::list(pages));
+    ItemStack {
+        item_id: 386,
+        count: 1,
+        damage: 0,
+        nbt: Some(java_order(tag)),
+    }
+}
+
+/// Fifty pages of 256 letters and spaces from `seed = seed * 1103515245 + 12345` (Java `int`).
+fn long_book() -> ItemStack {
+    let mut seed: i32 = 12345;
+    let mut pages = Vec::new();
+    for _ in 0..50 {
+        let mut page = String::new();
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let r = ((seed as u32) >> 16) & 0x7FFF;
+            page.push(if r.is_multiple_of(6) {
+                ' '
+            } else {
+                char::from(b'a' + (r % 26) as u8)
+            });
+        }
+        pages.push(Nbt::String(page));
+    }
+    let mut tag = NbtCompound::new();
+    tag.insert("pages", Nbt::list(pages));
+    tag.insert("title", Nbt::String("Long".into()));
+    tag.insert("author", Nbt::String("Alex".into()));
+    ItemStack {
+        item_id: 387,
+        count: 1,
+        damage: 0,
+        nbt: Some(java_order(tag)),
+    }
+}
+
+fn firework() -> ItemStack {
+    let mut explosion = NbtCompound::new();
+    explosion.insert("Type", Nbt::Byte(1));
+    explosion.insert(
+        "Colors",
+        Nbt::IntArray(vec![0xFF_0000, 0x00_FF00, 0x1E_1B1B]),
+    );
+    explosion.insert("FadeColors", Nbt::IntArray(vec![0xFF_FFFF]));
+    explosion.insert("Flicker", Nbt::Byte(1));
+    explosion.insert("Trail", Nbt::Byte(0));
+    let mut fireworks = NbtCompound::new();
+    fireworks.insert("Flight", Nbt::Byte(2));
+    fireworks.insert("Explosions", Nbt::list(vec![Nbt::Compound(explosion)]));
+    let mut tag = NbtCompound::new();
+    tag.insert("Fireworks", Nbt::Compound(fireworks));
+    ItemStack {
+        item_id: 401,
+        count: 3,
         damage: 0,
         nbt: Some(java_order(tag)),
     }
@@ -504,6 +615,10 @@ fn expected() -> Vec<(&'static str, Expected)> {
         placement(-1, 255, -1, 255, None, (0, 0, 0)),
     ));
     out.push((
+        "c08_use_enchanted_bow",
+        placement(-1, 255, -1, 255, Some(enchanted_bow()), (0, 0, 0)),
+    ));
+    out.push((
         "c09_held",
         C2S(C2SPlay5::HeldItemChange(c5::HeldItemChange { slot_id: 5 })),
     ));
@@ -584,6 +699,17 @@ fn expected() -> Vec<(&'static str, Expected)> {
             })),
         ),
         (
+            "c0e_click_named",
+            C2S(C2SPlay5::ClickWindow(c5::ClickWindow {
+                window_id: 0,
+                slot_id: 5,
+                used_button: 0,
+                action_number: 7,
+                mode: 0,
+                clicked_item: Some(named_helmet()),
+            })),
+        ),
+        (
             "c0f_confirm_accept",
             C2S(C2SPlay5::ConfirmTransaction(c5::ConfirmTransaction {
                 window_id: 1,
@@ -623,6 +749,33 @@ fn expected() -> Vec<(&'static str, Expected)> {
                 c5::CreativeInventoryAction {
                     slot_id: -1,
                     stack: None,
+                },
+            )),
+        ),
+        (
+            "c10_creative_unicode_book",
+            C2S(C2SPlay5::CreativeInventoryAction(
+                c5::CreativeInventoryAction {
+                    slot_id: 38,
+                    stack: Some(unicode_book()),
+                },
+            )),
+        ),
+        (
+            "c10_creative_long_book",
+            C2S(C2SPlay5::CreativeInventoryAction(
+                c5::CreativeInventoryAction {
+                    slot_id: 39,
+                    stack: Some(long_book()),
+                },
+            )),
+        ),
+        (
+            "c10_creative_firework",
+            C2S(C2SPlay5::CreativeInventoryAction(
+                c5::CreativeInventoryAction {
+                    slot_id: 40,
+                    stack: Some(firework()),
                 },
             )),
         ),
@@ -1603,7 +1756,6 @@ fn decode_vectors_follow_javas_verdict_and_re_encode() {
                     let bytes = bytes.unwrap_or_else(|e| {
                         panic!("{name}: java re-encodes, our write failed: {e}")
                     });
-                    // Gzip NBT may differ only in its deflate body.
                     assert_wire_eq(name, &bytes, &unhex(reencoded));
                 }
             }

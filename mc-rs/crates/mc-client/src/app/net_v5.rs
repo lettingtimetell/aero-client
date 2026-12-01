@@ -126,6 +126,8 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use mc_protocol::connection::LoginOutcome;
     use mc_protocol::play::{s2c as s2c47, S2CPlay};
     use mc_protocol::v5::{s2c, S2CPlay5};
@@ -495,5 +497,279 @@ mod tests {
         }
         assert_eq!(phase(&client), Phase::Playing);
         assert!(stone_at_y64(&client), "the capture's chunk was applied");
+    }
+
+    /// What java17's handlers leave on the client after a protocol-5 recording.
+    ///
+    /// Columns: each S26 column and each ground-up S21 with sections is loaded; a ground-up S21
+    /// without any unloads its column (`NetHandlerPlayClient.handleChunkData` :598-614).
+    ///
+    /// Entities in the world: S0C, S0E, S0F, S10 and S11 add one; S13 removes them, and so does
+    /// S0D (`handleCollectItem` :680). An S01 starts a new world, and so does an S07 to another
+    /// dimension (`handleRespawn` :851-861). An S07 to the same dimension keeps them:
+    /// `Minecraft.setDimensionAndSpawnPlayer` calls `WorldClient.removeAllEntities`, which drops
+    /// only the unloaded and the dead ones (`WorldClient.java:298-354`).
+    ///
+    /// An unloaded column takes the entities inside it out of the world, but
+    /// `WorldClient.onEntityRemoved` (:181-203) keeps each live one known by its id and queues it
+    /// to spawn again once its column is back. Without positions the model cannot tell which
+    /// entities were inside, so every id alive at an unload is uncertain until an S13 or S0D
+    /// removes it or a spawn adds it again. The entities are `None` when any id is still
+    /// uncertain at the end.
+    fn recorded_world_v5(
+        capture: &mc_parity::Capture,
+    ) -> (HashSet<(i32, i32)>, Option<HashSet<i32>>) {
+        use mc_parity::replay::{decode_frame_for, Decoded};
+
+        let mut columns = HashSet::new();
+        let mut entities = HashSet::new();
+        let mut uncertain = HashSet::new();
+        let mut dimension = None;
+        for frame in capture.frames_in(mc_parity::Direction::Clientbound) {
+            if frame.state != mc_protocol::State::Play {
+                continue;
+            }
+            let Ok(outcome) = decode_frame_for(GameVersion::V1_7_10, frame) else {
+                continue;
+            };
+            let Decoded::PlayClientboundV5(packet) = outcome.packet else {
+                continue;
+            };
+            match *packet {
+                S2CPlay5::JoinGame(join) => {
+                    columns.clear();
+                    entities.clear();
+                    uncertain.clear();
+                    dimension = Some(i32::from(join.dimension));
+                }
+                S2CPlay5::Respawn(respawn) if dimension != Some(respawn.dimension) => {
+                    columns.clear();
+                    entities.clear();
+                    uncertain.clear();
+                    dimension = Some(respawn.dimension);
+                }
+                S2CPlay5::MapChunkBulk(bulk) => {
+                    columns.extend(bulk.columns.iter().map(|c| (c.chunk_x, c.chunk_z)));
+                }
+                S2CPlay5::ChunkData(chunk) if chunk.ground_up_continuous => {
+                    if chunk.primary_bit_mask != 0 {
+                        columns.insert((chunk.chunk_x, chunk.chunk_z));
+                    } else if columns.remove(&(chunk.chunk_x, chunk.chunk_z)) {
+                        uncertain.extend(entities.iter().copied());
+                    }
+                }
+                S2CPlay5::SpawnPlayer(s2c::SpawnPlayer { entity_id, .. })
+                | S2CPlay5::SpawnObject(s2c::SpawnObject { entity_id, .. })
+                | S2CPlay5::SpawnMob(s2c::SpawnMob { entity_id, .. })
+                | S2CPlay5::SpawnPainting(s2c::SpawnPainting { entity_id, .. })
+                | S2CPlay5::SpawnExperienceOrb(s2c::SpawnExperienceOrb { entity_id, .. }) => {
+                    entities.insert(entity_id);
+                    uncertain.remove(&entity_id);
+                }
+                S2CPlay5::DestroyEntities(destroy) => {
+                    for id in &destroy.entity_ids {
+                        entities.remove(id);
+                        uncertain.remove(id);
+                    }
+                }
+                S2CPlay5::CollectItem(collect) => {
+                    entities.remove(&collect.collected_entity_id);
+                    uncertain.remove(&collect.collected_entity_id);
+                }
+                _ => {}
+            }
+        }
+        (columns, uncertain.is_empty().then_some(entities))
+    }
+
+    /// A real 1.7.10 recording and what java17's handlers leave after it ([`recorded_world_v5`]).
+    struct RealRecording {
+        path: std::path::PathBuf,
+        capture: mc_parity::Capture,
+        columns: HashSet<(i32, i32)>,
+        /// `None` when the model cannot tell them.
+        entities: Option<HashSet<i32>>,
+    }
+
+    /// Every 1.7.10 play session in `MC_V5_CAPTURES_DIR`: the `.mccap` files whose header says
+    /// protocol 5 (as `MC_CAPTURE` writes them on a 1.7.10 connection) and that reach the Play
+    /// state, in name order. The recordings are private: without the variable this is empty and
+    /// the tests skip, but a folder that holds none fails them (a `.mc5cap` file has to be
+    /// re-recorded into a `.mccap` first).
+    fn real_recordings_v5() -> Vec<RealRecording> {
+        let Some(dir) = std::env::var_os("MC_V5_CAPTURES_DIR") else {
+            eprintln!("skip: MC_V5_CAPTURES_DIR is not set");
+            return Vec::new();
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("MC_V5_CAPTURES_DIR")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|x| x == "mccap"))
+            .collect();
+        paths.sort();
+        let recordings: Vec<RealRecording> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let capture = mc_parity::Capture::read_file(&path).expect("a readable capture");
+                let plays = capture.meta.protocol == 5
+                    && capture
+                        .frames()
+                        .iter()
+                        .any(|frame| frame.state == mc_protocol::State::Play);
+                if !plays {
+                    eprintln!("not a 1.7.10 play session: {}", path.display());
+                    return None;
+                }
+                let (columns, entities) = recorded_world_v5(&capture);
+                Some(RealRecording {
+                    path,
+                    capture,
+                    columns,
+                    entities,
+                })
+            })
+            .collect();
+        assert!(
+            !recordings.is_empty(),
+            "MC_V5_CAPTURES_DIR holds no .mccap of a 1.7.10 play session"
+        );
+        recordings
+    }
+
+    /// The columns of `session`'s world are the ones java17 leaves after `recording`, and so are
+    /// its entities when the model can tell them ([`recorded_world_v5`]).
+    fn assert_recorded_world(session: &Session, recording: &RealRecording) {
+        let name = recording.path.display();
+        let loaded: HashSet<(i32, i32)> = session
+            .state()
+            .world
+            .loaded_chunks()
+            .map(|(pos, _)| (pos.x, pos.z))
+            .collect();
+        assert_eq!(loaded, recording.columns, "{name}: columns");
+        if let Some(entities) = &recording.entities {
+            let tracked: HashSet<i32> = session.state().entities.iter().map(|(id, _)| id).collect();
+            assert_eq!(&tracked, entities, "{name}: entities");
+        }
+    }
+
+    /// Every real 1.7.10 recording ([`real_recordings_v5`]) plays end to end through `--replay`:
+    /// delivered whole on the first frame and applied by the ticks, 1001 packets a drain, it
+    /// leaves the columns and entities java17's handlers leave and the player on solid ground.
+    #[test]
+    fn real_1_7_10_recordings_replay_end_to_end() {
+        for recording in &real_recordings_v5() {
+            replay_end_to_end(recording);
+        }
+    }
+
+    /// [`real_1_7_10_recordings_replay_end_to_end`] for one recording.
+    fn replay_end_to_end(recording: &RealRecording) {
+        use mc_render::{GameSettings, InputState, ShellApp, TickCtx};
+
+        let Some((mut client, _dir)) = client() else {
+            return;
+        };
+        client.config.replay = Some(recording.path.clone());
+        // The whole recording on the first frame: the ticks' drains pace it.
+        client.config.replay_step_micros = u64::MAX;
+        client.open_replay("", 0);
+        let session = client.session.as_ref().expect("a replay session");
+        assert_eq!(session.version(), GameVersion::V1_7_10);
+        let replayed = session
+            .replay_source()
+            .expect("a replay")
+            .summary()
+            .replayed;
+
+        let mut camera = Camera::default();
+        let mut input = InputState::new();
+        let mut settings = GameSettings::default();
+        let ticks = (replayed / crate::session::v5::PACKETS_PER_DRAIN) as u64 + 40;
+        for tick in 0..ticks {
+            ShellApp::before_ticks(&mut client, &mut camera);
+            ShellApp::tick(
+                &mut client,
+                &mut TickCtx {
+                    input: &mut input,
+                    settings: &mut settings,
+                    camera: &mut camera,
+                    tick,
+                },
+            );
+        }
+        let session = client.session.as_ref().expect("session");
+        let name = recording.path.display();
+        println!(
+            "{name}: {replayed} packets, {} columns, {:?} entities",
+            recording.columns.len(),
+            recording.entities.as_ref().map(HashSet::len)
+        );
+        assert_eq!(session.phase(), &Phase::Playing, "{name}");
+        assert!(
+            session
+                .replay_source()
+                .is_some_and(crate::net::ReplaySource::is_exhausted),
+            "{name}"
+        );
+        assert_recorded_world(session, recording);
+        let player = session.predictor().expect("the player").state.pos;
+        let below = mc_math::BlockPos::new(
+            player.x.floor() as i32,
+            (player.y - 0.5).floor() as i32,
+            player.z.floor() as i32,
+        );
+        assert_ne!(
+            session.state().world.block_at(below),
+            mc_data::BlockState::AIR,
+            "{name}: the player stands on the recorded ground"
+        );
+    }
+
+    /// The same real recordings watched with the Replay mod: each clientbound packet's protocol-5
+    /// bytes as an Aero replay record (the keep-alives and the kick left out, which the recorder
+    /// never sees). Seeking to the end leaves the world java17's handlers leave.
+    #[test]
+    fn real_1_7_10_recordings_play_back_as_aero_replays() {
+        for recording in &real_recordings_v5() {
+            watch_as_aero_replay(recording);
+        }
+    }
+
+    /// [`real_1_7_10_recordings_play_back_as_aero_replays`] for one recording.
+    fn watch_as_aero_replay(recording: &RealRecording) {
+        use mc_replay::{Record, ReplayMeta, StreamId};
+
+        let Some((mut client, _dir)) = client() else {
+            return;
+        };
+        let records: Vec<Record> = recording
+            .capture
+            .frames_in(mc_parity::Direction::Clientbound)
+            .filter(|frame| frame.state == mc_protocol::State::Play)
+            .filter(|frame| !matches!(frame.packet_id(), Some(0x00 | 0x40)))
+            .map(|frame| Record {
+                time: frame.micros,
+                stream: StreamId::Packet,
+                payload: frame.payload.clone(),
+            })
+            .collect();
+        let duration = records.last().map_or(0, |record| record.time) + 1;
+        let meta = ReplayMeta {
+            protocol: GameVersion::V1_7_10.protocol(),
+            duration,
+            ..ReplayMeta::default()
+        };
+        let packets = records.len();
+        client.replay_open_records(meta, records).expect("opens");
+        client.replay_render_at(duration);
+
+        let session = client.session.as_ref().expect("the replay's session");
+        let name = recording.path.display();
+        println!("{name}: {packets} records watched");
+        assert_eq!(session.version(), GameVersion::V1_7_10);
+        assert_eq!(session.phase(), &Phase::Playing, "{name}");
+        assert_recorded_world(session, recording);
+        client.replay_close();
     }
 }

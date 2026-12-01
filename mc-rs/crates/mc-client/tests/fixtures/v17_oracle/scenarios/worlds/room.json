@@ -1,0 +1,13 @@
+{
+  "about": "One chunk column (x and z in [0, 15]) for screens and the things on a wall: a stone floor whose top face is y = 64, a 4-high stone wall whose north face is z = 11, and in front of the wall at z = 10 a chest (x 1, facing north), a furnace (x 3, facing north), a crafting table (x 5), an anvil (x 12) and an enchanting table (x 14).",
+  "chunks": [0, 0],
+  "boxes": [
+    [0, 60, 0, 15, 63, 15, 1],
+    [0, 64, 11, 15, 67, 11, 1],
+    [1, 64, 10, 1, 64, 10, 54, 2],
+    [3, 64, 10, 3, 64, 10, 61, 2],
+    [5, 64, 10, 5, 64, 10, 58],
+    [12, 64, 10, 12, 64, 10, 145, 0],
+    [14, 64, 10, 14, 64, 10, 116]
+  ]
+}

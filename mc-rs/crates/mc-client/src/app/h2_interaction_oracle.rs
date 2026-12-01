@@ -9,6 +9,11 @@
 //! changes (C09), the drop key and pick block (C10 in creative).
 //! `generate-interaction-diff.ps1` writes the fixture, in the movement oracle's format.
 //!
+//! A second fixture, from `javaref/PredictionDiffRef.java` (`generate-interaction-diff.ps1
+//! -Main PredictionDiffRef`), holds the clicks whose client-side prediction shows on the wire
+//! later: an animal's breeding age and love, a horse's temper and golden food, a tamed wolf's
+//! meat, and the state a placed block gets.
+//!
 //! This replays the same frames through the real Rust client exactly as the shell does
 //! (`mc-render/src/shell.rs`), the way `h1_movement_oracle` does: render-time look on the
 //! predictor, device edges through `KeyBindings::set_state_when_input_allowed` gated by
@@ -42,6 +47,10 @@ use mc_render::{ShellApp, TickCtx};
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/h2_interaction/interaction_diff.bin"
+);
+const PREDICTION_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/h2_interaction/prediction_diff.bin"
 );
 /// The movement oracle's format (`MovementDiffRef.Writer`).
 const MAGIC: &[u8; 8] = b"MCH1DF01";
@@ -175,11 +184,11 @@ fn read_state(r: &mut Reader<'_>) -> State {
     }
 }
 
-fn load_fixture() -> Option<Fixture> {
-    let bytes = match std::fs::read(FIXTURE) {
+fn load_fixture(path: &str) -> Option<Fixture> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("skip: no interaction differential fixture at {FIXTURE}: {error}");
+            eprintln!("skip: no interaction differential fixture at {path}: {error}");
             return None;
         }
     };
@@ -613,9 +622,10 @@ fn replay(fixture: &Fixture, scenario: &Scenario) -> Option<Outcome> {
     Some(outcome)
 }
 
-/// Replay the named scenarios; panic with each one's first packet and first state divergence.
-fn check(names: &[&str]) {
-    let Some(fixture) = load_fixture() else {
+/// Replay the named scenarios of the fixture at `path`; panic with each one's first packet and
+/// first state divergence.
+fn check(path: &str, names: &[&str]) {
+    let Some(fixture) = load_fixture(path) else {
         return;
     };
     let only = std::env::var("H2_ONLY").ok();
@@ -658,19 +668,19 @@ fn check(names: &[&str]) {
 
 /// One test per fixture scenario, so the runner parallelises them and a failure names its case.
 macro_rules! scenarios {
-    ($($test:ident => $name:literal,)+) => {
+    ($fixture:expr, $every:ident; $($test:ident => $name:literal,)+) => {
         $(
             #[test]
             fn $test() {
-                check(&[$name]);
+                check($fixture, &[$name]);
             }
         )+
 
         /// Every scenario the Java oracle wrote has a test above (a new scenario cannot be
         /// silently skipped), and every test names a scenario the fixture has.
         #[test]
-        fn every_fixture_scenario_is_replayed() {
-            let Some(fixture) = load_fixture() else {
+        fn $every() {
+            let Some(fixture) = load_fixture($fixture) else {
                 return;
             };
             let mut declared = vec![$($name),+];
@@ -684,6 +694,7 @@ macro_rules! scenarios {
 }
 
 scenarios! {
+    FIXTURE, every_fixture_scenario_is_replayed;
     dig_break_and_continue => "dig_break_and_continue",
     dig_release_look_away_retarget => "dig_release_look_away_retarget",
     dig_hotbar_switch_mid_dig => "dig_hotbar_switch_mid_dig",
@@ -708,4 +719,14 @@ scenarios! {
     right_click_items_on_a_wall => "right_click_items_on_a_wall",
     items_on_their_blocks => "items_on_their_blocks",
     sprint_attacks_on_objects => "sprint_attacks_on_objects",
+}
+
+scenarios! {
+    PREDICTION_FIXTURE, every_prediction_scenario_is_replayed;
+    breeding_cooldown_adults => "breeding_cooldown_adults",
+    love_ends_with_the_cooldown => "love_ends_with_the_cooldown",
+    untamed_horse_at_full_temper => "untamed_horse_at_full_temper",
+    golden_food_on_a_cooldown_horse => "golden_food_on_a_cooldown_horse",
+    tamed_wolf_meat => "tamed_wolf_meat",
+    redstone_torch_on_a_wall => "redstone_torch_on_a_wall",
 }

@@ -288,11 +288,12 @@ impl ParticleSystem {
     /// the unconditional pass for `ignore_range` particles or the 16-block range check plus the
     /// (possibly demoted) density check.
     ///
-    /// `cam_pos` is the render-view entity's **feet** position — vanilla measures
+    /// `cam_pos` is the render-view entity's raw tick position — vanilla measures
     /// `mc.getRenderViewEntity().posX/posY/posZ - coord` against `256.0`
-    /// (`RenderGlobal.java:2081-2098`), i.e. the raw tick position, not the interpolated camera
-    /// eye, which is `+1.62` in Y. Do **not** pass [`crate::frame::Camera::pos`]; every
-    /// production caller passes `Predictor::state.pos`.
+    /// (`RenderGlobal.java:2081-2098`), not the interpolated camera. Do **not** pass
+    /// [`crate::frame::Camera::pos`]. In 1.8.9 that `posY` is the **feet** (the player's
+    /// `Predictor::state.pos`, 1.62 below its eye); a 1.7.10 player's `posY` is its eye (java17
+    /// `RenderGlobal.doSpawnParticle`), which a 1.7.10 session passes.
     #[must_use]
     pub fn should_spawn(
         &mut self,
@@ -527,6 +528,33 @@ impl ParticleSystem {
         strength: f32,
         affected_blocks: &[BlockPos],
     ) -> usize {
+        // java: `EnumParticleTypes` flags all three explosion types `shouldIgnoreRange`
+        // (`EXPLOSION_NORMAL("explode", 0, true)`), so `doExplosionB`'s per-block debris spawns
+        // at any distance and particle setting; only its SMOKE_NORMAL is range- and
+        // density-gated (`RenderGlobal.spawnEntityFX:2084-2091`). With the smoke's gate, TNT
+        // beyond 16 blocks, or a third of it on "Decreased", would show no debris.
+        self.spawn_explosion_effects_ranged(
+            world,
+            cam_pos,
+            origin,
+            strength,
+            affected_blocks,
+            |id| matches!(id, EXPLOSION_NORMAL | EXPLOSION_LARGE | EXPLOSION_HUGE),
+        )
+    }
+
+    /// [`Self::spawn_explosion_effects`] with the caller's range rule: `ignores_range(id)` says
+    /// which of the burst's particles skip the 16-block and particle-setting checks, for a game
+    /// version whose rule is not this type table's.
+    pub fn spawn_explosion_effects_ranged(
+        &mut self,
+        world: &World,
+        cam_pos: DVec3,
+        origin: DVec3,
+        strength: f32,
+        affected_blocks: &[BlockPos],
+        ignores_range: impl Fn(i32) -> bool,
+    ) -> usize {
         mc_core::profile_scope!("particles.spawn_explosion");
         // Java's client-side Explosion constructor hard-codes isSmoking=true. The origin branch
         // chooses HUGE for strength >= 2, otherwise LARGE; the first offset is passed as the
@@ -546,6 +574,7 @@ impl ParticleSystem {
             origin,
             DVec3::new(1.0, 0.0, 0.0),
             burst,
+            ignores_range(origin_id),
         ) {
             added += 1;
         }
@@ -587,6 +616,7 @@ impl ParticleSystem {
                 midpoint,
                 velocity,
                 burst,
+                ignores_range(EXPLOSION_NORMAL),
             ) {
                 added += 1;
             }
@@ -597,6 +627,7 @@ impl ParticleSystem {
                 block_pos,
                 velocity,
                 burst,
+                ignores_range(SMOKE_NORMAL),
             ) {
                 added += 1;
             }
@@ -607,8 +638,12 @@ impl ParticleSystem {
     }
 
     /// Constructs one of the four no-argument families used by an explosion after applying the
-    /// same density/range gate as `RenderGlobal.spawnParticle`. `burst` is the burst's attempt
-    /// count, for the particles mod's burst limit.
+    /// same density/range gate as `RenderGlobal.spawnParticle`, skipping the range and setting
+    /// checks when `ignore_range`. `burst` is the burst's attempt count, for the particles mod's
+    /// burst limit.
+    // Eight with `self`: the world, the gate's position and range flag, the particle's id,
+    // position and speed, and the burst count.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_explosion_particle(
         &mut self,
         world: &World,
@@ -617,16 +652,8 @@ impl ParticleSystem {
         pos: DVec3,
         speed: DVec3,
         burst: usize,
+        ignore_range: bool,
     ) -> bool {
-        // java: `EnumParticleTypes` flags all three explosion types `shouldIgnoreRange`
-        // (`EXPLOSION_NORMAL("explode", 0, true)`), so `doExplosionB`'s per-block debris spawns
-        // at any distance and particle setting; only its SMOKE_NORMAL is range- and
-        // density-gated (`RenderGlobal.spawnEntityFX:2084-2091`). The debris used to take the smoke's gate, so TNT beyond 16 blocks, or a
-        // third of it on "Decreased", showed no debris.
-        let ignore_range = matches!(
-            particle_id,
-            EXPLOSION_NORMAL | EXPLOSION_LARGE | EXPLOSION_HUGE
-        );
         if !self.should_spawn(ignore_range, cam_pos, pos) {
             return false;
         }

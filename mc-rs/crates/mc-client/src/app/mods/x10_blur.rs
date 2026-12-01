@@ -662,7 +662,7 @@ mod tests {
                 z: 0,
                 yaw: mc_protocol::Angle(0),
                 pitch: mc_protocol::Angle(0),
-                head_pitch: mc_protocol::Angle(0),
+                head_yaw: mc_protocol::Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,

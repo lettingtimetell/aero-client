@@ -17,8 +17,7 @@ use crate::screens::container::stack_ext::ItemStack;
 impl Container {
     /// java17: `ContainerPlayer.onCraftMatrixChanged` / `ContainerWorkbench.onCraftMatrixChanged`,
     /// which always write the manager's result, nothing included: a result a server wrote into
-    /// the slot (a window resync) is replaced by the next grid change, as in 1.7.10. (1.8.9 mode
-    /// keeps a server's result when its table finds nothing; 1.7.10's manager is complete here.)
+    /// the slot (a window resync) is replaced at the next grid write, as in 1.7.10 (and 1.8.9).
     /// As in 1.8.9 mode, a stack the item registry does not know leaves the result slot alone.
     pub(in crate::screens::container::model) fn recompute_craft_result_v5(&mut self) {
         let Some((start, end, _, _)) = self.crafting_grid_shape() else {

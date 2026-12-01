@@ -38,6 +38,10 @@ use super::*;
 use mc_protocol::play::c2s;
 use mc_protocol::v5::C2SPlay5;
 
+// The item right clicks, cake bites and placement facts of 1.7.10's local predictions.
+#[path = "prediction_v5.rs"]
+mod prediction;
+
 /// java17: `C07PacketPlayerDigging` statuses (`PlayerControllerMP.java:144-419`).
 const DIG_START: u8 = 0;
 const DIG_ABORT: u8 = 1;
@@ -199,9 +203,14 @@ impl Client {
                 if kind.is_none() && tracked.uuid.is_none() {
                     return None;
                 }
-                let (width, height) = tracked.dimensions();
                 let pos = tracked.position(world);
-                let bounds = self.pick_bounds_v5(world, tracked, kind, pos, width, height);
+                let bounds = interact::v5::entity_bounding_box(
+                    world,
+                    tracked.entity,
+                    kind,
+                    pos,
+                    tracked.bounding_box(world),
+                );
                 let border_size = interact::v5::collision_border_size(kind);
                 if !interact::box_within_reach(bounds, border_size, eye, entity_reach) {
                     return None;
@@ -271,47 +280,6 @@ impl Client {
             session.riding(),
             entities.into_iter().map(|(_, _, _, pickable)| pickable),
         )
-    }
-
-    /// The box 1.7.10's `getMouseOver` intersects for one tracked entity.
-    ///
-    /// java17: a leash knot keeps the `setSize(0.5F, 0.5F)` box `setPosition` builds
-    /// (`EntityLeashKnot.java:21-25`, `setDirection` is empty), unlike 1.8.9's constructor box.
-    /// Item frames and paintings use `EntityHanging.setDirection`'s box
-    /// ([`interact::v5::hanging_bounding_box`]) around their position, with 1.7.10's item frame
-    /// size of 9 pixels (`EntityItemFrame.java:58-66`).
-    fn pick_bounds_v5(
-        &self,
-        world: &mc_world::World,
-        tracked: &crate::sync::TrackedEntity,
-        kind: Option<mc_data::EntityType>,
-        pos: DVec3,
-        width: f32,
-        height: f32,
-    ) -> mc_math::Aabb {
-        let fallback = || interact::size_bounding_box(pos, width, height);
-        match kind {
-            Some(mc_data::EntityType::ItemFrame) => world
-                .ecs
-                .get::<&crate::app::entrender::ObjectData>(tracked.entity)
-                .ok()
-                .map_or_else(fallback, |data| {
-                    interact::v5::hanging_bounding_box(pos, data.0, 9, 9)
-                }),
-            Some(mc_data::EntityType::Painting) => world
-                .ecs
-                .get::<&crate::app::entrender::Hanging>(tracked.entity)
-                .ok()
-                .map_or_else(fallback, |hanging| {
-                    interact::v5::hanging_bounding_box(
-                        pos,
-                        hanging.facing.horizontal_index().map_or(0, i32::from),
-                        hanging.art.size_x,
-                        hanging.art.size_y,
-                    )
-                }),
-            _ => fallback(),
-        }
     }
 
     /// [`Self::current_dig_context`] with 1.7.10's head-in-water test: `isInsideOfMaterial`
@@ -403,7 +371,7 @@ impl Client {
                     DigStep::None | DigStep::Start(_, _) | DigStep::Abort => None,
                 };
                 self.apply_dig_step_v5(step);
-                self.apply_local_block_click();
+                self.apply_local_block_click_v5();
                 if let Some((pos, face)) = destroy {
                     self.apply_local_block_destroy_v5(pos, face);
                 }
@@ -564,7 +532,7 @@ impl Client {
             DigStep::None | DigStep::Start(_, _) | DigStep::Abort => None,
         };
         self.apply_dig_step_v5(tick.step);
-        self.apply_local_block_click();
+        self.apply_local_block_click_v5();
         if let Some((pos, face)) = destroy {
             self.apply_local_block_destroy_v5(pos, face);
         }
@@ -593,11 +561,12 @@ impl Client {
         }
     }
 
-    /// The dig reset of the seams that end a dig without the attack key: a screen opening
-    /// (`prepare_modal_input`) and focus loss (`note_focus_changed_at`). A 1.8.9 session runs its
-    /// own reset, unchanged; a 1.7.10 session runs `resetBlockRemoving` as 1.7.10 does, whose
-    /// ABORT carries face -1 (java17 `PlayerControllerMP.java:183-193`) and so has to be built as
-    /// the protocol-5 packet ([`Self::apply_dig_step_v5`]).
+    /// The dig reset of the seams that end a dig without the attack key: focus loss
+    /// (`note_focus_changed_at`), one of the client's own screens opening (`show_screen`) and the
+    /// replay viewer's copy of that (`nw_rb_replay_modal_input`). A 1.8.9 session runs its own
+    /// reset, unchanged; a 1.7.10 session runs `resetBlockRemoving` as 1.7.10 does, whose ABORT
+    /// carries face -1 (java17 `PlayerControllerMP.java:183-193`) and so has to be built as the
+    /// protocol-5 packet ([`Self::apply_dig_step_v5`]).
     pub(super) fn reset_block_removing_for_version(&mut self) {
         if self.plays_1_7_10() {
             let step = self.controller.reset_block_removing_v5();
@@ -743,7 +712,8 @@ impl Client {
     /// `Minecraft.java:2526-2529`, `:2618-2627`): 1.7.10 always goes through
     /// `InventoryPlayer.setCurrentItem` (java17 `InventoryPlayer.java:93-123`, its creative half
     /// `func_70439_a` `:198-222`, the same moves as java18's) and then, in creative, the C10.
-    /// The block and entity items are the same in both (1.7.10 has no armour stand to pick).
+    /// A block's item and damage value follow 1.7.10's blocks ([`interact::v5::pick_block_item`]);
+    /// the entity items are the same in both (1.7.10 has no armour stand to pick).
     pub(super) fn middle_click_mouse_v5(&mut self) {
         // java17: `boolean var1 = this.thePlayer.capabilities.isCreativeMode;` (`:2263`).
         let creative = self.is_creative();
@@ -751,7 +721,7 @@ impl Client {
             HitResult::Block(hit) => self
                 .session
                 .as_ref()
-                .and_then(|session| interact::pick_block_item(&session.state().world, hit.pos)),
+                .and_then(|session| interact::v5::pick_block_item(&session.state().world, hit.pos)),
             HitResult::Entity(entity) => self.session.as_ref().and_then(|session| {
                 let tracked = session.state().entities.get_loaded(entity.network_id)?;
                 let frame_item = tracked
@@ -861,7 +831,7 @@ impl Client {
         // resetEquippedProgress2(); }` (`Minecraft.java:1438-1447`), re-reading the slot.
         if flag {
             if let Some(stack) = self.held_item().cloned() {
-                self.send_use_item(Some(stack));
+                self.send_use_item_v5(Some(stack));
             }
         }
     }
@@ -919,7 +889,7 @@ impl Client {
             self.apply_name_tag_prediction(network_id, generation, slot, prediction, held);
         }
         if let Some((network_id, generation, prediction)) = facts.local_entity_prediction {
-            self.apply_entity_local_prediction(network_id, generation, slot, prediction, held);
+            self.apply_entity_local_prediction_v5(network_id, generation, slot, prediction, held);
         }
         if let Some((command, last_output_json)) = facts.command_minecart.clone() {
             self.open_command_minecart_screen(entity.network_id, command, last_output_json);
@@ -1012,6 +982,7 @@ impl Client {
         let swing_after = kind == Some(mc_data::EntityType::Creeper)
             && held.is_some_and(|stack| stack.item_id == 259);
         let base_state = facts.base;
+        let fed = held.map(|stack| stack.item_id);
         let (held, facts) = interact::v5::entity_classifier_inputs(kind, held, facts);
         let held = held.as_ref();
         if interact::v5::child_breeding_declined(kind, held, facts) {
@@ -1039,6 +1010,7 @@ impl Client {
         });
         let local_entity_prediction = generation.and_then(|generation| {
             interact::entity_local_interaction(kind, held, facts)
+                .map(|prediction| interact::v5::horse_feed_v5(prediction, fed))
                 .map(|prediction| (entity.network_id, generation, prediction))
         });
         Some(EntityInteractionV5 {
@@ -1190,7 +1162,7 @@ impl Client {
             villager_trading: Some(false),
             animal_breeding_ready: tracked.animal_breeding_ready(world),
             horse_hurt,
-            horse_temper: tracked.horse_temper(),
+            growing_age_zero: tracked.growing_age_zero(world),
             furnace_minecart_cart_position: world
                 .ecs
                 .get::<&mc_world::entity::Position>(tracked.entity)
@@ -1200,6 +1172,7 @@ impl Client {
                 .predictor()
                 .map(|predictor| predictor.state.pos),
             furnace_minecart_creative: Some(state.local.abilities.creative_mode),
+            zombie_villager_weakened: tracked.zombie_villager_weakened(world),
         };
         Some(EntityFactsV5 {
             kind,
@@ -1304,7 +1277,14 @@ impl Client {
     ///   `BlockRedstoneComparator.java:132-143`);
     /// * TNT: flint and steel only (`BlockTNT.java:87-100`);
     /// * jukebox: consumed when it holds a record, with no client-side change
-    ///   (`BlockJukebox.java:32-43`).
+    ///   (`BlockJukebox.java:32-43`);
+    /// * cake: six bites ([`Self::activate_cake_v5`]);
+    /// * door, fence gate and trapdoor: 1.7.10's toggles and sound 1003 both ways; a door's upper
+    ///   half writes the cell below whatever it holds ([`interact::v5::activate_door`]);
+    /// * comparator: the powered comparator sets its powered bit
+    ///   ([`interact::v5::activate_comparator`]);
+    /// * flower pot: also takes the plant's damage as metadata
+    ///   ([`interact::v5::plant_flower_pot`]).
     fn activate_block_v5(
         &mut self,
         hit: interact::BlockHit,
@@ -1358,35 +1338,15 @@ impl Client {
         {
             return activation.consumed;
         }
-        if self.activate_cake(hit.pos) {
+        if self.activate_cake_v5(hit.pos) {
             return true;
         }
-        if let Some(activation) = self
-            .session
-            .as_mut()
-            .and_then(|session| session.state_mut().world.activate_door(hit.pos))
-        {
-            if let Some(effect) = activation.effect {
-                self.play_aux_sfx(effect.id, effect.pos, effect.data);
-            }
-            return activation.consumed;
-        }
         if let Some(activation) = self.session.as_mut().and_then(|session| {
-            session
-                .state_mut()
-                .world
-                .activate_fence_gate(hit.pos, player_yaw)
+            let world = &mut session.state_mut().world;
+            interact::v5::activate_door(world, hit.pos)
+                .or_else(|| interact::v5::activate_fence_gate(world, hit.pos, player_yaw))
+                .or_else(|| interact::v5::activate_trapdoor(world, hit.pos))
         }) {
-            if let Some(effect) = activation.effect {
-                self.play_aux_sfx(effect.id, effect.pos, effect.data);
-            }
-            return activation.consumed;
-        }
-        if let Some(activation) = self
-            .session
-            .as_mut()
-            .and_then(|session| session.state_mut().world.activate_trapdoor(hit.pos))
-        {
             if let Some(effect) = activation.effect {
                 self.play_aux_sfx(effect.id, effect.pos, effect.data);
             }
@@ -1398,12 +1358,17 @@ impl Client {
             return activation.consumed;
         }
         if let Some(activation) = self.session.as_mut().and_then(|session| {
-            interact::activate_comparator(&mut session.state_mut().world, hit.pos, true)
+            interact::v5::activate_comparator(&mut session.state_mut().world, hit.pos)
         }) {
             return activation.consumed;
         }
         if let Some(activation) = self.session.as_mut().and_then(|session| {
-            interact::activate_flower_pot(&mut session.state_mut().world, hit.pos, held)
+            let world = &mut session.state_mut().world;
+            let activation = interact::activate_flower_pot(world, hit.pos, held)?;
+            if let Some(planted) = held.filter(|_| activation.consumed) {
+                interact::v5::plant_flower_pot(world, hit.pos, planted);
+            }
+            Some(activation)
         }) {
             if activation.consumed && !self.is_creative() {
                 self.decrement_selected_stack_v5(held);
@@ -1493,11 +1458,18 @@ impl Client {
     /// prediction. The 1.8.9 item callbacks are reused where 1.7.10 agrees, with
     /// `allow_edit = true` ([`interact::v5::can_player_edit`]) and these 1.7.10 rules:
     ///
-    /// * `ItemBlock` places into the cell [`interact::v5::item_block_target`] chooses, refuses
-    ///   a solid block at `y == 255`, and places exactly when 1.7.10's `canPlaceEntityOnSide`
-    ///   passes (`ItemBlock.java:42-92`, [`interact::v5::item_block_use`]);
-    /// * `ItemDoor` places one cell above a top face only ([`interact::v5::door_item_use`]);
-    /// * `ItemReed` returns true even when nothing can be placed (`ItemReed.java:70-87`);
+    /// * `ItemBlock` and `ItemReed` place by 1.7.10's cell rule, `canPlaceEntityOnSide` and
+    ///   metadata (`onBlockPlaced`, `onBlockPlacedBy`): [`interact::v5::item_block_use`],
+    ///   [`interact::v5::item_reed_use`]; `ItemReed` returns true even when nothing can be
+    ///   placed (`ItemReed.java:70-87`);
+    /// * `ItemSlab` and `ItemSnow` merge by 1.7.10's rules first ([`interact::v5::slab_item_use`],
+    ///   [`interact::v5::snow_item_use`]);
+    /// * `ItemDoor` places both halves one cell above a top face only
+    ///   ([`interact::v5::door_item_use`]);
+    /// * `ItemHoe` returns true on dirt of any metadata, `ItemDye` reads exact damages
+    ///   ([`interact::v5::hoe_item_use`], [`interact::v5::dye_item_use`]);
+    /// * `ItemHangingEntity` hangs on the clicked block with 1.7.10's box and wall rule
+    ///   ([`interact::v5::hanging_item_use`]);
     /// * `ItemRedstone` places into a snow layer or the empty next cell, and returns true once
     ///   it gets that far (`ItemRedstone.java:19-70`);
     /// * `ItemSkull` returns true for any click but a bottom face on a solid block
@@ -1515,11 +1487,6 @@ impl Client {
                 .as_ref()
                 .is_some_and(|session| session.state().local.abilities.allow_edit),
         );
-        let yaw = self
-            .session
-            .as_ref()
-            .and_then(Session::predictor)
-            .map_or(0.0, |predictor| f64::from(predictor.state.yaw));
         let mut hoe_use_sound = None;
         let item_block = interact::v5::placed_block(stack).is_some();
         let reed = interact::item_reed_block(stack).is_some();
@@ -1533,13 +1500,7 @@ impl Client {
                 .session
                 .as_ref()
                 .map(|session| {
-                    interact::hoe_item_use(
-                        &session.state().world,
-                        hit.pos,
-                        hit.face,
-                        stack,
-                        allow_edit,
-                    )
+                    interact::v5::hoe_item_use(&session.state().world, hit.pos, hit.face, stack)
                 })
                 .unwrap_or(interact::HoeUseResult::Rejected);
             hoe_use_sound = interact::hoe_item_use_sound(result);
@@ -1568,27 +1529,21 @@ impl Client {
             self.session
                 .as_ref()
                 .map(|session| {
-                    interact::dye_item_use(
-                        &session.state().world,
-                        hit.pos,
-                        hit.face,
-                        stack,
-                        allow_edit,
-                    )
+                    interact::v5::dye_item_use(&session.state().world, hit.pos, hit.face, stack)
                 })
                 .unwrap_or(interact::BlockUseResult::NotApplicable)
         } else if matches!(stack.item_id, 321 | 389) {
-            let hanging_entities = self.hanging_entity_boxes();
+            let (vehicles, hanging) = self.hanging_item_boxes_v5();
             self.session
                 .as_ref()
                 .map(|session| {
-                    interact::hanging_item_use(
+                    interact::v5::hanging_item_use(
                         &session.state().world,
                         hit.pos,
                         hit.face,
                         stack,
-                        allow_edit,
-                        &hanging_entities,
+                        &vehicles,
+                        &hanging,
                     )
                 })
                 .unwrap_or(interact::BlockUseResult::NotApplicable)
@@ -1616,6 +1571,7 @@ impl Client {
                 })
                 .unwrap_or(interact::BlockUseResult::NotApplicable)
         } else if matches!(stack.item_id, 324 | 330) {
+            let yaw = self.placer_v5().yaw;
             self.session
                 .as_ref()
                 .map(|session| {
@@ -1628,77 +1584,36 @@ impl Client {
                     )
                 })
                 .unwrap_or(interact::BlockUseResult::NotApplicable)
-        } else if matches!(stack.item_id, 44 | 78 | 126) {
+        } else if reed || item_block {
+            // `ItemSlab` and `ItemSnow` first try their own merges, then hand the click to
+            // `ItemBlock.onItemUse` (`Delegate`), as every other `ItemBlock` and `ItemReed`
+            // places: 1.7.10's cell, test and metadata throughout.
             let blocking = self.placement_blockers();
+            let others = self.item_block_blockers_v5(&blocking);
+            let placer = self.placer_v5();
             self.session
                 .as_ref()
                 .map(|session| {
                     let world = &session.state().world;
-                    match interact::slab_item_use(
-                        world, hit.pos, hit.face, stack, allow_edit, &blocking,
-                    ) {
-                        interact::BlockUseResult::NotApplicable => interact::snow_item_use(
-                            world, hit.pos, hit.face, stack, allow_edit, &blocking,
-                        ),
-                        result => result,
-                    }
-                })
-                .unwrap_or(interact::BlockUseResult::NotApplicable)
-        } else if reed || item_block {
-            let blocking = self.placement_blockers();
-            self.session
-                .as_ref()
-                .and_then(|session| {
-                    let world = &session.state().world;
-                    let predictor = session.predictor()?;
-                    let (target, side) = interact::v5::item_block_target(world, hit.pos, hit.face);
-                    // java17: `else if (y == 255 && block.getMaterial().isSolid()) return false;`
-                    if item_block
-                        && target.y == 255
-                        && interact::v5::placed_block(stack)
-                            .is_some_and(|block| block.default_state().props().material.is_solid())
-                    {
-                        return Some(interact::BlockUseResult::Rejected);
-                    }
-                    // The 1.8.9 callback steps past the clicked block unless 1.8.9's
-                    // `isReplaceable` keeps it. The two rules differ only for a double plant,
-                    // which 1.8.9 replaces and 1.7.10 steps past, so the callback gets 1.7.10's
-                    // cell there (and the forced side up on a one-layer snow layer).
-                    let pos = if world.block_at(hit.pos).block().0 == 175 {
-                        target
-                    } else {
-                        hit.pos
+                    let special = match stack.item_id {
+                        78 => interact::v5::snow_item_use(world, hit.pos, stack, &blocking),
+                        43 | 44 | 125 | 126 => {
+                            interact::v5::slab_item_use(world, hit.pos, hit.face, stack, &blocking)
+                        }
+                        _ => interact::BlockUseResult::Delegate { pos: hit.pos },
                     };
-                    let result = interact::item_block_delegate_use_with_pose(
-                        world,
-                        pos,
-                        side,
-                        cursor.y,
-                        yaw,
-                        stack,
-                        allow_edit,
-                        &blocking,
-                        predictor.state.pos,
-                        predictor.state.eye_pos().y,
-                    );
-                    // 1.7.10's `canPlaceEntityOnSide` decides whether the block is placed.
-                    let result = if item_block {
+                    let interact::BlockUseResult::Delegate { pos } = special else {
+                        return special;
+                    };
+                    if item_block {
                         interact::v5::item_block_use(
-                            world, hit.pos, hit.face, cursor.y, yaw, stack, &blocking, result,
+                            world, pos, hit.face, cursor, &placer, stack, &others,
                         )
                     } else {
-                        result
-                    };
-                    Some(match result {
-                        // java17: `ItemReed.onItemUse` returns true whether or not it placed.
-                        interact::BlockUseResult::Rejected if reed && !item_block => {
-                            interact::BlockUseResult::Consumed {
-                                placement: None,
-                                decrement_stack: false,
-                            }
-                        }
-                        result => result,
-                    })
+                        interact::v5::item_reed_use(
+                            world, pos, hit.face, cursor, &placer, stack, &blocking,
+                        )
+                    }
                 })
                 .unwrap_or(interact::BlockUseResult::NotApplicable)
         } else if matches!(stack.item_id, 2256..=2267) {
@@ -1710,37 +1625,12 @@ impl Client {
             interact::BlockUseResult::NotApplicable
         };
 
-        let callback_result = match special_result {
-            interact::BlockUseResult::Delegate { pos } => {
-                let blocking = self.placement_blockers();
-                self.session
-                    .as_ref()
-                    .map(|session| {
-                        interact::item_block_delegate_use_with_pose(
-                            &session.state().world,
-                            pos,
-                            hit.face,
-                            cursor.y,
-                            yaw,
-                            stack,
-                            allow_edit,
-                            &blocking,
-                            session
-                                .predictor()
-                                .map_or(DVec3::ZERO, |predictor| predictor.state.pos),
-                            session
-                                .predictor()
-                                .map_or(0.0, |predictor| predictor.state.eye_pos().y),
-                        )
-                    })
-                    .unwrap_or(interact::BlockUseResult::NotApplicable)
-            }
-            result => result,
-        };
-
         let placements: Vec<interact::BlockUsePlacement>;
         let decrement;
-        match callback_result {
+        // No 1.7.10 callback above leaves a `Delegate`: the slab and snow merges hand theirs to
+        // `interact::v5::item_block_use` inside the `ItemBlock` branch, so 1.8.9's `ItemBlock`
+        // metadata is never reached from here.
+        match special_result {
             interact::BlockUseResult::Rejected => return false,
             interact::BlockUseResult::NotApplicable | interact::BlockUseResult::Delegate { .. } => {
                 return self.item_use_without_placement_v5(hit, stack);
@@ -1833,8 +1723,7 @@ impl Client {
         };
         let world = &session.state().world;
         if interact::v5::placed_block(stack).is_some() {
-            // Only a slab or snow item whose 1.8.9 fall-through found nothing to model gets
-            // here (every other `ItemBlock` is decided by `interact::v5::item_block_use`); its
+            // Unreached: `interact::v5::item_block_use` decides every `ItemBlock`. Its
             // `onItemUse` returns true once the pre-click placement test, which passed, holds.
             true
         } else if stack.item_id == interact::ENDER_EYE_ITEM_ID {
@@ -1940,9 +1829,15 @@ mod tests {
             .collect()
     }
 
+    /// The swings among `sent`: 1.8.9's C0A, or 1.7.10's with the player's entity id.
     fn swings(sent: &[Sent]) -> usize {
         sent.iter()
-            .filter(|sent| matches!(sent, Sent::V47(C2SPlay::Animation(_))))
+            .filter(|sent| {
+                matches!(
+                    sent,
+                    Sent::V47(C2SPlay::Animation(_)) | Sent::V5(C2SPlay5::Animation(_))
+                )
+            })
             .count()
     }
 
@@ -2396,6 +2291,113 @@ mod tests {
         }
     }
 
+    /// java17 `Minecraft.middleClickMouse` asks 1.7.10's blocks for the item and damage value
+    /// (`:2281-2290`): lapis ore picks with damage 4 (`BlockOre.damageDropped`; java18's
+    /// `BlockOre.getDamageValue` is 0), dirt 1 picks plain dirt and farmland picks the dirt item
+    /// with its moisture (`BlockDirt.getDamageValue`; java18's returns the variant, and 0 off
+    /// dirt), a growing sapling picks its type (`BlockSapling.damageDropped`) and lit redstone ore
+    /// picks nothing (no item). In survival that decides which hotbar stack gets selected (the
+    /// next tick's C09 reports it), in creative the stack the C10 carries. Each cell is stored as
+    /// a 1.7.10 chunk stores it.
+    #[test]
+    fn a_1_7_10_pick_takes_the_item_and_damage_from_1_7_10_blocks() {
+        let pos = mc_math::BlockPos::new(3, 65, 4);
+        let stack = |id: i16, count: i32, damage: i16| mc_protocol::ItemStack {
+            item_id: id,
+            count,
+            damage,
+            nbt: None,
+        };
+        // (1.7.10 cell, the hotbar slot a survival pick selects, the stack a creative C10 sends)
+        let cases = [
+            ((21u16, 0u16), 4, Some(stack(21, 1, 4))),
+            ((3, 1), 2, Some(stack(3, 1, 0))),
+            ((60, 7), 0, Some(stack(3, 1, 7))),
+            ((6, 9), 6, Some(stack(6, 1, 1))),
+            ((74, 0), 0, None),
+        ];
+        let Some((mut client, _dir, mut to_net)) =
+            client_aimed_at_stone(GameVersion::V1_7_10, None)
+        else {
+            return;
+        };
+        let set_cell = |client: &mut Client, id: u16, meta: u16| {
+            let session = client.session.as_mut().expect("session");
+            session
+                .state_mut()
+                .world
+                .set_block(pos, mc_data::v5::state_from_v5((id << 4) | meta));
+        };
+        let reset_inventory = |client: &mut Client, hotbar: &[(usize, mc_protocol::ItemStack)]| {
+            for slot in 9..45 {
+                client.player_container.set_slot_contents(slot, None);
+            }
+            for (index, stack) in hotbar {
+                client
+                    .player_container
+                    .set_slot_contents(HOTBAR_SLOT_OFFSET + index, Some(stack.clone()));
+            }
+            client.select_hotbar_slot(0);
+            client.refresh_hotbar();
+        };
+
+        // Survival: a stick held, plain dirt, lapis ore, a spruce sapling and a redstone lamp in
+        // the hotbar.
+        let hotbar = [
+            (0, stack(280, 1, 0)),
+            (2, stack(3, 5, 0)),
+            (4, stack(21, 3, 0)),
+            (6, stack(6, 2, 1)),
+            (7, stack(123, 1, 0)),
+        ];
+        for &((id, meta), selected, _) in &cases {
+            set_cell(&mut client, id, meta);
+            reset_inventory(&mut client, &hotbar);
+            let _ = drained(&mut to_net);
+            client.middle_click_mouse();
+            assert_eq!(client.player_hud.selected_slot, selected, "{id}:{meta}");
+            let sent = drained(&mut to_net);
+            assert!(sent.is_empty(), "{id}:{meta}: {sent:?}");
+        }
+
+        // Creative: only the held stick, so the pick goes to the first empty hotbar slot.
+        {
+            let session = client.session.as_mut().expect("session");
+            session.state_mut().local.game_mode = mc_protocol::play::s2c::GameMode::Creative;
+            session.state_mut().local.abilities.creative_mode = true;
+        }
+        for &((id, meta), _, ref created) in &cases {
+            set_cell(&mut client, id, meta);
+            reset_inventory(&mut client, &hotbar[..1]);
+            let _ = drained(&mut to_net);
+            client.middle_click_mouse();
+            let sent = drained(&mut to_net);
+            let c10: Vec<_> = sent
+                .iter()
+                .filter_map(|sent| match sent {
+                    Sent::V47(C2SPlay::CreativeInventoryAction(action)) => Some(action),
+                    _ => None,
+                })
+                .collect();
+            match created {
+                Some(created) => {
+                    assert_eq!(c10.len(), 1, "{id}:{meta}: {sent:?}");
+                    assert_eq!(c10[0].slot_id, 37, "{id}:{meta}");
+                    assert_eq!(c10[0].stack.as_ref(), Some(created), "{id}:{meta}");
+                    assert_eq!(
+                        client.player_container.slot_stack(HOTBAR_SLOT_OFFSET + 1),
+                        Some(created),
+                        "{id}:{meta}"
+                    );
+                }
+                None => {
+                    assert!(sent.is_empty(), "{id}:{meta}: {sent:?}");
+                    assert_eq!(client.player_hud.selected_slot, 0, "{id}:{meta}");
+                }
+            }
+        }
+    }
+
     /// Whether `sent` holds no 1.8.9 C07: `C2SPlay5::from_v47` refuses every one, so on a 1.7.10
     /// connection it would never reach the server.
     fn no_v47_digging(sent: &[Sent]) -> bool {
@@ -2406,7 +2408,8 @@ mod tests {
     /// java17: Escape (like E, T and `/`) opens its screen inside the keyboard loop, and the same
     /// `runTick` still reaches `sendClickBlockToController(false)` (`Minecraft.java:1710-1875`,
     /// `:1930`), whose `resetBlockRemoving` sends `C07(1, x, y, z, -1)`
-    /// (`PlayerControllerMP.java:183-193`). The 1.7.10 twin of the driver's
+    /// (`PlayerControllerMP.java:183-193`). The Escape goes the way the shell hands it over: the
+    /// frame queues it and the tick's keyboard loop reads it. The 1.7.10 twin of the driver's
     /// `raw_escape_modal_aborts_once_clears_dig_and_cannot_later_stop`.
     #[test]
     fn a_screen_opened_mid_dig_aborts_with_face_minus_one() {
@@ -2422,7 +2425,10 @@ mod tests {
         assert!(client.controller.hitting_block().is_some());
 
         client.handle_raw_key(KeyCode::Escape, true, false, None);
-        client.handle_screen_input(&mut InputState::new(), 854, 480);
+        let mut input = InputState::new();
+        assert!(client.queue_screen_input(&mut input, 854, 480));
+        let mut keys = client.settings.keys.clone();
+        client.handle_game_input(&input, &mut keys);
         assert!(matches!(client.ui, Ui::Pause(_)));
         assert!(client.controller.hitting_block().is_none());
         let sent = drained(&mut to_net);
@@ -2444,6 +2450,169 @@ mod tests {
             sent.is_empty(),
             "the cleared dig sends nothing more: {sent:?}"
         );
+    }
+
+    /// java17 `Minecraft.runTick` runs its input block, `sendClickBlockToController` included,
+    /// only `if (currentScreen == null || currentScreen.allowUserInput)` (`Minecraft.java:1647`,
+    /// `:1930`); java18 the same (`:1834`, `:2168`). A window the server opens mid-dig leaves the
+    /// dig alone while it is up; the first tick without it resets the dig, after the C0D its
+    /// close sent: `resetBlockRemoving`'s ABORT (java17 `PlayerControllerMP.java:183-193`, face
+    /// -1; java18 `:274-283`). Both versions.
+    #[test]
+    fn a_window_the_server_opens_mid_dig_aborts_the_dig_after_its_close() {
+        use mc_protocol::play::c2s;
+        use winit::keyboard::KeyCode;
+
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(version, None) else {
+                return;
+            };
+            client.send_click_block_to_controller(true);
+            let _ = drained(&mut to_net);
+            assert!(client.controller.hitting_block().is_some());
+
+            // The window opens before a tick's input block, which it then skips.
+            client.react_to_window(&crate::sync::WindowEvent::Open(
+                mc_protocol::play::s2c::OpenWindow {
+                    window_id: 1,
+                    inventory_type: "minecraft:chest".to_owned(),
+                    window_title: "Chest".to_owned(),
+                    slot_count: 27,
+                    entity_id: None,
+                },
+            ));
+            let mut keys = client.settings.keys.clone();
+            client.handle_game_input(&InputState::new(), &mut keys);
+            let sent = drained(&mut to_net);
+            assert!(
+                sent.is_empty(),
+                "{version:?}: nothing while it is up: {sent:?}"
+            );
+            assert!(client.controller.hitting_block().is_some(), "{version:?}");
+
+            // The next tick: Escape closes it in the screen phase, then the input block runs.
+            client.handle_raw_key(KeyCode::Escape, true, false, None);
+            client.handle_screen_input(&mut InputState::new(), 854, 480);
+            assert!(matches!(client.ui, Ui::InGame), "{version:?}");
+            client.handle_game_input(&InputState::new(), &mut keys);
+            let sent = drained(&mut to_net);
+            let close = |sent: &Sent| {
+                matches!(
+                    sent,
+                    Sent::V47(C2SPlay::CloseWindow(_)) | Sent::V5(C2SPlay5::CloseWindow(_))
+                )
+            };
+            let abort = |sent: &Sent| match sent {
+                Sent::V5(C2SPlay5::PlayerDigging(dig)) => dig.status == 1 && dig.face == 0xFF,
+                Sent::V47(C2SPlay::PlayerDigging(dig)) => {
+                    dig.status == c2s::PlayerDiggingStatus::AbortDestroyBlock
+                }
+                _ => false,
+            };
+            assert!(
+                sent.len() == 2 && close(&sent[0]) && abort(&sent[1]),
+                "{version:?}: the C0D, then the ABORT: {sent:?}"
+            );
+            if version.is_1_7_10() {
+                assert_eq!(diggings(&sent), vec![(1, 3, 65, 4, 0xFF)], "{sent:?}");
+                assert!(no_v47_digging(&sent), "{sent:?}");
+            }
+            assert!(client.controller.hitting_block().is_none(), "{version:?}");
+        }
+    }
+
+    /// java17 `Minecraft.runTick`: an Escape the keyboard loop reads opens the game menu
+    /// (`Minecraft.java:1710`, `:1753`), a key read after it still applies its binding
+    /// (`:1712-1717`), the drop key's loop runs (`:1862`), and only the input block's last call,
+    /// `sendClickBlockToController(false)` (`:1930`), resets the dig: the drop's C07 leaves
+    /// before the ABORT. java18 the same (`:1904`, `:1948`, `:2105`, `:2168`). Both versions.
+    #[test]
+    fn a_drop_read_after_an_escape_leaves_before_the_dig_abort() {
+        use mc_protocol::play::c2s;
+        use winit::keyboard::KeyCode;
+
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            let Some((mut client, _dir, mut to_net)) =
+                client_aimed_at_stone(version, Some(stack_named("stone", 2)))
+            else {
+                return;
+            };
+            client.send_click_block_to_controller(true);
+            let _ = drained(&mut to_net);
+            assert!(client.controller.hitting_block().is_some());
+
+            client.handle_raw_key(KeyCode::Escape, true, false, None);
+            client.handle_raw_key(KeyCode::KeyQ, true, false, None);
+            let mut input = InputState::new();
+            assert!(client.queue_screen_input(&mut input, 854, 480));
+            let mut keys = client.settings.keys.clone();
+            client.handle_game_input(&input, &mut keys);
+            assert!(matches!(client.ui, Ui::Pause(_)), "{version:?}");
+            let sent = drained(&mut to_net);
+            let order: Vec<&str> = sent
+                .iter()
+                .filter_map(|sent| match sent {
+                    Sent::V5(C2SPlay5::PlayerDigging(dig)) if dig.status == 4 => Some("DROP"),
+                    Sent::V5(C2SPlay5::PlayerDigging(dig)) if dig.status == 1 => Some("ABORT"),
+                    Sent::V47(C2SPlay::PlayerDigging(dig)) => match dig.status {
+                        c2s::PlayerDiggingStatus::DropItem => Some("DROP"),
+                        c2s::PlayerDiggingStatus::AbortDestroyBlock => Some("ABORT"),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(order, ["DROP", "ABORT"], "{version:?}: {sent:?}");
+        }
+    }
+
+    /// The client's own screens have no vanilla counterpart and keep ending a dig as they open:
+    /// the mod menu's key (Right Shift), pressed in game mid-dig, opens the menu at event time
+    /// and sends the ABORT at once, 1.7.10's with face -1; nothing follows while the menu is up
+    /// or after it closes. Vanilla's screens leave the dig to the tick's input instead
+    /// (`a_window_the_server_opens_mid_dig_aborts_the_dig_after_its_close`). Both versions.
+    #[test]
+    fn the_mod_menu_key_ends_a_dig_as_the_menu_opens() {
+        use mc_protocol::play::c2s;
+        use winit::keyboard::KeyCode;
+
+        let aborts = |sent: &[Sent]| {
+            sent.iter()
+                .filter(|sent| match sent {
+                    Sent::V5(C2SPlay5::PlayerDigging(dig)) => dig.status == 1 && dig.face == 0xFF,
+                    Sent::V47(C2SPlay::PlayerDigging(dig)) => {
+                        dig.status == c2s::PlayerDiggingStatus::AbortDestroyBlock
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            let Some((mut client, _dir, mut to_net)) = client_aimed_at_stone(version, None) else {
+                return;
+            };
+            client.send_click_block_to_controller(true);
+            let _ = drained(&mut to_net);
+            assert!(client.controller.hitting_block().is_some());
+
+            client.handle_raw_key(KeyCode::ShiftRight, true, false, None);
+            assert!(matches!(client.ui, Ui::ModMenu(_)), "{version:?}");
+            let sent = drained(&mut to_net);
+            assert_eq!(aborts(&sent), 1, "{version:?}: at the key: {sent:?}");
+            assert!(client.controller.hitting_block().is_none(), "{version:?}");
+            if version.is_1_7_10() {
+                assert_eq!(diggings(&sent), vec![(1, 3, 65, 4, 0xFF)], "{sent:?}");
+                assert!(no_v47_digging(&sent), "{sent:?}");
+            }
+
+            let mut keys = client.settings.keys.clone();
+            client.handle_game_input(&InputState::new(), &mut keys);
+            client.close_mod_menu(std::time::Instant::now());
+            assert!(matches!(client.ui, Ui::InGame), "{version:?}");
+            client.handle_game_input(&InputState::new(), &mut keys);
+            let sent = drained(&mut to_net);
+            assert_eq!(aborts(&sent), 0, "{version:?}: nothing after: {sent:?}");
+        }
     }
 
     /// Focus loss resets the dig at the shared focus seam (`note_focus_changed_at`); in 1.7.10
@@ -2482,5 +2651,332 @@ mod tests {
         client.send_click_block_to_controller(false);
         let sent = drained(&mut to_net);
         assert!(sent.is_empty(), "nothing after the lockout: {sent:?}");
+    }
+
+    /// Applies `packet` to the client's session as the network would deliver it.
+    fn apply_packet(client: &mut Client, packet: mc_protocol::play::S2CPlay) {
+        let session = client.session.as_mut().expect("session");
+        crate::sync::apply(session.state_mut(), packet, &mut Vec::new()).expect("it applies");
+    }
+
+    /// java17 `EntityPlayer.interactWith` (`entity/player/EntityPlayer.java:992-1035`; java18
+    /// `:1220-1273`) is false for a bat, slime, squid, snow golem or iron golem, which have no
+    /// `interact` of their own (`EntityLiving.interactFirst`, java17 `entity/EntityLiving.java:
+    /// 992-1022`, java18 `:1091-1131`), and for a zombie offered a golden apple unless it is a
+    /// villager under weakness (`EntityZombie.interact`, java17 `entity/monster/EntityZombie.java:
+    /// 514-541`, java18 `:616-643`). `rightClickMouse` then uses the held item (java17
+    /// `client/Minecraft.java:1440-1448`, java18 `:1628-1636`): the C08 follows the C02 and the
+    /// sword blocks, the bow draws, the pearl is thrown, the apple eaten. A leash the player
+    /// holds and the cure consume the click: no C08. Both versions.
+    #[test]
+    fn a_right_click_on_a_mob_without_an_interaction_uses_the_held_item() {
+        use mc_protocol::play::s2c;
+        use mc_protocol::{MetadataEntry, MetadataValue};
+
+        struct Case {
+            what: &'static str,
+            mob: u8,
+            villager: bool,
+            weakness: bool,
+            leashed: bool,
+            item: &'static str,
+            consumed: bool,
+        }
+        let plain = |what, mob, item, consumed| Case {
+            what,
+            mob,
+            villager: false,
+            weakness: false,
+            leashed: false,
+            item,
+            consumed,
+        };
+        let cases = [
+            plain("bat", 65, "diamond_sword", false),
+            plain("slime", 55, "diamond_sword", false),
+            plain("squid", 94, "diamond_sword", false),
+            plain("snow golem", 97, "diamond_sword", false),
+            plain("iron golem", 99, "diamond_sword", false),
+            plain("bat, pearl", 65, "ender_pearl", false),
+            plain("bat, bow", 65, "bow", false),
+            plain("zombie, apple", 54, "golden_apple", false),
+            Case {
+                villager: true,
+                ..plain("villager zombie, apple", 54, "golden_apple", false)
+            },
+            Case {
+                villager: true,
+                weakness: true,
+                ..plain("weakened villager zombie, apple", 54, "golden_apple", true)
+            },
+            Case {
+                leashed: true,
+                ..plain(
+                    "iron golem on the player's leash",
+                    99,
+                    "diamond_sword",
+                    true,
+                )
+            },
+        ];
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            for case in &cases {
+                let what = case.what;
+                let Some((mut client, _dir, mut to_net)) =
+                    client_aimed_at_stone(version, Some(stack_named(case.item, 2)))
+                else {
+                    return;
+                };
+                client
+                    .player_container
+                    .set_slot_contents(9, Some(stack_named("arrow", 16)));
+                let metadata = if case.villager {
+                    vec![MetadataEntry {
+                        index: 13,
+                        value: MetadataValue::Byte(1),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                apply_packet(
+                    &mut client,
+                    mc_protocol::play::S2CPlay::SpawnMob(s2c::SpawnMob {
+                        entity_id: 500,
+                        entity_type: case.mob,
+                        x: 16,
+                        y: 2064,
+                        z: 64,
+                        yaw: mc_protocol::Angle(0),
+                        pitch: mc_protocol::Angle(0),
+                        head_yaw: mc_protocol::Angle(0),
+                        velocity_x: 0,
+                        velocity_y: 0,
+                        velocity_z: 0,
+                        metadata,
+                    }),
+                );
+                if case.weakness {
+                    apply_packet(
+                        &mut client,
+                        mc_protocol::play::S2CPlay::EntityEffect(s2c::EntityEffect {
+                            entity_id: 500,
+                            effect_id: 18,
+                            amplifier: 0,
+                            duration: 600,
+                            show_particles: true,
+                        }),
+                    );
+                }
+                if case.leashed {
+                    let player = client
+                        .session
+                        .as_ref()
+                        .expect("session")
+                        .state()
+                        .local
+                        .entity_id;
+                    apply_packet(
+                        &mut client,
+                        mc_protocol::play::S2CPlay::EntityAttach(s2c::EntityAttach {
+                            entity_id: 500,
+                            vehicle_entity_id: player,
+                            attach_type: s2c::AttachType::Leash,
+                        }),
+                    );
+                }
+                client.hit = HitResult::Entity(interact::EntityHit {
+                    network_id: 500,
+                    hit_vec: DVec3::new(0.5, 65.0, 1.7),
+                });
+                client.right_click_mouse();
+                let sent = drained(&mut to_net);
+                let interacts = sent
+                    .iter()
+                    .filter(|sent| {
+                        matches!(
+                            sent,
+                            Sent::V47(C2SPlay::UseEntity(_)) | Sent::V5(C2SPlay5::UseEntity(_))
+                        )
+                    })
+                    .count();
+                let uses = sent
+                    .iter()
+                    .filter(|sent| {
+                        matches!(
+                            sent,
+                            Sent::V47(C2SPlay::PlayerBlockPlacement(_))
+                                | Sent::V5(C2SPlay5::PlayerBlockPlacement(_))
+                        )
+                    })
+                    .count();
+                let interacts_expected = if version.is_1_7_10() { 1 } else { 2 };
+                assert_eq!(
+                    interacts, interacts_expected,
+                    "{version:?} {what}: {sent:?}"
+                );
+                if case.consumed {
+                    assert_eq!(uses, 0, "{version:?} {what}: {sent:?}");
+                    assert!(!client.controller.is_using_item(), "{version:?} {what}");
+                    continue;
+                }
+                assert_eq!(uses, 1, "{version:?} {what}: {sent:?}");
+                if case.item == "ender_pearl" {
+                    assert_eq!(
+                        client.held_item().map(|stack| stack.count),
+                        Some(1),
+                        "{version:?} {what}: thrown"
+                    );
+                } else {
+                    assert!(
+                        client.controller.is_using_item(),
+                        "{version:?} {what}: in use"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The facts behind [`a_right_click_on_a_mob_without_an_interaction_uses_the_held_item`]'s
+    /// 1.7.10 rows as a 1.7.10 server sends them, through the protocol-5 dispatch: the zombie's
+    /// villager flag in its spawn's watcher (java17 `EntityZombie.isVillager`, index 13,
+    /// `entity/monster/EntityZombie.java:162-165`), weakness from a protocol-5 S1D, the player's
+    /// leash from a protocol-5 S1B (leash byte 1). The cure is consumed (C02 alone), a villager
+    /// without weakness or weakness without the villager flag is not (C02, C08); a golem on the
+    /// player's leash is consumed and a bat is not.
+    #[test]
+    fn a_1_7_10_right_click_reads_the_mob_facts_from_protocol_5_packets() {
+        use mc_protocol::v5::{s2c as s2c5, MetadataEntry5, MetadataValue5, S2CPlay5};
+
+        struct Case {
+            what: &'static str,
+            mob: u8,
+            villager: bool,
+            weakness: bool,
+            leashed: bool,
+            item: &'static str,
+            consumed: bool,
+        }
+        let zombie = |what, villager, weakness, consumed| Case {
+            what,
+            mob: 54,
+            villager,
+            weakness,
+            leashed: false,
+            item: "golden_apple",
+            consumed,
+        };
+        let cases = [
+            zombie("weakened villager zombie", true, true, true),
+            zombie("villager zombie", true, false, false),
+            zombie("weakened zombie", false, true, false),
+            Case {
+                what: "iron golem on the player's leash",
+                mob: 99,
+                villager: false,
+                weakness: false,
+                leashed: true,
+                item: "diamond_sword",
+                consumed: true,
+            },
+            Case {
+                what: "bat",
+                mob: 65,
+                villager: false,
+                weakness: false,
+                leashed: false,
+                item: "diamond_sword",
+                consumed: false,
+            },
+        ];
+        let byte = |index, value| MetadataEntry5 {
+            index,
+            value: MetadataValue5::Byte(value),
+        };
+        for case in &cases {
+            let what = case.what;
+            let Some((mut client, _dir, mut to_net)) =
+                client_aimed_at_stone(GameVersion::V1_7_10, Some(stack_named(case.item, 2)))
+            else {
+                return;
+            };
+            let mut metadata = vec![
+                byte(0, 0),
+                MetadataEntry5 {
+                    index: 1,
+                    value: MetadataValue5::Short(300),
+                },
+                MetadataEntry5 {
+                    index: 6,
+                    value: MetadataValue5::Float(20.0),
+                },
+            ];
+            if case.mob == 54 {
+                metadata.extend([byte(12, 0), byte(13, i8::from(case.villager)), byte(14, 0)]);
+            }
+            let player = client
+                .session
+                .as_ref()
+                .expect("session")
+                .state()
+                .local
+                .entity_id;
+            let mut packets = vec![S2CPlay5::SpawnMob(s2c5::SpawnMob {
+                entity_id: 500,
+                entity_type: case.mob,
+                x: 16,
+                y: 2064,
+                z: 64,
+                yaw: mc_protocol::Angle(0),
+                pitch: mc_protocol::Angle(0),
+                head_yaw: mc_protocol::Angle(0),
+                velocity_x: 0,
+                velocity_y: 0,
+                velocity_z: 0,
+                metadata,
+            })];
+            if case.weakness {
+                packets.push(S2CPlay5::EntityEffect(s2c5::EntityEffect {
+                    entity_id: 500,
+                    effect_id: 18,
+                    amplifier: 0,
+                    duration: 600,
+                }));
+            }
+            if case.leashed {
+                packets.push(S2CPlay5::EntityAttach(s2c5::EntityAttach {
+                    entity_id: 500,
+                    vehicle_entity_id: player,
+                    leash: 1,
+                }));
+            }
+            for packet in packets {
+                let state = client.session.as_mut().expect("session").state_mut();
+                crate::sync::dispatch_v5::apply_v5(state, packet, &mut Vec::new())
+                    .expect("it applies");
+            }
+            client.hit = HitResult::Entity(interact::EntityHit {
+                network_id: 500,
+                hit_vec: DVec3::new(0.5, 65.0, 1.7),
+            });
+            client.right_click_mouse();
+            let sent = drained(&mut to_net);
+            let count = |c08: bool| {
+                sent.iter()
+                    .filter(|sent| match sent {
+                        Sent::V47(C2SPlay::UseEntity(_)) | Sent::V5(C2SPlay5::UseEntity(_)) => !c08,
+                        Sent::V47(C2SPlay::PlayerBlockPlacement(_))
+                        | Sent::V5(C2SPlay5::PlayerBlockPlacement(_)) => c08,
+                        _ => false,
+                    })
+                    .count()
+            };
+            assert_eq!(count(false), 1, "{what}: one C02 INTERACT: {sent:?}");
+            assert_eq!(count(true), usize::from(!case.consumed), "{what}: {sent:?}");
+            assert_eq!(
+                client.controller.is_using_item(),
+                !case.consumed,
+                "{what}: the use starts only when not consumed"
+            );
+        }
     }
 }

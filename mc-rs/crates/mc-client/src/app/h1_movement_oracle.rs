@@ -37,6 +37,10 @@ use mc_protocol::PacketBuffer;
 use mc_render::input::keys;
 use mc_render::{ShellApp, TickCtx};
 
+// The boat scenarios: the same replay, with the boats' own state compared after every frame.
+#[path = "h1_boat_oracle.rs"]
+mod boats;
+
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/h1_movement/movement_diff.bin"
@@ -174,6 +178,30 @@ fn read_state(r: &mut Reader<'_>) -> State {
     }
 }
 
+fn read_frame(r: &mut Reader<'_>) -> Frame {
+    let inbound = (0..r.u32()).map(|_| r.u32()).collect();
+    let ticks = r.u8();
+    let yaw = r.f32();
+    let pitch = r.f32();
+    let events = (0..r.u32()).map(|_| (r.u8(), r.i32(), r.i32())).collect();
+    let sent = (0..r.u32())
+        .map(|_| {
+            let phase = r.u8();
+            (phase, r.len_prefixed())
+        })
+        .collect();
+    let state = (r.u8() != 0).then(|| read_state(r));
+    Frame {
+        inbound,
+        ticks,
+        yaw,
+        pitch,
+        events,
+        sent,
+        state,
+    }
+}
+
 fn load_fixture() -> Option<Fixture> {
     load_fixture_from(FIXTURE)
 }
@@ -198,27 +226,7 @@ fn load_fixture_from(path: &str) -> Option<Fixture> {
         let name = String::from_utf8(r.take(name_len).to_vec()).expect("utf-8 scenario name");
         let mut frames = Vec::new();
         for _ in 0..r.u32() {
-            let inbound = (0..r.u32()).map(|_| r.u32()).collect();
-            let ticks = r.u8();
-            let yaw = r.f32();
-            let pitch = r.f32();
-            let events = (0..r.u32()).map(|_| (r.u8(), r.i32(), r.i32())).collect();
-            let sent = (0..r.u32())
-                .map(|_| {
-                    let phase = r.u8();
-                    (phase, r.len_prefixed())
-                })
-                .collect();
-            let state = (r.u8() != 0).then(|| read_state(&mut r));
-            frames.push(Frame {
-                inbound,
-                ticks,
-                yaw,
-                pitch,
-                events,
-                sent,
-                state,
-            });
+            frames.push(read_frame(&mut r));
         }
         scenarios.push(Scenario { name, frames });
     }
@@ -505,6 +513,17 @@ fn replay_with(
     keep: &dyn Fn(&[u8]) -> bool,
     hook: &dyn Fn(usize, &mut Client),
 ) -> Option<Outcome> {
+    replay_watching(fixture, scenario, keep, hook, &mut |_, _| {})
+}
+
+/// [`replay_with`], calling `after` with the client after every frame's ticks.
+fn replay_watching(
+    fixture: &Fixture,
+    scenario: &Scenario,
+    keep: &dyn Fn(&[u8]) -> bool,
+    hook: &dyn Fn(usize, &mut Client),
+    after: &mut dyn FnMut(usize, &mut Client),
+) -> Option<Outcome> {
     let verbose = std::env::var_os("H1_VERBOSE").is_some();
     let (mut client, _dir) = vanilla_client()?;
     let (handle, to_game, mut to_net) = NetHandle::new_pair();
@@ -591,6 +610,8 @@ fn replay_with(
         for _ in 0..wheel.unsigned_abs() {
             client.mouse_wheel(if wheel > 0 { 1.0 } else { -1.0 });
         }
+
+        after(index, &mut client);
 
         let java: Vec<_> = frame
             .sent

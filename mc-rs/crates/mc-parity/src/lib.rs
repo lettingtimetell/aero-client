@@ -12,7 +12,7 @@
 //! | Module | What it gives you |
 //! |---|---|
 //! | [`capture`] | A framed, timestamped, direction-tagged, zlib-compressed capture container, a recorder that can sit on a live TCP byte stream, and a strict parser for untrusted capture files. |
-//! | [`replay`] | Deterministic replay: every captured frame is decoded through `mc-protocol` and **re-encoded**, and the re-encoded bytes are compared with the captured ones. |
+//! | [`replay`] | Deterministic replay: every captured frame is decoded through `mc-protocol` and **re-encoded**, and the re-encoded bytes are compared with the captured ones. The capture's header picks the protocol: 47 (1.8.9) or 5 (1.7.10). |
 //! | [`synthetic`] | A scripted, realistically shaped protocol-47 session, standing in for the real capture this environment cannot produce. |
 //! | [`trace`] | A generic per-step numeric trace format (`MCTRACE1`) and a comparator that is **bit-exact by default**. |
 //! | [`physics_trace`] | The S13 Java-dumped physics fixtures, read into [`trace::Trace`] and compared with a live `mc-physics` replay through the generic comparator. |

@@ -1,0 +1,23 @@
+{
+  "name": "window_merchant",
+  "about": "A villager trade: right-click the villager (C02 INTERACT); in java17's order the server sends the window's contents (S30, the cursor S2F, an S2F per filled slot) before its S2D type 6 (title \"\", provided), which the client ignores until the window exists (its trade window shows the inventory, whose player slots are the inventory itself); then S3F MC|TrList with two trades (a 1.7.10 server sends the buffer's whole backing array); the next and previous trade buttons (C17 MC|TrSel); an emerald into the first buy slot (the client predicts the bread), the bread shift-clicked out (C0E with the predicted stack); closed with Escape.",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"spawnMob": [800, 120, 8.5, 64.0, 10.0, 180.0]}, {"slot": 37, "item": 388, "count": 5}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the villager", "look": [0.0, 20.0], "hold": 2},
+    {"note": "trade", "tap": ["use"], "hold": 2},
+    {"note": "the server opens the trades: the window's contents first (S30, the cursor S2F, an S2F for the emeralds), then the S2D with the villager's empty name tag as its title, then the trades", "in": [{"windowItems": [9, 39], "items": [[31, 388, 5]]}, {"slot": -1, "window": -1}, {"slot": 31, "window": 9, "item": 388, "count": 5}, {"openWindow": [9, 6, 3], "title": "", "provided": true}, {"trades": 9, "list": [[388, 1, 297, 6], [388, 2, 261, 1]]}], "hold": 2},
+    {"note": "the next trade", "button": 1, "hold": 2},
+    {"note": "back to the first", "button": 2, "hold": 2},
+    {"note": "one emerald into the first buy slot", "click": [{"slot": 31, "button": 0}], "hold": 1},
+    {"click": [{"slot": 0, "button": 1}], "hold": 1},
+    {"click": [{"slot": 31, "button": 0}], "hold": 2},
+    {"in": [{"transaction": [9, 1, true]}, {"transaction": [9, 2, true]}, {"transaction": [9, 3, true]}], "hold": 1},
+    {"note": "shift-click the bread out", "keys": ["sneak"], "hold": 1},
+    {"keys": ["sneak"], "click": [{"slot": 2, "button": 0}], "hold": 1},
+    {"hold": 2},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 3}
+  ]
+}

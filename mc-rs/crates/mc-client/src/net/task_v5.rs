@@ -20,8 +20,8 @@
 //! | Chunk packets | inflated in `readPacketData` on the network thread | inflated by the decoder, then converted to the 1.8.9 form ([`crate::net::chunk_v5`]) and unpacked in the background like a 1.8.9 column |
 //!
 //! Outbound, a [`ToNet::SendV5`] is written exactly as built; a [`ToNet::Send`] from code shared
-//! with 1.8.9 goes through [`C2SPlay5::from_v47`], and one with no exact protocol-5 form is
-//! logged and dropped, never approximated.
+//! with 1.8.9 goes through [`C2SPlay5::from_v47`], and one with no exact protocol-5 form, or a
+//! C0A, whose entity id only the session knows, is logged and dropped, never approximated.
 //!
 //! A server close, a read timeout or a decode error ends the connection with the same reasons as
 //! 1.8.9 (`NetworkManager.exceptionCaught` and `channelInactive` are the same in both). Packets
@@ -34,7 +34,8 @@ use std::time::Duration;
 use mc_protocol::connection::{handshake_for, Connection, ConnectionReader, ConnectionWriter};
 use mc_protocol::connection_v5::{login_v5_offline, login_v5_with_auth_policy};
 use mc_protocol::handshake::NextState;
-use mc_protocol::v5::{c2s, s2c, C2SPlay5, S2CPlay5, V5Ctx};
+use mc_protocol::play::C2SPlay;
+use mc_protocol::v5::{c2s, s2c, C2SPlay5, NotInProtocol5, S2CPlay5, V5Ctx};
 use mc_protocol::{PacketBuffer, ProtoError};
 use mc_ui::font::component::{ChatComponent, ComponentKind};
 use mc_version::GameVersion;
@@ -240,10 +241,8 @@ where
     let mut pending_to_game = VecDeque::new();
     let mut read_deadline = deadline_after_activity(ActivityInstant::now(), timeout_budget);
     // The dimension's sky flag chunk columns are laid out with (an overworld until a JoinGame
-    // says otherwise), and the local entity id a 1.8.9-built C0A carries; both follow
-    // JoinGame/Respawn in stream order.
+    // says otherwise); it follows JoinGame/Respawn in stream order.
     let mut chunk_sky = true;
-    let mut ctx = V5Ctx { entity_id: 0 };
 
     loop {
         tokio::select! {
@@ -265,7 +264,7 @@ where
                         return disconnect_reason_for(&err);
                     }
                 }
-                Some(ToNet::Send(packet)) => match C2SPlay5::from_v47(&packet, &ctx) {
+                Some(ToNet::Send(packet)) => match from_v47_here(&packet) {
                     Ok(packet) => {
                         if let Err(err) = send(&mut writer, &packet, capture).await {
                             return disconnect_reason_for(&err);
@@ -322,7 +321,6 @@ where
                                 chunk_sky = crate::sync::state::dimension_has_sky_light(
                                     i32::from(join.dimension),
                                 );
-                                ctx.entity_id = join.entity_id;
                             }
                             S2CPlay5::Respawn(respawn) => {
                                 chunk_sky =
@@ -356,6 +354,23 @@ async fn send<W: AsyncWrite + Unpin>(
     capture.record(mc_parity::Direction::Serverbound, payload.as_slice());
     writer.send_payload(payload.as_slice()).await?;
     Ok(())
+}
+
+/// The protocol-5 form of a packet queued here in its 1.8.9 form ([`C2SPlay5::from_v47`]).
+///
+/// A C0A is refused too: its protocol-5 form carries the player's entity id as of the swing,
+/// which only an S01 the tick has applied changes (java17 `C0APacketAnimation(this, 1)` reads
+/// `getEntityId()`), and this task decodes S01s before the tick applies them. The session builds
+/// every swing in its protocol-5 form itself (`Session::send`), so the id `from_v47` takes, used
+/// only for a C0A, is never read here.
+fn from_v47_here(packet: &C2SPlay) -> Result<C2SPlay5, NotInProtocol5> {
+    if matches!(packet, C2SPlay::Animation(_)) {
+        return Err(NotInProtocol5 {
+            packet: "C0A Animation",
+            reason: "its entity id is the one the tick applied, which only the session knows",
+        });
+    }
+    C2SPlay5::from_v47(packet, &V5Ctx { entity_id: 0 })
 }
 
 /// Split the id off a payload and decode it as protocol 5: an unknown id (including 1.8.9's
@@ -635,14 +650,17 @@ mod tests {
         assert_eq!(reason.to_component_json(), r#"{"text":"Bye"}"#);
     }
 
-    /// The play pump over an in-memory duplex, with the far end returned.
+    /// The play pump over an in-memory duplex, with the far end returned, and a sender for what
+    /// the login would have told the game before the pump started.
     fn rig() -> (
         crate::net::NetHandle,
+        Sender<ToGame>,
         Connection<tokio::io::DuplexStream>,
         tokio::task::JoinHandle<DisconnectReason>,
     ) {
         let (a, b) = tokio::io::duplex(1 << 20);
         let (handle, to_game, _immediate, from_game) = crate::net::NetHandle::new_live_pair();
+        let login = to_game.clone();
         let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reader, writer) = Connection::new(ReadActivity::new(a, activity_tx)).split();
         let task = tokio::spawn(async move {
@@ -657,18 +675,18 @@ mod tests {
             )
             .await
         });
-        (handle, Connection::new(b), task)
+        (handle, login, Connection::new(b), task)
     }
 
     /// Outbound: a protocol-5 packet is written as built; a 1.8.9 packet with an exact
-    /// protocol-5 form is converted (C01 chat, C0A with the S01's entity id); one without
-    /// (a 1.8.9 C15) is refused, nothing written, and the order of the rest is kept.
+    /// protocol-5 form is converted (C01 chat); one without (a 1.8.9 C15) is refused, nothing
+    /// written, and the order of the rest is kept. A 1.8.9 C0A is refused too, even after an
+    /// S01 the task has decoded: the id it would carry is the one the tick has applied.
     #[tokio::test]
     async fn outbound_packets_are_converted_or_refused_never_approximated() {
         use mc_protocol::play::{c2s as c2s47, C2SPlay};
 
-        let (mut handle, mut server, task) = rig();
-        // The S01 tells the pump the entity id a 1.8.9-built C0A carries.
+        let (mut handle, _login, mut server, task) = rig();
         let join = S2CPlay5::JoinGame(s2c::JoinGame {
             entity_id: 42,
             hardcore_mode: false,
@@ -715,15 +733,148 @@ mod tests {
             chat.as_slice()
         );
         assert_eq!(
-            server.read_payload().await.expect("C0A").as_slice(),
-            [0x0A, 0, 0, 0, 42, 1],
-            "int entity id, then 1 for a swing"
-        );
-        assert_eq!(
             server.read_payload().await.expect("C09").as_slice(),
-            [0x09, 0, 3]
+            [0x09, 0, 3],
+            "no C0A before it"
         );
         handle.disconnect().expect("disconnect");
+        assert_eq!(task.await.expect("pump"), DisconnectReason::ClosedByClient);
+    }
+
+    /// The next serverbound frame with packet id `id`, skipping the others.
+    async fn next_frame_with_id(
+        server: &mut Connection<tokio::io::DuplexStream>,
+        id: u8,
+    ) -> Vec<u8> {
+        loop {
+            let frame = server.read_payload().await.expect("client frame");
+            if frame.as_slice().first() == Some(&id) {
+                return frame.as_slice().to_vec();
+            }
+        }
+    }
+
+    /// A swing carries the player's entity id as it is when the swing is sent: java17's
+    /// `C0APacketAnimation(this, 1)` reads `getEntityId()`, which only an S01 the tick applies
+    /// changes (`NetHandlerPlayClient.handleJoinGame`). A second S01 (a proxy's server switch)
+    /// that the network side has already decoded, but the tick has not applied yet, leaves it
+    /// alone; a respawn keeps it.
+    #[tokio::test]
+    async fn a_swing_carries_the_entity_id_of_the_join_the_tick_applied() {
+        let (handle, login, mut server, task) = rig();
+        let mut session =
+            Session::with_version(handle, JoinSettings::default(), GameVersion::V1_7_10);
+        let mut events = Vec::new();
+        login
+            .send(ToGame::Connected(mc_protocol::connection::LoginOutcome {
+                uuid: uuid::Uuid::from_u128(0x5eed),
+                username: "Tester".to_owned(),
+                compression_threshold: None,
+                encrypted: false,
+            }))
+            .await
+            .expect("queued");
+        let join = |entity_id| {
+            S2CPlay5::JoinGame(s2c::JoinGame {
+                entity_id,
+                hardcore_mode: false,
+                game_mode: 0,
+                dimension: 0,
+                difficulty: 1,
+                max_players: 20,
+                level_type: "default".to_owned(),
+            })
+        };
+
+        // The first S01, applied by the tick's drain.
+        server
+            .send_payload(&payload(&join(10)))
+            .await
+            .expect("send");
+        for _ in 0..1000 {
+            if session.state().local.entity_id == 10 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            session.begin_poll();
+            while session.poll_next(&mut events) {}
+            while session.apply_next_v5(&mut events) {}
+        }
+        assert_eq!(session.state().local.entity_id, 10, "the first S01 applied");
+
+        // The second S01, then a keep-alive: its echo leaves once the network side has decoded
+        // both. The tick has not applied the S01.
+        server
+            .send_payload(&payload(&join(20)))
+            .await
+            .expect("send");
+        let keep_alive = S2CPlay5::KeepAlive(s2c::KeepAlive { id: 7 });
+        server
+            .send_payload(&payload(&keep_alive))
+            .await
+            .expect("send");
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x00).await,
+            [0x00, 0, 0, 0, 7]
+        );
+        session.player_action(|out, packets| out.swing_arm(packets));
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x0A).await,
+            [0x0A, 0, 0, 0, 10, 1],
+            "the id of the S01 the tick applied, not of the one still queued"
+        );
+
+        // Once the tick applies the second S01, the next swing carries its id.
+        session.begin_poll();
+        while session.poll_next(&mut events) {}
+        while session.apply_next_v5(&mut events) {}
+        assert_eq!(session.state().local.entity_id, 20);
+        session.player_action(|out, packets| out.swing_arm(packets));
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x0A).await,
+            [0x0A, 0, 0, 0, 20, 1]
+        );
+
+        // A respawn keeps the id (java17 `Minecraft.setDimensionAndSpawnPlayer`): the swing
+        // carries it while the S07 waits for the tick and after the tick applies it.
+        let respawn = S2CPlay5::Respawn(s2c::Respawn {
+            dimension: 0,
+            difficulty: 1,
+            game_mode: 0,
+            level_type: "default".to_owned(),
+        });
+        server.send_payload(&payload(&respawn)).await.expect("send");
+        let keep_alive = S2CPlay5::KeepAlive(s2c::KeepAlive { id: 8 });
+        server
+            .send_payload(&payload(&keep_alive))
+            .await
+            .expect("send");
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x00).await,
+            [0x00, 0, 0, 0, 8]
+        );
+        session.player_action(|out, packets| out.swing_arm(packets));
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x0A).await,
+            [0x0A, 0, 0, 0, 20, 1]
+        );
+        events.clear();
+        session.begin_poll();
+        while session.poll_next(&mut events) {}
+        while session.apply_next_v5(&mut events) {}
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ClientEvent::Respawned { .. })),
+            "{events:?}"
+        );
+        session.player_action(|out, packets| out.swing_arm(packets));
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x0A).await,
+            [0x0A, 0, 0, 0, 20, 1]
+        );
+
+        session.disconnect();
         assert_eq!(task.await.expect("pump"), DisconnectReason::ClosedByClient);
     }
 

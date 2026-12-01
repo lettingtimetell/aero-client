@@ -123,7 +123,7 @@ fn one_of_each() -> Vec<S2CPlay> {
             z: 0,
             yaw: Angle(0),
             pitch: Angle(0),
-            head_pitch: Angle(0),
+            head_yaw: Angle(0),
             velocity_x: 0,
             velocity_y: 0,
             velocity_z: 0,

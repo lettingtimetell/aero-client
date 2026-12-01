@@ -61,12 +61,14 @@ pub static CATEGORIES: &[MenuCategory] = &[
             },
             MenuSection {
                 title: "Vanilla HUD",
+                // Held Item Name (2026-11-28).
                 mods: &[
                     "crosshair",
                     "scoreboard",
                     "boss_bar",
                     "titles",
                     "action_bar",
+                    "held_item_name",
                 ],
             },
         ],
@@ -151,7 +153,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
         sections: &[
             MenuSection {
                 title: "Chat",
-                mods: &["chat", "chat_macros", "auto_gg"],
+                mods: &["chat", "chat_macros", "auto_gg", "discord_presence"],
             },
             MenuSection {
                 title: "Lists & tooltips",
@@ -180,7 +182,8 @@ pub static CATEGORIES: &[MenuCategory] = &[
             },
             MenuSection {
                 title: "Camera",
-                mods: &["zoom", "dynamic_fov"],
+                // View Bobbing Strength (2026-11-28).
+                mods: &["zoom", "dynamic_fov", "view_bobbing"],
             },
             MenuSection {
                 title: "Mouse & window",
@@ -375,6 +378,18 @@ pub static MOD_META: &[ModMeta] = &[
         "action_bar",
         "Hide or move the text above the hotbar",
         &["actionbar", "overlay message", "hotbar text", "now playing"],
+    ),
+    meta_row(
+        "held_item_name",
+        "The item's name above the hotbar",
+        &[
+            "tooltip",
+            "held item tooltip",
+            "item tooltip",
+            "selected item",
+            "switch item",
+            "hotbar name",
+        ],
     ),
     // ---- PvP ----
     meta_row(
@@ -720,6 +735,18 @@ pub static MOD_META: &[ModMeta] = &[
         &["gg", "good game", "match end", "auto message"],
     ),
     meta_row(
+        "discord_presence",
+        "Aero Client on your Discord profile",
+        &[
+            "rpc",
+            "activity",
+            "activity status",
+            "game activity",
+            "status",
+            "playing",
+        ],
+    ),
+    meta_row(
         "tab_list",
         "Restyle the player list",
         &[
@@ -832,6 +859,20 @@ pub static MOD_META: &[ModMeta] = &[
             "slowness fov",
             "underwater fov",
             "bow zoom",
+        ],
+    ),
+    meta_row(
+        "view_bobbing",
+        "How much the view bobs as you walk",
+        &[
+            "bobbing",
+            "view bob",
+            "bob",
+            "head bob",
+            "camera bob",
+            "hand bob",
+            "minimal bobbing",
+            "motion sickness",
         ],
     ),
     meta_row(
@@ -963,12 +1004,16 @@ pub static VANILLA_SWITCHES: &[&str] = &[
     "dynamic_fov",
     "sky",
     "stuck_arrows",
+    "held_item_name",
 ];
 
-/// The note window 3 shows under a default-on mod's name, `None` for the others.
+/// The note window 3 shows under a default-on mod's name, `None` for the others. A
+/// mod the player cannot switch off (`settings::ALWAYS_ON`, drawn with no switch) says so.
 #[must_use]
 pub fn default_on_note(descriptor: &crate::ModDescriptor) -> Option<&'static str> {
-    if !descriptor.default_enabled {
+    if crate::settings::is_always_on(descriptor.id) {
+        Some("Always on in Aero.")
+    } else if !descriptor.default_enabled {
         None
     } else if VANILLA_SWITCHES.contains(&descriptor.id) {
         Some("Part of vanilla Minecraft: on is the normal game.")
@@ -1006,6 +1051,19 @@ pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
     ("zoom", "factor", &["magnification", "zoom level", "fov"]),
     ("nametags", "scale", &["size", "bigger", "smaller"]),
     ("crosshair", "length", &["size", "bigger", "smaller"]),
+    // Crosshair's style.
+    (
+        "crosshair",
+        "style",
+        &[
+            "star",
+            "image",
+            "png",
+            "picture",
+            "shape",
+            "custom crosshair",
+        ],
+    ),
     (
         "particles",
         "amount",
@@ -1035,6 +1093,18 @@ pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
         "chat",
         "symbol_shadows",
         &["unicode", "emoji", "special characters", "hearts", "stars"],
+    ),
+    // Chat's "Unicode font for symbols".
+    (
+        "chat",
+        "unicode_symbols",
+        &[
+            "unicode",
+            "font",
+            "special characters",
+            "missing characters",
+            "arrows",
+        ],
     ),
 ];
 
@@ -1347,9 +1417,29 @@ mod tests {
             note("fog"),
             Some("Part of vanilla Minecraft: on is the normal game.")
         );
-        assert_eq!(note("aero_title"), Some("On by default in Aero."));
+        assert_eq!(note("aero_title"), Some("Always on in Aero."));
         assert_eq!(note("raw_input"), Some("On by default in Aero."));
         assert_eq!(note("fps"), None);
+    }
+
+    /// Discord Rich Presence is listed in Chat & Menus, under Chat, with a summary and the words
+    /// people search for it by; off by default, it has no default-on note.
+    #[test]
+    fn discord_rich_presence_is_in_chat_and_found_by_its_other_names() {
+        let home = home_category("discord_presence").map(|category| category.id);
+        assert_eq!(home, Some("chat_menus"));
+        let chat = category("chat_menus")
+            .and_then(|category| category.sections.iter().find(|s| s.title == "Chat"))
+            .expect("the Chat section");
+        assert!(chat.mods.contains(&"discord_presence"));
+        let row = meta("discord_presence").expect("a summary");
+        assert_eq!(row.summary, "Aero Client on your Discord profile");
+        // Words not already in the name or the summary (the keywords' rule).
+        for word in ["rpc", "activity", "status"] {
+            assert!(row.keywords.contains(&word), "{word}");
+        }
+        let descriptor = catalog::find("discord_presence").expect("in the catalog");
+        assert_eq!(default_on_note(descriptor), None);
     }
 
     #[test]

@@ -168,8 +168,11 @@ pub enum ClientIdSource {
 }
 
 impl AuthConfig {
-    /// Load configuration: the environment first, then the config file, then the ID compiled
-    /// into this build ([`BUILT_IN_CLIENT_ID`]).
+    /// Load configuration: the `MC_RS_MSA_CLIENT_ID` environment variable first (an explicit
+    /// override), then the ID compiled into this build ([`BUILT_IN_CLIENT_ID`]), then the config
+    /// file. A build with an ID of its own never takes one from `auth.json`: that file is a
+    /// development override for builds without one, and a copy left over from development must
+    /// not send a released build to some other application.
     ///
     /// Never fails just because nothing is configured — it returns an empty config and lets the
     /// login flow raise [`AuthError::MissingClientId`] at the point of use.
@@ -179,14 +182,9 @@ impl AuthConfig {
 
     /// [`AuthConfig::load`], and where its client ID came from (`None` when there is none).
     pub fn load_with_source() -> Result<(Self, Option<ClientIdSource>), AuthError> {
-        if let Ok(id) = std::env::var(CLIENT_ID_ENV) {
-            let id = id.trim().to_owned();
-            if !id.is_empty() {
-                let config = Self {
-                    client_id: Some(id),
-                };
-                return Ok((config, Some(ClientIdSource::Environment)));
-            }
+        let env = std::env::var(CLIENT_ID_ENV).ok();
+        if let Some(chosen) = Self::env_or_built_in(env.as_deref(), built_in_client_id()) {
+            return Ok(chosen);
         }
         let from_file = match config_dir() {
             Ok(dir) => Self::load_from(&dir.join(CONFIG_FILE_NAME))?,
@@ -197,20 +195,27 @@ impl AuthConfig {
         if from_file.require_client_id().is_ok() {
             return Ok((from_file, Some(ClientIdSource::ConfigFile)));
         }
-        Ok(Self::with_built_in(from_file))
+        Ok((from_file, None))
     }
 
-    /// `config` with the built-in client ID filled in when it has none of its own.
-    fn with_built_in(config: Self) -> (Self, Option<ClientIdSource>) {
-        match built_in_client_id() {
-            Some(id) => (
+    /// The environment's ID, else the built-in one; `None` when neither is set (blank counts as
+    /// unset), and then the config file decides.
+    fn env_or_built_in(
+        env: Option<&str>,
+        built_in: Option<&str>,
+    ) -> Option<(Self, Option<ClientIdSource>)> {
+        let chosen = |id: &str, source| {
+            (
                 Self {
                     client_id: Some(id.to_owned()),
                 },
-                Some(ClientIdSource::BuiltIn),
-            ),
-            None => (config, None),
+                Some(source),
+            )
+        };
+        if let Some(id) = env.map(str::trim).filter(|id| !id.is_empty()) {
+            return Some(chosen(id, ClientIdSource::Environment));
         }
+        built_in.map(|id| chosen(id, ClientIdSource::BuiltIn))
     }
 
     /// Load configuration from a specific JSON file. A missing file yields an empty config.
@@ -323,25 +328,31 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_id_fills_in_only_when_nothing_else_is_set() {
-        let (config, source) = AuthConfig::with_built_in(AuthConfig::default());
-        match built_in_client_id() {
-            // A build made with AERO_MSA_CLIENT_ID.
-            Some(id) => {
-                assert_eq!(config.client_id.as_deref(), Some(id));
-                assert_eq!(source, Some(ClientIdSource::BuiltIn));
-            }
-            // A build made without it (tests normally are): nothing is invented.
-            None => {
-                assert!(config.client_id.is_none());
-                assert_eq!(source, None);
-            }
-        }
-        // An ID of its own always wins over the built-in one.
-        let own = AuthConfig {
-            client_id: Some("00000000-1111-2222-3333-444444444444".to_owned()),
+    fn the_environment_then_the_built_in_id_win_over_the_config_file() {
+        const ENV: &str = "00000000-1111-2222-3333-444444444444";
+        const BUILT_IN: &str = "55555555-6666-7777-8888-999999999999";
+        let pick = |env, built_in| {
+            AuthConfig::env_or_built_in(env, built_in)
+                .map(|(config, source)| (config.client_id.unwrap(), source.unwrap()))
         };
-        assert!(own.require_client_id().is_ok());
+        // An explicit environment variable is an override, built-in ID or not.
+        assert_eq!(
+            pick(Some(ENV), Some(BUILT_IN)),
+            Some((ENV.to_owned(), ClientIdSource::Environment))
+        );
+        // Otherwise a build's own ID is used, and the config file is never read for one.
+        assert_eq!(
+            pick(None, Some(BUILT_IN)),
+            Some((BUILT_IN.to_owned(), ClientIdSource::BuiltIn))
+        );
+        assert_eq!(
+            pick(Some("   "), Some(BUILT_IN)),
+            Some((BUILT_IN.to_owned(), ClientIdSource::BuiltIn)),
+            "a blank variable counts as unset"
+        );
+        // A build without one (tests normally are) leaves the choice to the config file.
+        assert_eq!(pick(None, None), None);
+        assert_eq!(pick(Some(""), None), None);
     }
 
     #[test]

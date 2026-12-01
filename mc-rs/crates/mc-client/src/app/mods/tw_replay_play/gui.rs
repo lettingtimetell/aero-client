@@ -62,7 +62,7 @@ pub(crate) const KIND_SCREEN: u8 = 7;
 /// Window 0's slot count (crafting result, 2x2 grid, armour, main inventory, hotbar).
 const PLAYER_SLOTS: usize = 45;
 /// A container slot index that means "the stack on the pointer".
-const CARRIED: u16 = u16::MAX;
+pub(super) const CARRIED: u16 = u16::MAX;
 /// Pointer-only updates are written at most this often (screen changes always are).
 const POINTER_INTERVAL: Duration = Duration::from_millis(2);
 /// The mod option that turns the recorded screens off in the viewer.
@@ -728,16 +728,25 @@ impl Client {
         }
     }
 
-    /// A recorded screen opened: what the live client's `show_screen` did to the game's input
+    /// A recorded screen opened: what the live client's `show_screen` does to the game's input
     /// then (`prepare_modal_input`), as far as the replayed game is concerned. java:
     /// `displayGuiScreen` → `setIngameNotInFocus` (`KeyBinding.unPressAllKeys`) and
     /// `leftClickCounter = 10000`, so an attack pressed under an inventory neither digs nor
-    /// swings, and a dig in progress is aborted. The viewer's own keyboard and focus state are
-    /// left alone.
+    /// swings. A dig in progress is left to the replayed ticks' input, which resets it in the
+    /// first tick the recording ran with input, as the live client's tick does; only the mod
+    /// menu, the client's own screen, ends it as it opens, as it does live. The viewer's own
+    /// keyboard and focus state are left alone.
     fn nw_rb_replay_modal_input(&mut self) {
         self.pending_unpress = true;
-        // 1.7.10 support: a 1.7.10 replay resets as 1.7.10 does (`app/interact_v5.rs`).
-        self.reset_block_removing_for_version();
+        let mod_menu = self
+            .tw_play
+            .playback
+            .as_deref()
+            .is_some_and(|playback| playback.gui.screen == ScreenState::ModMenu);
+        if mod_menu {
+            // 1.7.10 support: a 1.7.10 replay resets as 1.7.10 does (`app/interact_v5.rs`).
+            self.reset_block_removing_for_version();
+        }
         self.controller.lock_out();
     }
 
@@ -981,7 +990,7 @@ impl Client {
         if !self.tw_play.pointer_hidden {
             // The desktop's standard arrow, in the target's own pixels.
             let size = self.nw_rb_pointer_size();
-            let gui_scale = ctx.resolution.scale_factor();
+            let gui_scale = ctx.resolution.pixel_scale();
             self.tw_play
                 .pointer
                 .draw(list, self.cursor, gui_scale, size);
@@ -1049,7 +1058,7 @@ impl Client {
 }
 
 /// Whether `b` is the same screen as `a` (the chat with other text still is).
-fn same_screen(a: &ScreenState, b: &ScreenState) -> bool {
+pub(super) fn same_screen(a: &ScreenState, b: &ScreenState) -> bool {
     match (a, b) {
         (ScreenState::Chat { .. }, ScreenState::Chat { .. }) => true,
         _ => a == b,

@@ -6,7 +6,7 @@
 //! - The "Check for updates" option (Aero Title Screen > Updates, on by default) starts the
 //!   updater thread the first time the Aero title screen draws; it asks GitHub at most once per
 //!   launch and once every 6 hours (`mc_update::service`). Off: no thread, no request, no card.
-//!   With the Aero title screen off (vanilla's title screen) nothing is checked or shown.
+//!   On vanilla's title screen (shown to tests only) nothing is checked or shown.
 //! - The card (`mc_ui::screens::aero_title::update_notice`, bottom left) shows what the updater
 //!   says, and its buttons call back here: Update downloads (only a build with an update
 //!   signing key installs; one without links the release page), "Restart to update" hands over

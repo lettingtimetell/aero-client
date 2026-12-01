@@ -289,6 +289,28 @@ fn lerp_degrees(prev: f32, current: f32, partial_ticks: f32) -> f32 {
     prev + mc_math::wrap_degrees_f32(current - prev) * partial_ticks
 }
 
+/// The view angles a name tag billboards with: `vanilla` (the frame's
+/// `RenderManager.playerViewY/X`, [`crate::app::entrender::render_manager_view`]) for every
+/// entity's label; for your own F5 label (`key` [`super::x9_aa::LOCAL_PLAYER_KEY`]) the
+/// camera's own yaw and pitch, so it faces the camera upright at every pitch in both
+/// third-person views.
+///
+/// java: `RenderManager.cacheActiveRenderInfo` (`:258-267`) turns only `playerViewY` for
+/// the front view (F5 twice) and keeps the player's pitch as `playerViewX`, while that
+/// view's camera looks back with the pitch negated. Vanilla's labels therefore turn by twice
+/// the pitch against the front-view camera and stand upside down past 45 degrees (the
+/// driver's `f5_front_view_nameplates_take_render_manager_player_view` keeps that for every
+/// entity). Vanilla never draws your own label (`canRenderName` excludes
+/// `renderManager.livingPlayer`); the Nametags mod's own label used the same pair and
+/// turned upside down when you looked steeply up or down in the front view.
+pub(crate) fn label_view(vanilla: (f32, f32), camera: &Camera, key: i32) -> (f32, f32) {
+    if key == super::x9_aa::LOCAL_PLAYER_KEY {
+        (camera.yaw, camera.pitch)
+    } else {
+        vanilla
+    }
+}
+
 impl Client {
     /// Once per frame, before the entity passes: refresh the snapshots and, when settings
     /// changed, hand the nametag style to the label cache and the nameplate phase. One `u64`
@@ -556,11 +578,6 @@ mod spectator_tests {
             return;
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-            r#"{"format":1,"mods":{"aero_title":{"enabled":false}}}"#,
-        )
-        .expect("write the scratch mod settings");
         let mut config = ClientConfig {
             game_dir: dir.path().to_path_buf(),
             login: LoginMode::Offline("E1Viewer".to_owned()),
@@ -661,6 +678,111 @@ mod spectator_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The F5 camera the driver builds for a player looking at `(yaw, pitch)`:
+    /// `EntityRenderer.orientCamera`'s front view turns the yaw by 180 and negates the pitch.
+    fn f5_camera(third_person_view: u8, yaw: f32, pitch: f32) -> Camera {
+        let mut camera = if third_person_view == 2 {
+            Camera {
+                yaw: yaw + 180.0,
+                pitch: -pitch,
+                ..Camera::default()
+            }
+        } else {
+            Camera {
+                yaw,
+                pitch,
+                ..Camera::default()
+            }
+        };
+        camera.update();
+        camera
+    }
+
+    /// A label's text-up and reading directions in view space (x right, y up), for the angles
+    /// the label loop gives the entity `key`.
+    fn label_axes_in_view(camera: &Camera, third_person_view: u8, key: i32) -> (Vec3, Vec3) {
+        let vanilla = crate::app::entrender::render_manager_view(camera, third_person_view);
+        let (yaw, pitch) = label_view(vanilla, camera, key);
+        let plate = mc_render::entity::Nameplate {
+            text: "Steve".to_owned(),
+            rel: Vec3::ZERO,
+            height: 1.8,
+            child: false,
+            sneaking: false,
+        };
+        let to_view = camera.view * plate.matrix(yaw, pitch);
+        // Label space: glyph rows grow downward (+y) and text reads along +x.
+        let up = to_view.transform_vector3(Vec3::NEG_Y).normalize();
+        let reading = to_view.transform_vector3(Vec3::X).normalize();
+        (up, reading)
+    }
+
+    /// Your own label in F5. In the front view vanilla's `playerViewX` is the player's pitch
+    /// while the front-view camera's pitch is its negation, so a label with vanilla's angles
+    /// turns by twice the pitch against the camera and stands upside down past 45 degrees.
+    /// Your own label faces the camera upright at every pitch, in both third-person views.
+    #[test]
+    fn your_own_label_faces_the_camera_upright_at_every_pitch_in_both_f5_views() {
+        let own = super::super::x9_aa::LOCAL_PLAYER_KEY;
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for view in [1_u8, 2] {
+            for yaw in [0.0_f32, 37.0, -120.0, 200.0] {
+                for step in -18..=18 {
+                    let pitch = step as f32 * 5.0;
+                    let camera = f5_camera(view, yaw, pitch);
+                    let (up, reading) = label_axes_in_view(&camera, view, own);
+                    cases += 1;
+                    if up.y < 0.999 || reading.x < 0.999 {
+                        failures.push(format!(
+                            "view {view} yaw {yaw} pitch {pitch}: up {up:.3} reading {reading:.3}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {cases} cases are not upright and facing the camera:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Every other entity's label keeps vanilla's angles (`RenderManager.playerViewY/X`), whose
+    /// front-view tilt the driver's `f5_front_view_nameplates_take_render_manager_player_view`
+    /// pins.
+    #[test]
+    fn other_labels_keep_vanillas_render_manager_angles() {
+        for view in [0_u8, 1, 2] {
+            let camera = f5_camera(view, 30.0, 60.0);
+            let vanilla = crate::app::entrender::render_manager_view(&camera, view);
+            for key in [0, 27, 4_000, -5] {
+                assert_eq!(label_view(vanilla, &camera, key), vanilla, "view {view}");
+            }
+        }
+        // In the front view at a steep pitch, vanilla's label stands upside down to the camera.
+        let camera = f5_camera(2, 30.0, 60.0);
+        let (up, _) = label_axes_in_view(&camera, 2, 27);
+        assert!(up.y < 0.0, "{up:?}");
+    }
+
+    /// The label loop picks each label's angles through [`label_view`], with the label's key.
+    #[test]
+    fn the_label_loop_takes_each_labels_angles_from_label_view() {
+        let driver = include_str!("../driver.rs");
+        let labels = driver
+            .split_once("self.nameplate_cache.begin_frame();")
+            .expect("the nameplate loop")
+            .1
+            .split_once("mc_ui::nameplate::submit_cached(")
+            .expect("the nameplate submission")
+            .0;
+        assert!(labels.contains("mods::x6_entities::label_view(vanilla_label_view, camera, key);"));
+        assert!(labels.contains("view_yaw: label_view_yaw,"));
+        assert!(labels.contains("view_pitch: label_view_pitch,"));
+    }
 
     #[test]
     fn stuck_arrows_follow_the_two_switches() {

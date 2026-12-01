@@ -301,6 +301,14 @@ impl ClientConfig {
         )
     }
 
+    /// Whether no person plays this run: it stops by itself after `--frames`, or is driven by a
+    /// `--replay` capture or a diagnostic simulation (benchmarks, smoke runs, PGO training runs
+    /// that drive the client that way). Such a run shows no Discord Rich Presence (`main`).
+    #[must_use]
+    pub fn is_unattended(&self) -> bool {
+        self.max_frames.is_some() || self.replay.is_some() || self.diagnostic_simulation.is_some()
+    }
+
     /// `<game_dir>/options.txt`. java: `new GameSettings(this, this.mcDataDir)`.
     #[must_use]
     pub fn options_path(&self) -> PathBuf {

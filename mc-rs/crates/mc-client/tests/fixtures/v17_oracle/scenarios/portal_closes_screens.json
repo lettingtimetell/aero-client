@@ -1,0 +1,13 @@
+{
+  "name": "portal_closes_screens",
+  "about": "Standing in a nether portal with nothing held. java17 EntityPlayerSP.onLivingUpdate closes whatever screen is open on every tick spent in a portal (java18 only screens that do not pause the game), with displayGuiScreen(null), so no C0D. Escape opens the pause menu and it is gone by the end of the tick; the server's S36 for the sign in front of the portal opens the editor in the tick's packet phase, and the same tick closes it, so its C12 leaves before that tick's movement packet; the server's chest (S2D, S30, the cursor S2F) closes in its tick as well, with no C0D. The player's open container stays the chest's, as displayGuiScreen(null) leaves it.",
+  "world": "portal",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "steps": [
+    {"note": "standing in the portal", "hold": 4},
+    {"note": "the pause menu", "tap": ["esc"], "hold": 3},
+    {"note": "the server opens the editor of the sign in front", "in": [{"signEditor": [8, 64, 10]}], "hold": 3},
+    {"note": "the server opens a chest", "in": [{"openWindow": [1, 0, 27], "title": "container.chest"}, {"windowItems": [1, 63]}, {"slot": -1, "window": -1}], "hold": 3},
+    {"hold": 2}
+  ]
+}

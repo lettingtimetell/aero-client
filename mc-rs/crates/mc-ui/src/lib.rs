@@ -122,4 +122,10 @@ pub enum UiError {
     /// S16.
     #[error("mc-ui: servers.dat: {0}")]
     ServerList(String),
+
+    /// A custom crosshair image could not be used: not a PNG, unreadable, too large, or with
+    /// no visible pixel. The player drops these files in, so this is an error value and never a
+    /// panic; the Crosshair mod then draws its Cross.
+    #[error("mc-ui: crosshair image: {0}")]
+    CrosshairImage(String),
 }

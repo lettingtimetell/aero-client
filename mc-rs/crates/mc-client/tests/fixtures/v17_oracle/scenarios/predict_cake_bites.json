@@ -1,0 +1,18 @@
+{
+  "name": "predict_cake_bites",
+  "about": "Right clicks on a cake with four bites taken (metadata 4), then left clicks on another, hungry: 1.7.10's BlockCake.func_150036_b removes the cake at the sixth bite (metadata 5 + 1 >= 6), 1.8.9 at the seventh, so the third click of each kind picks the floor in 1.7.10 and the last slice in 1.8.9.",
+  "world": "predict",
+  "spawn": [2.875, 64.0, 0.5, 0.0, 32.0],
+  "setup": [{"health": [20.0, 10, 0.0]}],
+  "watch": [[2, 64, 2], [26, 64, 2]],
+  "steps": [
+    {"hold": 2},
+    {"note": "the fifth bite", "tap": ["use"], "hold": 4},
+    {"note": "the sixth bite: 1.7.10 eats the cake", "tap": ["use"], "hold": 4},
+    {"note": "the floor in 1.7.10", "tap": ["use"], "hold": 4},
+    {"note": "the other cake, left clicks", "in": [{"posLook": [26.875, 64.0, 0.5, 0.0, 32.0]}], "hold": 2},
+    {"tap": ["attack"], "hold": 4},
+    {"tap": ["attack"], "hold": 4},
+    {"tap": ["attack"], "hold": 4}
+  ]
+}

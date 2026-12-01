@@ -521,7 +521,7 @@ pub fn anvil_name(name: &str) -> C2SPlay {
 #[must_use]
 pub fn book_payload(channel: &str, stack: &mc_protocol::ItemStack) -> C2SPlay {
     let mut payload = mc_protocol::PacketBuffer::new();
-    mc_protocol::ItemStack::write(Some(stack), &mut payload);
+    mc_protocol::ItemStack::write_outbound(Some(stack), &mut payload);
     C2SPlay::PluginMessage(c2s::PluginMessage {
         channel: channel.to_owned(),
         data: payload.as_slice().to_vec(),
@@ -1329,6 +1329,33 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The book's tag goes out in vanilla's key order (`NBTTagCompound` writes its `HashMap`'s
+    /// iteration order), not in the order the screen added the keys.
+    #[test]
+    fn book_payload_writes_the_tag_in_javas_key_order() {
+        let mut tag = mc_nbt::NbtCompound::new();
+        tag.insert("author", mc_nbt::Nbt::String("Steve".into()));
+        tag.insert("title", mc_nbt::Nbt::String("Notes".into()));
+        tag.insert(
+            "pages",
+            mc_nbt::Nbt::list(vec![mc_nbt::Nbt::String("page".into())]),
+        );
+        let stack = mc_protocol::ItemStack {
+            item_id: 387,
+            count: 1,
+            damage: 0,
+            nbt: Some(tag),
+        };
+        let C2SPlay::PluginMessage(packet) = book_payload("MC|BSign", &stack) else {
+            panic!("expected MC|BSign plugin payload");
+        };
+        let mut payload = mc_protocol::PacketBuffer::from_slice(&packet.data);
+        let sent = mc_protocol::ItemStack::read(&mut payload).unwrap().unwrap();
+        let keys: Vec<&str> = sent.nbt.as_ref().unwrap().iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["pages", "author", "title"]);
+        assert_eq!(sent, stack, "the same tag, only in another order");
     }
 
     /// java: `TileEntityCommandBlock.func_145757_a` writes raw x/y/z ints, not a packed

@@ -149,11 +149,33 @@ enum Job {
     Prelude(Prelude),
     Snapshot(mpsc::Sender<Vec<StoredBlock>>),
     Clip(ClipJob, mpsc::Sender<Result<Finished, String>>),
+    /// A clip that starts from a state (`crate::snapshot`).
+    StateClip(StateClipJob, mpsc::Sender<Result<Finished, String>>),
     Clear,
     Finish(Option<ReplayMeta>, mpsc::Sender<Result<Finished, String>>),
     /// Tests only: run this on the worker thread (to make the worker panic).
     #[cfg(test)]
     Run(TestWork),
+}
+
+/// A clip request that starts from a state: the builder reads what the buffer
+/// holds on a helper thread of its own, so the worker goes on storing blocks meanwhile.
+struct StateClipJob {
+    path: PathBuf,
+    meta: ReplayMeta,
+    prefix: Vec<Record>,
+    window: (ReplayTime, ReplayTime),
+    extra: Vec<Record>,
+    builder: Box<dyn crate::snapshot::SnapshotBuilder>,
+}
+
+impl std::fmt::Debug for StateClipJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateClipJob")
+            .field("path", &self.path)
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Work a test runs on the worker thread.
@@ -180,7 +202,7 @@ pub struct Finished {
 
 /// The counters shared with the worker.
 #[derive(Debug, Default)]
-struct Shared {
+pub(crate) struct Shared {
     blocks: AtomicU64,
     raw_bytes: AtomicU64,
     stored_bytes: AtomicU64,
@@ -575,6 +597,46 @@ impl Writer {
         }
     }
 
+    /// Memory writer: write a clip to `path` that starts from a state.
+    /// `builder` reads `prefix` (the records a world reset keeps, at time 0) and every record
+    /// held, on a helper thread, and returns the state at the window's start and where the
+    /// clip's own records begin ([`crate::SnapshotBuilder`]); the file holds that state, then
+    /// only those records (and the `extra` ones in the clip's time), not the world's whole
+    /// history as [`Writer::save_clip`] does. `window` is in this writer's clock. Never blocks.
+    ///
+    /// When the builder refuses or panics, the clip is written as [`Writer::save_clip`] writes
+    /// it, from the same blocks, and its [`crate::STATE_TAG`] says [`crate::STATE_FALLBACK`].
+    pub fn save_clip_with(
+        &mut self,
+        path: impl Into<PathBuf>,
+        meta: ReplayMeta,
+        prefix: Vec<Record>,
+        window: (ReplayTime, ReplayTime),
+        extra: Vec<Record>,
+        builder: Box<dyn crate::SnapshotBuilder>,
+    ) -> Finishing {
+        self.seal();
+        let (tx, rx) = mpsc::channel();
+        let job = StateClipJob {
+            path: path.into(),
+            meta,
+            prefix,
+            window,
+            extra,
+            builder,
+        };
+        if let Err(mpsc::SendError(Job::StateClip(_, reply))) =
+            self.tx.send(Job::StateClip(job, tx))
+        {
+            let _ = reply.send(Err("the replay buffer is not running".into()));
+        }
+        Finishing {
+            rx,
+            thread: None,
+            result: None,
+        }
+    }
+
     /// Memory writer: drop everything held (a disconnect).
     pub fn clear(&mut self) {
         self.block.raw.clear();
@@ -634,7 +696,7 @@ enum Sink {
 }
 
 #[derive(Debug)]
-struct FileSink {
+pub(crate) struct FileSink {
     /// Opened (and the header written) by the worker's first step.
     file: Option<File>,
     path: PathBuf,
@@ -646,8 +708,21 @@ struct FileSink {
 }
 
 impl FileSink {
+    /// A sink for a new file at `path`, its header to carry `meta` (nothing is created yet).
+    pub(crate) fn new(path: PathBuf, meta: ReplayMeta) -> FileSink {
+        FileSink {
+            file: None,
+            path,
+            offset: 0,
+            entries: Vec::new(),
+            meta,
+            last_sync: Instant::now(),
+            last_time: 0,
+        }
+    }
+
     /// Create the file (it must not exist) and its directory, and write the header.
-    fn open(&mut self) -> Result<(), ReplayError> {
+    pub(crate) fn open(&mut self) -> Result<(), ReplayError> {
         if self.file.is_some() {
             return Ok(());
         }
@@ -797,6 +872,14 @@ fn worker(
                 };
                 let _ = reply.send(result);
             }
+            Job::StateClip(clip, reply) => match &sink {
+                // The blocks are shared, not copied: the helper reads them while this thread
+                // goes on storing new ones.
+                Sink::Memory(memory) => spawn_state_clip(memory.blocks.clone(), clip, reply),
+                Sink::File(_) => {
+                    let _ = reply.send(Err("clips are cut from the session buffer".into()));
+                }
+            },
             Job::Clear => {
                 if let Sink::Memory(memory) = &mut sink {
                     memory.blocks.clear();
@@ -895,7 +978,7 @@ fn store_block(
 }
 
 /// Write one block (header + payload) at the end of a file sink.
-fn append_block(
+pub(crate) fn append_block(
     file: &mut FileSink,
     header: &BlockHeader,
     payload: &[u8],
@@ -1021,6 +1104,115 @@ fn write_clip(
         &extra,
     )
     .map_err(|error| error.to_string())
+}
+
+/// Build and write a state clip on a helper thread of its own, contained (a
+/// panic fails this clip, not the game), and answer on `reply`.
+fn spawn_state_clip(
+    blocks: Vec<StoredBlock>,
+    clip: StateClipJob,
+    reply: mpsc::Sender<Result<Finished, String>>,
+) {
+    let failed_reply = reply.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-rs replay clip".into())
+        .spawn(move || {
+            let panic_reply = reply.clone();
+            crate::contained::run_helper(
+                "clip writer",
+                move || {
+                    let _ = reply.send(write_state_clip_or_whole(&blocks, clip));
+                },
+                move |message| {
+                    let _ = panic_reply.send(Err(message));
+                },
+            );
+        });
+    if let Err(error) = spawned {
+        let _ = failed_reply.send(Err(format!("could not start the clip writer: {error}")));
+    }
+}
+
+/// The state clip; or, when its state cannot be built (the builder
+/// refused, or something panicked on the way), the clip [`Writer::save_clip`] writes from the
+/// same blocks, with the world's whole history, so the moment is not lost. That clip's
+/// [`crate::STATE_TAG`] says [`crate::STATE_FALLBACK`].
+fn write_state_clip_or_whole(
+    blocks: &[StoredBlock],
+    clip: StateClipJob,
+) -> Result<Finished, String> {
+    let mut whole_meta = clip.meta.clone();
+    whole_meta.tags.insert(
+        crate::STATE_TAG.to_owned(),
+        crate::STATE_FALLBACK.to_owned(),
+    );
+    let whole = ClipJob {
+        path: clip.path.clone(),
+        meta: whole_meta,
+        prefix: clip.prefix.clone(),
+        window: clip.window,
+        extra: clip.extra.clone(),
+    };
+    let existed = whole.path.exists();
+    let why = match mc_core::panic_scope::contain(|| write_state_clip_job(blocks, clip)) {
+        Ok(Ok(finished)) => return Ok(finished),
+        Ok(Err(why)) => why,
+        Err(_) => "the state builder stopped after an internal error".to_owned(),
+    };
+    tracing::warn!(
+        %why,
+        "the clip's start could not be saved on its own; saving it with the world's whole history"
+    );
+    // What the failed attempt left of the file.
+    if !existed {
+        let _ = std::fs::remove_file(&whole.path);
+    }
+    let mut packer = Packer::new(WriterOptions::default().level);
+    write_clip(blocks, &mut packer, whole)
+}
+
+fn write_state_clip_job(blocks: &[StoredBlock], clip: StateClipJob) -> Result<Finished, String> {
+    let StateClipJob {
+        path,
+        mut meta,
+        prefix,
+        window,
+        mut extra,
+        mut builder,
+    } = clip;
+    let Some(first) = blocks.first() else {
+        return Err("the session buffer is empty (it starts at the next world)".into());
+    };
+    // Everything is timed from the world reset the buffer starts at, as a recording started
+    // there is: the clip then reads that recording's clock (`ReplayMeta::clock_base`).
+    let origin = first.header.first_time;
+    let window = (
+        window.0.min(window.1).saturating_sub(origin),
+        window.0.max(window.1).saturating_sub(origin),
+    );
+    extra.retain(|record| record.time >= origin);
+    for record in &mut extra {
+        record.time -= origin;
+    }
+    extra.sort_by_key(|record| record.time);
+    for marker in &mut meta.markers {
+        marker.time = marker.time.saturating_sub(origin);
+    }
+    for reset in &mut meta.world_resets {
+        *reset = reset.saturating_sub(origin);
+    }
+    // Audio pushed just after the window's start can have begun just before it: the clip starts
+    // early enough to hold it.
+    let base_at_most = extra
+        .iter()
+        .filter_map(crate::snapshot::audio_start)
+        .min()
+        .map_or(window.0, |began| began.min(window.0));
+    let mut source = crate::snapshot::HeldSource::new(&prefix, blocks, origin);
+    let start = builder.build(&mut source, window, base_at_most)?;
+    let mut packer = Packer::new(WriterOptions::default().level);
+    crate::snapshot::write_state_clip(&path, meta, &mut packer, start, &mut source, window, &extra)
+        .map_err(|error| error.to_string())
 }
 
 /// Write a new file: the header (with `meta`), `prefix` as one state-prefix block at time 0,
@@ -1167,7 +1359,7 @@ fn write_records<'a>(
     flush(&mut raw, &mut count, first, prev, &mut streams, &mut flags)
 }
 
-fn finish_file(
+pub(crate) fn finish_file(
     file: &mut FileSink,
     meta: Option<ReplayMeta>,
     shared: &Shared,

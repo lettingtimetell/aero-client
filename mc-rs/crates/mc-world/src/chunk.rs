@@ -1042,13 +1042,20 @@ impl Chunk {
     ) -> Result<(), WorldError> {
         let expected =
             expected_chunk_data_len(primary_bitmask, has_sky_light, ground_up_continuous);
+        let short = || WorldError::ChunkDataLength {
+            expected,
+            actual: data.len(),
+        };
         // java: Chunk.fillChunk advances a cursor over the fields it knows and never checks the
-        // array tail. A short array faults, while a proxy-padded array is accepted and ignored.
-        if data.len() < expected {
-            return Err(WorldError::ChunkDataLength {
-                expected,
-                actual: data.len(),
-            });
+        // array tail, so a proxy-padded array is accepted and ignored. A short array faults where
+        // the cursor runs out: each light array and the biomes are one `System.arraycopy`, all or
+        // nothing, and what came before the fault stays written (an `S26` column sliced without
+        // sky light for a dimension with sky keeps its blocks and block light). The block cells
+        // are checked as one run: vanilla would write the cells before a cut among them, which
+        // only an `S21` array shorter than its own header says can cause.
+        let block_bytes = primary_bitmask.count_ones() as usize * 2 * 16 * 16 * 16;
+        if data.len() < block_bytes {
+            return Err(short());
         }
 
         let mut i = 0usize;
@@ -1076,8 +1083,8 @@ impl Chunk {
         // 2. Block light: one 2048-byte nibble array per selected section.
         for s in 0..16u8 {
             if primary_bitmask & (1 << s) != 0 {
-                let section = self.section_or_insert(s);
-                section.block_light.copy_from_slice(&data[i..i + 2048]);
+                let light = data.get(i..i + 2048).ok_or_else(short)?;
+                self.section_or_insert(s).block_light.copy_from_slice(light);
                 i += 2048;
             }
         }
@@ -1086,8 +1093,8 @@ impl Chunk {
         if has_sky_light {
             for s in 0..16u8 {
                 if primary_bitmask & (1 << s) != 0 {
-                    let section = self.section_or_insert(s);
-                    section.sky_light.copy_from_slice(&data[i..i + 2048]);
+                    let light = data.get(i..i + 2048).ok_or_else(short)?;
+                    self.section_or_insert(s).sky_light.copy_from_slice(light);
                     i += 2048;
                 }
             }
@@ -1095,7 +1102,8 @@ impl Chunk {
 
         // 4. Biomes: once per column, only on a full-column send.
         if ground_up_continuous {
-            self.biomes.copy_from_slice(&data[i..i + 256]);
+            let biomes = data.get(i..i + 256).ok_or_else(short)?;
+            self.biomes.copy_from_slice(biomes);
             i += 256;
         }
 
@@ -1687,6 +1695,34 @@ mod tests {
             c.fill_from_packet(true, 0, true, short),
             Err(WorldError::ChunkDataLength { .. })
         ));
+    }
+
+    /// java: `Chunk.fillChunk` walks the payload with one cursor and each `System.arraycopy`
+    /// checks its own bounds, so a payload one light array short (an `S26` column sliced without
+    /// sky light for a dimension with sky) has its blocks and block light written before the
+    /// sky-light copy throws. The sky light, the biomes and the height map stay as they were.
+    #[test]
+    fn a_payload_short_of_its_sky_light_keeps_what_comes_before_it() {
+        let stone: u16 = 1 << 4;
+        let mut data = Vec::new();
+        for _ in 0..4096 {
+            data.extend_from_slice(&stone.to_le_bytes());
+        }
+        data.extend(std::iter::repeat_n(0x5A, 2048));
+        data.extend(std::iter::repeat_n(9, 256));
+
+        let mut c = Chunk::empty();
+        let error = c.fill_from_packet(true, 0b1, true, &data).unwrap_err();
+        assert!(matches!(error, WorldError::ChunkDataLength { .. }));
+        let section = c.sections()[0]
+            .as_deref()
+            .expect("written before the throw");
+        assert!(section.blocks.iter().all(|&raw| raw == stone));
+        assert_eq!(section.non_air, 4096);
+        assert!(section.block_light.iter().all(|&nibbles| nibbles == 0x5A));
+        assert!(section.sky_light.iter().all(|&nibbles| nibbles == 0));
+        assert_eq!(c.biomes(), &[0xFF; 256]);
+        assert_eq!(c.height_map, [0; 256], "no height map without the rest");
     }
 
     #[test]

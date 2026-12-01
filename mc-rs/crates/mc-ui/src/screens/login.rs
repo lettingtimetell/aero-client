@@ -92,8 +92,7 @@ pub fn describe_error(err: &AuthError, lang: &Language) -> (String, String) {
             extension_text(
                 lang,
                 "auth.error.unapprovedApp.help",
-                "Until it is approved, start Aero Client from its launcher to play with your \
-                 account.",
+                "Nothing is wrong with your account. Please try again later.",
             ),
         );
     }
@@ -107,7 +106,7 @@ pub fn describe_error(err: &AuthError, lang: &Language) -> (String, String) {
             extension_text(
                 lang,
                 "auth.error.clientId.help",
-                "Start Aero Client from its launcher to play with your account.",
+                "Download Aero Client from aero-client.com to sign in with your account.",
             ),
         );
     }

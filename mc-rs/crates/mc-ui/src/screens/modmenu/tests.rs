@@ -492,6 +492,63 @@ fn clicking_a_mods_switch_flips_the_setting() {
     assert!(!h.settings.enabled("fps"), "and off again");
 }
 
+/// The Aero title screen is always on. Its row (in its window and in search results) and its
+/// page in window 3 have no switch, and nothing in the menu switches it off: a click where the
+/// other rows have their switch, Space on its row, Space and the arrow keys in window 3.
+#[test]
+fn the_title_screen_has_no_switch_and_nothing_in_the_menu_switches_it_off() {
+    let mut h = Harness::new();
+    h.build(1000);
+    let title = h.settings.index_of("aero_title").unwrap();
+    let above = h.settings.index_of("independent_gui").unwrap();
+    let mut switched_off = Vec::new();
+    let mut check = |h: &mut Harness, what: &'static str| {
+        if !h.settings.enabled_at(title) {
+            switched_off.push(what);
+            h.settings.set_enabled_at(title, true);
+        }
+    };
+    h.click_target(|t| *t == Target::Nav(category("chat_menus")), 1000);
+    h.build(1016);
+    let row = h.screen.row_rect(title).expect("its row in Chat & Menus");
+    let beside = h.screen.switch_rect(above).expect("the row above's switch");
+    let row_switch = h.screen.switch_rect(title).is_some();
+    h.click(beside.center().0, row.y + row.h * 0.5, 0, 1016);
+    check(&mut h, "a click where the rows have their switch");
+    h.build(1032);
+    let row = h.screen.row_rect(title).expect("its row");
+    h.click(row.x + 40.0, row.y + row.h * 0.5, 0, 1032);
+    assert_eq!(h.screen.selected(), Some(title), "the row opens it");
+    h.key(KEY_SPACE, 1032);
+    check(&mut h, "Space on its row");
+    h.build(1048);
+    let window_3_switch = h.screen.switch_rect(title).is_some();
+    h.key(KEY_RETURN, 1048);
+    assert_eq!(h.screen.pane, Pane::Details, "Enter opens it in window 3");
+    h.build(1064);
+    for (key, what) in [
+        (KEY_LEFT, "Left in window 3"),
+        (KEY_SPACE, "Space in window 3"),
+        (KEY_RIGHT, "Right in window 3"),
+        (KEY_LEFT, "Left in window 3, again"),
+    ] {
+        h.key(key, 1064);
+        check(&mut h, what);
+        h.build(1064);
+    }
+    h.key(KEY_ESCAPE, 1080);
+    h.type_text("title screen", 1080);
+    h.build(1096);
+    assert!(h.screen.row_rect(title).is_some(), "a search result");
+    let search_switch = h.screen.switch_rect(title).is_some();
+    assert!(switched_off.is_empty(), "switched it off: {switched_off:?}");
+    assert!(
+        !row_switch && !window_3_switch && !search_switch,
+        "a switch on its row ({row_switch}), in window 3 ({window_3_switch}), in search \
+         results ({search_switch})"
+    );
+}
+
 /// My setup = mods changed from a fresh install (switch or any setting, not a HUD position)
 /// plus pinned ones, each changed row with the dot; the header's Pin adds a mod too.
 #[test]

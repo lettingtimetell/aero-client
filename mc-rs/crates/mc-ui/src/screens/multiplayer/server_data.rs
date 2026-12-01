@@ -80,12 +80,13 @@ pub enum PingState {
     /// No ping has been started. java: `field_78841_f == false`
     #[default]
     Unqueried,
-    /// A ping is in flight. java: `field_78841_f == true && pingToServer == -2`
+    /// A ping is queued, or resolving and connecting (the animated bars).
+    /// java: `field_78841_f == true && pingToServer == -2`
     Pinging,
-    /// The socket has been handed to the status pinger, which has installed its handler but has
-    /// not received `S00` yet. Java sets `serverMOTD = "Pinging..."` and `pingToServer = -1`
-    /// at this point; the row intentionally displays the no-connection sprite until its reply.
-    // java: OldServerPinger.java:57-59
+    /// The status connection is made but `S00` has not arrived yet. Java sets
+    /// `serverMOTD = "Pinging..."` and `pingToServer = -1` once `OldServerPinger.ping` has
+    /// connected; the row intentionally displays the no-connection sprite until its reply.
+    // java: OldServerPinger.java:55-59
     AwaitingStatus,
     /// The ping came back. java: `pingToServer >= 0`
     Ok,
@@ -526,6 +527,17 @@ impl ServerList {
         }
     }
 
+    /// Forget what every entry's last ping learned, as a list just loaded from `servers.dat`
+    /// knows nothing about its servers: each row is pinged again when it is next drawn. What the
+    /// file holds (name, address, icon, resource mode) is kept. A new multiplayer screen loads
+    /// its list afresh (java18 `GuiMultiplayer.initGui`), and so does Refresh, which makes a new
+    /// screen (`refreshServerList`).
+    pub fn forget_pings(&mut self) {
+        for entry in &mut self.servers {
+            entry.forget_ping();
+        }
+    }
+
     /// Parse a `servers.dat` payload.
     ///
     /// Vanilla reads this file as raw NBT.  In particular, it does not sniff gzip or zlib
@@ -820,6 +832,28 @@ mod tests {
         assert_eq!(list.get(0).unwrap().name, "NoPacks");
         assert_eq!(list.remove(0).unwrap().name, "NoPacks");
         assert_eq!(list.len(), 2);
+    }
+
+    /// A list whose pings are forgotten is the list `servers.dat` gives back: every ping field at
+    /// a new entry's defaults, everything the file holds (name, address, icon, resource mode) as
+    /// it was.
+    #[test]
+    fn forgetting_pings_leaves_the_list_the_file_gives_back() {
+        let mut list = sample();
+        for entry in list.entries_mut() {
+            entry.state = PingState::Ok;
+            entry.motd = "A server".to_owned();
+            entry.population = "3/20".to_owned();
+            entry.player_list = "Alex".to_owned();
+            entry.ping_ms = 42;
+            entry.protocol = 5;
+            entry.game_version = "1.7.10".to_owned();
+        }
+        list.forget_pings();
+        let mut bytes = Vec::new();
+        list.write(&mut bytes).expect("write");
+        assert_eq!(list, ServerList::read(&bytes).expect("read"));
+        assert_eq!(list, sample());
     }
 
     #[test]

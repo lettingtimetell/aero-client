@@ -1,0 +1,24 @@
+{
+  "name": "boat_waters",
+  "about": "Water and the client's boats: the five slices tested against each cell's own level (a stream's flowing levels 1..7, so the boat rides lower and lower), the current's push on a boat the client moves and on an empty one, a fall into a shaft of falling water, a boat rising from the bottom of a deep pool, one held under a ceiling, one pushed at a bank, one falling into water, one in a film of level 7; then a boat rowed against the stream.",
+  "world": "boat_waters",
+  "spawn": [30.5, 64.0, 14.5, 90.0, 20.0],
+  "setup": [
+    {"spawnObject": [700, 1, 2.5, 63.6, 3.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 6.5, 63.6, 3.5, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 10.5, 63.6, 3.5, 0.0, 0.0, 0]},
+    {"spawnObject": [703, 1, 14.5, 56.0, 5.5, 0.0, 0.0, 0]},
+    {"spawnObject": [704, 1, 18.5, 60.5, 5.5, 0.0, 0.0, 0]},
+    {"spawnObject": [705, 1, 21.9, 63.6, 4.5, 0.0, 0.0, 0]},
+    {"spawnObject": [706, 1, 26.5, 69.0, 5.5, 0.0, 0.0, 0]},
+    {"spawnObject": [707, 1, 30.5, 64.0, 5.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702, 703, 704, 705, 706, 707],
+  "steps": [
+    {"hold": 2},
+    {"note": "the client moves every boat but 701", "in": [{"attach": [77, 700]}, {"attach": [77, 702]}, {"attach": [77, 703]}, {"attach": [77, 704]}, {"attach": [77, 705]}, {"attach": [77, 706]}, {"attach": [77, 707]}, {"attach": [77, -1]}, {"posLook": [30.5, 64.0, 14.5, 90.0, 20.0]}], "hold": 30},
+    {"note": "pushed at the bank, in the film of water and up the stream", "in": [{"velocity": [0.3, 0.0, 0.1], "entity": 705}, {"velocity": [0.0, 0.0, 0.3], "entity": 707}, {"velocity": [0.0, 0.0, -0.2], "entity": 701}, {"velocity": [0.0, 0.0, -0.3], "entity": 700}], "hold": 12},
+    {"in": [{"velocity": [0.3, 0.1, 0.1], "entity": 705}, {"velocity": [0.2, 0.0, -0.2], "entity": 707}], "hold": 18},
+    {"note": "ridden up the stream", "in": [{"attach": [77, 700]}, {"posLook": [2.5, 64.5, 6.5, 180.0, 20.0]}], "look": [180.0, 0.0], "keys": ["forward"], "hold": 25}
+  ]
+}

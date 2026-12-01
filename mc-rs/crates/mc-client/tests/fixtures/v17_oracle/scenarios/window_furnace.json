@@ -1,0 +1,25 @@
+{
+  "name": "window_furnace",
+  "about": "A furnace: right-click, S2D/S30/cursor S2F, an S2F per filled slot and the three S31 bars a vanilla server sends on opening; fuel and ore put in with clicks; the server's S31 progress and the S2F results; the ingot shift-clicked out (C0E mode 1); closed with the inventory key.",
+  "world": "room",
+  "spawn": [3.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 263, "count": 8}, {"slot": 37, "item": 15, "count": 4}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the furnace", "look": [0.0, 35.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [2, 2, 3], "title": "container.furnace"}, {"windowItems": [2, 39], "items": [[30, 263, 8], [31, 15, 4]]}, {"slot": -1, "window": -1}, {"slot": 30, "window": 2, "item": 263, "count": 8}, {"slot": 31, "window": 2, "item": 15, "count": 4}, {"windowProperty": [2, 0, 0]}, {"windowProperty": [2, 1, 0]}, {"windowProperty": [2, 2, 0]}], "hold": 2},
+    {"note": "coal into the fuel slot", "click": [{"slot": 30, "button": 0}], "hold": 1},
+    {"click": [{"slot": 1, "button": 0}], "hold": 1},
+    {"note": "ore into the input", "click": [{"slot": 31, "button": 0}], "hold": 1},
+    {"click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [2, 1, true]}, {"transaction": [2, 2, true]}, {"transaction": [2, 3, true]}, {"transaction": [2, 4, true]}], "hold": 1},
+    {"note": "burning", "in": [{"slot": 1, "window": 2, "item": 263, "count": 7}, {"windowProperty": [2, 1, 1600]}, {"windowProperty": [2, 2, 1600]}, {"windowProperty": [2, 0, 1]}], "hold": 2},
+    {"in": [{"windowProperty": [2, 0, 100]}], "hold": 2},
+    {"note": "an ingot", "in": [{"slot": 0, "window": 2, "item": 15, "count": 3}, {"slot": 2, "window": 2, "item": 265, "count": 1}, {"windowProperty": [2, 0, 0]}], "hold": 2},
+    {"note": "shift-click the ingot out", "keys": ["sneak"], "hold": 1},
+    {"keys": ["sneak"], "click": [{"slot": 2, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [2, 5, true]}], "hold": 1},
+    {"note": "close with the inventory key", "tap": ["inventory"], "hold": 3}
+  ]
+}

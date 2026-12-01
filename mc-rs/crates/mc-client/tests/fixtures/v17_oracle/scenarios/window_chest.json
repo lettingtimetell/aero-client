@@ -1,0 +1,25 @@
+{
+  "name": "window_chest",
+  "about": "A chest used as on a vanilla server: right-click (C08), S2D with the chest's untranslated name, S30 of the chest and the player's inventory, the cursor S2F, an S2F per filled slot; take a stack and put it in the inventory, shift-click both ways, a right-click split, the server's accepting S32s; closed with Escape (C0D for the chest's window).",
+  "world": "room",
+  "spawn": [1.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"slot": 36, "item": 1, "count": 16}, {"slot": 9, "item": 262, "count": 32}],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim at the chest", "look": [0.0, 35.0], "hold": 2},
+    {"note": "open", "tap": ["use"], "hold": 2},
+    {"note": "the server opens it", "in": [{"openWindow": [1, 0, 27], "title": "container.chest"}, {"windowItems": [1, 63], "items": [[0, 4, 64], [1, 264, 3], [13, 267, 1], [27, 262, 32], [54, 1, 16]]}, {"slot": -1, "window": -1}, {"slot": 0, "window": 1, "item": 4, "count": 64}, {"slot": 1, "window": 1, "item": 264, "count": 3}, {"slot": 13, "window": 1, "item": 267}, {"slot": 27, "window": 1, "item": 262, "count": 32}, {"slot": 54, "window": 1, "item": 1, "count": 16}], "hold": 2},
+    {"note": "take the diamonds", "click": [{"slot": 1, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [1, 1, true]}], "hold": 1},
+    {"note": "put them in the inventory", "click": [{"slot": 30, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [1, 2, true]}], "hold": 1},
+    {"note": "shift-click the cobblestone out", "keys": ["sneak"], "hold": 1},
+    {"keys": ["sneak"], "click": [{"slot": 0, "button": 0}], "hold": 1},
+    {"note": "shift-click the arrows in", "keys": ["sneak"], "click": [{"slot": 27, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [1, 3, true]}, {"transaction": [1, 4, true]}], "hold": 1},
+    {"note": "right-click: take half the stone", "click": [{"slot": 54, "button": 1}], "hold": 1},
+    {"note": "put it in the chest", "click": [{"slot": 5, "button": 0}], "hold": 1},
+    {"in": [{"transaction": [1, 5, true]}, {"transaction": [1, 6, true]}], "hold": 1},
+    {"note": "close with Escape", "tap": ["esc"], "hold": 3}
+  ]
+}

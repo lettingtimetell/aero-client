@@ -43,6 +43,7 @@ use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::widget::DrawList;
 
 use super::super::{Client, Ui};
+use crate::app::own_profile_v5::OwnTextures;
 use crate::session::Session;
 
 // Desktop audio while recording.
@@ -88,6 +89,14 @@ const KEY_COUNT: usize = 5;
 /// The writer settings every recording uses.
 fn writer_options() -> WriterOptions {
     WriterOptions::default()
+}
+
+/// Whether clips start from a saved state. `MC_CLIPS_STATE=0` writes them as
+/// before (the world's whole history from its join, the window marked), as a safety valve and
+/// for A/B comparisons. Read once.
+fn state_clips_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MC_CLIPS_STATE").map_or(true, |value| value != "0"))
 }
 
 // ---- what a packet means to the recorder (protocols 47 and 5) ---------------------------------
@@ -411,6 +420,10 @@ struct Buffer {
     base: Option<ReplayTime>,
     /// Sticky-log entries from before that reset: a clip's state prefix.
     sticky_len: usize,
+    /// The wall clock at that reset, in Unix milliseconds: its clips'
+    /// `started_unix_ms`, the same value a recording started at that reset has, so a clip reads
+    /// the recording's clock (the world border's movement, chat stamps) as the recording does.
+    started_unix_ms: u64,
 }
 
 impl Buffer {
@@ -547,9 +560,24 @@ struct Conn {
     bookmarks: Vec<ReplayTime>,
     /// The protocol the session speaks (its version's), stamped on every file it records.
     protocol: i32,
+    /// The player's own `textures` property, once a 1.7.10 session has it.
+    textures: Option<String>,
 }
 
 impl Conn {
+    /// Take the player's own `textures` property from a 1.7.10 session, whose packets never carry
+    /// it, for the files recorded from now on and the one being recorded.
+    fn note_textures(&mut self, session: &Session) {
+        let state = session.state();
+        let Some((property, _)) = state.players.own_profile(state.local.uuid) else {
+            return;
+        };
+        if let Some(recording) = &mut self.recording {
+            OwnTextures::record(&mut recording.meta, property);
+        }
+        self.textures = Some(property.to_owned());
+    }
+
     /// Push one record into every sink at this frame's time.
     fn push(&mut self, stream: StreamId, payload: &[u8]) {
         if let Some(recording) = &mut self.recording {
@@ -786,6 +814,9 @@ impl RecState {
             }
             None => start |= opts.auto_start && !self.blocked,
         }
+        // One reading of the wall clock for this reset, shared by a recording
+        // started here and the session buffer's clips.
+        let reset_unix_ms = conn.unix_ms_at(now);
         // A new world, perhaps a new game: its title is read afresh (the file that just ended
         // took the old one above).
         conn.game_title = None;
@@ -794,8 +825,9 @@ impl RecState {
         if start && conn.recording.is_none() {
             conn.pending_start = false;
             let auto = opts.auto_start;
-            let title_unix_ms = conn.unix_ms_at(now);
-            let meta = new_meta(conn, now, title_unix_ms);
+            let title_unix_ms = reset_unix_ms;
+            let mut meta = new_meta(conn, now, title_unix_ms);
+            meta.started_unix_ms = reset_unix_ms;
             let stem = file_stem(title_unix_ms, &conn.server);
             let path = fresh_path(
                 &self.game_dir,
@@ -841,6 +873,7 @@ impl RecState {
             buffer.writer.keyframe();
             buffer.base = Some(now);
             buffer.sticky_len = conn.sticky.len();
+            buffer.started_unix_ms = reset_unix_ms;
             self.generation += 1;
         }
         self.refresh_capturing();
@@ -1025,10 +1058,29 @@ impl RecState {
         let Some(buffer) = conn.buffer.as_mut() else {
             return;
         };
+        // The clip starts from the state at its start (the world, the
+        // entities, the player, the HUD), not from the world's whole history.
+        meta.started_unix_ms = buffer.started_unix_ms;
         tracing::info!(file = %nw_ra::log_name(&path), mic_frames = mic.len(), "saving a clip");
-        self.jobs.push(Job::Clip(
-            buffer.writer.save_clip(path, meta, prefix, window, mic),
-        ));
+        // The state is built from protocol 47 (1.8.9) packets; a session in another protocol
+        // keeps the clips it had.
+        let finishing = if state_clips_enabled() && meta.protocol == 47 {
+            meta.tags.insert(
+                mc_replay::STATE_TAG.to_owned(),
+                super::tw_replay_play::clip_state::STATE_VERSION.to_owned(),
+            );
+            buffer.writer.save_clip_with(
+                path,
+                meta,
+                prefix,
+                window,
+                mic,
+                Box::new(super::tw_replay_play::clip_state::ClipStateBuilder::default()),
+            )
+        } else {
+            buffer.writer.save_clip(path, meta, prefix, window, mic)
+        };
+        self.jobs.push(Job::Clip(finishing));
     }
 }
 
@@ -1047,7 +1099,7 @@ fn finish(recording: Recording, meta: ReplayMeta) -> Finishing {
 /// The metadata a new file starts with. `zero` is the session time that becomes 0 in it;
 /// `title_unix_ms` the wall-clock time its default title shows ([`default_title`]).
 fn new_meta(conn: &Conn, zero: ReplayTime, title_unix_ms: u64) -> ReplayMeta {
-    ReplayMeta {
+    let mut meta = ReplayMeta {
         title: default_title(conn.game_title.as_ref(), &conn.server, title_unix_ms),
         server: conn.server.clone(),
         started_unix_ms: conn.unix_ms_at(zero),
@@ -1057,7 +1109,11 @@ fn new_meta(conn: &Conn, zero: ReplayTime, title_unix_ms: u64) -> ReplayMeta {
         client_version: format!("Aero Client {}", env!("CARGO_PKG_VERSION")),
         world_resets: vec![0],
         ..ReplayMeta::default()
+    };
+    if let Some(property) = &conn.textures {
+        OwnTextures::record(&mut meta, property);
     }
+    meta
 }
 
 /// The game being played, read off a sidebar.
@@ -1233,6 +1289,11 @@ impl Client {
                     conn.player_uuid = local.uuid.hyphenated().to_string();
                 }
             }
+            if conn.textures.is_none() {
+                if let Some(session) = self.session.as_ref() {
+                    conn.note_textures(session);
+                }
+            }
             // The game's title off the sidebar while something records: read when the
             // scoreboard changed, at most once a second.
             let due = conn
@@ -1257,6 +1318,7 @@ impl Client {
                     writer: Writer::memory(writer_options(), BUFFER_MAX_BYTES),
                     base: None,
                     sticky_len: 0,
+                    started_unix_ms: 0,
                 });
             }
             if let Some(recording) = conn.recording.as_mut() {
@@ -1360,6 +1422,7 @@ impl Client {
             world_started: 0,
             bookmarks: Vec::new(),
             protocol,
+            textures: None,
         }));
     }
 
@@ -1502,11 +1565,26 @@ impl Client {
                 (Ok(finished), true) => {
                     let (start, end) = finished.meta.window();
                     let seconds = (end.saturating_sub(start) + 500_000) / 1_000_000;
-                    tracing::info!(file = %nw_ra::log_name(&finished.path), seconds, "clip saved");
-                    self.rec.notice(
-                        "Clip saved",
-                        format!("Last {seconds} s, in Replays › Clips"),
+                    // A clip whose start could not be saved on its own
+                    // holds the world before it too.
+                    let whole = finished
+                        .meta
+                        .tags
+                        .get(mc_replay::STATE_TAG)
+                        .map(String::as_str)
+                        == Some(mc_replay::STATE_FALLBACK);
+                    tracing::info!(
+                        file = %nw_ra::log_name(&finished.path),
+                        seconds,
+                        whole,
+                        "clip saved"
                     );
+                    let detail = if whole {
+                        format!("Last {seconds} s, with the world before it, in Replays › Clips")
+                    } else {
+                        format!("Last {seconds} s, in Replays › Clips")
+                    };
+                    self.rec.notice("Clip saved", detail);
                 }
                 (Ok(finished), false) => {
                     tracing::info!(
@@ -1971,6 +2049,8 @@ mod client_tests {
 
     // The desktop audio tests, with these helpers.
     mod nw_re_desktop;
+    // Clips that start from a saved state.
+    mod m_clips;
 
     /// An offline client with its game dir in a temp folder.
     fn client() -> Option<(Client, tempfile::TempDir)> {
@@ -1989,10 +2069,17 @@ mod client_tests {
         Some((client, dir))
     }
 
+    /// The SkyWars bench capture's path, or the file `MC_SKYWARS_CAPTURE`
+    /// names when it is set (a checkout without the bench's captures).
+    pub(super) fn capture_override(path: PathBuf) -> PathBuf {
+        std::env::var_os("MC_SKYWARS_CAPTURE").map_or(path, PathBuf::from)
+    }
+
     fn skywars_capture() -> Option<(PathBuf, Capture)> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../optimization/scratch/skywars-scene-2026-11-05/captures")
             .join("sw-mega-doubles-mid.mccap");
+        let path = capture_override(path);
         let capture = Capture::read_file(&path).ok()?;
         Some((path, capture))
     }
@@ -2152,16 +2239,17 @@ mod client_tests {
             bytes as f64 / 1e6 / (span as f64 / 60e6)
         );
 
-        // The clip: the same world from its JoinGame, the last 30 s shown.
+        // The clip: the state at its start, then the packets the client applied
+        // from there, byte for byte; the last 30 s shown.
         let mut clips = library.list_dir(true);
         assert_eq!(clips.len(), 2, "two clips: {clips:?}");
         clips.sort_by(|a, b| a.path.cmp(&b.path));
-        assert_eq!(
-            packets(&clips[1].path).1.len(),
-            expected.len(),
-            "the second is whole too"
-        );
         let (clip, clip_packets) = packets(&clips[0].path);
+        assert_eq!(
+            packets(&clips[1].path).1,
+            clip_packets,
+            "the second is the same clip"
+        );
         assert!(
             clip.meta().title.starts_with("SkyWars · Dwarf Fortress · "),
             "{}",
@@ -2171,10 +2259,30 @@ mod client_tests {
             panic!("a clip: {:?}", clip.meta().kind);
         };
         assert_eq!(end - start, 30_000_000, "the default clip length");
-        assert_eq!(clip_packets.len(), expected.len());
-        for (i, ((_, got), want)) in clip_packets.iter().zip(&expected).enumerate() {
-            assert_eq!(got, want, "clip packet {i} differs");
+        let state_records = clip
+            .blocks()
+            .iter()
+            .take_while(|block| block.prefix)
+            .map(|block| block.records as usize)
+            .sum::<usize>();
+        let own: Vec<Vec<u8>> = clip
+            .records()
+            .skip(state_records)
+            .map(|r| r.expect("record"))
+            .filter(|r| r.stream == StreamId::Packet)
+            .map(|r| r.payload)
+            .collect();
+        assert!(!own.is_empty(), "the clip has packets of its own");
+        let tail = &expected[expected.len() - own.len()..];
+        for (i, (got, want)) in own.iter().zip(tail).enumerate() {
+            assert_eq!(got, want, "the clip's own packet {i} differs");
         }
+        assert!(
+            clip_packets.len() < expected.len(),
+            "the state holds less than the world's history: {} of {}",
+            clip_packets.len(),
+            expected.len()
+        );
     }
 
     /// The start key in the middle of a world: the file begins with the buffered world (from
@@ -2701,5 +2809,162 @@ mod client_tests {
         });
         client.rec_shutdown();
         assert!(!dir.path().join("replays").exists(), "nothing written");
+    }
+
+    /// The player's own skin and cape are in no 1.7.10 packet, so the files a 1.7.10 session
+    /// records carry them: the recording they came in during, the one started after, and a clip.
+    /// A session that has none (every 1.8.9 one) tags nothing.
+    #[test]
+    fn a_1_7_10_sessions_files_carry_the_players_own_textures() {
+        use crate::app::own_profile_v5::OwnTextures;
+        use crate::net::ToGame;
+        use base64::Engine as _;
+        use mc_protocol::v5::{s2c as s2c5, S2CPlay5};
+        use mc_version::GameVersion;
+
+        let property = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/recorded"}}}"#,
+        );
+        let mut known = mc_replay::ReplayMeta::default();
+        OwnTextures::record(&mut known, &property);
+        let textures = OwnTextures::recorded(&known).expect("usable");
+        for with_textures in [true, false] {
+            let Some((mut client, dir)) = client() else {
+                return;
+            };
+            client.mods.settings.set_enabled("replay", true);
+            client.mods.settings.set_key("replay", ids::KEY_CLIP, 88);
+            client.rec.sync(&client.mods.settings);
+            let (handle, to_game, _to_net) = NetHandle::new_pair();
+            client.session = Some(Session::with_version(
+                handle,
+                JoinSettings::default(),
+                GameVersion::V1_7_10,
+            ));
+            client.current_server_address = Some("server.test".to_owned());
+            let start = Instant::now();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            client.rec_frame(at(0));
+            let join = S2CPlay5::JoinGame(s2c5::JoinGame {
+                entity_id: 7,
+                hardcore_mode: false,
+                game_mode: 0,
+                dimension: 0,
+                difficulty: 1,
+                max_players: 20,
+                level_type: "default".into(),
+            });
+            let mut buf = PacketBuffer::new();
+            buf.write_varint(join.id());
+            join.write(&mut buf);
+            for message in [
+                ToGame::Connected(mc_protocol::connection::LoginOutcome {
+                    uuid: uuid::Uuid::from_u128(9),
+                    username: "Recorded".to_owned(),
+                    compression_threshold: None,
+                    encrypted: false,
+                }),
+                ToGame::RawPacketV5(Box::new((join, Box::from(buf.as_slice())))),
+            ] {
+                to_game.try_send(message).expect("room");
+            }
+            client.poll_in_place();
+            client.drain_v5_before_world(&mut mc_render::Camera::default());
+            assert!(client.rec.recording(), "every game is recorded");
+            // The answer comes in while the recording runs.
+            client.rec_frame(at(50));
+            if with_textures {
+                let state = client.session.as_mut().expect("a session").state_mut();
+                let local = state.local.uuid;
+                state.players.set_own_textures(local, textures.clone());
+            }
+            client.rec_frame(at(100));
+            client.rec.clip_key();
+            // Stop, and start another recording.
+            client.rec.stop_key();
+            client.rec_frame(at(150));
+            client.rec.start_key();
+            client.rec_frame(at(200));
+            client.session = None;
+            client.rec_frame(at(250));
+            client.rec_shutdown();
+
+            let library = Library::new(dir.path());
+            let files: Vec<_> = [false, true]
+                .into_iter()
+                .flat_map(|clips| library.list_dir(clips))
+                .collect();
+            assert_eq!(files.len(), 3, "two recordings and a clip: {files:?}");
+            for file in &files {
+                let reader = Reader::open(&file.path).expect("the file opens");
+                let meta = reader.meta();
+                assert_eq!(meta.protocol, 5);
+                let recorded = OwnTextures::recorded(meta);
+                let value = recorded.as_ref().and_then(OwnTextures::profile);
+                assert_eq!(
+                    value.as_ref().map(|(value, _)| *value),
+                    with_textures.then_some(property.as_str()),
+                    "{:?}",
+                    meta.tags
+                );
+                assert_eq!(
+                    meta.tags.values().any(|tag| *tag == property),
+                    with_textures
+                );
+            }
+        }
+    }
+
+    /// A clip whose start cannot be saved on its own (here the state
+    /// builder refuses) is saved with the world before it, and the toast says so.
+    #[test]
+    fn a_clip_whose_start_cannot_be_saved_alone_keeps_the_world_before_it() {
+        struct Refuses;
+        impl mc_replay::SnapshotBuilder for Refuses {
+            fn build(
+                &mut self,
+                _source: &mut dyn mc_replay::RecordSource,
+                _window: (u64, u64),
+                _base_at_most: u64,
+            ) -> Result<mc_replay::ClipStart, String> {
+                Err("no start".into())
+            }
+        }
+        let Some((mut client, dir)) = client() else {
+            return;
+        };
+        let mut buffer = mc_replay::Writer::memory(mc_replay::WriterOptions::default(), 64 << 20);
+        buffer.keyframe();
+        for i in 0..100u64 {
+            buffer.push(i * 100_000, StreamId::Packet, &[0x03, i as u8]);
+        }
+        let path = dir.path().join("clip.aeroreplay");
+        let mut meta = mc_replay::ReplayMeta::default();
+        meta.tags
+            .insert(mc_replay::STATE_TAG.to_owned(), "1".to_owned());
+        let finishing = buffer.save_clip_with(
+            &path,
+            meta,
+            Vec::new(),
+            (2_000_000, 5_000_000),
+            Vec::new(),
+            Box::new(Refuses),
+        );
+        client.rec.jobs.push(super::Job::Clip(finishing));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !client.rec.jobs.is_empty() {
+            assert!(Instant::now() < deadline, "the clip was not written");
+            std::thread::sleep(Duration::from_millis(5));
+            client.rec_poll_jobs();
+        }
+        let notice = client.rec.notices.last().cloned().expect("a toast");
+        assert_eq!(
+            (notice.title.as_str(), notice.detail.as_str()),
+            (
+                "Clip saved",
+                "Last 3 s, with the world before it, in Replays › Clips"
+            )
+        );
+        assert!(path.is_file());
     }
 }

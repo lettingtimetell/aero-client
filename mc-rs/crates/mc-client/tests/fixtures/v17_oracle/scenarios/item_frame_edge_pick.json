@@ -1,0 +1,17 @@
+{
+  "name": "item_frame_edge_pick",
+  "about": "The pick box of a 1.7.10 item frame (java17 EntityHanging.setDirection: 9 pixels each way less 1/32 a side, then the 0.1 pick border: 0.7 across, where 1.8.9's is 0.95): aimed 0.4 east of the frame's centre, the ray passes it, so an attack digs (C07) and a use targets (C08) the wall behind it; aimed at its centre, both hit the frame (C02).",
+  "world": "room",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [{"itemFrame": [300, 8, 65, 11, 2]}],
+  "watchEntities": [300],
+  "steps": [
+    {"hold": 2},
+    {"note": "aim 0.4 east of the frame's centre", "look": [-9.524, 2.842], "hold": 2},
+    {"tap": ["attack"], "hold": 3},
+    {"tap": ["use"], "hold": 2},
+    {"note": "aim at the frame's centre", "look": [0.0, 2.842], "hold": 2},
+    {"tap": ["attack"], "hold": 2},
+    {"tap": ["use"], "hold": 2}
+  ]
+}

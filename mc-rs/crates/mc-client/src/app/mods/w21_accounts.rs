@@ -517,9 +517,9 @@ impl Client {
     /// pixels). Returns whether the corner took it; a completed click opens the Accounts screen.
     pub(crate) fn acc_title_mouse(&mut self, x: f32, y: f32, button: i32, pressed: bool) -> bool {
         // Only while the Aero title screen is what shows: the corner
-        // keeps the rectangle it last drew, so with the Aero Title Screen mod turned off
-        // (vanilla's title screen) or under the loading screen, its old place took clicks and
-        // opened the Accounts screen from an empty spot of vanilla's menu.
+        // keeps the rectangle it last drew, so under the loading screen (or on vanilla's title
+        // screen, which tests still show) its old place took clicks and opened the Accounts
+        // screen from an empty spot.
         if !self.aero_title_showing() {
             return false;
         }
@@ -996,11 +996,11 @@ impl Client {
                     )
                 } else if error.is_unapproved_app() {
                     "Mojang hasn't approved this build's Microsoft sign-in yet (Invalid app \
-                     registration). Start Aero Client from its launcher to play."
+                     registration). Please try again later."
                         .to_owned()
                 } else if matches!(error, AuthError::MissingClientId) {
-                    "This build of Aero Client can't renew Microsoft sign-ins. Start it from \
-                     its launcher to play."
+                    "This build of Aero Client can't renew Microsoft sign-ins. Download Aero \
+                     Client from aero-client.com to keep playing."
                         .to_owned()
                 } else {
                     format!(

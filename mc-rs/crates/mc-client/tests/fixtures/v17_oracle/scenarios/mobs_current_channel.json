@@ -1,0 +1,16 @@
+{
+  "name": "mobs_current_channel",
+  "about": "The current of the edge world's 1-deep channel (a source and levels 1..7 toward +Z) carries mobs on a 1.7.10 client: a zombie and a chicken drift with it (the base tick's push, x0.8 in water), a squid's own probe pushes it up to four times a tick; all of them reach the channel's end.",
+  "world": "edge",
+  "spawn": [6.5, 64.0, 5.5, 90.0, 0.0],
+  "setup": [
+    {"spawnMob": [650, 54, 0.5, 63.0, 3.5, 0.0]},
+    {"spawnMob": [651, 94, -1.0, 63.0, 3.5, 0.0]},
+    {"spawnMob": [652, 93, 1.5, 63.0, 3.5, 0.0]}
+  ],
+  "watchEntities": [650, 651, 652],
+  "steps": [
+    {"hold": 3},
+    {"hold": 60}
+  ]
+}

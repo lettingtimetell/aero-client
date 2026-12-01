@@ -1,0 +1,15 @@
+{
+  "name": "mobs_resize_keeps_corner",
+  "about": "Entity.setSize keeps a box's min corner on a 1.7.10 client, and the next move takes the position from that box: a baby cow travels its first tick in its constructor's adult box and takes its baby size after it (EntityAgeable.setScaleForAge), so its second tick moves it 0.225 toward -X and -Z; a wither skeleton takes its size before its first move (EntitySkeleton.onLivingUpdate) and moves 0.06 the other way; a slime is not here (its constructor size is random). S15 moves ease both back onto their server positions.",
+  "world": "field",
+  "spawn": [8.5, 64.0, 8.5, 0.0, 0.0],
+  "setup": [
+    {"spawnLiving": [680, 92, 4.5, 64.0, 12.5, 0.0], "meta": [[12, 2, -24000]]},
+    {"spawnLiving": [681, 51, 12.5, 64.0, 12.5, 0.0], "meta": [[13, 0, 1]]}
+  ],
+  "watchEntities": [680, 681],
+  "steps": [
+    {"hold": 5},
+    {"note": "S15 moves ease them", "in": [{"relMove": [680, 0, 0, 0]}, {"relMove": [681, 0, 0, 0]}], "hold": 6}
+  ]
+}

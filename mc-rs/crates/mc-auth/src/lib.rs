@@ -52,11 +52,13 @@
 //!
 //! ```text
 //! MC_RS_MSA_CLIENT_ID=<guid>                        # environment variable at run time
-//! <config dir>/auth.json  →  { "client_id": "<guid>" }
 //! AERO_MSA_CLIENT_ID=<guid> cargo build ...         # compiled in (config::BUILT_IN_CLIENT_ID)
+//! <config dir>/auth.json  →  { "client_id": "<guid>" }
 //! ```
 //!
-//! The first two are development overrides; a release build compiles the ID in.
+//! A release build compiles the ID in. The environment variable overrides it for a run;
+//! `auth.json` is read only by a build without an ID of its own (development), so a copy left
+//! over from development can't send a released build to another application.
 //!
 //! `<config dir>` is the platform's per-user config folder for `mc-rs` (`%APPDATA%\mc-rs\config`
 //! on Windows, `~/.config/mc-rs` on Linux), overridable with `MC_RS_CONFIG_DIR`. The accounts

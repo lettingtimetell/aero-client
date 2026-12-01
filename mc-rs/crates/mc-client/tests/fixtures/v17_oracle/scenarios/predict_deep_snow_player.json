@@ -1,0 +1,12 @@
+{
+  "name": "predict_deep_snow_player",
+  "about": "Stone put on the top of a two-layer snow layer by a player standing on the block east of it, its box reaching into the cell above the snow: 1.7.10's ItemBlock.func_150936_a tests the snow's own cell (null entity, passes), then ItemBlock.onItemUse fills the cell above and hands the player to canPlaceEntityOnSide as the entity to skip, so the stone is placed inside the player's box (a swing); 1.8.9's onItemUse passes null, so the player refuses the cell above after the targeted C08 (no swing, the untargeted C08 follows).",
+  "world": "predict",
+  "spawn": [27.25, 65.0, 6.5, 90.0, 72.44],
+  "setup": [{"slot": 36, "item": 1, "count": 64}],
+  "watch": [[26, 65, 6], [26, 64, 6]],
+  "steps": [
+    {"hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

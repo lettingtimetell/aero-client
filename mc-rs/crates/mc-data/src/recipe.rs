@@ -386,8 +386,9 @@ pub enum DynamicRecipeMatch {
 pub struct DynamicSlotData {
     /// Existing leather-armour `display.color`, when present.
     pub leather_color: Option<u32>,
-    /// Written-book generation. A missing integer has vanilla's value of zero.
-    pub book_generation: i32,
+    /// Written-book generation: `None` for a book without a tag, else the tag's `generation`,
+    /// where a missing integer has vanilla's value of zero.
+    pub book_generation: Option<i32>,
     /// Whether a firework charge has any root tag compound.
     pub firework_has_tag: bool,
     /// Whether that root contains an `Explosion` compound.
@@ -860,8 +861,11 @@ fn firework_result(grid: CraftingGrid<'_>, data: &[DynamicSlotData]) -> DynamicR
         && data[charges[0]].firework_has_tag
     {
         let source_slot = charges[0];
+        // java18 `RecipeFireworks.matches:190-191`: the result is a copy of the charge, one
+        // item, so the charge's damage stays.
+        let damage = grid.slots[source_slot].map_or(0, |charge| charge.damage);
         return result(
-            RecipeStack::new(402, 1),
+            RecipeStack::with_damage(402, 1, damage),
             DynamicRecipeTransform::FireworkFade {
                 source_slot,
                 colors: dyes,
@@ -889,7 +893,12 @@ fn book_clone_result(grid: CraftingGrid<'_>, data: &[DynamicSlotData]) -> Dynami
     if blanks == 0 {
         return DynamicRecipeEvaluation::NoMatch;
     }
-    let generation = data[source_slot].book_generation;
+    // java18 `RecipeBookCloning.getCraftingResult:85-88` reads the book's tag (through
+    // `ItemEditableBook.getGeneration`) and throws without one, which would crash the client.
+    // No result instead, as 1.7.10 mode predicts where its manager throws the same way.
+    let Some(generation) = data[source_slot].book_generation else {
+        return DynamicRecipeEvaluation::Match(None);
+    };
     if generation >= 2 {
         return DynamicRecipeEvaluation::Match(None);
     }
@@ -941,7 +950,9 @@ fn map_extend_result(grid: CraftingGrid<'_>, data: &[DynamicSlotData]) -> Dynami
             }
             source_slot = Some(slot);
             source = Some(stack);
-        } else if stack.item.0 != 339 {
+        } else if stack.item.0 != 339 || stack.damage != 0 {
+            // java18 `RecipesMapExtending:14` is a `ShapedRecipes` whose paper is
+            // `new ItemStack(Items.paper)`, damage 0, compared exactly (`checkMatch:116`).
             return DynamicRecipeEvaluation::NoMatch;
         }
     }
@@ -1745,6 +1756,25 @@ mod tests {
                 ..
             }))
         ));
+        // java18 `RecipeFireworks.matches:190-191`: a fade copies the charge, damage included.
+        let damaged_fade = [stack(402, 3), stack(351, 15), None, None];
+        assert!(matches!(
+            dynamic(
+                DynamicRecipeKind::Fireworks,
+                2,
+                2,
+                &damaged_fade,
+                &fade_data
+            ),
+            DynamicRecipeEvaluation::Match(Some(DynamicRecipeResult {
+                stack: RecipeStack {
+                    item: ItemId(402),
+                    count: 1,
+                    damage: 3,
+                },
+                ..
+            }))
+        ));
 
         let two_shapes = [stack(289, 0), stack(351, 0), stack(288, 0), stack(385, 0)];
         assert_eq!(
@@ -1763,7 +1793,7 @@ mod tests {
     fn book_clone_matches_generation_two_but_deliberately_has_no_result() {
         let slots = [stack(387, 0), stack(386, 0), stack(386, 0), None];
         let mut data = [DynamicSlotData::default(); 4];
-        data[0].book_generation = 1;
+        data[0].book_generation = Some(1);
         assert_eq!(
             dynamic(DynamicRecipeKind::BookCloning, 2, 2, &slots, &data),
             DynamicRecipeEvaluation::Match(Some(DynamicRecipeResult {
@@ -1774,9 +1804,27 @@ mod tests {
                 },
             }))
         );
-        data[0].book_generation = 2;
+        data[0].book_generation = Some(2);
         assert_eq!(
             dynamic(DynamicRecipeKind::BookCloning, 2, 2, &slots, &data),
+            DynamicRecipeEvaluation::Match(None)
+        );
+    }
+
+    /// java18 `RecipeBookCloning.getCraftingResult:85-88` throws for a written book without a
+    /// tag; the lookup stops there with no result.
+    #[test]
+    fn book_clone_of_a_written_book_without_a_tag_has_no_result() {
+        let slots = [stack(387, 0), stack(386, 0), stack(386, 0), None];
+        let data = [DynamicSlotData::default(); 4];
+        assert_eq!(data[0].book_generation, None, "no tag");
+        assert_eq!(
+            dynamic(DynamicRecipeKind::BookCloning, 2, 2, &slots, &data),
+            DynamicRecipeEvaluation::Match(None)
+        );
+        let grid = CraftingGrid::new(2, 2, &slots).unwrap();
+        assert_eq!(
+            find_matching_vanilla_recipe_dynamic(grid, &data),
             DynamicRecipeEvaluation::Match(None)
         );
     }
@@ -1831,6 +1879,14 @@ mod tests {
         data[4].map_scale = Some(4);
         assert_eq!(
             dynamic(DynamicRecipeKind::MapExtending, 3, 3, &extend_slots, &data),
+            DynamicRecipeEvaluation::NoMatch
+        );
+        // java18 `RecipesMapExtending:14`: the paper of its shaped pattern has damage 0.
+        data[4].map_scale = Some(0);
+        let mut damaged_paper = extend_slots;
+        damaged_paper[0] = stack(339, 1);
+        assert_eq!(
+            dynamic(DynamicRecipeKind::MapExtending, 3, 3, &damaged_paper, &data),
             DynamicRecipeEvaluation::NoMatch
         );
     }

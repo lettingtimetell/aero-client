@@ -48,12 +48,9 @@ impl Session {
         mc_core::profile_scope!("physics.tick_player_v5");
         self.ensure_predictor_v5();
 
-        // A destroyed or replaced vehicle ends the ride before the fork, as in 1.8.9.
-        if let Some(vehicle_id) = self.riding.vehicle {
-            if self.resolve_vehicle(vehicle_id) != self.riding.vehicle_entity {
-                self.clear_riding();
-            }
-        }
+        // A destroyed, replaced or taken vehicle ends the ride before the fork, as in 1.8.9
+        // (java17 `World.java:1703-1712`).
+        self.let_go_of_lost_vehicle();
         if let Some(predictor) = self.predictor.as_mut() {
             predictor.state.yaw = input.yaw;
             predictor.state.pitch = input.pitch;
@@ -389,7 +386,7 @@ fn inside_world_limit(pos: BlockPos) -> bool {
 /// java17: `World.getBlock` and `World.getBlockMetadata` (`world/World.java:266-290`,
 /// `:404-428`): air with metadata 0 outside the horizontal limit or the height range, and in a
 /// column never sent (its blank chunk), the stored state otherwise.
-fn block_v5(world: &World, pos: BlockPos) -> BlockState {
+pub(crate) fn block_v5(world: &World, pos: BlockPos) -> BlockState {
     if inside_world_limit(pos) {
         world.block_at(pos)
     } else {
@@ -400,7 +397,7 @@ fn block_v5(world: &World, pos: BlockPos) -> BlockState {
 /// java17: `BlockDirectional.getDirection(world.getBlockMetadata(x, y, z))`
 /// (`block/BlockDirectional.java:14-17`), the low two metadata bits: 0 south, 1 west, 2 north,
 /// 3 east. The stored state keeps them for every bed metadata.
-fn bed_direction_v5(world: &World, bed: BlockPos) -> u8 {
+pub(crate) fn bed_direction_v5(world: &World, bed: BlockPos) -> u8 {
     block_v5(world, bed).meta() & 3
 }
 
@@ -408,7 +405,7 @@ fn bed_direction_v5(world: &World, bed: BlockPos) -> u8 {
 /// 1.8.9's search order and offsets (`bedDirections`, `:22`), but a cell is free when its feet
 /// and head blocks are not opaque (`Material.isOpaque`, so glass, ice, leaves, cactus and cobweb
 /// do not block it) where 1.8.9 asks for not solid, standing on 1.7.10's solid top surface.
-fn safe_bed_exit_v5(world: &World, bed: BlockPos) -> Option<BlockPos> {
+pub(crate) fn safe_bed_exit_v5(world: &World, bed: BlockPos) -> Option<BlockPos> {
     const BED_DIRECTIONS: [(i32, i32); 4] = [(0, 1), (-1, 0), (0, -1), (1, 0)];
     let (dx, dz) = BED_DIRECTIONS[usize::from(bed_direction_v5(world, bed))];
     for layer in 0..=1 {

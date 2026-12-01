@@ -36,13 +36,16 @@ use crate::sync::{apply, BorderState, ClientEvent, ClientState, TrackedKind, Wat
 mod rc_snapshot;
 // 1.7.10 connections: the per-tick inbound drain and the session-owned 1.7.10 handlers.
 pub(crate) mod v5;
-// 1.7.10 connections: the local player's tick.
-mod movement_v5;
+// 1.7.10 connections: the local player's tick (its bed helpers also serve remote sleepers).
+pub(crate) mod movement_v5;
 // 1.7.10 connections: the session's own sends in their 1.7.10 form, and the screen packets'
 // tick phase.
 mod sends_v5;
 // 1.7.10 connections: an attack on an entity the tick's packets removed after the pick.
 mod attack_v5;
+// 1.7.10 connections: the player's eye in the shared checks (tests).
+#[cfg(test)]
+mod eye_v5_tests;
 
 /// How the connection is progressing. java: roughly `NetHandlerLoginClient` →
 /// `NetHandlerPlayClient` → `GuiDisconnected`.
@@ -402,6 +405,9 @@ pub struct Session {
     /// One client-accepted `EntityHorse.mountTo` awaiting the matching local S1B. The ECS handle
     /// is the generation token, so despawn/reuse of the same network id cannot move the player.
     pending_horse_mount: Option<(i32, mc_world::Entity)>,
+    /// Where the player was when a landing vehicle called `fall` on him in the last tick
+    /// ([`Self::vehicle_fall_at`]).
+    vehicle_fall_at: Option<DVec3>,
     /// Whether the shell already ran this tick's early `PlayerControllerMP.updateController`.
     /// Direct `Session::tick` callers leave this false and receive the update automatically.
     controller_updated: bool,
@@ -478,6 +484,9 @@ struct Riding {
     jump_power_counter: i32,
     /// java: `EntityPlayerSP.horseJumpPower`.
     jump_power: f32,
+    /// The player got on something while on foot, and the HUD has not said how to get off yet
+    /// ([`Session::take_mount_notice`]).
+    mount_notice: bool,
 }
 
 impl Session {
@@ -505,6 +514,7 @@ impl Session {
             riding: Riding::default(),
             pending_horse_jump: None,
             pending_horse_mount: None,
+            vehicle_fall_at: None,
             controller_updated: false,
             local_particle_random: JavaRandom::new(Self::LOCAL_PARTICLE_RANDOM_SEED),
             local_fire: 0,
@@ -1065,6 +1075,11 @@ impl Session {
         } else {
             predictor.state.eye_pos()
         };
+        // A 1.7.10 player's `posY` is its eye and its eye height 0.12F (`mc_physics::v5::eye`).
+        let (pos_y, eye_position) = match predictor.v5() {
+            Some(v5) => (v5.pos_y(), v5.eye_level_position(&predictor.state)),
+            None => (predictor.state.pos.y, eye_position),
+        };
         let spectator = self
             .state
             .players
@@ -1072,6 +1087,7 @@ impl Session {
             .is_some_and(|info| info.game_mode == mc_protocol::play::s2c::GameMode::Spectator);
         Some(LocalPlayerTarget {
             position: predictor.state.pos,
+            pos_y,
             eye_position,
             spectator,
             width: predictor.state.width,
@@ -1126,7 +1142,8 @@ impl Session {
     fn advance_local_fire_tail(&mut self, raining: bool) {
         let Some((position, aabb, in_water, height)) = self.predictor.as_ref().map(|predictor| {
             (
-                predictor.state.pos,
+                // `isWet` samples `posY`, which is a 1.7.10 player's eye (`mc_physics::v5::eye`).
+                predictor.entity_position(),
                 predictor.state.aabb(),
                 predictor.state.in_water,
                 predictor.state.height,
@@ -1208,6 +1225,10 @@ impl Session {
     /// Queue a packet. Silently dropped once disconnected, which is what every vanilla
     /// `addToSendQueue` call site assumes.
     pub fn send(&mut self, packet: C2SPlay) {
+        // 1.7.10: a swing carries the player's entity id (`session/sends_v5.rs`).
+        let Some(packet) = self.swing_v5(packet) else {
+            return;
+        };
         // 1.7.10: a screen's packet waits for the tick's screen phase (`session/sends_v5.rs`).
         let Some(packet) = self.hold_screen_packet(packet) else {
             return;
@@ -1344,10 +1365,14 @@ impl Session {
         // stack's creature bonus, taken against `UNDEFINED` for every target whose client
         // `attackEntityFrom` can succeed (players, vehicles, hanging entities, crystals,
         // fireballs, dragon parts), i.e. Sharpness alone. A living mob's client hook fails
-        // either way, so its creature type changes nothing visible.
-        if !(self.local_attack_damage() > 0.0
-            || interact::undefined_creature_damage_modifier(held) > 0.0)
-        {
+        // either way, so its creature type changes nothing visible. 1.7.10 takes no bonus against
+        // a target that is not living ([`Self::creature_bonus_counts`]).
+        let creature_bonus = if self.creature_bonus_counts(entity_id) {
+            interact::undefined_creature_damage_modifier(held)
+        } else {
+            0.0
+        };
+        if !(self.local_attack_damage() > 0.0 || creature_bonus > 0.0) {
             return false;
         }
         // Java's local attack invokes the target's client-side damage hook immediately after
@@ -1388,9 +1413,7 @@ impl Session {
         }
         if remote_player {
             self.finish_remote_player_attack(entity_id, critical, held);
-        } else if interact::attack_cancels_sprint(target_kind)
-            && interact::undefined_creature_damage_modifier(held) > 0.0
-        {
+        } else if interact::attack_cancels_sprint(target_kind) && creature_bonus > 0.0 {
             // java: `if (f1 > 0.0F) this.onEnchantmentCritical(targetEntity)` (`:1379-1382`)
             // runs for every target whose client `attackEntityFrom` succeeded, with `f1` taken
             // against `UNDEFINED` for a non-living one: a Sharpness hit on a boat, minecart, ender
@@ -2001,7 +2024,8 @@ impl Session {
                             .attributes
                             .get_any(&["generic.maxHealth", "Max Health"])
                         {
-                            let max_health = snapshot.resolved_value().clamp(0.0, 1024.0) as f32;
+                            let limit = v5::max_health_limit(self.version);
+                            let max_health = snapshot.resolved_value().clamp(0.0, limit) as f32;
                             self.effects.max_health = Some(snapshot.clone());
                             self.state.local.max_health = max_health;
                             self.state.local.health = self.state.local.health.min(max_health);
@@ -2028,15 +2052,12 @@ impl Session {
                     if attach.attach_type == mc_protocol::play::s2c::AttachType::Vehicle
                         && attach.entity_id == self.state.local.entity_id =>
                 {
-                    // Java resolves the vehicle through World before calling mountEntity. A
-                    // nonnegative id that is absent (or whose ECS generation is stale) resolves
-                    // to null, which is the same dismount path as the -1 wire sentinel.
-                    let vehicle = if attach.vehicle_entity_id >= 0 {
-                        self.resolve_vehicle(attach.vehicle_entity_id)
-                            .map(|entity| (attach.vehicle_entity_id, entity))
-                    } else {
-                        None
-                    };
+                    // Java resolves the vehicle through World before calling mountEntity, whatever
+                    // the sign of its id (servers make up negative ones). An id that is absent
+                    // (or whose ECS generation is stale) resolves to null, the dismount path.
+                    let vehicle = self
+                        .resolve_vehicle(attach.vehicle_entity_id)
+                        .map(|entity| (attach.vehicle_entity_id, entity));
                     let horse_snap = if vehicle.is_some() {
                         self.confirm_horse_mount(attach.vehicle_entity_id)
                     } else {
@@ -2044,6 +2065,7 @@ impl Session {
                         None
                     };
                     if let Some((vehicle_id, vehicle_entity)) = vehicle {
+                        self.riding.mount_notice |= self.riding.vehicle.is_none();
                         self.riding.vehicle = Some(vehicle_id);
                         self.riding.vehicle_entity = Some(vehicle_entity);
                         self.state.entities.set_local_boat_rider(Some(vehicle_id));
@@ -2395,6 +2417,8 @@ impl Session {
         // `isWet()` after movement; remote-world living entities clear inherited lava fire in
         // `EntityLivingBase.onEntityUpdate`, so there is no local lava seed between those tails.
         let raining = self.state.env.is_raining();
+        // Until its vehicle's update is over a rider sits where its own last one put it.
+        let seat_before = self.predictor.as_ref().map(|predictor| predictor.state.pos);
         // java: `World.updateEntities` ticks a mounted vehicle before it recursively ticks its
         // rider. `EntityBoat.onUpdate` therefore reads the rider's persistent
         // `moveStrafing`/`moveForward` from the *previous* player update; the rider's
@@ -2407,7 +2431,9 @@ impl Session {
             .as_ref()
             .map(|predictor| (predictor.state.move_strafing, predictor.state.move_forward))
             .unwrap_or((0.0, 0.0));
-        let simulated = self.player_is_simulated();
+        // `EntityLivingBase.onDeathUpdate` removed the player in an earlier tick.
+        let removed = self.state.local.death_time >= LOCAL_PLAYER_REMOVED_DEATH_TIME;
+        let simulated = self.player_is_simulated() && !self.let_go_of_dying_vehicle();
         let movement_packet = if simulated {
             // java: `EntityLivingBase.updatePotionEffects`, reached from `onEntityUpdate` inside
             // `EntityPlayerSP.onUpdate`, so it shares that method's gates: an unadded (just
@@ -2482,8 +2508,15 @@ impl Session {
             } else {
                 predictor.state.eye_pos()
             };
+            // A 1.7.10 player's `posY` is its eye and its eye height 0.12F, which an XP orb
+            // measures from and aims at (`mc_physics::v5::eye`).
+            let (pos_y, eye_position) = match predictor.v5() {
+                Some(v5) => (v5.pos_y(), v5.eye_level_position(&predictor.state)),
+                None => (predictor.state.pos.y, eye_position),
+            };
             LocalPlayerTarget {
                 position: predictor.state.pos,
+                pos_y,
                 eye_position,
                 spectator: local_player_spectator,
                 width: predictor.state.width,
@@ -2523,7 +2556,18 @@ impl Session {
                 .filter(|_| !local_player_spectator)
                 .map(|predictor| predictor.state.aabb()),
             local_disable_damage: self.state.local.abilities.invulnerable,
+            local_rotation: (input.yaw, input.pitch),
         };
+        // java18 `World.getCollidingBoundingBoxes` asks the world border for every mover; 1.7.10
+        // has none.
+        let border = (!self.version.is_1_7_10()).then(|| {
+            self.state
+                .env
+                .border
+                .dimension_view(dimension)
+                .collision_border(self.state.env.border_now_millis())
+        });
+        self.state.entities.set_collision_border(border);
         self.state
             .entities
             .tick_interpolation_with_local_player_in_dimension_and_weather_with_riders_and_teams(
@@ -2536,11 +2580,42 @@ impl Session {
                 local_pig_rider,
                 Some(teams),
             );
+        // `World.updateEntityWithOptionalForce` (java18 `World.java:1934-1946`, java17 `:1930-1942`):
+        // after its own update a vehicle drops a rider who is dead and gone instead of updating
+        // and seating him, so the body stays where it was while the boat drifts on.
+        if removed && self.riding.vehicle.is_some() {
+            self.clear_riding();
+        }
+        // A boat that landed calls `fall` on its rider: the client plays the fall's sounds.
+        self.vehicle_fall_at = None;
+        if let Some(distance) = self.state.entities.take_local_fall() {
+            if let Some(predictor) = self.predictor.as_mut() {
+                mc_physics::movement::fall_with_vehicle(&mut predictor.state, distance);
+                self.vehicle_fall_at = seat_before;
+            }
+        }
         // java: `Entity.updateRiderPosition` runs after the vehicle's `onUpdate` and writes the
         // session-owned player's position. Remote riders are handled by the tracker itself;
         // this is the local-player half that cannot live in `EntityTracker`. The pig branch only
         // follows server/S12 motion; the AI shadow above deliberately does not author movement.
+        //
+        // A removed (dead) rider gets no such update any more: the vehicle's
+        // `World.updateEntityWithOptionalForce` drops both links instead (`:1934-1945`), so the
+        // body stays where it died.
+        if self.state.local.death_time >= LOCAL_PLAYER_REMOVED_DEATH_TIME
+            && self.riding.vehicle.is_some()
+        {
+            self.clear_riding();
+        }
         if let Some(vehicle_id) = self.riding.vehicle {
+            // A saddled horse turns to the player who rides it (before the seat, which a rearing
+            // horse places by its body yaw).
+            self.state.entities.turn_horse_to_local_rider(
+                &self.state.world,
+                vehicle_id,
+                input.yaw,
+                input.pitch,
+            );
             if let Some(position) = self
                 .state
                 .entities
@@ -2648,13 +2723,10 @@ impl Session {
         self.apply_local_border_damage(border_state, border.diameter);
 
         // A destroy/reuse boundary can invalidate the retained object between packet handling
-        // and this tick. Java's updateRidden observes the dead/mismatched object and clears
-        // ridingEntity before the movement-packet fork; do the same before choosing C05+C0C.
-        if let Some(vehicle_id) = self.riding.vehicle {
-            if self.resolve_vehicle(vehicle_id) != self.riding.vehicle_entity {
-                self.clear_riding();
-            }
-        }
+        // and this tick, and another rider may have taken the vehicle. `World.updateEntities`
+        // lets the player go at his turn then (java18 `World.java:1683-1692`); do the same before
+        // the movement-packet fork chooses C05+C0C.
+        self.let_go_of_lost_vehicle();
         // `EntityLivingBase.onLivingUpdate` consumes S14/S18's three-tick target before local
         // physics runs. Keep this interpolation on the predictor's sole position owner; the
         // packet shadow only supplies the target and remaining-step count.
@@ -3134,10 +3206,102 @@ impl Session {
             .map(|_| tracked.entity)
     }
 
+    /// `World.updateEntities` at the player's turn: no ride goes on with a vehicle that is gone or
+    /// whose `riddenByEntity` is not he.
+    fn let_go_of_lost_vehicle(&mut self) {
+        let Some(vehicle_id) = self.riding.vehicle else {
+            return;
+        };
+        if self.resolve_vehicle(vehicle_id) != self.riding.vehicle_entity
+            || !self.state.entities.carries_local_rider(vehicle_id)
+        {
+            self.clear_riding();
+        }
+    }
+
+    /// `Entity.updateRidden` (java18 `Entity.java:1880-1885`, java17 `:1465-1470`): a rider whose
+    /// vehicle died lets go of it, and that is all his update does: no `onUpdate`, so no physics,
+    /// no countdown and no packet this tick, and no seat afterwards. A player's update runs inside
+    /// his vehicle's, so a boat or minecart that starts its own below -64, which kills it, takes
+    /// that tick of his. Whether it did.
+    fn let_go_of_dying_vehicle(&mut self) -> bool {
+        let Some(vehicle_id) = self.riding.vehicle else {
+            return false;
+        };
+        let rides_on = self.resolve_vehicle(vehicle_id) == self.riding.vehicle_entity
+            && self.state.entities.carries_local_rider(vehicle_id);
+        if !rides_on
+            || !self
+                .state
+                .entities
+                .dies_in_the_void(&self.state.world, vehicle_id)
+        {
+            return false;
+        }
+        self.clear_riding();
+        // `World.updateEntityWithOptionalForce`, which calls `updateRidden`.
+        self.local_render.ticks_existed = self.local_render.ticks_existed.saturating_add(1);
+        if let Some(predictor) = self.predictor.as_mut() {
+            predictor.state.prev_pos = predictor.state.pos;
+            // `EntityLivingBase.updateRidden` and `EntityPlayer.updateRidden` finish theirs.
+            predictor.state.fall_distance = 0.0;
+            predictor.state.prev_camera_yaw = predictor.state.camera_yaw;
+            predictor.state.camera_yaw = 0.0;
+        }
+        true
+    }
+
+    /// Whether an S1B seated the player, who rode nothing, since the last call: the flag for which
+    /// `NetHandlerPlayClient.handleEntityAttach` shows "mount.onboard" (java18 `:974`, `:985`,
+    /// `:999-1003`; java17 `:783`, `:794`, `:808-812`).
+    pub(crate) fn take_mount_notice(&mut self) -> bool {
+        std::mem::take(&mut self.riding.mount_notice)
+    }
+
+    /// Where the player was when a vehicle's fall reached him in the last tick. A boat lands in its
+    /// own update, before the one that seats its rider anew: there `EntityLivingBase.fall` plays
+    /// its sounds and looks for the ground (java18 `:1151-1172`, java17 `:979-1001`).
+    pub(crate) fn vehicle_fall_at(&self) -> Option<DVec3> {
+        self.vehicle_fall_at
+    }
+
+    /// A moving block's push on the boats in its way
+    /// ([`crate::sync::EntityTracker::push_boats`]). `player` is the player, whom a boat it lands
+    /// calls `fall` on if he rides it; returns whether it did.
+    pub(crate) fn push_boats(
+        &mut self,
+        push: &mc_world::tileent::PistonPush,
+        player: &mut PhysicsState,
+    ) -> bool {
+        let spectator = self
+            .state
+            .players
+            .get(&self.state.local.uuid)
+            .is_some_and(|info| info.game_mode == mc_protocol::play::s2c::GameMode::Spectator);
+        let state = &mut self.state;
+        let landed = state.entities.push_boats(
+            &state.world,
+            &state.players,
+            (!spectator).then_some(player.aabb()),
+            push,
+        );
+        let Some(distance) = landed else {
+            return false;
+        };
+        mc_physics::movement::fall_with_vehicle(player, distance);
+        self.vehicle_fall_at = Some(player.pos);
+        true
+    }
+
     /// Clear the local `ridingEntity` edge and all client-only mount state.
     fn clear_riding(&mut self) {
         self.riding.vehicle = None;
         self.riding.vehicle_entity = None;
+        // `isRiding()` at once: a rider that is removed, or that skips this tick's update, has no
+        // tick of its own to find out in.
+        if let Some(predictor) = self.predictor.as_mut() {
+            predictor.state.riding = false;
+        }
         self.state.entities.set_local_boat_rider(None);
         self.pending_horse_jump = None;
         self.pending_horse_mount = None;
@@ -6501,6 +6665,77 @@ mod tests {
         let _ = drain_outbound(&mut to_net);
     }
 
+    /// java17 takes the held stack's creature bonus (`var4`) against an `EntityLivingBase` target
+    /// only (`entity/player/EntityPlayer.java:1062-1066`), so its `if (var4 > 0.0F)
+    /// onEnchantmentCritical` (`:1109-1112`) never fires for a boat; java18 takes `UNDEFINED`'s
+    /// for a non-living target (`:1315-1322`) and shows the emitter. With no attack damage the
+    /// 1.7.10 gate `var2 > 0.0F || var4 > 0.0F` (`:1073`) stays shut for a boat, so the hit does
+    /// not damp the sprinting player either (java18's opens on the Sharpness bonus, `:1331`).
+    #[test]
+    fn a_1_7_10_sharpness_hit_on_a_boat_shows_no_enchantment_critical() {
+        use mc_data::EntityType;
+
+        let sharpness = enchanted_stack("diamond_sword", &[(16, 2)]);
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            let (handle, _to_game, _to_net) = _NetHandle::new_pair();
+            let mut session = Session::with_version(handle, JoinSettings::default(), version);
+            session.phase = Phase::Playing;
+            {
+                let state = session.state_mut();
+                state.entities = crate::sync::EntityTracker::with_random_seed(0x5EED);
+                state.entities.spawn(
+                    &mut state.world,
+                    91,
+                    TrackedKind::Type(EntityType::Boat),
+                    None,
+                    [8 * 32, 70 * 32, 10 * 32],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    mc_world::Metadata::new(),
+                );
+            }
+            session.attack_entity_with_knockback(
+                91,
+                Some(EntityType::Boat),
+                0,
+                0,
+                Some(&sharpness),
+            );
+            let events = session.state_mut().entities.take_particle_events();
+            let magic = events
+                .iter()
+                .any(|event| event.particle_id == mc_render::particle::packet::CRIT_MAGIC);
+            assert_eq!(magic, !version.is_1_7_10(), "{version:?}: {events:?}");
+
+            // No attack damage, sprinting: only the Sharpness bonus can open the gate.
+            session
+                .effects
+                .attributes
+                .apply(&s2c::AttributePropertySnapshot {
+                    key: "generic.attackDamage".into(),
+                    base_value: 0.0,
+                    modifiers: Vec::new(),
+                })
+                .expect("a plain snapshot");
+            session.predictor = Some(Predictor::new(PhysicsState::new_player(DVec3::new(
+                8.5, 70.0, 8.5,
+            ))));
+            session.predictor_mut().expect("player").state.vel = DVec3::new(0.5, 0.0, 0.0);
+            session.set_local_watched_sprinting(true);
+            session.attack_entity_with_knockback(
+                91,
+                Some(EntityType::Boat),
+                0,
+                0,
+                Some(&sharpness),
+            );
+            let vel_x = session.predictor().expect("player").state.vel.x;
+            let expected = if version.is_1_7_10() { 0.5 } else { 0.5 * 0.6 };
+            assert_eq!(vel_x, expected, "{version:?}");
+        }
+    }
+
     /// java: `updateArmSwingProgress` evaluates
     /// `getArmSwingAnimationEnd()` on every tick, so Haste III (end 3) arriving mid-swing
     /// shortens the running swing at once: `-1 -> 0/6 -> 1/6 -> 2/3 -> 0`. The latched end gave
@@ -9015,6 +9250,27 @@ mod tests {
             .collect()
     }
 
+    /// A vehicle is looked up by its id, whatever its sign: servers make up negative ids for what
+    /// they show one player alone. Only an id that no entity has is the dismount.
+    #[test]
+    fn a_vehicle_with_a_negative_id_is_ridden() {
+        let (mut session, to_game, _to_net) = mountable_session();
+        for id in [-1, -1_234_592] {
+            spawn_test_pig(&mut session, id);
+            to_game
+                .try_send(ToGame::Packet(attach(3, id, s2c::AttachType::Vehicle)))
+                .unwrap();
+            session.poll(16);
+            assert_eq!(session.riding(), Some(id));
+            let nobody = -id - 7;
+            to_game
+                .try_send(ToGame::Packet(attach(3, nobody, s2c::AttachType::Vehicle)))
+                .unwrap();
+            session.poll(16);
+            assert_eq!(session.riding(), None, "{nobody}");
+        }
+    }
+
     /// **W-RIDE vehicle-input ordering.** java updates a loaded vehicle before its mounted
     /// rider. The boat therefore consumes the rider's persistent movement fields from the
     /// previous player tick; only after that does `EntityPlayerSP.onLivingUpdate` refresh them
@@ -9236,6 +9492,171 @@ mod tests {
         assert!(steers(&drain_outbound(&mut to_net)).is_empty());
     }
 
+    /// `Entity.updateRidden` (java18 `Entity.java:1880-1885`): a rider whose vehicle died in its
+    /// own update lets go, and that is the whole of his tick. What dies is a boat or minecart that
+    /// starts its tick below -64 (`Entity.onEntityUpdate`, `EntityMinecart.onUpdate`), one he has
+    /// left as well, and it is gone with that tick; a living vehicle there lives on.
+    #[test]
+    fn a_vehicle_dying_in_the_void_takes_its_riders_tick() {
+        use mc_data::EntityType;
+
+        let ride = |kind: EntityType, y: i32| {
+            let (mut session, to_game, mut to_net) = mountable_session();
+            {
+                let state = session.state_mut();
+                for (id, x) in [(42, 0), (43, 4 * 32)] {
+                    state.entities.spawn(
+                        &mut state.world,
+                        id,
+                        TrackedKind::Type(kind),
+                        None,
+                        [x, y, 0],
+                        0.0,
+                        0.0,
+                        DVec3::ZERO,
+                        mc_world::Metadata::new(),
+                    );
+                }
+            }
+            for vehicle in [43, 42] {
+                to_game
+                    .try_send(ToGame::Packet(attach(3, vehicle, s2c::AttachType::Vehicle)))
+                    .unwrap();
+                session.poll(16);
+            }
+            drain_outbound(&mut to_net);
+            let state = &mut session.predictor_mut().expect("joined predictor").state;
+            state.fall_distance = 5.0;
+            state.camera_yaw = 0.25;
+            let age = session.local_render.ticks_existed;
+            session.tick(&MoveInput::default());
+            let sent = drain_outbound(&mut to_net);
+            assert_eq!(session.local_render.ticks_existed, age + 1, "{kind:?}");
+            let state = session.predictor().expect("joined predictor").state;
+            assert_eq!(state.fall_distance, 0.0, "{kind:?}");
+            let riding = session.riding();
+            for id in [42, 43] {
+                let lives = session.state().entities.get(id).is_some();
+                assert_eq!(lives, riding.is_some(), "{kind:?} {id}");
+            }
+            if riding.is_none() {
+                assert_eq!((state.prev_camera_yaw, state.camera_yaw), (0.25, 0.0));
+                session.tick(&MoveInput::default());
+                let on_foot = drain_outbound(&mut to_net);
+                assert!(on_foot.iter().any(is_movement), "{kind:?}: {on_foot:?}");
+            }
+            (riding, sent.len())
+        };
+        for kind in [EntityType::Boat, EntityType::MinecartRideable] {
+            assert_eq!(ride(kind, -64 * 32).0, Some(42), "{kind:?} at -64 lives");
+            assert_eq!(ride(kind, -64 * 32 - 1), (None, 0), "{kind:?} below");
+        }
+        let (riding, sent) = ride(EntityType::Pig, -65 * 32);
+        assert_eq!(riding, Some(42));
+        assert!(sent >= 2, "the pig's rider looks and steers: {sent}");
+    }
+
+    /// A boat that lands from more than 3 blocks calls `fall` on its rider (java18 `Entity.fall:
+    /// 1083-1089`, `EntityPlayer.fall:1929-1939`): the client predicts his damage in that tick,
+    /// which plays the fall's sounds. A player who may fly takes none.
+    #[test]
+    fn a_landing_boat_drops_its_rider() {
+        let land = |height: f64, may_fly: bool| {
+            let (mut session, to_game, _to_net) = mountable_session();
+            let boat = {
+                let state = session.state_mut();
+                for x in -1..=1 {
+                    for z in -1..=1 {
+                        let stone = mc_data::BlockState::new(mc_data::BlockId(1), 0);
+                        let floor = mc_math::BlockPos::new(x, 99, z);
+                        state.world.set_block(floor, stone);
+                    }
+                }
+                state.entities.spawn(
+                    &mut state.world,
+                    42,
+                    TrackedKind::Type(mc_data::EntityType::Boat),
+                    None,
+                    [0, 100 * 32, 0],
+                    0.0,
+                    0.0,
+                    DVec3::ZERO,
+                    mc_world::Metadata::new(),
+                )
+            };
+            to_game
+                .try_send(ToGame::Packet(attach(3, 42, s2c::AttachType::Vehicle)))
+                .unwrap();
+            session.poll(16);
+            if may_fly {
+                session.state_mut().local.abilities =
+                    crate::sync::Abilities::from_flags(0x04, 0.05, 0.1);
+            }
+            let start = DVec3::new(0.0, 100.0 + height, 0.0);
+            let ecs = &session.state().world.ecs;
+            ecs.get::<&mut mc_world::Position>(boat).unwrap().0 = start;
+            let mut damage = Vec::new();
+            for _ in 0..40 {
+                let fall = DVec3::new(0.0, -0.5 + 0.039_999_999_105_930_33, 0.0);
+                let ecs = &session.state().world.ecs;
+                ecs.get::<&mut mc_world::Velocity>(boat).unwrap().0 = fall;
+                session.tick(&MoveInput::default());
+                let state = session.predictor().expect("joined predictor").state;
+                damage.extend(state.predicted_fall_damage);
+            }
+            damage
+        };
+        assert_eq!(land(5.25, false), [2]);
+        assert!(land(3.25, false).is_empty());
+        assert!(land(5.25, true).is_empty());
+        assert_eq!(land(8.25, false), [5]);
+    }
+
+    /// `World.updateEntityWithOptionalForce` (java18 `World.java:1934-1946`): a boat whose rider
+    /// died keeps seating the body until it is removed (deathTime 20), then drops it where it is.
+    #[test]
+    fn a_boat_drops_a_dead_rider_who_is_gone() {
+        let (mut session, to_game, _to_net) = mountable_session();
+        let boat = {
+            let state = session.state_mut();
+            state.entities.spawn(
+                &mut state.world,
+                42,
+                TrackedKind::Type(mc_data::EntityType::Boat),
+                None,
+                [0, 100 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                mc_world::Metadata::new(),
+            )
+        };
+        to_game
+            .try_send(ToGame::Packet(attach(3, 42, s2c::AttachType::Vehicle)))
+            .unwrap();
+        session.poll(16);
+        let step = |session: &mut Session, death_time: i32| {
+            session.state_mut().local.health = 0.0;
+            session.state_mut().local.death_time = death_time;
+            let ecs = &session.state().world.ecs;
+            ecs.get::<&mut mc_world::Velocity>(boat).unwrap().0 = DVec3::new(0.2, 0.0, 0.0);
+            session.tick(&MoveInput::default());
+            let x = session.predictor().expect("joined predictor").state.pos.x;
+            (session.riding(), x)
+        };
+        let (riding, first) = step(&mut session, 18);
+        assert_eq!(riding, Some(42));
+        let (riding, seated) = step(&mut session, 19);
+        assert_eq!(riding, Some(42), "its last update");
+        assert!(seated > first, "the body moves with the boat");
+        assert_eq!(step(&mut session, 20), (None, seated));
+        assert_eq!(
+            step(&mut session, 20),
+            (None, seated),
+            "the boat goes on alone"
+        );
+    }
+
     #[test]
     fn the_explicit_negative_one_vehicle_id_clears_the_local_mount() {
         let (mut session, to_game, _to_net) = mountable_session();
@@ -9252,6 +9673,79 @@ mod tests {
         session.poll(16);
         assert_eq!(session.riding(), None);
         assert_eq!(session.riding.vehicle_entity, None);
+    }
+
+    /// java: `Entity.updateRidden` (`:1880-1884`): the rider of a vehicle that died in its own
+    /// update only drops the link in that tick; it sends nothing. It walks in the next one.
+    #[test]
+    fn the_rider_of_a_boat_dying_in_the_void_skips_that_tick() {
+        let (mut session, to_game, mut to_net) = mountable_session();
+        let boat = spawn_test_boat(&mut session, 42);
+        to_game
+            .try_send(ToGame::Packet(attach(3, 42, s2c::AttachType::Vehicle)))
+            .unwrap();
+        session.poll(16);
+        let place = |session: &mut Session, y: f64| {
+            let world = &session.state().world;
+            world.ecs.get::<&mut mc_world::Position>(boat).unwrap().0.y = y;
+        };
+        // Exactly at -64 it lives (java: `posY < -64.0D`).
+        place(&mut session, -64.0);
+        session.tick(&MoveInput::default());
+        assert_eq!(session.riding(), Some(42));
+        assert_eq!(steers(&drain_outbound(&mut to_net)).len(), 1);
+
+        place(&mut session, -64.5);
+        let before = session.predictor().unwrap().state.pos;
+        session.tick(&MoveInput::default());
+        assert_eq!(session.riding(), None);
+        assert!(!session.predictor().unwrap().state.riding);
+        assert!(drain_outbound(&mut to_net).is_empty());
+        assert_eq!(session.predictor().unwrap().state.pos, before);
+        assert!(session.state().entities.get(42).is_none(), "the boat died");
+
+        session.tick(&MoveInput::default());
+        let walking = drain_outbound(&mut to_net);
+        assert!(steers(&walking).is_empty());
+        assert!(!walking.is_empty(), "it walks again: {walking:?}");
+    }
+
+    /// java: `World.updateEntityWithOptionalForce` (`:1934-1945`): once the rider is dead and
+    /// removed, its vehicle's next update drops both links instead of seating it.
+    #[test]
+    fn a_removed_dead_rider_leaves_its_boat() {
+        let (mut session, to_game, _to_net) = mountable_session();
+        let boat = spawn_test_boat(&mut session, 42);
+        to_game
+            .try_send(ToGame::Packet(attach(3, 42, s2c::AttachType::Vehicle)))
+            .unwrap();
+        session.poll(16);
+        session.tick(&MoveInput::default());
+        assert_eq!(session.riding(), Some(42));
+        let seat = session.predictor().unwrap().state.pos;
+
+        // One tick short of the removal it is still seated (and the boat still falls).
+        session.state_mut().local.death_time = LOCAL_PLAYER_REMOVED_DEATH_TIME - 1;
+        session.tick(&MoveInput::default());
+        assert_eq!(session.riding(), Some(42));
+        let last_seat = session.predictor().unwrap().state.pos;
+        assert!(last_seat.y < seat.y, "the boat carries the body down");
+
+        session.state_mut().local.death_time = LOCAL_PLAYER_REMOVED_DEATH_TIME;
+        session.tick(&MoveInput::default());
+        assert_eq!(session.riding(), None);
+        assert!(!session.predictor().unwrap().state.riding);
+        assert_eq!(session.predictor().unwrap().state.pos, last_seat);
+        let state = session.state();
+        assert!(!state.entities.get(42).unwrap().has_rider());
+        let boat_y = state
+            .world
+            .ecs
+            .get::<&mc_world::Position>(boat)
+            .unwrap()
+            .0
+            .y;
+        assert!(boat_y - 0.65 < last_seat.y, "the boat goes on without it");
     }
 
     /// The mounted branch still executes `onLivingUpdate` before `C05+C0C`. A capability edge
@@ -9552,7 +10046,7 @@ mod tests {
                 z: 8 * 32,
                 yaw: mc_protocol::Angle(0),
                 pitch: mc_protocol::Angle(0),
-                head_pitch: mc_protocol::Angle(0),
+                head_yaw: mc_protocol::Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -9728,7 +10222,7 @@ mod tests {
                 z: 9 * 32,
                 yaw: mc_protocol::Angle(64),
                 pitch: mc_protocol::Angle(32),
-                head_pitch: mc_protocol::Angle(64),
+                head_yaw: mc_protocol::Angle(64),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -9917,7 +10411,7 @@ mod tests {
                 z: 8 * 32,
                 yaw: mc_protocol::Angle(0),
                 pitch: mc_protocol::Angle(0),
-                head_pitch: mc_protocol::Angle(0),
+                head_yaw: mc_protocol::Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,
@@ -10014,7 +10508,7 @@ mod tests {
                 z: 8 * 32,
                 yaw: mc_protocol::Angle(0),
                 pitch: mc_protocol::Angle(0),
-                head_pitch: mc_protocol::Angle(0),
+                head_yaw: mc_protocol::Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,

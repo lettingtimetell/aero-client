@@ -1,0 +1,15 @@
+[package]
+name        = "mc-zlib"
+description = "Deflate that writes the bytes java.util.zip.Deflater writes: zlib's C library, built from source and linked statically."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libz-sys.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true      # an independent inflater for the round trips
+sha2.workspace   = true      # the Java reference records digests of large outputs

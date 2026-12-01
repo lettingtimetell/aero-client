@@ -799,7 +799,9 @@ impl ChatLog {
         self.line_at_chat_coords(x, y, layout, chat_open)
     }
 
-    /// The line under a raw LWJGL-space cursor, using vanilla's integer scale-factor arithmetic.
+    /// The line under a raw LWJGL-space cursor, using vanilla's integer scale-factor arithmetic
+    /// (on a 1080-line monitor; see
+    /// [`lwjgl_to_chat`](crate::widget::ScaledResolution::lwjgl_to_chat)).
     ///
     /// `mouse_x`/`mouse_y` are physical window pixels with the origin at the **bottom left**.
     /// This distinction matters when a window dimension is not divisible by the GUI scale:
@@ -818,10 +820,9 @@ impl ChatLog {
         if !chat_open {
             return None;
         }
-        let factor = ctx.resolution.scale_factor().max(1);
-        // Java integer division truncates toward zero, as Rust's signed integer division does.
-        let x = mc_math::floor_f32((mouse_x / factor - 3) as f32 / layout.scale);
-        let y = mc_math::floor_f32((mouse_y / factor - 27 - self.mods.raise) as f32 / layout.scale);
+        let (mouse_x, mouse_y) = ctx.resolution.lwjgl_to_chat(mouse_x, mouse_y);
+        let x = mc_math::floor_f32((mouse_x - 3) as f32 / layout.scale);
+        let y = mc_math::floor_f32((mouse_y - 27 - self.mods.raise) as f32 / layout.scale);
         self.line_at_chat_coords(x, y, layout, chat_open)
     }
 
@@ -879,8 +880,8 @@ impl ChatLog {
         font: &FontRenderer,
     ) -> Option<&ResolvedStyle> {
         let line = self.line_at_window(mouse_x, mouse_y, ctx, layout, chat_open)?;
-        let factor = ctx.resolution.scale_factor().max(1);
-        let x = mc_math::floor_f32((mouse_x / factor - 3) as f32 / layout.scale);
+        let (mouse_x, _) = ctx.resolution.lwjgl_to_chat(mouse_x, mouse_y);
+        let x = mc_math::floor_f32((mouse_x - 3) as f32 / layout.scale);
         Self::style_in_line(line, x, font)
     }
 

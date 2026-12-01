@@ -1061,8 +1061,20 @@ fn is_open_block_space(w: &World, pos: mc_math::BlockPos) -> bool {
 /// breath test. java: `Entity.isInsideOfMaterial`.
 #[must_use]
 pub fn is_inside_of_material(w: &World, s: &PhysicsState, material: Material) -> bool {
-    let d0 = s.eye_pos().y;
-    let pos = mc_math::BlockPos::new(floor_f64(s.pos.x), floor_f64(d0), floor_f64(s.pos.z));
+    is_inside_of_material_at(w, s.pos.x, s.eye_pos().y, s.pos.z, material)
+}
+
+/// [`is_inside_of_material`] for the test point `(x, d0, z)`, where `d0` is the entity's
+/// `posY + getEyeHeight()`: the block there, and below its rendered liquid surface.
+#[must_use]
+pub(crate) fn is_inside_of_material_at(
+    w: &World,
+    x: f64,
+    d0: f64,
+    z: f64,
+    material: Material,
+) -> bool {
+    let pos = mc_math::BlockPos::new(floor_f64(x), floor_f64(d0), floor_f64(z));
     let state = w.block_at(pos);
     if block_props(state).material != material {
         return false;

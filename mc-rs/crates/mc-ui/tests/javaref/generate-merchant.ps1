@@ -5,9 +5,11 @@
 #       -Classes18 <dir> -Libraries18 <classpath file> -Jar18 <1.8.9.jar> [-Jdk <dir>] [-Work <dir>]
 #
 # Compiles MerchantRef.java against each version's deobfuscated client classes and runs the real
-# `InventoryMerchant.resetRecipeAndSlots` on its cases. The output is
-# crates/mc-ui/tests/fixtures/merchant/merchant_1_7_10.txt and merchant_1_8_9.txt, which
-# tests/v5_merchant_oracle.rs reads.
+# `InventoryMerchant.resetRecipeAndSlots` on its cases, then MerchantTradesRef.java, which drives
+# the real `NpcMerchant` and `ContainerMerchant` through trade scripts. The output is
+# crates/mc-ui/tests/fixtures/merchant/merchant_1_7_10.txt, merchant_1_8_9.txt,
+# merchant_trades_1_7_10.txt and merchant_trades_1_8_9.txt, which tests/v5_merchant_oracle.rs
+# reads.
 #
 #   -Classes17, -Classes18      the deobfuscated client classes of 1.7.10 and 1.8.9 (javac output
 #                               of each version's client sources). Defaults: $env:V17_CLASSES,
@@ -57,9 +59,9 @@ foreach ($required in @($Classes17, $Libraries17, $Jar17, $Classes18, $Libraries
 $javac = Find-Tool 'javac'
 $java = Find-Tool 'java'
 $versions = @(
-    @{ Name = '1.7.10'; Key = '17'; Out = 'merchant_1_7_10.txt'
+    @{ Name = '1.7.10'; Key = '17'; Out = 'merchant_1_7_10.txt'; Trades = 'merchant_trades_1_7_10.txt'
         Classpath = @($Classes17, (Get-Content -Raw $Libraries17).Trim(), $Jar17) -join ';' },
-    @{ Name = '1.8.9'; Key = '18'; Out = 'merchant_1_8_9.txt'
+    @{ Name = '1.8.9'; Key = '18'; Out = 'merchant_1_8_9.txt'; Trades = 'merchant_trades_1_8_9.txt'
         Classpath = @($Classes18, (Get-Content -Raw $Libraries18).Trim(), $Jar18) -join ';' }
 )
 New-Item -ItemType Directory -Force -Path $Work, $fixtures | Out-Null
@@ -69,10 +71,13 @@ try {
     foreach ($v in $versions) {
         $classes = Join-Path $Work "classes$($v.Key)"
         New-Item -ItemType Directory -Force -Path $classes | Out-Null
-        & $javac -nowarn -encoding UTF-8 -d $classes -cp $v.Classpath (Join-Path $here 'MerchantRef.java')
+        & $javac -nowarn -encoding UTF-8 -d $classes -cp $v.Classpath (Join-Path $here 'MerchantRef.java') `
+            (Join-Path $here 'MerchantTradesRef.java')
         if ($LASTEXITCODE -ne 0) { throw "javac failed for $($v.Name) ($LASTEXITCODE)" }
         & $java -cp "$classes;$($v.Classpath)" MerchantRef (Join-Path $fixtures $v.Out)
         if ($LASTEXITCODE -ne 0) { throw "MerchantRef failed for $($v.Name) ($LASTEXITCODE)" }
+        & $java -cp "$classes;$($v.Classpath)" MerchantTradesRef (Join-Path $fixtures $v.Trades)
+        if ($LASTEXITCODE -ne 0) { throw "MerchantTradesRef failed for $($v.Name) ($LASTEXITCODE)" }
     }
 } finally {
     Pop-Location

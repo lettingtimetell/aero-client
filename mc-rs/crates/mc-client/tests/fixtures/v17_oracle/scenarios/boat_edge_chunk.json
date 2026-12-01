@@ -1,0 +1,16 @@
+{
+  "name": "boat_edge_chunk",
+  "about": "A boat rowed (and one pushed) out of the only column the server sent: the client's columns that never came are air, so it falls there, its rider with it.",
+  "world": "boat_edge_chunk",
+  "spawn": [2.5, 64.0, 2.5, -90.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 12.5, 63.6, 8.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 8.5, 63.6, 13.0, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701],
+  "steps": [
+    {"hold": 2},
+    {"note": "row out of the one column the server sent", "in": [{"attach": [77, 701]}, {"attach": [77, 700]}, {"posLook": [12.5, 64.0, 8.5, -90.0, 0.0]}, {"velocity": [0.35, 0.0, 0.0], "entity": 700}], "look": [-90.0, 0.0], "keys": ["forward"], "hold": 25},
+    {"note": "back", "look": [90.0, 0.0], "keys": ["forward"], "in": [{"velocity": [0.0, 0.0, 0.35], "entity": 701}], "hold": 20}
+  ]
+}

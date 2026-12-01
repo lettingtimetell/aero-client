@@ -1,0 +1,24 @@
+{
+  "name": "boat_riders",
+  "about": "Two riders and one boat: an entity's riddenByEntity is a single slot, which the last to get on takes and anyone getting off empties; the next World.updateEntities unlinks a rider whose vehicle does not name it (and empties the slot again, so the one that did have it goes too).",
+  "world": "boat_lake",
+  "spawn": [8.5, 64.0, 2.5, 0.0, 0.0],
+  "setup": [
+    {"spawnObject": [700, 1, 4.5, 63.6, 5.5, 0.0, 0.0, 0]},
+    {"spawnPlayer": [200, 4.5, 64.0, 2.0, 0.0, 0.0], "name": "Target"},
+    {"headLook": [200, 0.0]},
+    {"spawnObject": [701, 1, 10.5, 63.6, 5.5, 0.0, 0.0, 0]},
+    {"spawnPlayer": [201, 10.5, 64.0, 2.0, 0.0, 0.0], "name": "Other"},
+    {"headLook": [201, 0.0]}
+  ],
+  "watchEntities": [700, 701, 200, 201],
+  "steps": [
+    {"hold": 2},
+    {"note": "the local player into 700, then a remote one into the same boat: one rider slot", "in": [{"attach": [77, 700]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "keys": ["forward"], "hold": 4},
+    {"in": [{"attach": [200, 700]}], "keys": ["forward"], "hold": 5},
+    {"note": "back on the dock; the remote player rides 701", "in": [{"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}, {"attach": [201, 701]}], "hold": 3},
+    {"note": "the local player into the boat the remote one still has", "in": [{"attach": [77, 701]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "keys": ["forward"], "hold": 6},
+    {"note": "and once more, the other's getting off arriving after (a swap within one server tick)", "in": [{"attach": [200, -1]}, {"attach": [201, 701]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "hold": 3},
+    {"in": [{"attach": [77, 701]}, {"attach": [201, -1]}, {"posLook": [8.5, 64.0, 2.5, 0.0, 0.0]}], "keys": ["forward"], "hold": 6}
+  ]
+}

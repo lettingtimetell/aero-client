@@ -198,13 +198,17 @@ pub enum OptionKind {
     },
 }
 
-/// Vanilla's `GUISCALES`.
+/// Vanilla's `GUISCALES`. Its first, `guiScale` 0, is shown as [`GUI_SCALE_EXTRA_LARGE`].
 pub const GUI_SCALES: [&str; 4] = [
     "options.guiScale.auto",
     "options.guiScale.small",
     "options.guiScale.normal",
     "options.guiScale.large",
 ];
+/// The label of `guiScale` 0, vanilla's "Auto": in Aero every size follows the monitor
+/// ([`crate::widget::scaled`]), and this is the largest of them. English in every language: no
+/// language file has a word for it.
+pub const GUI_SCALE_EXTRA_LARGE: &str = "Extra Large";
 /// Vanilla's `PARTICLES`.
 pub const PARTICLES: [&str; 3] = [
     "options.particles.all",
@@ -684,7 +688,13 @@ impl OptionId {
                 if table.is_empty() {
                     prefix
                 } else {
-                    prefix + lang.tr(translation_of(table, self.cycle_value(s)))
+                    let key = translation_of(table, self.cycle_value(s));
+                    let value = if key == GUI_SCALES[0] {
+                        GUI_SCALE_EXTRA_LARGE
+                    } else {
+                        lang.tr(key)
+                    };
+                    prefix + value
                 }
             }
         }
@@ -918,12 +928,57 @@ mod tests {
         let l = lang();
         let mut s = GameSettings::default();
         s.gui_scale = 99;
-        assert_eq!(OptionId::GuiScale.display_string(&s, &l), "GUI Scale: Auto");
+        assert_eq!(
+            OptionId::GuiScale.display_string(&s, &l),
+            "GUI Scale: Extra Large"
+        );
         s.particles = -4;
         assert_eq!(OptionId::Particles.display_string(&s, &l), "Particles: All");
         assert_eq!(translation_of(&GUI_SCALES, 3), "options.guiScale.large");
         assert_eq!(translation_of(&GUI_SCALES, -1), "options.guiScale.auto");
         assert_eq!(translation_of(&GUI_SCALES, 4), "options.guiScale.auto");
+    }
+
+    /// The button goes Small, Normal, Large, Extra Large and round again; `options.txt`'s
+    /// `guiScale` keeps its numbers (1, 2, 3 and 0), so every file means what it meant.
+    #[test]
+    fn the_gui_scale_button_cycles_small_normal_large_extra_large() {
+        let l = lang();
+        let mut s = GameSettings::default();
+        assert_eq!(s.gui_scale, 0);
+        let mut shown = Vec::new();
+        for _ in 0..5 {
+            shown.push((s.gui_scale, OptionId::GuiScale.display_string(&s, &l)));
+            OptionId::GuiScale.cycle(&mut s, 1);
+        }
+        let labels = ["Extra Large", "Small", "Normal", "Large", "Extra Large"];
+        for ((value, text), (want, label)) in shown.iter().zip([0, 1, 2, 3, 0].iter().zip(labels)) {
+            assert_eq!((value, text), (want, &format!("GUI Scale: {label}")));
+        }
+        for (gui_scale, label) in [
+            (0, "Extra Large"),
+            (1, "Small"),
+            (2, "Normal"),
+            (3, "Large"),
+        ] {
+            let read = GameSettings::parse(&format!("guiScale:{gui_scale}\n"));
+            assert_eq!(read.gui_scale, gui_scale);
+            assert_eq!(
+                OptionId::GuiScale.display_string(&read, &l),
+                format!("GUI Scale: {label}")
+            );
+            assert!(read
+                .to_options_txt()
+                .lines()
+                .any(|line| line == format!("guiScale:{gui_scale}")));
+        }
+        // A language that translates vanilla's "Auto" does not change the name.
+        let mut german = lang();
+        german.insert("options.guiScale.auto", "Automatisch");
+        assert_eq!(
+            OptionId::GuiScale.display_string(&GameSettings::default(), &german),
+            "GUI Scale: Extra Large"
+        );
     }
 
     #[test]

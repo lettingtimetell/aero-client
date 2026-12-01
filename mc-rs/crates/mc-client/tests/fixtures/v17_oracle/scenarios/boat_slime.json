@@ -1,0 +1,24 @@
+{
+  "name": "boat_slime",
+  "about": "Boats the client moves on slime blocks (1.8.9 only): a landing turns the fall around (BlockSlime.onLanded) when the block 0.2 under the boat is slime, whatever else the box rests on: a pad, one under carpet (carpet is under it: no bounce), one under webs (no motion left), a row its centre is not over, slabs over slime, a strip it slides along (a boat does not trigger walking: no slowing), the bottom of a pool under a ceiling (bumping the ceiling does not stop it over slime), fences; then one ridden down onto the pad.",
+  "only": "1.8.9",
+  "world": "boat_slime",
+  "spawn": [30.5, 64.0, 12.5, 90.0, 20.0],
+  "setup": [
+    {"spawnObject": [700, 1, 2.5, 70.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [701, 1, 6.5, 70.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [702, 1, 10.5, 70.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [703, 1, 14.5, 70.0, 2.2, 0.0, 0.0, 0]},
+    {"spawnObject": [704, 1, 18.5, 70.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [705, 1, 22.5, 66.0, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [706, 1, 26.5, 61.2, 2.5, 0.0, 0.0, 0]},
+    {"spawnObject": [707, 1, 26.5, 68.0, 7.5, 0.0, 0.0, 0]}
+  ],
+  "watchEntities": [700, 701, 702, 703, 704, 705, 706, 707],
+  "steps": [
+    {"hold": 2},
+    {"note": "the client moves every boat", "in": [{"attach": [77, 700]}, {"attach": [77, 701]}, {"attach": [77, 702]}, {"attach": [77, 703]}, {"attach": [77, 704]}, {"attach": [77, 705]}, {"attach": [77, 706]}, {"attach": [77, 707]}, {"attach": [77, -1]}, {"posLook": [30.5, 64.0, 12.5, 90.0, 20.0]}], "hold": 60},
+    {"note": "pushed along the slime strip", "in": [{"velocity": [0.0, 0.0, 0.3], "entity": 705}], "hold": 10},
+    {"note": "ridden down onto slime", "in": [{"teleport": [700, 2.5, 69.0, 2.5, 0.0, 0.0]}, {"attach": [77, 700]}, {"posLook": [2.5, 69.0, 2.5, 0.0, 20.0]}], "keys": ["forward"], "hold": 30}
+  ]
+}

@@ -44,10 +44,17 @@ pub(crate) mod pointer;
 mod rin_checks;
 // Checkpoints, so seeks are fast in long replays
 pub(crate) mod checkpoint;
+// Clips that start from a saved state
+pub(crate) mod clip_state;
 // Replay QA fixes: the world border's clock.
 mod nw_rq;
 // Replays recorded on a 1.7.10 connection (protocol 5).
 mod v5;
+// The on-screen mods in a replay show the recorded player (2026-11-28): the
+// HUD records and their index.
+pub(crate) mod mhud;
+#[cfg(test)]
+mod mhud_checks;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -268,6 +275,8 @@ struct Capture {
     shim: Option<ShimRecorder>,
     /// What the screen and inventory records last wrote (`gui.rs`).
     gui: gui::GuiCapture,
+    /// What the HUD records last wrote, and this frame's clock (`mhud.rs`).
+    mh: mhud::HudCapture,
 }
 
 /// The in-memory recorder behind [`Client::replay_debug_start_capture`]. It stamps records
@@ -330,8 +339,15 @@ pub(crate) struct Playback {
     /// The recorded screen as of [`Self::time`] (`gui.rs`; plain data, so a
     /// checkpoint can copy it).
     pub(crate) gui: gui::GuiPlayback,
+    /// While a clip's state is applied: the recording's clock its
+    /// packets were first applied at (`clip_state.rs`), which the records' own time (all 0
+    /// there) must not replace.
+    state_clock: Option<i64>,
     /// This replay's checkpoints (`checkpoint.rs`); they go with it.
     pub(crate) rc: checkpoint::Checkpoints,
+    /// The recorded player's clicks, FPS, Toggle Sprint status and hits,
+    /// indexed by replay time (`mhud.rs`): no seek or restore has to carry them.
+    hud: mhud::ReplayHud,
 }
 
 /// A seek in progress.
@@ -426,6 +442,8 @@ enum Work {
     Event(EventRecord),
     /// The inventory your clicks changed, or the open screen (`gui.rs`).
     Gui(gui::GuiRecord),
+    /// A clip's state: its clock, or its end (`clip_state.rs`).
+    State(clip_state::StateOp),
     /// The end of a recorded frame: what the recording's frame observed happens now.
     Frame,
     Nothing,
@@ -508,6 +526,7 @@ fn ticks_by_time(tick_times: &[(u64, ReplayTime)], time: ReplayTime) -> u64 {
 impl Playback {
     fn new(meta: ReplayMeta, records: RecordStore, restore: Restore) -> Self {
         let (clock, tick_times) = index_records(&records);
+        let hud = mhud::ReplayHud::index(&records);
         let last_record = records.last().map_or(0, |record| record.time);
         let (start, end) = meta.window();
         let end = if end == 0 || end > last_record.max(meta.duration) {
@@ -542,7 +561,9 @@ impl Playback {
             restore,
             stats: PlaybackStats::default(),
             gui: gui::GuiPlayback::default(),
+            state_clock: None,
             rc: checkpoint::Checkpoints::for_span(end.saturating_sub(start)),
+            hud,
         }
     }
 
@@ -862,6 +883,9 @@ impl Client {
         if let Some(shim) = self.tw_play.capture.shim.as_mut() {
             shim.frame_time = shim.started.elapsed().as_micros() as u64;
         }
+        // (recording: the client clock this frame's records are
+        // stamped at)
+        self.mh_capture_frame_start();
         if self.tw_play.playback.is_none() {
             self.tw_rb_sync_audio_capture();
             return false;
@@ -959,6 +983,9 @@ impl Client {
         let glint_ms = mc_render::entity::item::item_glint_system_time_ms() % GLINT_CLOCK_PERIOD_MS;
         self.tw_play.capture.last_glint = Some(glint_ms);
         self.tw_play.capture.last_vignette = None;
+        // The HUD records start afresh with the session (FPS and Toggle
+        // Sprint are written again by the next frame).
+        self.tw_play.capture.mh.restart();
         let record = SessionRecord {
             client_tick: self.tick,
             particle_seed,
@@ -968,6 +995,7 @@ impl Client {
             view_bobbing: self.settings.view_bobbing,
             hud_hidden: self.hide_gui,
             glint_ms,
+            hud: mhud::HUD_RECORDS_VERSION,
         };
         self.tw_play.capture.hud_hidden = Some(self.hide_gui);
         self.tw_rb_push_with(KIND_SESSION, |out| record.encode_into(out));
@@ -1035,6 +1063,9 @@ impl Client {
         if self.tw_rb_paused() {
             return;
         }
+        // The FPS counter, when it changed (before the frame decimation below,
+        // so no change is lost to a dropped frame record)
+        self.mh_capture_fps();
         let now = Instant::now();
         // The in-memory recorder keeps every frame: the fidelity proof compares them one by one.
         let decimate = self.tw_play.capture.shim.is_none();
@@ -1388,6 +1419,10 @@ impl Client {
                         EventRecord::decode(record.payload).map_or(Work::Nothing, Work::Event)
                     }
                     StreamId::Client(KIND_FRAME) => Work::Frame,
+                    StreamId::Client(clip_state::KIND_STATE) => {
+                        clip_state::StateOp::decode(record.payload)
+                            .map_or(Work::Nothing, Work::State)
+                    }
                     StreamId::Client(kind @ (gui::KIND_INVENTORY | gui::KIND_SCREEN)) => {
                         gui::GuiRecord::decode(kind, record.payload)
                             .map_or(Work::Nothing, Work::Gui)
@@ -1418,6 +1453,11 @@ impl Client {
                     Work::Gui(record) => {
                         self.tw_rb_flush_packets();
                         self.nw_rb_apply_gui(record);
+                    }
+                    // After the packets before it, as recorded.
+                    Work::State(op) => {
+                        self.tw_rb_flush_packets();
+                        self.cs_apply_state(op);
                     }
                     Work::Nothing => {}
                 }
@@ -1653,18 +1693,22 @@ impl Client {
         }
         let last_keys = playback.last_keys;
         // The Keystrokes HUD shows the recorded player's keys, not the viewer's (whose live
-        // bindings `sample_mod_keys` read just before this frame).
-        if let Some((input, held)) = last_keys.filter(|_| self.mods.snapshot.keystrokes) {
-            self.mods.hud_data.keys = mc_ui::modhud::HudKeys {
-                forward: input.forward,
-                left: input.left,
-                back: input.back,
-                right: input.right,
-                jump: input.jump,
-                sneak: input.sneak,
-                attack: held & 1 != 0,
-                use_item: held & 2 != 0,
-            };
+        // bindings `sample_mod_keys` read just before this frame). Before the
+        // replay's first tick ran, none.
+        if self.mods.snapshot.keystrokes {
+            self.mods.hud_data.keys =
+                last_keys.map_or_else(mc_ui::modhud::HudKeys::default, |(input, held)| {
+                    mc_ui::modhud::HudKeys {
+                        forward: input.forward,
+                        left: input.left,
+                        back: input.back,
+                        right: input.right,
+                        jump: input.jump,
+                        sneak: input.sneak,
+                        attack: held & 1 != 0,
+                        use_item: held & 2 != 0,
+                    }
+                });
         }
         // The recording's tick counter at this moment (frame-time code reads it).
         if playback.applied_ticks == sample.ticks {
@@ -1705,11 +1749,15 @@ impl Client {
         };
         // The recording's version: a 1.7.10 replay plays back through the 1.7.10 session.
         let version = v5::recorded_version(playback.meta.protocol);
+        let textures = v5::recorded_textures(&playback.meta);
         let mut session = Session::with_version(
             crate::net::NetHandle::driven(),
             self.join_settings(),
             version,
         );
+        if let Some(textures) = textures {
+            session.state_mut().players.set_own_textures(uuid, textures);
+        }
         session.push_driven(ToGame::Connected(LoginOutcome {
             uuid,
             username,
@@ -1736,6 +1784,7 @@ impl Client {
             playback.last_keys = None;
             playback.keys = KeyBindings::vanilla();
             playback.stats.rebuilds += 1;
+            playback.state_clock = None;
         }
         // The recorded screen starts afresh with the world, and so does the
         // hearts' damage flash (its counter would otherwise sit ahead of the replayed ticks).

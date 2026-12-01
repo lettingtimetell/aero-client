@@ -53,7 +53,8 @@ pub struct HudCtx<'a> {
     pub settings: &'a ModSettings,
     /// The scaled GUI size.
     pub screen: (f32, f32),
-    /// Physical pixels per GUI pixel (the GUI scale factor).
+    /// Physical pixels per GUI pixel ([`crate::widget::ScaledResolution::pixel_scale`]): the GUI
+    /// scale factor on a 1080-line monitor, and not always a whole number on others.
     pub pixel_scale: f32,
     /// The HUD editor is open: draw a representative sample even when there is nothing to show
     /// (no effects, no boss), so the user can see and drag the element.

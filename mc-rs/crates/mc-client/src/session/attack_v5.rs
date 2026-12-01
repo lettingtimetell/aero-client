@@ -13,6 +13,21 @@ use super::Session;
 use crate::app::interact;
 
 impl Session {
+    /// Whether `attackTargetEntityWithCurrentItem` counts the held stack's creature bonus against
+    /// `entity_id`. java18 counts it against every target, with `UNDEFINED`'s for one that is not
+    /// an `EntityLivingBase` (`entity/player/EntityPlayer.java:1315-1322`); java17 against an
+    /// `EntityLivingBase` only (`var4`, `:1062-1066`), so in 1.7.10 a boat, minecart, hanging
+    /// entity, ender crystal, fireball or dragon part hit with Sharpness neither opens the damage
+    /// gate with it nor shows the magic crit.
+    pub(super) fn creature_bonus_counts(&self, entity_id: i32) -> bool {
+        !self.version.is_1_7_10()
+            || self
+                .state
+                .entities
+                .get(entity_id)
+                .is_some_and(|tracked| tracked.kind.is_living())
+    }
+
     /// The C02 ATTACK and the local half of `attackTargetEntityWithCurrentItem` for a removed
     /// target, returning whether `ItemStack.hitEntity` ran (the app owns the stack).
     ///

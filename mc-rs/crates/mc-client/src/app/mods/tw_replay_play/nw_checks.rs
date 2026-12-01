@@ -58,9 +58,11 @@ fn fixed(server: [i32; 3]) -> DVec3 {
     )
 }
 
-/// `handleSpawnPlayer`, `handleEntityMovement` (S14 to S17), `handleEntityTeleport` (with its
-/// dead zone), `handleDestroyEntities`.
-fn vanilla_packet(model: &mut HashMap<i32, VanillaRemote>, packet: &S2CPlay) {
+/// `handleJoinGame`; `handleRespawn`, which builds a new world only for another dimension than
+/// `thePlayer.dimension` (`dimension`), while a same-dimension respawn keeps the remote players
+/// (`WorldClient.removeAllEntities`); `handleSpawnPlayer`, `handleEntityMovement` (S14 to S17),
+/// `handleEntityTeleport` (with its dead zone), `handleDestroyEntities`.
+fn vanilla_packet(model: &mut HashMap<i32, VanillaRemote>, dimension: &mut i32, packet: &S2CPlay) {
     let mut moved = |id: i32, delta: [i8; 3]| {
         if let Some(remote) = model.get_mut(&id) {
             for (axis, step) in remote.server.iter_mut().zip(delta) {
@@ -71,7 +73,16 @@ fn vanilla_packet(model: &mut HashMap<i32, VanillaRemote>, packet: &S2CPlay) {
         }
     };
     match packet {
-        S2CPlay::JoinGame(_) | S2CPlay::Respawn(_) => model.clear(),
+        S2CPlay::JoinGame(join) => {
+            *dimension = i32::from(join.dimension);
+            model.clear();
+        }
+        S2CPlay::Respawn(respawn) => {
+            if respawn.dimension != *dimension {
+                model.clear();
+            }
+            *dimension = respawn.dimension;
+        }
         S2CPlay::SpawnPlayer(spawn) => {
             let server = [spawn.x, spawn.y, spawn.z];
             let pos = fixed(server);
@@ -169,6 +180,7 @@ fn a_remote_player_is_exactly_where_vanilla_puts_him() {
         .replay_open(std::path::Path::new(&path))
         .expect("replay_open");
     let mut model: HashMap<i32, VanillaRemote> = HashMap::new();
+    let mut dimension = 0;
     let mut next = 0usize;
     let mut compared = 0u64;
     let mut differed = 0u64;
@@ -197,7 +209,7 @@ fn a_remote_player_is_exactly_where_vanilla_puts_him() {
             match r.stream {
                 StreamId::Packet => {
                     if let Ok(packet) = decode_packet(&r.payload) {
-                        vanilla_packet(&mut model, &packet);
+                        vanilla_packet(&mut model, &mut dimension, &packet);
                     }
                 }
                 StreamId::Client(KIND_TICK) if TickRecord::decode(&r.payload).is_some() => {

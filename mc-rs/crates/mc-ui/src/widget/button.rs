@@ -25,9 +25,10 @@ std::thread_local! {
 }
 
 /// Tell the option sliders where the pointer really is: `gui_x` is the cursor's x in GUI pixels
-/// as an exact fraction (the physical pixel times `scaled_width / display_width`, from
-/// [`crate::widget::ScaledResolution::cursor_to_gui_precise`]). The driver sets it once per
-/// frame next to its integer GUI cursor.
+/// as an exact fraction, from [`crate::widget::ScaledResolution::cursor_to_gui_precise_x`]: the
+/// physical pixel times `scaled_width / display_width` on a 1080-line monitor, as vanilla maps it,
+/// and the physical pixel's centre over the pixels a GUI pixel has on any other. The driver sets
+/// it once per frame next to its integer GUI cursor.
 ///
 /// Vanilla maps a slider from whole GUI pixels, so at GUI scale 2 a 150-pixel slider has 143
 /// positions for sensitivity's 201 values and some percentages cannot be reached. With this,

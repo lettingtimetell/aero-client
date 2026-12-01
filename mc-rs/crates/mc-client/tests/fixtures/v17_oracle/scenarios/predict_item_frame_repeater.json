@@ -1,0 +1,12 @@
+{
+  "name": "predict_item_frame_repeater",
+  "about": "Sneaking (so the repeater is not activated), an item frame on the north face of a repeater: 1.7.10's ItemHangingEntity hangs it on the clicked block and EntityHanging.onValidSurface wants that block solid (a repeater is not), so the click is consumed (a swing) and nothing is used up; 1.8.9 hangs it in front, accepts a diode as its wall and uses up the frame.",
+  "world": "predict",
+  "spawn": [22.5, 64.0, 8.5, 0.0, 44.5],
+  "setup": [{"slot": 36, "item": 389, "count": 2}],
+  "watch": [[22, 64, 10]],
+  "steps": [
+    {"keys": ["sneak"], "hold": 3},
+    {"keys": ["sneak"], "tap": ["use"], "hold": 4}
+  ]
+}

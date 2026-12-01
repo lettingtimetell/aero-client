@@ -203,24 +203,26 @@ async fn outbound_layers_put_compression_inside_encryption() {
     let payload: Vec<u8> = (0..500u32).map(|i| (i % 7) as u8).collect();
     conn.send_payload(&payload).await.unwrap();
 
-    let compressed = zlib_compress(&payload);
-    let mut declared = Vec::new();
-    write_varint(&mut declared, payload.len() as i32);
-    let inner_len = declared.len() + compressed.len();
+    // The compressed size is the client's deflater's own, so read the encrypted length prefix a
+    // byte at a time (CFB8 decrypts byte by byte), then exactly the frame it announces.
+    let mut cipher = RefCfb8::new(&key);
     let mut prefix = Vec::new();
-    write_varint(&mut prefix, inner_len as i32);
-    let total = prefix.len() + inner_len;
+    loop {
+        let mut byte = [0u8; 1];
+        peer.read_exact(&mut byte).await.unwrap();
+        cipher.decrypt(&mut byte);
+        prefix.push(byte[0]);
+        if byte[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let (frame_len, used) = read_varint(&prefix);
+    assert_eq!(used, prefix.len());
+    let mut frame = vec![0u8; frame_len as usize];
+    peer.read_exact(&mut frame).await.unwrap();
+    cipher.decrypt(&mut frame);
 
-    let mut wire = vec![0u8; total];
-    peer.read_exact(&mut wire).await.unwrap();
-
-    let mut plain = wire.clone();
-    RefCfb8::new(&key).decrypt(&mut plain);
-
-    let (frame_len, used) = read_varint(&plain);
-    assert_eq!(frame_len as usize, inner_len);
-    let frame = &plain[used..];
-    let (uncompressed_len, used) = read_varint(frame);
+    let (uncompressed_len, used) = read_varint(&frame);
     assert_eq!(uncompressed_len as usize, payload.len());
     assert_eq!(zlib_decompress(&frame[used..]), payload);
 }

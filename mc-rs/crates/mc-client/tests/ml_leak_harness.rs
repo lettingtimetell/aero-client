@@ -290,7 +290,7 @@ struct Rig {
 
 impl Rig {
     /// `mod_settings`: the scratch game directory's mod settings file, when a scenario needs a
-    /// mod switched on (the way `common::vanilla_title_screen` writes one).
+    /// mod switched on.
     fn new(mod_settings: Option<&str>) -> Option<Rig> {
         let gpu = gpu(WIDTH, HEIGHT)?;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -878,7 +878,7 @@ fn titles() {
                 z: ((SPAWN.2 + 6.0) * 32.0) as i32,
                 yaw: Angle(0),
                 pitch: Angle(0),
-                head_pitch: Angle(0),
+                head_yaw: Angle(0),
                 velocity_x: 0,
                 velocity_y: 0,
                 velocity_z: 0,

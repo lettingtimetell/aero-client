@@ -165,12 +165,12 @@ mod tests {
             .cube(-4., 0., -2., 8, 12, 4, 0.)
             .angles(0.12, -0.33, 0.04)
             .id();
-        model
+        let _ = model
             .child(root, "head", 0, 0)
             .cube(-4., -8., -4., 8, 8, 8, 0.)
             .angles(-0.2, 0.4, 0.)
             .id();
-        model
+        let _ = model
             .part("mirror", 40, 16)
             .mirrored()
             .cube(-1., -2., -2., 4, 12, 4, 0.)
@@ -236,7 +236,7 @@ mod tests {
         let texture = TextureInterner::default().intern("test");
         for case in 0..10 {
             let mut input = quad();
-            let mut lights = vec![1, 2, 3, 1, 3, 4];
+            let mut lights = [1, 2, 3, 1, 3, 4];
             let mut blend = LayerBlend::Opaque;
             match case {
                 0 => {}

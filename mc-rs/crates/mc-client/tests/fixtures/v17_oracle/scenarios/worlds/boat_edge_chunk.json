@@ -1,0 +1,9 @@
+{
+  "about": "Still water five deep (top face y = 64) over stone in chunk column 0 x 0 only: the columns around it are never sent.",
+  "chunks": [0, 0, 0, 0],
+  "boxes": [
+    [0, 57, 0, 15, 58, 15, 1],
+    [0, 59, 0, 15, 63, 15, 9],
+    [0, 59, 0, 3, 63, 3, 1]
+  ]
+}

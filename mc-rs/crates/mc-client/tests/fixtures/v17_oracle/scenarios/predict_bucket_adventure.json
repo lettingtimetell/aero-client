@@ -1,0 +1,18 @@
+{
+  "name": "predict_bucket_adventure",
+  "about": "In adventure mode: an empty bucket on a water source, the water bucket poured back into the hole, a lily pad on water and a boat on water. 1.7.10's EntityPlayer.canPlayerEdit passes for any held stack, so the bucket fills and pours and the lily pad is placed locally (1.8.9 asks the stack's CanPlaceOn list); all four use 1.7.10's item ray from the eye.",
+  "world": "predict",
+  "gameType": 2,
+  "spawn": [6.5, 64.0, 4.5, 0.0, 45.0],
+  "setup": [{"slot": 36, "item": 325}, {"slot": 37, "item": 111, "count": 4}, {"slot": 38, "item": 333}],
+  "watch": [[6, 63, 6], [10, 64, 6]],
+  "steps": [
+    {"hold": 2},
+    {"note": "fill", "tap": ["use"], "hold": 4},
+    {"note": "pour it back", "tap": ["use"], "hold": 4},
+    {"note": "a lily pad", "tap": ["hotbar2"], "in": [{"posLook": [10.5, 64.0, 4.5, 0.0, 45.0]}], "hold": 2},
+    {"tap": ["use"], "hold": 4},
+    {"note": "a boat", "tap": ["hotbar3"], "in": [{"posLook": [14.5, 64.0, 4.5, 0.0, 45.0]}], "hold": 2},
+    {"tap": ["use"], "hold": 4}
+  ]
+}

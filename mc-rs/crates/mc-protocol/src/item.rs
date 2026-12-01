@@ -79,6 +79,26 @@ impl ItemStack {
             }
         }
     }
+
+    /// [`Self::write`] for a stack the client sends (C08, C0E, C10 and the book payloads): every
+    /// compound in the tag comes out in the order vanilla writes it, which is its `HashMap`'s
+    /// iteration order, not the insertion order the tag keeps ([`crate::nbt_order`], which also
+    /// says where vanilla's own stack copies can reorder a compound and this does not follow).
+    /// Everything else that writes stacks (replay files among them) keeps [`Self::write`].
+    ///
+    /// java: `writeItemStackToBuffer` -> `NBTTagCompound.write` (`nbt/NBTTagCompound.java:22-24`)
+    pub fn write_outbound(stack: Option<&ItemStack>, buf: &mut PacketBuffer) {
+        match stack {
+            None => buf.write_i16(-1),
+            Some(s) => {
+                buf.write_i16(s.item_id);
+                buf.write_i8(s.count as i8);
+                buf.write_i16(s.damage);
+                let ordered = s.nbt.as_ref().map(crate::nbt_order::in_java_order);
+                buf.write_nbt_compound_opt(ordered.as_ref());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

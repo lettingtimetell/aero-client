@@ -83,6 +83,9 @@ pub(crate) struct ExportRequest {
     pub(crate) width: u32,
     /// Output size; rounded down to even numbers.
     pub(crate) height: u32,
+    /// The output is the window's own size ("Window size"): its GUI is the window's, on the monitor
+    /// the window is on. The GUI of any other size follows that size.
+    pub(crate) window_size: bool,
     /// Frames per second, any value (24 to 2000 and beyond).
     pub(crate) fps: FrameRate,
     /// H.264 or H.265.
@@ -255,6 +258,10 @@ struct Saved {
 /// One running export.
 struct Job {
     request: ExportRequest,
+    /// The monitor height the GUI of its frames follows, fixed when it starts
+    /// ([`Client::tw_export_gui_height`]): a window dragged to another monitor meanwhile does not
+    /// resize the video's GUI.
+    gui_monitor: u32,
     clock: Clock,
     phase: ExportPhase,
     started: Instant,
@@ -391,6 +398,7 @@ impl Harness {
                 end: 0,
                 width: 1280,
                 height: 720,
+                window_size: false,
                 fps: FrameRate::whole(60),
                 codec: VideoCodec::H264,
                 target: ExportTarget::Quality(2),
@@ -721,10 +729,8 @@ impl Client {
             .get(settings.choice("replay", ids::EXPORT_FPS))
             .and_then(|label| label.parse().ok())
             .unwrap_or(60);
-        let (width, height) = resolution_for_choice(
-            settings.choice("replay", ids::EXPORT_RESOLUTION),
-            self.tw_export.window,
-        );
+        let resolution = settings.choice("replay", ids::EXPORT_RESOLUTION);
+        let (width, height) = resolution_for_choice(resolution, self.tw_export.window);
         let codec = if settings.choice("replay", ids::EXPORT_CODEC) == 1 {
             VideoCodec::H265
         } else {
@@ -741,6 +747,7 @@ impl Client {
             end,
             width,
             height,
+            window_size: resolution == 0,
             fps: FrameRate::whole(fps),
             codec,
             target: ExportTarget::Quality(settings.choice("replay", ids::EXPORT_QUALITY)),
@@ -858,9 +865,11 @@ impl Client {
         // The post blurs' notion of a frame's duration: one rendered frame.
         let rendered_fps = request.fps.as_f64() * f64::from(request.motion_blur);
         self.tw_export_set_fixed_dt(Some((1.0 / rendered_fps) as f32));
+        let gui_monitor = self.tw_export_gui_height(&request);
         let job = Job {
             sub_total: frames_total * u64::from(blur),
             request,
+            gui_monitor,
             clock,
             phase: ExportPhase::Starting,
             started: Instant::now(),
@@ -1355,6 +1364,30 @@ impl Client {
     pub(crate) fn tw_export_offscreen_size(&self) -> Option<(u32, u32)> {
         let job = self.tw_export.job.as_deref()?;
         Some((job.request.width, job.request.height))
+    }
+
+    /// The monitor height the GUI of a running export's `frame` follows: the one its job was
+    /// started with ([`Self::tw_export_gui_height`]). `None` for any other frame.
+    pub(crate) fn tw_export_gui_monitor(&self, frame: (u32, u32)) -> Option<u32> {
+        let job = self.tw_export.job.as_deref()?;
+        ((job.request.width, job.request.height) == frame).then_some(job.gui_monitor)
+    }
+
+    /// The monitor height an export of `request` is sized by: its own height, so a 4K video shows
+    /// a 1080p one's GUI, magnified; or the monitor the window is on, for one at the window's own
+    /// size, which shows the GUI as the window has it.
+    fn tw_export_gui_height(&self, request: &ExportRequest) -> u32 {
+        if request.window_size {
+            self.gui_monitor
+        } else {
+            mc_ui::widget::scaled::gui_monitor_height(Some((request.width, request.height)))
+        }
+    }
+
+    /// The window's size before an export, for tests.
+    #[cfg(test)]
+    pub(crate) fn tw_export_window_for_test(&mut self, window: (u32, u32)) {
+        self.tw_export.window = window;
     }
 
     /// `ShellApp::before_ticks`, after the loading check. Returns `true` when the export moved the
@@ -2111,6 +2144,47 @@ impl Client {
             self.export_cancel();
         }
         true
+    }
+
+    /// A running export with nothing behind it (no encoder, capture or preview), for the tests
+    /// of what an export does to the client's input.
+    #[cfg(test)]
+    pub(crate) fn tw_export_start_for_test(&mut self) {
+        let request = self.export_defaults();
+        let gui_monitor = self.tw_export_gui_height(&request);
+        self.tw_export.job = Some(Box::new(Job {
+            request,
+            gui_monitor,
+            clock: Clock::Legacy,
+            phase: ExportPhase::Starting,
+            started: Instant::now(),
+            render_started: None,
+            pass: 1,
+            bitrate: None,
+            aac: None,
+            audio: None,
+            frames_total: 0,
+            blur: 1,
+            sub_total: 0,
+            sub_next: 0,
+            sub_done: 0,
+            settle_frames: 0,
+            encoder: None,
+            capture: None,
+            finishing: None,
+            preview: None,
+            last_preview: None,
+            panel: None,
+            encoder_name: String::new(),
+            saved: Saved {
+                deterministic_mesh: false,
+            },
+            grabs: Vec::new(),
+            raw: None,
+            frame_time: 0,
+            refused_at_start: 0,
+            hardware_encoder: false,
+        }));
     }
 }
 

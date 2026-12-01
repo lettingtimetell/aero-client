@@ -958,11 +958,23 @@ impl InputState {
     }
 
     /// Record a key press or release. `repeat` events are ignored so that holding a key does not
-    /// queue one [`KeyBinding::take_pressed`] per repeat.
+    /// queue one [`KeyBinding::take_pressed`] per repeat. A Shift key-up on Windows lets go of
+    /// both Shift keys ([`shift_released_with`]).
     ///
     /// Returns the [`Input`] that changed state, or `None` for an ignored repeat, so the caller
-    /// can forward it to [`KeyBindings::set_state`].
+    /// can forward it to [`KeyBindings::set_state`]; [`apply_key_edge`] does both.
     pub fn on_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> Option<Input> {
+        self.on_key_on(code, pressed, repeat, cfg!(windows))
+    }
+
+    /// [`InputState::on_key`] with Windows' Shift rule chosen by the caller (tests run both).
+    fn on_key_on(
+        &mut self,
+        code: KeyCode,
+        pressed: bool,
+        repeat: bool,
+        windows: bool,
+    ) -> Option<Input> {
         if repeat {
             return None;
         }
@@ -970,6 +982,9 @@ impl InputState {
             self.keys.insert(code);
         } else {
             self.keys.remove(&code);
+            if let Some(other) = shift_released_with(code, windows) {
+                self.keys.remove(&other);
+            }
         }
         Some(Input::Key(code))
     }
@@ -1436,6 +1451,72 @@ pub fn keycode_of_lwjgl(code: i32) -> Option<KeyCode> {
 #[must_use]
 pub fn lwjgl_of_keycode(key: KeyCode) -> Option<i32> {
     LWJGL_KEYS.iter().find(|(_, k)| *k == key).map(|(c, _)| *c)
+}
+
+/// For a key-up of `code` under Windows' rules (`windows`): the other Shift key, which goes up
+/// with it.
+///
+/// While both Shift keys are down, Windows sends no key-up for the first one let go, and one
+/// key-up, naming the second, when that one goes up. A Shift key-up there therefore means both
+/// Shift keys are up, and the raw keyboard, [`InputState`] and the bindings ([`apply_key_edge`])
+/// all let go of both. LWJGL covers the same case in `WindowsKeyboard.poll` before each frame's
+/// input, as a key event `runTick` hands to `KeyBinding.setKeyBindState` (java18
+/// `client/Minecraft.java:1904-1907`, java17 `:1710-1712`): 1.8.9's 2.9.4 releases each Shift key
+/// `GetAsyncKeyState` reports up, 1.7.10's 2.9.1 does so while both read down. `None` for every
+/// other key, and on the other systems, which report each key's release.
+#[must_use]
+pub fn shift_released_with(code: KeyCode, windows: bool) -> Option<KeyCode> {
+    if !windows {
+        return None;
+    }
+    match code {
+        KeyCode::ShiftLeft => Some(KeyCode::ShiftRight),
+        KeyCode::ShiftRight => Some(KeyCode::ShiftLeft),
+        _ => None,
+    }
+}
+
+/// A key edge as the window applies it to the shell's own state, in both versions: the held keys
+/// ([`InputState::on_key`]) and, while the game takes input, the bindings
+/// ([`KeyBindings::set_state_when_input_allowed`]). On Windows a Shift key-up also lets go of the
+/// other Shift key's binding ([`shift_released_with`]): sneak on Left Shift, Right Shift let go
+/// last, and sneak goes up with it.
+pub fn apply_key_edge(
+    input: &mut InputState,
+    keys: &mut KeyBindings,
+    code: KeyCode,
+    pressed: bool,
+    repeat: bool,
+    input_allowed: bool,
+) {
+    apply_key_edge_on(
+        input,
+        keys,
+        code,
+        pressed,
+        repeat,
+        input_allowed,
+        cfg!(windows),
+    );
+}
+
+/// [`apply_key_edge`] with Windows' Shift rule chosen by the caller (tests run both).
+fn apply_key_edge_on(
+    input: &mut InputState,
+    keys: &mut KeyBindings,
+    code: KeyCode,
+    pressed: bool,
+    repeat: bool,
+    input_allowed: bool,
+    windows: bool,
+) {
+    let Some(edge) = input.on_key_on(code, pressed, repeat, windows) else {
+        return;
+    };
+    keys.set_state_when_input_allowed(edge, pressed, input_allowed);
+    if let Some(other) = shift_released_with(code, windows).filter(|_| !pressed) {
+        keys.set_state_when_input_allowed(Input::Key(other), false, input_allowed);
+    }
 }
 
 #[cfg(test)]
@@ -2274,5 +2355,72 @@ mod tests {
         let mut unbound = KeyBindings::vanilla();
         unbound.set_binding(keys::FORWARD, Input::Unbound);
         assert!(!unbound.repress_if_held(keys::FORWARD, |_| true));
+    }
+
+    /// Under Windows' rules the one key-up two held Shift keys send (for the second let go)
+    /// lets go of both in the held keys, and of nothing else; elsewhere it lets go of its own key.
+    #[test]
+    fn the_held_keys_follow_windows_one_key_up_for_both_shift_keys() {
+        let kept = [
+            KeyCode::ControlRight,
+            KeyCode::AltRight,
+            KeyCode::SuperRight,
+            KeyCode::KeyA,
+        ];
+        let shifts = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        for windows in [false, true] {
+            for last in shifts {
+                let mut input = InputState::new();
+                for code in kept.into_iter().chain(shifts) {
+                    assert!(input.on_key_on(code, true, false, windows).is_some());
+                }
+                assert_eq!(
+                    input.on_key_on(last, false, false, windows),
+                    Some(Input::Key(last))
+                );
+                let held: Vec<KeyCode> = shifts
+                    .into_iter()
+                    .filter(|&code| input.key_down(code))
+                    .collect();
+                let expected = if windows {
+                    Vec::new()
+                } else {
+                    shifts.into_iter().filter(|&code| code != last).collect()
+                };
+                assert_eq!(held, expected, "windows {windows}, {last:?} up");
+                assert!(
+                    kept.iter().all(|&code| input.key_down(code)),
+                    "windows {windows}: only Shift"
+                );
+            }
+        }
+        assert_eq!(shift_released_with(KeyCode::ShiftLeft, false), None);
+        assert_eq!(shift_released_with(KeyCode::ControlLeft, true), None);
+    }
+
+    /// The bindings too: sneak on Left Shift, both Shift keys down, Right Shift's key-up the one
+    /// sent (Left Shift went up first, silently on Windows). Under Windows' rules sneak goes up
+    /// with it; elsewhere Left Shift's own key-up would have released it, so it is still down.
+    #[test]
+    fn a_binding_on_the_other_shift_key_follows_windows_one_key_up() {
+        for windows in [false, true] {
+            let mut input = InputState::new();
+            let mut bindings = KeyBindings::vanilla();
+            let mut edge = |code, pressed| {
+                apply_key_edge_on(
+                    &mut input,
+                    &mut bindings,
+                    code,
+                    pressed,
+                    false,
+                    true,
+                    windows,
+                );
+            };
+            edge(KeyCode::ShiftLeft, true);
+            edge(KeyCode::ShiftRight, true);
+            edge(KeyCode::ShiftRight, false);
+            assert_eq!(bindings.is_down(keys::SNEAK), !windows, "windows {windows}");
+        }
     }
 }

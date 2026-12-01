@@ -40,7 +40,7 @@ use mc_render::entity::tile::{
 use mc_render::entity::tilepass::{
     builtin_tile_item_kind, builtin_tile_item_kind_for_model, emit_baked_block_model_lit,
     light_brightness, lit_into, remap_destroy_stage_uvs, BuiltinSkullOwner, BuiltinTileItem,
-    BuiltinTileItemKind, TileBlend, TileModels, TilePhase, TileVertex,
+    BuiltinTileItemKind, CrackFaces, TileBlend, TileModels, TilePhase, TileVertex,
 };
 use mc_render::entity::{EntityVertex, NameplateGlyphVertex, NameplatePass, NameplateVertex};
 use mc_render::{Camera, Gpu};
@@ -52,7 +52,7 @@ use mc_world::tileent::{
 };
 use mc_world::World;
 
-use super::driver::{Client, Ui};
+use super::driver::{Client, DamagedBlock, Ui};
 
 /// How many not-yet-indexed columns [`TileIndex::refresh`] scans per tick.
 ///
@@ -1059,10 +1059,67 @@ struct TileDraw {
     piston: Option<PistonState>,
     /// Java BlockModelRenderer output for the moving carrier, including culling/AO/light.
     piston_geometry: Option<Vec<TileVertex>>,
-    /// Destroy-stage sprites currently attached to this tile position. A double chest's
-    /// positive half is folded into the single `-X`/`-Z` draw below, so damage sent for either
-    /// block still lands on the anchored large-chest geometry.
-    destroy_stages: Vec<u8>,
+    /// Whether the tile entity loop draws it: java reads that loop's list off the sections
+    /// `renderInfos` holds. The damaged-block loop has no such test, so a tile entity in a section
+    /// the walk did not reach still draws its cracks, and nothing else.
+    reached: bool,
+    /// The cracks `renderEntities`' damaged-block loop draws on it. A double chest's positive half
+    /// is folded into the single `-X`/`-Z` draw below, so damage sent for either block lands on
+    /// the one large chest.
+    cracks: Vec<TileCrack>,
+}
+
+/// One entry of `RenderGlobal.damagedBlocks`, as a tile entity's crack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileCrack {
+    /// Its turn in the damaged-block loop.
+    order: usize,
+    /// java: `getPartialBlockDamage()`, `0..=9`.
+    stage: u8,
+}
+
+/// The vertices of a chest's base, the last of `ModelChest.renderAll`'s three boxes.
+const CHEST_BASE_VERTICES: usize = 6 * 6;
+
+/// How many breakers' cracks one tile entity draws. Vanilla draws every one, and a server can name
+/// any number of breakers; more than a few take every texel to black, or, where twice the lit crack
+/// is more than one, to white.
+const MAX_CRACKS_PER_TILE: usize = 64;
+
+/// The frame's cracks by block, numbered in the order the damaged-block loop draws them.
+///
+/// java: `RenderGlobal.renderEntities:710` walks `damagedBlocks.values()`, a `HashMap` by breaker
+/// id, so in bucket order: `(h ^ h >>> 16) & (capacity - 1)`, with a table of sixteen until the
+/// thirteenth breaker. Every entry is drawn: two players breaking one chest each multiply their
+/// crack into it, in that order, and twice over when both are at the same stage.
+///
+/// Not vanilla's: breakers in one bucket are in the order they came in there, and by id here. The
+/// product is the same, except where a texel saturates on the way.
+fn cracks_by_block(damaged: &HashMap<i32, DamagedBlock>) -> HashMap<BlockPos, Vec<TileCrack>> {
+    if damaged.is_empty() {
+        return HashMap::new();
+    }
+    let mut capacity = 16_u32;
+    while damaged.len() as u32 > capacity / 4 * 3 {
+        capacity *= 2;
+    }
+    let mut entries: Vec<(u32, i32, &DamagedBlock)> = damaged
+        .iter()
+        .filter(|(_, damage)| damage.stage < 10)
+        .map(|(&breaker, damage)| {
+            let h = breaker as u32;
+            ((h ^ (h >> 16)) & (capacity - 1), breaker, damage)
+        })
+        .collect();
+    entries.sort_unstable_by_key(|&(bucket, breaker, _)| (bucket, breaker));
+    let mut cracks: HashMap<BlockPos, Vec<TileCrack>> = HashMap::new();
+    for (order, (_, _, damage)) in entries.into_iter().enumerate() {
+        cracks.entry(damage.pos).or_default().push(TileCrack {
+            order,
+            stage: damage.stage,
+        });
+    }
+    cracks
 }
 
 impl Default for TileDraw {
@@ -1088,7 +1145,8 @@ impl Default for TileDraw {
             beacon: None,
             piston: None,
             piston_geometry: None,
-            destroy_stages: Vec::new(),
+            reached: true,
+            cracks: Vec::new(),
         }
     }
 }
@@ -1180,15 +1238,6 @@ fn tile_draw_order_key(draw: &TileDraw) -> (u8, u8, i32, i32, i32) {
         TileKind::StandingBanner | TileKind::WallBanner => positioned(7, 0),
         _ => (8, 0, 0, 0, 0),
     }
-}
-
-/// Keep only the ten legal TESR destroy-stage sprites, in deterministic draw order.
-#[must_use]
-fn legal_destroy_stages(stages: &[u8]) -> Vec<u8> {
-    let mut stages: Vec<u8> = stages.iter().copied().filter(|stage| *stage < 10).collect();
-    stages.sort_unstable();
-    stages.dedup();
-    stages
 }
 
 /// Returns the state that `TileEntityBannerRenderer.func_178463_a` is allowed to render.
@@ -1806,9 +1855,11 @@ impl Client {
             .players
             .get(&state.local.uuid)
             .is_some_and(|info| info.game_mode == mc_protocol::play::s2c::GameMode::Spectator);
+        // Both measure `posY`, which is a 1.7.10 player's eye (java17
+        // `World.getClosestPlayer`, `world/World.java:3248-3266`; `mc_physics::v5::eye`).
         let local_player = session
             .predictor()
-            .map(|predictor| (predictor.state.pos, local_spectating));
+            .map(|predictor| (predictor.entity_position(), local_spectating));
         let players = state.entities.non_spectator_player_positions(
             &state.world,
             local_player,
@@ -1957,9 +2008,10 @@ impl Client {
     ///
     /// java: `TileEntityPiston.update` (`tileentity/TileEntityPiston.java:166-199`) and
     /// `launchWithSlimeBlock` (`:97-145`). The launch is the mechanism by which a piston moves
-    /// the **local player**: it runs `worldObj.getEntitiesWithinAABBExcludingEntity(null, box)`
-    /// and calls `entity.moveEntity(...)` on everything it finds, on the client, every tick the
-    /// block is extending.
+    /// the **local player** and the boats: it runs
+    /// `worldObj.getEntitiesWithinAABBExcludingEntity(null, box)` and calls
+    /// `entity.moveEntity(...)` on everything it finds, on the client, every tick the block is
+    /// extending.
     fn tick_piston_tile_entities(&mut self) {
         let Some(session) = self.session_mut() else {
             return;
@@ -1973,18 +2025,22 @@ impl Client {
         // (`session.rs` belongs to another lane this wave, so no combined accessor is added).
         // `PhysicsState` is `Copy`, so it is taken out, moved against an immutable world, and
         // written back.
-        let Some(session) = self.session() else {
+        let Some(mut player) = self.session().and_then(|s| s.predictor()).map(|p| p.state) else {
             return;
         };
-        let Some(mut player) = session.predictor().map(|p| p.state) else {
-            return;
-        };
-        let world = &session.state().world;
         let mut moved = false;
         for push in pushes {
             // java: `getEntitiesWithinAABBExcludingEntity(null, aabb)` — a box test against
-            // `Entity.getEntityBoundingBox`. Only the local player is modelled here; every other
-            // entity is server-driven, so its shove arrives as a position update anyway.
+            // `Entity.getEntityBoundingBox`. Only the local player and the boats are modelled
+            // here; every other entity is server-driven, so its shove arrives as a position
+            // update anyway.
+            if let Some(session) = self.session_mut() {
+                moved |= session.push_boats(&push, &mut player);
+            }
+            let Some(session) = self.session() else {
+                return;
+            };
+            let world = &session.state().world;
             if !player.aabb().intersects_with(&push.area) {
                 continue;
             }
@@ -2071,19 +2127,7 @@ impl Client {
         // position index before borrowing the session so the TESR pass can consume every active
         // stage without keeping a mutable `Client` borrow alive. Stages outside 0..=9 are
         // removed by the driver's Java-compatible clear path and are defensively ignored here.
-        let mut damaged_tile_stages: HashMap<BlockPos, Vec<u8>> = HashMap::new();
-        for damage in self.damaged_blocks.values() {
-            if damage.stage < 10 {
-                damaged_tile_stages
-                    .entry(damage.pos)
-                    .or_default()
-                    .push(damage.stage);
-            }
-        }
-        for stages in damaged_tile_stages.values_mut() {
-            stages.sort_unstable();
-            stages.dedup();
-        }
+        let damaged_tiles = cracks_by_block(&self.damaged_blocks);
         // The non-vanilla `fullbright` option (default off). These draws take a CPU brightness
         // rather than a lightmap coordinate, so the all-white table cannot reach them; give them
         // the value a white lightmap texel would. Client light is still what the world holds.
@@ -2154,18 +2198,19 @@ impl Client {
                 // `forceTileEntityRender` puts them in the global `setTileEntities` list. Damage
                 // stages come from a separate loop over `damagedBlocks` with no section check, and
                 // a double chest draws them from its `-X`/`-Z` half whichever half they name.
-                let damaged = damaged_tile_stages.contains_key(&pos)
-                    || (matches!(kind, TileKind::Chest | TileKind::TrappedChest)
-                        && (damaged_tile_stages.contains_key(&pos.east())
-                            || damaged_tile_stages.contains_key(&pos.south())));
-                if kind != TileKind::Beacon
-                    && !damaged
-                    && terrain.as_ref().is_some_and(|terrain| {
-                        !terrain
+                let damaged = !damaged_tiles.is_empty()
+                    && destroy_stage_scale(kind, false).is_some()
+                    && (damaged_tiles.contains_key(&pos)
+                        || (matches!(kind, TileKind::Chest | TileKind::TrappedChest)
+                            && (damaged_tiles.contains_key(&pos.east())
+                                || damaged_tiles.contains_key(&pos.south()))));
+                let reached = kind == TileKind::Beacon
+                    || terrain.as_ref().is_none_or(|terrain| {
+                        terrain
                             .borrow()
                             .section_reached_by_walk(header_pos.section_pos())
-                    })
-                {
+                    });
+                if !reached && !damaged {
                     continue;
                 }
                 // The map key is where the packet found the instance; Java's renderer uses the
@@ -2197,7 +2242,8 @@ impl Client {
                     } else {
                         light_brightness(world.light_at(pos))
                     },
-                    destroy_stages: damaged_tile_stages.get(&pos).cloned().unwrap_or_default(),
+                    reached,
+                    cracks: damaged_tiles.get(&pos).cloned().unwrap_or_default(),
                     ..TileDraw::default()
                 };
                 match kind {
@@ -2224,26 +2270,13 @@ impl Client {
                         };
                         // Vanilla draws one large chest from its `-X`/`-Z` half. Damage packets
                         // may name the other half, so anchor those stages to the same model.
-                        if adj.x_pos {
-                            draw.destroy_stages.extend(
-                                damaged_tile_stages
-                                    .get(&pos.east())
-                                    .into_iter()
-                                    .flatten()
-                                    .copied(),
-                            );
+                        for (chest, other) in [(adj.x_pos, pos.east()), (adj.z_pos, pos.south())] {
+                            if chest {
+                                draw.cracks
+                                    .extend(damaged_tiles.get(&other).into_iter().flatten());
+                            }
                         }
-                        if adj.z_pos {
-                            draw.destroy_stages.extend(
-                                damaged_tile_stages
-                                    .get(&pos.south())
-                                    .into_iter()
-                                    .flatten()
-                                    .copied(),
-                            );
-                        }
-                        draw.destroy_stages.sort_unstable();
-                        draw.destroy_stages.dedup();
+                        draw.cracks.sort_unstable_by_key(|crack| crack.order);
                     }
                     TileKind::EnderChest => {
                         if let Some(chest) = stored.and_then(mc_world::TileEntity::chest) {
@@ -2346,11 +2379,14 @@ impl Client {
         // mixed scene, and a different order on every run). The ordinary TESR pipeline has no
         // blending, writes depth with LEQUAL and discards by alpha, so each pixel keeps the
         // nearest surviving fragment in any order; only exact depth ties depend on order, and
-        // those were already decided by hash order. Each crack replay is still pushed straight
-        // after its own base. The spawner snapshot above is taken before sorting, so miniature
-        // mobs keep their previous order.
+        // those were already decided by hash order. The cracks have an order of their own and
+        // draw after every tile entity. The spawner snapshot above is taken before sorting, so
+        // miniature mobs keep their previous order.
         draws.sort_by_key(tile_draw_order_key);
         let mut lit_scratch: Vec<TileVertex> = Vec::new();
+        // The cracks' geometry, and each draw's `(order, stage, faces, level, range)` in it.
+        let mut crack_verts: Vec<TileVertex> = Vec::new();
+        let mut cracks: Vec<(usize, u8, CrackFaces, u8, std::ops::Range<usize>)> = Vec::new();
         // Disjoint field borrows, taken once: the pose loop needs `tile_models` mutably while
         // still reading the resource manager for texture loads.
         let models = &mut self.tile_models;
@@ -2396,7 +2432,7 @@ impl Client {
                     // `destroyStage = -1` first, so the sign's text loop always runs. Only the
                     // separate damaged-block replay (`:709-735`) passes a stage, and that call
                     // skips the text; here it is the crack pass below, which replays geometry.
-                    if let Some((lines, editing)) = &draw.sign {
+                    if let Some((lines, editing)) = draw.sign.as_ref().filter(|_| draw.reached) {
                         sign_text.push((
                             sign_text_matrix(board),
                             lines.clone(),
@@ -2574,31 +2610,63 @@ impl Client {
                     } else {
                         TilePhase::FALLBACK_TEXTURE
                     };
-                    phase.push_blended(key, tile_blend(draw.kind), geometry);
-
-                    // `RenderGlobal.drawBlockDamageTexture` excludes tile-entity blocks from the
-                    // baked terrain overlay. Their destroy stages are still visible in vanilla:
-                    // the TESR geometry is replayed under the matching `destroy_stage_N` sprite.
-                    // Keep this after the ordinary tile draw so the crack has equal-depth access
-                    // to the chest/sign/skull surface, and clamp defensively to the ten legal
-                    // stages even if a malformed remote packet reaches this loop.
-                    // The banner TESR intentionally ignores `destroyStage`; unlike chests,
-                    // signs, and skulls it remains on the ordinary terrain-damage path in Java.
-                    if let Some((scale_u, scale_v)) = destroy_stage_scale(draw.kind, draw.double) {
-                        for stage in legal_destroy_stages(&draw.destroy_stages) {
-                            let crack = format!("textures/blocks/destroy_stage_{stage}.png");
-                            if phase.load_texture(gpu, resources, &crack) {
-                                let crack_geometry =
-                                    remap_destroy_stage_uvs(geometry, scale_u, scale_v);
-                                phase.push(&crack, &crack_geometry);
-                            }
-                        }
+                    if draw.reached {
+                        phase.push_blended(key, tile_blend(draw.kind), geometry);
                     }
                 });
+
+                // `RenderGlobal.drawBlockDamageTexture` excludes tile-entity blocks from the baked
+                // terrain overlay. Their destroy stages are still visible in vanilla: the TESR
+                // geometry is replayed under the matching `destroy_stage_N` texture, multiplied
+                // into the frame after every tile entity. The banner TESR intentionally ignores
+                // `destroyStage`; unlike chests, signs, and skulls it remains on the ordinary
+                // terrain-damage path in Java.
+                if draw.cracks.is_empty() {
+                    continue;
+                }
+                let Some((scale_u, scale_v)) = destroy_stage_scale(draw.kind, draw.double) else {
+                    continue;
+                };
+                let faces = if draw.kind == TileKind::Skull {
+                    // Every skull's crack lies on the skeleton head, whatever the skull wears.
+                    verts.clear();
+                    models.emit_skull_crack(draw.rel, draw.metadata, draw.skull.1, &mut verts);
+                    lit_into(&verts, draw.light, &mut lit_scratch);
+                    CrackFaces::Both
+                } else {
+                    CrackFaces::Front
+                };
+                let start = crack_verts.len();
+                crack_verts.extend(remap_destroy_stage_uvs(&lit_scratch, scale_u, scale_v));
+                let end = crack_verts.len();
+                let chest = !matches!(
+                    draw.kind,
+                    TileKind::Skull | TileKind::StandingSign | TileKind::WallSign
+                );
+                for (index, crack) in draw.cracks.iter().take(MAX_CRACKS_PER_TILE).enumerate() {
+                    let (order, stage) = (crack.order, crack.stage);
+                    if chest {
+                        // Its lid and its base share four planes (`TilePhase::push_crack`), so
+                        // each breaker's crack takes two levels: lid and knob, then base.
+                        let base = end.saturating_sub(CHEST_BASE_VERTICES).max(start);
+                        let level = index as u8 * 2;
+                        cracks.push((order, stage, faces, level, start..base));
+                        cracks.push((order, stage, faces, level + 1, base..end));
+                    } else {
+                        cracks.push((order, stage, faces, 0, start..end));
+                    }
+                }
             }
         }
 
-        tiles.with(|phase| phase.finish(gpu));
+        cracks.sort_by_key(|&(order, ..)| order);
+        tiles.with(|phase| {
+            for (_, stage, faces, level, range) in cracks {
+                phase.load_crack_texture(gpu, resources, stage);
+                phase.push_crack(stage, faces, level, &crack_verts[range]);
+            }
+            phase.finish(gpu);
+        });
         beacons.with(|phase| phase.finish(gpu));
 
         // The miniature mobs go through the *entity* phase, because that is literally what they
@@ -2993,6 +3061,15 @@ impl Client {
                     }
                     mc_ui::font::FontTexture::UnicodePage(page) => {
                         let _ = mc_ui::nameplate::upload_unicode_page(
+                            phase,
+                            gpu,
+                            &self.assets.resources,
+                            *page,
+                        );
+                    }
+                    // A glyph the pack's page leaves blank.
+                    mc_ui::font::FontTexture::DefaultUnicodePage(page) => {
+                        let _ = mc_ui::nameplate::upload_default_unicode_page(
                             phase,
                             gpu,
                             &self.assets.resources,
@@ -4661,14 +4738,36 @@ mod tests {
             None,
             "banner TESR ignores destroyStage and stays on ordinary block overlay"
         );
+    }
 
-        // The S22/S23 consumer may receive repeated stages or a malformed stage >= 10.  Java's
-        // renderer has exactly ten destroy sprites; malformed values must not bind an arbitrary
-        // texture and repeated updates should not duplicate the crack geometry.
-        assert_eq!(
-            legal_destroy_stages(&[9, 2, 9, 10, 0, 255, 2]),
-            vec![0, 2, 9]
-        );
+    /// java: `RenderGlobal.renderEntities:710` draws one crack per `damagedBlocks` entry, in the
+    /// `HashMap`'s bucket order; `getPartialBlockDamage` indexes ten textures.
+    #[test]
+    fn every_breaker_draws_a_crack_in_the_java_maps_order() {
+        let (a, b) = (BlockPos::new(1, 64, 1), BlockPos::new(2, 64, 1));
+        let mut damaged = HashMap::new();
+        let entry = |pos, stage| DamagedBlock {
+            pos,
+            stage,
+            updated_tick: 0,
+        };
+        // Buckets of a sixteen-slot table: 33 -> 1, 18 -> 2, 5 -> 5, 0x1_0000 -> 1 (the high half
+        // is folded into the low one), 250 -> 10.
+        damaged.insert(250, entry(a, 3));
+        damaged.insert(5, entry(b, 9));
+        damaged.insert(33, entry(a, 7));
+        damaged.insert(18, entry(a, 3));
+        damaged.insert(0x1_0000, entry(b, 0));
+        damaged.insert(6, entry(a, 10));
+        let cracks = cracks_by_block(&damaged);
+        let at =
+            |pos| -> Vec<(usize, u8)> { cracks[&pos].iter().map(|c| (c.order, c.stage)).collect() };
+        // Order: 33 (a), 0x1_0000 (b), 18 (a), 5 (b), 250 (a). Two breakers at stage 3 are two
+        // cracks; stage 10 has no texture.
+        assert_eq!(at(a), [(0, 7), (2, 3), (4, 3)]);
+        assert_eq!(at(b), [(1, 0), (3, 9)]);
+        assert_eq!(cracks.len(), 2);
+        assert!(cracks_by_block(&HashMap::new()).is_empty());
     }
 
     /// 06-entity-batch U3: the TESR draw order is a pure function of the visible set (not of
@@ -4744,18 +4843,24 @@ mod tests {
             .find("destroy_stage_scale(draw.kind, draw.double)")
             .expect("live tile upload stage gate");
         let replay = source[attach..]
-            .find("remap_destroy_stage_uvs(geometry, scale_u, scale_v)")
+            .find("remap_destroy_stage_uvs(&lit_scratch, scale_u, scale_v)")
             .map(|offset| attach + offset)
             .expect("live tile geometry receives the stage UV matrix");
         let packet_snapshot = source
-            .find("damaged_tile_stages.get(&pos).cloned()")
+            .find("damaged_tiles.get(&pos).cloned()")
             .expect("live packet/state snapshot reaches TileDraw");
         assert!(
             packet_snapshot < attach && attach < replay,
             "S25 state must be snapshotted before the TESR replay"
         );
+        let push = source[replay..]
+            .find("phase.push_crack(stage, faces, level, &crack_verts[range]);")
+            .expect("the cracks are queued after the pose loop");
+        assert!(
+            source[replay..replay + push].contains("cracks.sort_by_key(|&(order, ..)| order);"),
+            "in the damaged-block loop's order"
+        );
         let stage_path = &source[attach..replay];
-        assert!(stage_path.contains("destroy_stage_{stage}.png"));
         assert!(
             !stage_path.contains("TileKind::StandingBanner")
                 && !stage_path.contains("TileKind::WallBanner"),

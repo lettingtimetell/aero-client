@@ -705,7 +705,7 @@ impl Client {
     }
 
     /// Whether [`Client::w9_mouse_pressed`] would consume this press now, without pressing (the
-    /// 1.7.10 screen phase keeps the widget's clicks in the frame, `app/send_sites_v5.rs`).
+    /// screen phase keeps the widget's clicks in the frame, `app/screen_phase.rs`).
     pub(crate) fn w9_takes_press(&self, button: i32) -> bool {
         self.w9.enabled
             && button == 0
@@ -1396,8 +1396,8 @@ mod tests {
         assert_eq!((rect.x + rect.w, rect.y + rect.h), (638.0, 344.0));
     }
 
-    /// A 1.7.10 session's screen pass asks [`Client::w9_takes_press`] whether a press is the
-    /// widget's before it keeps the press in the frame (`app/send_sites_v5.rs`), so the copy must
+    /// The screen pass asks [`Client::w9_takes_press`] whether a press is the widget's before it
+    /// keeps the press in the frame (`app/screen_phase.rs`), so the copy must
     /// answer what [`Client::w9_mouse_pressed`] then does: in chat with a track, in game, in
     /// chat with no track and with the mod off, for both buttons, on each control and beside
     /// the widget. The hub is the fake one.
