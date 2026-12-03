@@ -482,6 +482,13 @@ pub static RULES: &[OptionRule] = &[
         when: Cond::On("refraction"),
         unmet: Unmet::Dim("Needs Refraction wobble on"),
     },
+    // Item Renderer: the glow area belongs to "Shiny potions".
+    dim(
+        "item_renderer",
+        "shiny_potions_area",
+        Cond::On("shiny_potions"),
+        "Needs Shiny potions on",
+    ),
     // Replay: the microphone's volume does nothing while the microphone is not recorded.
     dim(
         "replay",

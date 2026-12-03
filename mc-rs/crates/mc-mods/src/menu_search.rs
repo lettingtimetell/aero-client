@@ -947,7 +947,7 @@ mod tests {
     fn keywords_list_every_mod_they_name() {
         let index = index();
         let potion = mod_ids(&index.search("potion", &[]));
-        for id in ["potion_status", "shiny_pots", "particles"] {
+        for id in ["potion_status", "item_renderer", "particles"] {
             assert!(potion.contains(&id), "potion → {id}: {potion:?}");
         }
         let shaders = mod_ids(&index.search("shaders", &[]));

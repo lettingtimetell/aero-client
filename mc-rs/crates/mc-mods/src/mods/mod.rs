@@ -38,7 +38,6 @@ pub mod potion_status;
 pub mod raw_input;
 pub mod reach_display;
 pub mod scoreboard;
-pub mod shiny_pots;
 pub mod spotify;
 pub mod tall_grass;
 pub mod time_changer;

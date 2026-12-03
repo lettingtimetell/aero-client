@@ -35,7 +35,7 @@ pub(crate) struct RfxState {
     /// 1.7 Animations is on with its "1.7 item edges" option (`translucent_held`): pushed into
     /// the first-person phase every frame (`mc_render::pipeline::old_item_edges`).
     pub(crate) old_item_edges: bool,
-    /// Item Renderer is on with its "Seal item edges" option (`seal_edges`): pushed into the
+    /// Item Renderer is on, so the held item is drawn with sealed edges: pushed into the
     /// first-person phase every frame (`mc_render::pipeline::FirstPersonPhase::seal_item_edges`).
     pub(crate) seal_item_edges: bool,
     /// The phase, shared with the `PhaseList`. `None` until `Client::install`.
@@ -57,15 +57,14 @@ fn old_item_edges(settings: &mc_mods::ModSettings) -> bool {
 }
 
 /// Item Renderer's "Glint on tile entity items": the mod on and its option on.
+/// The held item's sealed edges: on whenever Item Renderer is on (no option of its own).
+fn seal_item_edges(settings: &mc_mods::ModSettings) -> bool {
+    settings.enabled(mc_mods::mods::item_renderer::DESCRIPTOR.id)
+}
+
 fn tile_item_glint(settings: &mc_mods::ModSettings) -> bool {
     use mc_mods::mods::item_renderer::{DESCRIPTOR, TILE_ITEM_GLINT};
     settings.enabled(DESCRIPTOR.id) && settings.bool(DESCRIPTOR.id, TILE_ITEM_GLINT)
-}
-
-/// Item Renderer's "Seal item edges": the mod on and its `seal_edges` option on.
-fn seal_item_edges(settings: &mc_mods::ModSettings) -> bool {
-    use mc_mods::mods::item_renderer::{DESCRIPTOR, SEAL_EDGES};
-    settings.enabled(DESCRIPTOR.id) && settings.bool(DESCRIPTOR.id, SEAL_EDGES)
 }
 
 impl Client {
@@ -300,18 +299,10 @@ mod tests {
     }
 
     #[test]
-    fn sealed_item_edges_need_the_mod_and_follow_the_option() {
+    fn sealed_item_edges_follow_the_item_renderer_mod() {
         let mut settings = mc_mods::ModSettings::default();
-        assert!(
-            !seal_item_edges(&settings),
-            "Item Renderer is off by default"
-        );
-        settings.set_enabled("item_renderer", true);
-        assert!(
-            seal_item_edges(&settings),
-            "the option defaults on with the mod"
-        );
-        settings.set_bool("item_renderer", "seal_edges", false);
-        assert!(!seal_item_edges(&settings));
+        assert!(seal_item_edges(&settings), "Item Renderer is on by default");
+        settings.set_enabled("item_renderer", false);
+        assert!(!seal_item_edges(&settings), "mod off: vanilla's held item");
     }
 }

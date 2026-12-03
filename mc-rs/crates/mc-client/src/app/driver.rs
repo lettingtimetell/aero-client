@@ -16159,7 +16159,8 @@ impl Client {
                 self.m5_first_person(phase.render_state.item_to_render, phase.old_animations);
             // 1.7 Animations' "1.7 item edges" (`translucent_held`).
             phase.old_item_edges = self.rfx.old_item_edges;
-            // Item Renderer's "Seal item edges" (`item_renderer.seal_edges`).
+            // Item Renderer on: the held item is drawn with sealed edges (no see-through cracks
+            // along them; `mc_render::pipeline::sealed_item`).
             phase.seal_item_edges = self.rfx.seal_item_edges;
             // (shiny pots: held-potion glint)
         });

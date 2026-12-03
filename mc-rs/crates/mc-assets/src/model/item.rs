@@ -641,7 +641,7 @@ pub fn bake_generated_layer_17(
     )
 }
 
-/// One layer of a `builtin/generated` item as a closed mesh (Item Renderer's "Seal item edges").
+/// One layer of a `builtin/generated` item as a closed mesh (the sealed held item).
 ///
 /// Every texel that is solid (alpha above [`OLD_ITEM_EMPTY_ALPHA`]) in any of `frames` becomes
 /// its own little box: a front and a back face, plus a side face toward each neighbour that is not

@@ -66,9 +66,10 @@ mod tests {
     fn wanted_needs_the_mod_and_the_option() {
         use mc_mods::mods::item_renderer::{CUSTOM_TEXTURES, DESCRIPTOR};
         let mut settings = mc_mods::ModSettings::default();
-        assert!(!wanted(&settings), "off by default: vanilla stays vanilla");
+        assert!(wanted(&settings), "the mod and the option start on");
+        settings.set_enabled(DESCRIPTOR.id, false);
+        assert!(!wanted(&settings), "mod off: vanilla stays vanilla");
         settings.set_enabled(DESCRIPTOR.id, true);
-        assert!(wanted(&settings), "the option starts on");
         settings.set_bool(DESCRIPTOR.id, CUSTOM_TEXTURES, false);
         assert!(!wanted(&settings));
     }

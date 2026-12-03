@@ -1,5 +1,5 @@
-//! Item Renderer's "Seal item edges" (option id `item_renderer.seal_edges`): the held item drawn
-//! as a closed mesh, so no hairline cracks show along its edges.
+//! Item Renderer's sealed held item (on whenever the mod is on): the held item drawn as a closed
+//! mesh, so no hairline cracks show along its edges.
 //!
 //! # Where the cracks come from
 //!

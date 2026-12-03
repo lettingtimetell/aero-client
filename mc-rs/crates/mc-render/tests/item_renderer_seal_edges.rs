@@ -1,10 +1,10 @@
-//! Item Renderer's "Seal item edges" (option id `item_renderer.seal_edges`,
+//! Item Renderer's sealed held-item edges (on whenever the mod is on;
 //! `mc_render::pipeline::FirstPersonPhase::seal_item_edges`) on a real GPU with the real 1.8.9
 //! jar.
 //!
 //! A flat held item's front and back planes get their outline from the alpha test, its side walls
 //! from the rasteriser, and the two disagree by a fraction of a pixel: a dotted see-through
-//! hairline along the item's edges, in vanilla too. With the option on, the held item is drawn as
+//! hairline along the item's edges, in vanilla too. Sealed, the held item is drawn as
 //! a closed mesh, one box per solid texel. Real vanilla items are drawn held in first person over
 //! a magenta clear, with the option off (vanilla 1.8.9) and on, plain and enchanted:
 //!

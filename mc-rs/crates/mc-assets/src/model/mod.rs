@@ -40,7 +40,7 @@ pub use cit_bake::{
 };
 // 1.7 Animations' "1.7 item edges".
 pub use item::{bake_generated_layer_17, OLD_ITEM_EMPTY_ALPHA};
-// Item Renderer's "Seal item edges".
+// The sealed held item (`mc_render::pipeline::sealed_item`).
 pub use bake::sprite_frames_at_uv;
 pub use item::bake_generated_layer_closed;
 pub use transforms::{ItemCameraTransforms, ItemTransform, TransformType};
