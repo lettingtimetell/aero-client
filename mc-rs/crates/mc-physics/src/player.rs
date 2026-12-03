@@ -948,7 +948,10 @@ fn move_entity_with_heading(
 /// hard-codes `chunkExists` to `true` — but the second half does not: `provideChunk` hands out a
 /// shared `EmptyChunk` for a column that has never arrived, and `EmptyChunk.isLoaded()` is
 /// `false`. So the pin really does fire on an unsent column, and only on one.
-pub(crate) fn column_is_loaded(w: &World, pos: DVec3) -> bool {
+///
+/// Public so that a replay can hold its player over exactly the column this pin tests.
+#[must_use]
+pub fn column_is_loaded(w: &World, pos: DVec3) -> bool {
     // java: `(int)posX` truncates toward zero rather than flooring.
     let column = mc_math::BlockPos::new(pos.x as i32, 0, pos.z as i32).chunk_pos();
     w.is_chunk_loaded(column)

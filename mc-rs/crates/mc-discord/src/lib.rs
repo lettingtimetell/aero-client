@@ -24,7 +24,8 @@
 //! # The protocol
 //!
 //! Discord's RPC documentation ("IPC transport"): the desktop app serves the named pipes
-//! `\\.\pipe\discord-ipc-0` to `-9`. Every message is a frame: a 32-bit little-endian op code
+//! `\\.\pipe\discord-ipc-0` to `-9` (on Linux and macOS, Unix sockets of those names in its
+//! runtime or temporary folder). Every message is a frame: a 32-bit little-endian op code
 //! (0 handshake, 1 frame, 2 close, 3 ping, 4 pong), a 32-bit little-endian length, then JSON. The
 //! client sends the handshake `{"v":1,"client_id":"<application id>"}` and Discord answers with
 //! a `READY` event; then `SET_ACTIVITY` commands (`{"cmd":"SET_ACTIVITY","args":{"pid":..,
@@ -65,9 +66,9 @@ mod pipe;
 mod sys;
 mod worker;
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, unix)))]
 mod mock;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, unix)))]
 mod tests;
 
 use std::ffi::OsStr;
@@ -193,14 +194,14 @@ impl Presence {
     /// milliseconds, for the time played.
     ///
     /// `None` (nothing started, nothing opened) in a process that did not
-    /// [`allow_in_this_process`], on a platform without a transport (anything but Windows), with
-    /// [`NO_DISCORD_ENV`] set, or if the thread could not start.
+    /// [`allow_in_this_process`], on a platform without a transport (anything but Windows and
+    /// Unix), with [`NO_DISCORD_ENV`] set, or if the thread could not start.
     #[must_use]
     pub fn start_discord(status: Status, start_ms: Option<u64>) -> Option<Self> {
         let no_discord = std::env::var_os(NO_DISCORD_ENV);
         if let Some(why) = blocked(
             allowed_in_this_process(),
-            cfg!(windows),
+            cfg!(any(windows, unix)),
             no_discord.as_deref(),
         ) {
             tracing::info!("Discord Rich Presence: off ({why})");

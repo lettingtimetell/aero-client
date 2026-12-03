@@ -1,0 +1,21 @@
+#!/bin/sh
+# Aero Client for Linux: starts the game (app/mc-client).
+#
+# Started with no arguments, the game makes its packaged start: it finds your Minecraft 1.8.9
+# game files (the official launcher's ~/.minecraft, or the folder you chose before), asks for
+# their folder the first time it can't find them, and writes its output to game/logs. With
+# arguments it starts exactly as a development build would.
+set -eu
+
+here=$(dirname -- "$(readlink -f -- "$0")")
+client="$here/app/mc-client"
+
+if [ ! -x "$client" ]; then
+  echo "Aero Client: the game file app/mc-client is missing or not executable." >&2
+  echo "Extract the archive again (tar -xzf keeps its permissions), then start Aero Client." >&2
+  exit 1
+fi
+if [ "$#" -eq 0 ] && [ -t 2 ]; then
+  echo "Aero Client is starting. Its output goes to $here/game/logs (latest-launch.log)." >&2
+fi
+exec "$client" "$@"

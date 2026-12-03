@@ -1111,6 +1111,9 @@ pub struct WeatherPhase {
     /// GPURES-4 / R1-17: one retained, grow-only stream for every weather draw of a frame
     /// (precipitation batches, bolts, border wall) instead of a new buffer per draw per frame.
     vertices: WeatherVertexStream,
+    /// A shader pack draws its own rain and snow this frame
+    /// (`shaderpack::weather`): the curtain is skipped; bolts and the border still draw.
+    precipitation_hidden: bool,
 }
 
 /// The weather phase's retained vertex stream: a reused CPU staging `Vec` and a
@@ -1426,7 +1429,21 @@ impl WeatherPhase {
             snow_tex: None,
             forcefield_tex: None,
             vertices: WeatherVertexStream::default(),
+            precipitation_hidden: false,
         }
+    }
+
+    /// Skip the rain and snow curtain this frame and every frame after until called
+    /// with `false`: a shader pack draws its own (`shaderpack::weather`). Lightning bolts and the
+    /// world border still draw. Never set with no pack on, so vanilla's weather is unchanged.
+    pub fn set_precipitation_hidden(&mut self, hidden: bool) {
+        self.precipitation_hidden = hidden;
+    }
+
+    /// Whether the curtain is skipped ([`Self::set_precipitation_hidden`]).
+    #[must_use]
+    pub fn precipitation_hidden(&self) -> bool {
+        self.precipitation_hidden
     }
 
     /// Build the phase with Java's global upload-time anaglyph switch selected.
@@ -1640,7 +1657,10 @@ impl RenderPhase for WeatherPhase {
         // `renderRainSnow` is a surface-world effect, unlike weather-effect entities below.
         // A retained precipitation upload from an Overworld frame must not leak into a Nether
         // or End frame merely because a lightning bolt keeps this phase active there.
-        let precipitation_batches = if self.environment.dimension.has_weather() {
+        // ..and while a shader pack draws its own rain and snow.
+        let precipitation_batches = if self.environment.dimension.has_weather()
+            && !self.precipitation_hidden
+        {
             ordered_streak_batches(&self.columns, cam.pos, self.partial_ticks)
         } else {
             Vec::new()

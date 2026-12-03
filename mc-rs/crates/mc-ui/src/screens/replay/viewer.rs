@@ -9,7 +9,11 @@
 //!
 //! While the replay plays, the controls fade out after a few seconds without the mouse moving
 //! and come back as soon as it moves (H hides them until H is pressed again). A small chip at
-//! the top left says what is playing; with the free camera a hint says how to fly it.
+//! the top left says what is playing; with the free camera a hint says how to fly it. In the
+//! free camera Space flies up and nothing else; K (and the button) plays and pauses.
+//!
+//! Leaving asks first: Exit and Esc bring up "Are you sure you want to leave this replay?" with
+//! No and Yes (Esc is No, Enter is Yes), which says so when an export is running.
 
 use std::time::Instant;
 
@@ -43,6 +47,17 @@ pub const IDLE_HIDE_MS: f32 = 2600.0;
 const TOAST_MS: f32 = 1800.0;
 const HIDE_HINT_MS: f32 = 2200.0;
 const FREE_HINT_MS: f32 = 7000.0;
+/// The question before leaving: its size in design pixels.
+const LEAVE_W: f32 = 540.0;
+const LEAVE_H: f32 = 156.0;
+
+/// The question Exit and Esc ask before leaving a replay.
+pub const LEAVE_TITLE: &str = "Are you sure you want to leave this replay?";
+/// Its second line.
+const LEAVE_DETAIL: &str = "You can watch it again from Replays.";
+/// Its second line while an export runs.
+const LEAVE_DETAIL_EXPORTING: &str =
+    "A video is still exporting: leaving stops it and deletes the unfinished file.";
 
 /// What the viewer asks the client (and the playback engine) to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +139,10 @@ enum Target {
     SoundMute(usize),
     SoundDown(usize),
     SoundUp(usize),
+    /// The question before leaving: its card (between the buttons), No and Yes.
+    LeaveCard,
+    LeaveNo,
+    LeaveYes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,6 +202,8 @@ pub struct ReplayViewerOverlay {
     /// The Sound menu is open; each channel's `(muted, volume)`.
     sound_menu: bool,
     sound: [(bool, f32); 3],
+    /// Since when the question before leaving is up (Exit, Esc).
+    leave: Option<Instant>,
     events: Vec<ViewerEvent>,
 }
 
@@ -226,6 +247,7 @@ impl ReplayViewerOverlay {
             has_desktop: false,
             sound_menu: false,
             sound: [(false, 1.0); 3],
+            leave: None,
             events: Vec::new(),
         }
     }
@@ -345,6 +367,56 @@ impl ReplayViewerOverlay {
         self.shown > 0.01
     }
 
+    /// Whether the question before leaving is up (it takes every key and click until answered).
+    #[must_use]
+    pub fn leaving(&self) -> bool {
+        self.leave.is_some()
+    }
+
+    /// Ask "Are you sure you want to leave this replay?" (what Exit and Esc do); Yes sends
+    /// [`ViewerEvent::Exit`]. Nothing while the timeline is being dragged.
+    pub fn ask_to_leave(&mut self, now: Instant) {
+        if self.drag.is_some() || self.leave.is_some() {
+            return;
+        }
+        self.leave = Some(now);
+        self.speed_menu = false;
+        self.sound_menu = false;
+        self.pressed = None;
+        self.tips.suppress();
+    }
+
+    /// The question before leaving while it is up: its title and its second line (which says
+    /// so when an export is running).
+    #[must_use]
+    pub fn leave_question(&self) -> Option<(&'static str, &'static str)> {
+        self.leave.map(|_| {
+            let detail = if self.export_running() {
+                LEAVE_DETAIL_EXPORTING
+            } else {
+                LEAVE_DETAIL
+            };
+            (LEAVE_TITLE, detail)
+        })
+    }
+
+    /// The key named by the tooltip of the control under `(x, y)` in the last frame.
+    #[must_use]
+    pub fn tooltip_key_at(&self, x: f32, y: f32) -> Option<&'static str> {
+        self.hits
+            .entry_at(x, y)
+            .and_then(|(_, _, tip)| tip.and_then(|t| t.key))
+    }
+
+    /// The key that plays and pauses: Space, or K in the free camera (where Space flies up).
+    fn play_key(&self) -> &'static str {
+        if self.status.camera == CameraMode::Free {
+            "K"
+        } else {
+            "Space"
+        }
+    }
+
     /// Whether a text box has the keyboard (the client then sends typed text here first).
     #[must_use]
     pub fn typing(&self) -> bool {
@@ -454,6 +526,9 @@ impl ReplayViewerOverlay {
                         | Target::SoundMute(_)
                         | Target::SoundDown(_)
                         | Target::SoundUp(_)
+                        | Target::LeaveCard
+                        | Target::LeaveNo
+                        | Target::LeaveYes
                 )
             })
             .filter_map(|t| self.hits.rect_of(t))
@@ -476,6 +551,22 @@ impl ReplayViewerOverlay {
         self.cursor = (x, y);
         self.last_activity = now;
         self.tips.suppress();
+        if self.leave.is_some() {
+            // The question takes every click: its buttons act on release; a click outside it is
+            // No, and nothing else (no play or pause on its release).
+            if button == 0 {
+                let target = self.hits.at(x, y).filter(|t| {
+                    matches!(t, Target::LeaveCard | Target::LeaveNo | Target::LeaveYes)
+                });
+                if target.is_none() {
+                    self.leave = None;
+                    // The export window, when one is open, takes the release (and ignores it).
+                    self.swallow_release = self.export.is_none();
+                }
+                self.pressed = target;
+            }
+            return true;
+        }
         if let Some(export) = self.export.as_mut() {
             export.mouse_pressed(x, y, button);
             return true;
@@ -539,6 +630,19 @@ impl ReplayViewerOverlay {
     pub fn mouse_released(&mut self, x: f32, y: f32, button: u8, now: Instant) {
         self.cursor = (x, y);
         self.last_activity = now;
+        if self.leave.is_some() {
+            if button == 0 {
+                let pressed = self.pressed.take();
+                if pressed.is_some() && self.hits.at(x, y) == pressed {
+                    match pressed {
+                        Some(Target::LeaveYes) => self.leave_answered(true),
+                        Some(Target::LeaveNo) => self.leave_answered(false),
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
         if let Some(export) = self.export.as_mut() {
             export.mouse_released(x, y, button, now);
             self.forward_export_events();
@@ -579,6 +683,9 @@ impl ReplayViewerOverlay {
     /// button it changes the speed. Returns whether it was used.
     pub fn scrolled(&mut self, x: f32, y: f32, delta: f32, now: Instant) -> bool {
         self.last_activity = now;
+        if self.leave.is_some() {
+            return true;
+        }
         if self.export.is_some() || self.shown < 0.5 || delta == 0.0 {
             return self.export.is_some();
         }
@@ -604,6 +711,15 @@ impl ReplayViewerOverlay {
     /// A key went down. Returns whether the overlay used it.
     pub fn key(&mut self, code: i32, typed: Option<char>, mods: Modifiers, now: Instant) -> bool {
         self.last_activity = now;
+        if self.leave.is_some() {
+            // The question takes every key: Esc is No, Enter is Yes.
+            match code {
+                key::ESCAPE => self.leave_answered(false),
+                key::ENTER | key::NUMPAD_ENTER => self.leave_answered(true),
+                _ => {}
+            }
+            return true;
+        }
         if let Some(export) = self.export.as_mut() {
             export.key(code, typed, mods, now);
             self.forward_export_events();
@@ -625,9 +741,11 @@ impl ReplayViewerOverlay {
                 } else if self.hidden {
                     self.hidden = false;
                 } else {
-                    self.events.push(ViewerEvent::Exit);
+                    self.ask_to_leave(now);
                 }
             }
+            // The free camera flies up with Space (the camera reads the key): nothing else.
+            key::SPACE if self.status.camera == CameraMode::Free => {}
             key::SPACE | key::K => self.toggle_play(),
             key::LEFT => self.jump(-1),
             key::RIGHT => self.jump(1),
@@ -676,6 +794,15 @@ impl ReplayViewerOverlay {
                     }
                 }
             }
+        }
+    }
+
+    /// The question before leaving was answered: Yes leaves the replay, No keeps watching.
+    fn leave_answered(&mut self, leave: bool) {
+        self.leave = None;
+        self.pressed = None;
+        if leave {
+            self.events.push(ViewerEvent::Exit);
         }
     }
 
@@ -847,7 +974,11 @@ impl ReplayViewerOverlay {
             | Target::InHandle
             | Target::OutHandle
             | Target::SpeedMenu
-            | Target::SoundMenu => {}
+            | Target::SoundMenu
+            | Target::LeaveCard => {}
+            // `mouse_released` answers the question itself; these are the same answers.
+            Target::LeaveNo => self.leave_answered(false),
+            Target::LeaveYes => self.leave_answered(true),
             // The Sound menu.
             Target::Sound => {
                 self.sound_menu = !self.sound_menu;
@@ -901,7 +1032,7 @@ impl ReplayViewerOverlay {
             Target::Options => self.events.push(ViewerEvent::Options),
             Target::Export => self.open_export(now),
             Target::Hide => self.toggle_hidden(now),
-            Target::Exit => self.events.push(ViewerEvent::Exit),
+            Target::Exit => self.ask_to_leave(now),
         }
     }
 
@@ -944,6 +1075,7 @@ impl ReplayViewerOverlay {
                 && self.drag.is_none()
                 && !self.speed_menu
                 && !self.sound_menu
+                && self.leave.is_none()
                 && self.export.is_none()));
         let open = anim::window_open_progress(ms_since(self.opened_at, now), 0);
         // In quickly; out gently when idle, quickly when hidden on purpose (H, the export panel).
@@ -1067,11 +1199,29 @@ impl ReplayViewerOverlay {
                 time_s: env.time_s,
             };
             export.build(&mut sub, painter.list, &mut glass);
-        } else {
+        }
+        // The question before leaving over that.
+        if let Some(since) = self.leave {
+            self.draw_leave_question(
+                &mut painter,
+                &mut fonts,
+                &mut glass,
+                env.screen,
+                s,
+                now,
+                since,
+            );
+        }
+        if self.export.is_none() {
+            // While the question is up, only its own buttons explain themselves.
+            let asking = self.leave.is_some();
             let hovered = self
                 .hits
                 .entry_at(self.cursor.0, self.cursor.1)
                 .filter(|_| self.shown > 0.5 && self.drag.is_none())
+                .filter(|(_, target, _)| {
+                    !asking || matches!(target, Target::LeaveNo | Target::LeaveYes)
+                })
                 .and_then(|(r, _, tip)| tip.map(|tip| (r, tip)));
             if let Some((anchor, tip, a)) = self.tips.update(hovered, now) {
                 style::tooltip(
@@ -1169,7 +1319,8 @@ impl ReplayViewerOverlay {
         }
         let a = ((FREE_HINT_MS - age) / 600.0).clamp(0.0, 1.0);
         let text = "Hold the right mouse button to look around  \u{b7}  WASD to move  \u{b7}  \
-                    Space and Shift for up and down  \u{b7}  scroll for speed";
+                    Space and Shift for up and down  \u{b7}  scroll for speed  \u{b7}  \
+                    K to play or pause";
         // Under the title chip, so the two never overlap on a narrow window.
         style::toast(
             painter,
@@ -1181,6 +1332,94 @@ impl ReplayViewerOverlay {
             a,
             s,
         );
+    }
+
+    /// The question before leaving: a card in the middle of the dimmed game with the question,
+    /// its second line, and No and Yes (Yes is the main button, as Enter).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_leave_question(
+        &mut self,
+        painter: &mut Painter<'_>,
+        fonts: &mut Fonts<'_>,
+        glass: &mut GlassFrame,
+        screen: (f32, f32),
+        s: f32,
+        now: Instant,
+        since: Instant,
+    ) {
+        let Some((title, detail)) = self.leave_question() else {
+            return;
+        };
+        let open = anim::window_open_progress(ms_since(since, now), 0);
+        let saved = painter.alpha;
+        // The game behind dims a little: the question is what to answer now.
+        painter.alpha = 1.0;
+        painter.rect(Rect::new(0.0, 0.0, screen.0, screen.1), black(0.30 * open));
+        let w = LEAVE_W.min(screen.0 / s - 32.0) * s;
+        let h = LEAVE_H * s;
+        let slide = ((1.0 - open) * anim::SLIDE_DIP * s).round();
+        let rect = Rect::new(
+            ((screen.0 - w) * 0.5).round(),
+            ((screen.1 - h) * 0.5 - 24.0 * s).round() + slide,
+            w.round(),
+            h.round(),
+        );
+        glass.rects.push(GlassRect {
+            rect: [rect.x, rect.y, rect.w, rect.h],
+            radius: 22.0 * s,
+            alpha: open,
+        });
+        painter.alpha = open;
+        style::panel(painter, rect, 22.0 * s, 0.0, s);
+        self.hits.push(rect, Target::LeaveCard, None);
+        let pad = 22.0 * s;
+        let ty = rect.y + 34.0 * s;
+        icons::draw(
+            painter,
+            Icon::Exit,
+            (rect.x + pad + 11.0 * s, ty),
+            22.0 * s,
+            2.0 * s,
+            white(0.95),
+        );
+        let text_x = rect.x + pad + 32.0 * s;
+        let room = rect.right() - pad - text_x;
+        let title_style = TextStyle::new(17.0 * s).weight(Weight::Semibold);
+        let title = fonts.ellipsize(title, title_style, room);
+        fonts.shadowed_mid(painter, &title, text_x, ty, title_style, white(1.0), s);
+        let detail = fonts.ellipsize(detail, styles::body(s), room);
+        fonts.shadowed_mid(
+            painter,
+            &detail,
+            text_x,
+            ty + 30.0 * s,
+            styles::body(s),
+            white(0.72),
+            s,
+        );
+        // No, then Yes at the bottom right.
+        let (bw, bh) = (100.0 * s, 36.0 * s);
+        let by = rect.bottom() - pad - bh + 4.0 * s;
+        let yes = Rect::new(rect.right() - pad - bw, by, bw, bh);
+        let no = Rect::new(yes.x - 10.0 * s - bw, by, bw, bh);
+        let look = Look {
+            primary: true,
+            ..self.look(yes, Target::LeaveYes)
+        };
+        style::pill(painter, fonts, yes, None, "Yes", look, s);
+        let look = self.look(no, Target::LeaveNo);
+        style::pill(painter, fonts, no, None, "No", look, s);
+        self.hits.push(
+            no,
+            Target::LeaveNo,
+            Some(Tip::new("Keep watching", Some("Esc"))),
+        );
+        self.hits.push(
+            yes,
+            Target::LeaveYes,
+            Some(Tip::new("Leave the replay", Some("Enter"))),
+        );
+        painter.alpha = saved;
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1392,13 +1631,14 @@ impl ReplayViewerOverlay {
             look,
             s,
         );
+        let play_key = self.play_key();
         self.hits.push(
             play_r,
             Target::Play,
             Some(if playing {
-                Tip::new("Pause", Some("Space"))
+                Tip::new("Pause", Some(play_key))
             } else {
-                Tip::new("Play", Some("Space"))
+                Tip::new("Play", Some(play_key))
             }),
         );
         x = play_r.right() + 10.0 * s;

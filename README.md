@@ -35,7 +35,8 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 ## Features
 
 - A wgpu + winit renderer with pipelined frame submission, built with profile-guided
-  optimisation (PGO)
+  optimisation (PGO), on Vulkan or DirectX 12 (Video Settings > Graphics API; Auto picks by the
+  graphics card's maker)
 - Behaviour checked against the original client by parity tests: maths, physics, lighting, the
   wire format and rendering
 - A 1.7.10 mode: a "1.7.10 | 1.8.9" switch on the title screen (and in the mod menu) picks the
@@ -68,17 +69,22 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   the client is meant to behave exactly like vanilla 1.8.9, or in 1.7.10 mode like vanilla 1.7.10
   (some looks and sounds stay 1.8.9's). A few client features are on by default and can each be
   switched off: a lower frame rate in the background, Borderless Fullscreen, Raw Mouse Input and
-  Modern Keybinds (the last two change how your input is read), and three chat settings (chat kept
-  between servers, a 1,000-line history, shadows under chat symbols). Five differences have no
-  switch: the client brand above; chat you type can be up to 256 characters (vanilla allows 100; a
-  server that really runs 1.8 or 1.7.10 disconnects you for a longer message); the Aero title
-  screen; the F5 camera passes through cobwebs; and the GUI scale follows your monitor's height,
-  so that a setting looks as it does at 1080p. A new player's server list starts with one entry,
-  Mega Skywars (`megaskywars.com`, a server run by the project's publisher), which can be edited
-  or removed like any other, and the Aero title screen has a Discord button that opens the
-  project's Discord invite in your browser.
-- **Windows x86_64** is the only platform that has been built and played. The Linux and macOS
-  packaging scripts in `mc-rs/packaging/` have never been run.
+  Modern Keybinds (the last two change how your input is read), Centered Inventory (the inventory
+  stays centred when potion effects are listed beside it), and three chat settings (chat kept
+  between servers, a 1,000-line history, shadows under chat symbols). A new player also starts
+  with VSync off and Max Framerate at Unlimited, where vanilla starts with VSync on and 120 FPS.
+  Five differences have no switch: the client brand above; chat you type can be up to 256
+  characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10 disconnects you for a
+  longer message); the Aero title screen; the F5 camera passes through cobwebs; and the GUI scale
+  follows your monitor's height, so that a setting looks as it does at 1080p. A new player's
+  server list starts with one entry, Mega Skywars (`megaskywars.com`, a server run by the
+  project's publisher), which can be edited or removed like any other, and the Aero title screen
+  has a Discord button that opens the project's Discord invite in your browser.
+- **Windows x86_64** is the only platform with releases. The client also builds and runs on
+  x86_64 Linux, so far tried only under WSLg with a software renderer, never on a Linux PC's own
+  graphics card; `mc-rs/packaging/linux/build-aero.sh` packs it, and video export, Now Playing,
+  desktop audio capture and self-update are Windows-only for now. The macOS packaging scripts
+  have never been run.
 - Releases are built on a maintainer's PC with `package-aero-client.ps1` (a PGO build) and signed
   for the in-client updater; see CONTRIBUTING.md, "Packaging". CI (`.github/workflows/ci.yml`)
   runs only when started by hand; see CONTRIBUTING.md, "CI".
@@ -133,7 +139,8 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `install-mc-rs.ps1` | PGO build of the current code, installed as `mc-rs/target/release/mc-client.exe` |
 | `launch-mc-rs.ps1`, `launch-mc-rs.cmd` | Starts the installed client |
 | `package-aero-client.ps1` | Builds `release/Aero Client.zip`, the portable client for other players |
-| `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, and the generic Windows/Linux/macOS packaging scripts |
+| `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, the Linux archive script, and the generic Windows/Linux/macOS packaging scripts |
+| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with one DirectX 12 fix (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
 | `mc-rs/optimization/` | The ms/frame benchmark tool (`quick_ab.py`), the PGO training inputs and the benchmark fixtures the tests replay |
 | `parity/wire/` | Packets as the real 1.8.9 client (serverbound) and the real 1.7.10 client write them, read by the wire tests of `mc-parity`, `mc-protocol` and `mc-client` |
 
@@ -162,7 +169,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-video` | Video and audio encoding for replay exports (H.264/H.265 and AAC in MP4) |
 | `mc-parity` | Vanilla parity harness and the session recorder: capture, replay and diff |
 | `mc-update` | Update check, download, verification (SHA-256 and an Ed25519 signature) and staged install of the portable client |
-| `mc-shell` | Windows helpers for the packaged client, and `aero-start`, the package's `Aero Client.exe` |
+| `mc-shell` | Windows helpers for the packaged client (dialogs, the SRV lookup through Windows' DNS client), their Linux counterparts, and `aero-start`, the package's `Aero Client.exe` |
 | `mc-core` | Shared conventions: tracing setup, profiling scopes |
 
 ## Reporting security problems
@@ -199,10 +206,14 @@ General Public License for more details.
   it: the logarithm in `mc-rs/crates/mc-math/src/math_helper.rs`, and the ambient occlusion
   shader's horizon search (`NOTICE-ambient-occlusion.txt` beside
   `mc-rs/crates/mc-render/src/post/ao.wgsl`, MIT).
-- The Rust dependencies listed in `mc-rs/Cargo.lock` are downloaded by cargo, each under its own
-  licence; every one is compatible with GPL-3.0-or-later. The portable zip carries their licence and
-  notice texts, and the ones above, in `app\licenses\THIRD-PARTY-NOTICES.txt`; the GPL text itself
-  is `app\LICENSE.txt`.
+- wgpu-hal 30.0.0 in `mc-rs/vendor/wgpu-hal/`: MIT OR Apache-2.0 (`LICENSE.MIT` and
+  `LICENSE.APACHE` in that folder). It is the crates.io release with one file changed,
+  `src/dx12/mod.rs`, where each change is marked `Aero Client patch`; `AERO-PATCH.md` in that
+  folder says what the change does and why.
+- The other Rust dependencies listed in `mc-rs/Cargo.lock` are downloaded by cargo, each under its
+  own licence; every one is compatible with GPL-3.0-or-later. The portable zip carries their
+  licence and notice texts, and the ones above, in `app\licenses\THIRD-PARTY-NOTICES.txt`; the GPL
+  text itself is `app\LICENSE.txt`.
 
 ## Not in this repository
 

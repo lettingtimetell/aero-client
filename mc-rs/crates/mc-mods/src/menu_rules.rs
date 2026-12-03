@@ -517,6 +517,30 @@ pub static RULES: &[OptionRule] = &[
         Cond::On("desktop_audio"),
         "Needs Record desktop audio on",
     ),
+    // Weather Changer: the intensity shapes only the rain, storm or snow it shows,
+    // and its own lightning comes only with Thunder.
+    dim(
+        "weather_changer",
+        crate::mods::weather_changer::INTENSITY,
+        Cond::ChoiceIn(
+            crate::mods::weather_changer::WEATHER,
+            &[
+                crate::mods::weather_changer::RAIN,
+                crate::mods::weather_changer::THUNDER,
+                crate::mods::weather_changer::SNOW,
+            ],
+        ),
+        "Needs Rain, Thunder or Snow",
+    ),
+    dim(
+        "weather_changer",
+        crate::mods::weather_changer::LIGHTNING,
+        Cond::ChoiceIn(
+            crate::mods::weather_changer::WEATHER,
+            &[crate::mods::weather_changer::THUNDER],
+        ),
+        "Needs Thunder",
+    ),
     // Crosshair: each style shows only its settings.
     // The Cross sizes its arms and dot; the Star and the image take a scale; an image keeps its
     // own colors.

@@ -8,6 +8,18 @@
 //! the selected list is drawn top-to-bottom but applied bottom-to-top, so the pack at the top
 //! of the right-hand column is the one that wins. Getting that backwards silently inverts every
 //! texture override.
+//!
+//! # The search field (Aero's, not vanilla's)
+//!
+//! A field under the title filters both columns: a pack shows while every word of the query is
+//! in its name or its description, ignoring case and `§` formatting codes. Typing always goes to
+//! it (the screen has no other text input); Escape clears a query before it closes the screen,
+//! and the `×` in the field clears it too. The filter only hides rows: moving a pack in or out,
+//! its arrows and the order they change are vanilla's, over the whole lists, and Done saves the
+//! whole selection. The field is drawn like the mod menu's search. The two lists start lower to
+//! make room for it.
+
+use std::time::Instant;
 
 use mc_assets::{Language, PACK_FORMAT_1_8_9};
 use mc_render::settings::GameSettings;
@@ -15,10 +27,12 @@ use mc_render::settings::GameSettings;
 use crate::font::FontRenderer;
 use crate::screen_stack::ScreenCtx;
 use crate::screens::common::{draw_dirt_background, TITLE_COLOR};
+use crate::screens::modmenu::paint::{black, white, Fill, Painter, Rect as PaintRect, Rgba};
 use crate::screens::yes_no::YesNoScreen;
 use crate::screens::Action;
 use crate::widget::draw::{DrawList, Rect, UiTexture};
-use crate::widget::{draw_centered_string, draw_string, Button, ScrollList, ScrollbarX};
+use crate::widget::keys::{self, Clipboard, Modifiers};
+use crate::widget::{draw_centered_string, draw_string, Button, ScrollList, ScrollbarX, Transform};
 
 /// One pack in either column.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +154,16 @@ pub struct ResourcePacksScreen {
     screen_size: (i32, i32),
     /// Whether anything changed and the packs need reloading.
     pub dirty: bool,
+    /// The search query ([`pack_matches`]): which packs the two columns show.
+    search: String,
+    /// Ctrl+A selected the whole query: the next character replaces it, Backspace clears it.
+    search_selected: bool,
+    /// For each column, the indices into it of the packs the search shows, in column order.
+    shown: [Vec<usize>; 2],
+    /// The search field, in GUI pixels (laid out by `init`).
+    search_rect: Rect,
+    /// When the screen was made: the caret's blink clock.
+    opened_at: Instant,
 }
 
 #[derive(Debug)]
@@ -169,6 +193,29 @@ const DESCRIPTION_COLOR: i32 = 0x0080_8080;
 const RESOURCE_PACKS_TEXTURE: &str = "textures/gui/resource_packs.png";
 /// Java literal `-8978432`; note this is `0xFF770000`, not the audit prose's `0xFF700000`.
 const INCOMPATIBLE_PLATE: u32 = 0xFF77_0000;
+/// The search field's size and top edge, in GUI pixels: under the title (`y = 16`).
+const SEARCH_WIDTH: i32 = 200;
+const SEARCH_HEIGHT: i32 = 18;
+const SEARCH_TOP: i32 = 27;
+/// Where the two lists start: vanilla's `32`, moved down under the search field.
+pub const LISTS_TOP: i32 = SEARCH_TOP + SEARCH_HEIGHT + 5;
+/// The longest query, in characters (the mod menu's search allows as many).
+pub const SEARCH_MAX_CHARS: usize = 40;
+
+/// Whether `entry` shows for `query`: every whitespace-separated word of the query is in the
+/// pack's name or its description, ignoring case and `§` formatting codes (vanilla's
+/// `EnumChatFormatting.getTextWithoutFormattingCodes`). An empty query shows every pack.
+#[must_use]
+pub fn pack_matches(entry: &PackEntry, query: &str) -> bool {
+    let query = crate::font::strip_formatting(query).to_lowercase();
+    let mut words = query.split_whitespace().peekable();
+    if words.peek().is_none() {
+        return true;
+    }
+    let name = crate::font::strip_formatting(&entry.name).to_lowercase();
+    let description = crate::font::strip_formatting(&entry.description).to_lowercase();
+    words.all(|word| name.contains(word) || description.contains(word))
+}
 
 impl ResourcePacksScreen {
     /// A screen over the packs found on disk and the ones `options.txt` has enabled.
@@ -201,6 +248,10 @@ impl ResourcePacksScreen {
         // The real dimensions arrive in `init`; keep the pre-layout lists harmless.
         lists[0].set_slot_x_bounds_from_left(0);
         lists[1].set_slot_x_bounds_from_left(0);
+        let shown = [
+            (0..available.len()).collect(),
+            (0..selected.len()).collect(),
+        ];
         Self {
             available,
             selected,
@@ -213,6 +264,11 @@ impl ResourcePacksScreen {
             confirmation_text: ConfirmationText::default(),
             screen_size: (0, 0),
             dirty: false,
+            search: String::new(),
+            search_selected: false,
+            shown,
+            search_rect: Rect::default(),
+            opened_at: Instant::now(),
         }
     }
 
@@ -250,6 +306,17 @@ impl ResourcePacksScreen {
         self.default_icon = icon;
     }
 
+    /// Give the pack named `name` its icon, in whichever column holds it: the client loads
+    /// `pack.png` images after the screen opens, and a row shows the default icon until its own
+    /// arrives. `None` shows the default icon again. The built-in row is left alone.
+    pub fn set_pack_icon(&mut self, name: &str, icon: Option<UiTexture>) {
+        for entry in self.available.iter_mut().chain(self.selected.iter_mut()) {
+            if entry.name == name && !entry.is_default() {
+                entry.icon.clone_from(&icon);
+            }
+        }
+    }
+
     /// Whether the incompatible-pack `GuiYesNo` currently owns input and drawing.
     #[must_use]
     pub fn confirmation_open(&self) -> bool {
@@ -283,10 +350,47 @@ impl ResourcePacksScreen {
         }
     }
 
-    /// Where row `index` of `column` draws.
+    /// The indices into [`Self::column`] of the packs the search shows, in the order drawn.
+    #[must_use]
+    pub fn shown(&self, column: PackColumn) -> &[usize] {
+        &self.shown[column as usize]
+    }
+
+    /// Where pack `index` of `column` draws: its row among the packs the search shows. A pack
+    /// the search hides has no row; it reports the row past the last one.
     #[must_use]
     pub fn row_rect(&self, column: PackColumn, index: usize) -> Rect {
-        self.list(column).slot_rect(index)
+        let shown = self.shown(column);
+        let slot = shown
+            .iter()
+            .position(|&i| i == index)
+            .unwrap_or(shown.len());
+        self.list(column).slot_rect(slot)
+    }
+
+    /// The pack index a list row shows.
+    fn pack_at_slot(&self, column: PackColumn, slot: usize) -> Option<usize> {
+        self.shown(column).get(slot).copied()
+    }
+
+    /// The search query.
+    #[must_use]
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// Whether a query is filtering the columns: Escape clears it before closing the screen.
+    #[must_use]
+    pub fn searching(&self) -> bool {
+        !self.search.is_empty()
+    }
+
+    /// Replace the query and filter the columns again.
+    pub fn set_search(&mut self, query: &str) {
+        self.search.clear();
+        self.search_selected = false;
+        self.insert_search(query);
+        self.refilter();
     }
 
     /// Scroll one column, clamped to its content.
@@ -333,10 +437,17 @@ impl ResourcePacksScreen {
         if let Some(confirmation) = &mut self.confirmation {
             confirmation.dialog.resize(w, h);
         }
-        // Vanilla places the two 200-wide columns either side of the centre with an 8 px gap.
+        // Vanilla places the two 200-wide columns either side of the centre with an 8 px gap,
+        // from `y = 32`; they start under the search field here.
+        self.search_rect = Rect::new(
+            w / 2 - SEARCH_WIDTH / 2,
+            SEARCH_TOP,
+            SEARCH_WIDTH,
+            SEARCH_HEIGHT,
+        );
         let origins = [w / 2 - 4 - COLUMN_WIDTH, w / 2 + 4];
         for (list, origin) in self.lists.iter_mut().zip(origins) {
-            list.set_dimensions(COLUMN_WIDTH, h, 32, h - 55 + 4);
+            list.set_dimensions(COLUMN_WIDTH, h, LISTS_TOP, h - 55 + 4);
             list.list_width = COLUMN_WIDTH;
             list.show_selection_box = false;
             list.scrollbar_placement = ScrollbarX::FromRight { inset: 6 };
@@ -411,13 +522,29 @@ impl ResourcePacksScreen {
 
     fn sync_sizes(&mut self) {
         self.dirty = true;
-        self.lists[PackColumn::Available as usize].size = self.available.len();
-        self.lists[PackColumn::Selected as usize].size = self.selected.len();
-        self.lists[PackColumn::Available as usize].clamp_scroll();
-        self.lists[PackColumn::Selected as usize].clamp_scroll();
+        self.refilter();
     }
 
-    /// Which actionable 32-pixel icon square a point falls in.
+    /// Recompute which packs each column shows, and size its list to them.
+    fn refilter(&mut self) {
+        for column in [PackColumn::Available, PackColumn::Selected] {
+            let c = column as usize;
+            let shown: Vec<usize> = match column {
+                PackColumn::Available => &self.available,
+                PackColumn::Selected => &self.selected,
+            }
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| pack_matches(entry, &self.search))
+            .map(|(index, _)| index)
+            .collect();
+            self.lists[c].size = shown.len();
+            self.lists[c].clamp_scroll();
+            self.shown[c] = shown;
+        }
+    }
+
+    /// Which actionable 32-pixel icon square a point falls in, as the pack's index in its column.
     ///
     /// `GuiSlot` accepts two pixels to the left of the drawn row (`left..left + 2`) and passes a
     /// negative relative x to the entry. `ResourcePackListEntry` only applies an upper bound
@@ -426,13 +553,227 @@ impl ResourcePacksScreen {
     pub fn hit(&self, x: i32, y: i32) -> Option<(PackColumn, usize)> {
         for column in [PackColumn::Available, PackColumn::Selected] {
             let list = self.list(column);
-            if let Some(index) = list.slot_index_at(x, y) {
-                if self.column(column)[index].has_controls() && x - list.slot_rect(index).x <= 32 {
+            if let Some(slot) = list.slot_index_at(x, y) {
+                let Some(index) = self.pack_at_slot(column, slot) else {
+                    continue;
+                };
+                if self.column(column)[index].has_controls() && x - list.slot_rect(slot).x <= 32 {
                     return Some((column, index));
                 }
             }
         }
         None
+    }
+
+    // ---- the search field ------------------------------------------------------------------
+
+    /// The `×` that clears the query, at the field's right end (GUI pixels).
+    fn search_clear_rect(&self) -> Rect {
+        let r = self.search_rect;
+        Rect::new(r.right() - r.height, r.y, r.height, r.height)
+    }
+
+    /// Insert whole characters: vanilla's allowed characters (no `§`, no control characters),
+    /// no leading space, up to [`SEARCH_MAX_CHARS`]. Replaces a Ctrl+A selection once there is
+    /// something to put in its place.
+    fn insert_search(&mut self, text: &str) {
+        let mut len = if self.search_selected {
+            0
+        } else {
+            self.search.chars().count()
+        };
+        let mut inserted = String::new();
+        for c in text.chars().filter(|&c| keys::is_allowed_character(c)) {
+            if len >= SEARCH_MAX_CHARS {
+                break;
+            }
+            if c == ' ' && len == 0 {
+                continue;
+            }
+            inserted.push(c);
+            len += 1;
+        }
+        if inserted.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.search_selected) {
+            self.search.clear();
+        }
+        self.search.push_str(&inserted);
+        self.refilter();
+    }
+
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.search_selected = false;
+        self.refilter();
+    }
+
+    /// A key while the screen is open: the search field's editing keys. Returns whether the key
+    /// was the search's, so Escape closes the screen only when there was no query to clear.
+    ///
+    /// Characters type into the query; Backspace deletes the last one; Ctrl+A selects the query
+    /// (then a character replaces it, and Backspace or Delete clears it), Ctrl+C copies a selected
+    /// query, Ctrl+V pastes. The incompatible-pack question keeps every key.
+    pub fn key_typed(
+        &mut self,
+        typed: Option<char>,
+        key: i32,
+        mods: Modifiers,
+        clipboard: &mut dyn Clipboard,
+    ) -> bool {
+        if self.confirmation.is_some() {
+            return false;
+        }
+        if mods.is_ctrl_combo(key, keys::V) {
+            self.insert_search(&clipboard.get());
+            return true;
+        }
+        if mods.is_ctrl_combo(key, keys::A) {
+            self.search_selected = !self.search.is_empty();
+            return true;
+        }
+        if mods.is_ctrl_combo(key, keys::C) {
+            if self.search_selected {
+                clipboard.set(&self.search);
+            }
+            return true;
+        }
+        match key {
+            keys::ESCAPE if self.searching() => {
+                self.clear_search();
+                true
+            }
+            keys::ESCAPE => false,
+            keys::BACKSPACE => {
+                if self.search_selected {
+                    self.clear_search();
+                } else if self.search.pop().is_some() {
+                    self.refilter();
+                }
+                true
+            }
+            keys::DELETE if self.search_selected => {
+                self.clear_search();
+                true
+            }
+            _ => match typed {
+                Some(c) if !mods.ctrl && keys::is_allowed_character(c) => {
+                    self.insert_search(c.encode_utf8(&mut [0; 4]));
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// The field, drawn like the mod menu's search (`modmenu::sidebar`): a dark glass pill with a
+    /// light rim, a magnifier, the query with a blinking caret (a placeholder while empty) and,
+    /// while there is a query, the `×` that clears it. The shapes are drawn in window pixels,
+    /// anti-aliased like the menu's; the text is the screen's own font.
+    fn draw_search_field(
+        &self,
+        d: &mut DrawList,
+        font: &mut FontRenderer,
+        ctx: &ScreenCtx,
+        mouse: (i32, i32),
+    ) {
+        let r = self.search_rect;
+        let hovered = r.contains(mouse.0, mouse.1);
+        let active = self.searching();
+        let s = ctx.resolution.pixel_scale() as f32;
+        // The menu's sizes are for a 36-unit-high field; `u` is one of those units here.
+        let field = PaintRect::new(
+            r.x as f32 * s,
+            r.y as f32 * s,
+            r.width as f32 * s,
+            r.height as f32 * s,
+        );
+        let u = field.h / 36.0;
+        let radius = 12.0 * u;
+        let rim: Rgba = white(if active {
+            0.58
+        } else if hovered {
+            0.40
+        } else {
+            0.24
+        });
+        d.push_transform(Transform::IDENTITY.then_scale(1.0 / s));
+        {
+            let mut painter = Painter::new(d);
+            painter.round_rect(
+                field,
+                radius,
+                Fill::Solid(black(if hovered || active { 0.30 } else { 0.22 })),
+            );
+            painter.round_rect_stroke(field, radius, 1.0, 0.5, rim);
+            // The magnifier: a ring and a handle.
+            let (gx, gy) = (field.x + 16.0 * u, field.y + field.h * 0.5 - 1.0 * u);
+            painter.round_rect_stroke(
+                PaintRect::new(gx - 5.0 * u, gy - 5.0 * u, 10.0 * u, 10.0 * u),
+                5.0 * u,
+                (1.4 * u).max(1.0),
+                (0.6 * u).max(0.5),
+                white(0.85),
+            );
+            painter.line(
+                gx + 3.6 * u,
+                gy + 3.6 * u,
+                gx + 7.0 * u,
+                gy + 7.0 * u,
+                (1.6 * u).max(1.0),
+                white(0.85),
+            );
+            if active {
+                let clear = self.search_clear_rect();
+                let (cx, cy) = (
+                    (clear.x as f32 + clear.width as f32 * 0.5) * s,
+                    (clear.y as f32 + clear.height as f32 * 0.5) * s,
+                );
+                let arm = 3.5 * u;
+                let alpha = if clear.contains(mouse.0, mouse.1) {
+                    0.95
+                } else {
+                    0.6
+                };
+                let width = (1.4 * u).max(1.0);
+                painter.line(cx - arm, cy - arm, cx + arm, cy + arm, width, white(alpha));
+                painter.line(cx - arm, cy + arm, cx + arm, cy - arm, width, white(alpha));
+            }
+        }
+        d.pop_transform();
+
+        // The text, from where the menu starts it (30 units in), up to the `×` or the far edge.
+        let text_x = r.x + (r.height * 30) / 36;
+        let room = if active {
+            self.search_clear_rect().x - 1 - text_x
+        } else {
+            r.right() - 4 - text_x
+        };
+        let text_y = r.y + (r.height - 8) / 2;
+        if active {
+            // A long query shows its end, where the caret is.
+            let visible = font.trim_to_width_dir(&self.search, room, true);
+            let width = font.string_width(&visible);
+            if self.search_selected {
+                d.rect(
+                    text_x - 1,
+                    text_y - 1,
+                    text_x + width + 1,
+                    text_y + 9,
+                    0xA646_82E6,
+                );
+            }
+            font.draw_string_with_shadow(d, &visible, text_x as f32, text_y as f32, 0x00F7_F7F7);
+            let blink = (self.opened_at.elapsed().as_millis() / 500).is_multiple_of(2);
+            if !self.search_selected && blink {
+                let x = (text_x + width + 1).min(text_x + room);
+                d.rect(x, text_y - 1, x + 1, text_y + 9, 0xE6FF_FFFF);
+            }
+        } else {
+            let hint = font.trim_to_width("Search packs", room);
+            font.draw_string_with_shadow(d, &hint, text_x as f32, text_y as f32, 0x0080_8080);
+        }
     }
 
     /// Handle a click on the screen or either list entry.
@@ -456,6 +797,15 @@ impl ResourcePacksScreen {
                         self.enable(index);
                     }
                 }
+            }
+            return Action::None;
+        }
+
+        // The search field sits above the lists, clear of every vanilla control: its `×` clears
+        // the query, and the rest of it takes the click without doing anything.
+        if self.search_rect.contains(x, y) {
+            if button == 0 && self.searching() && self.search_clear_rect().contains(x, y) {
+                self.clear_search();
             }
             return Action::None;
         }
@@ -632,17 +982,19 @@ impl ResourcePacksScreen {
         row_y + 12 + 10 * line as i32
     }
 
+    /// `index` is the pack's place in its column, `slot` its row among the packs shown.
     fn draw_entry_overlay(
         &self,
         d: &mut DrawList,
         column: PackColumn,
         index: usize,
+        slot: usize,
         row: Rect,
         mouse: (i32, i32),
     ) {
         if !self.column(column)[index].has_controls()
             || (!self.touchscreen
-                && self.list(column).slot_index_at(mouse.0, mouse.1) != Some(index))
+                && self.list(column).slot_index_at(mouse.0, mouse.1) != Some(slot))
         {
             return;
         }
@@ -712,21 +1064,23 @@ impl ResourcePacksScreen {
                 TITLE_COLOR,
             );
 
-            let rows: Vec<(usize, Rect, PackEntry, bool)> = self.lists[c]
+            let rows: Vec<(usize, usize, Rect, PackEntry, bool)> = self.lists[c]
                 .visible_slots()
                 .into_iter()
-                .map(|i| {
+                .filter_map(|slot| {
+                    let i = self.pack_at_slot(column, slot)?;
                     let p = &self.column(column)[i];
-                    (
+                    Some((
                         i,
-                        self.row_rect(column, i),
+                        slot,
+                        self.lists[c].slot_rect(slot),
                         p.clone(),
                         self.touchscreen
-                            || self.lists[c].slot_index_at(mouse.0, mouse.1) == Some(i),
-                    )
+                            || self.lists[c].slot_index_at(mouse.0, mouse.1) == Some(slot),
+                    ))
                 })
                 .collect();
-            for (index, r, entry, hovered) in rows {
+            for (index, slot, r, entry, hovered) in rows {
                 if !entry.compatible {
                     d.rect(
                         r.x - 1,
@@ -740,7 +1094,7 @@ impl ResourcePacksScreen {
                 if let Some(icon) = entry.icon.as_ref().or(self.default_icon.as_ref()) {
                     d.blit_sized(icon, r.x, r.y, 0.0, 0.0, 32, 32, 32.0, 32.0);
                 }
-                self.draw_entry_overlay(d, column, index, r, mouse);
+                self.draw_entry_overlay(d, column, index, slot, r, mouse);
 
                 let name = Self::display_name(font, &Self::entry_name(&entry, hovered, lang));
                 let description = Self::description_lines(&entry, hovered, lang, font);
@@ -766,6 +1120,8 @@ impl ResourcePacksScreen {
             16,
             TITLE_COLOR,
         );
+        // Over the lists' top bands, like the title.
+        self.draw_search_field(d, font, ctx, mouse);
         draw_centered_string(
             d,
             font,
@@ -830,6 +1186,40 @@ mod tests {
         s.apply(&mut settings);
         assert_eq!(settings.resource_packs, order);
         assert_eq!(settings.incompatible_resource_packs, ["old.zip"]);
+    }
+
+    /// An icon that loads after the screen opened reaches the pack's row in either column, and
+    /// changes nothing else: not the order, not whether anything changed, not the built-in row.
+    #[test]
+    fn a_late_icon_reaches_its_row_in_either_column() {
+        let mut s = ResourcePacksScreen::new(found(), &["beta.zip".into()]);
+        let icon = UiTexture::gui("resourcepacks/alpha/icon");
+        s.set_pack_icon("alpha.zip", Some(icon.clone()));
+        s.set_pack_icon("beta.zip", Some(icon.clone()));
+        s.set_pack_icon("Default", Some(icon.clone()));
+        let names = |column: &[PackEntry]| {
+            column
+                .iter()
+                .map(|p| (p.name.clone(), p.icon.is_some()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&s.available),
+            [
+                ("alpha.zip".to_owned(), true),
+                ("old.zip".to_owned(), false)
+            ]
+        );
+        assert_eq!(
+            names(&s.selected),
+            [("beta.zip".to_owned(), true), ("Default".to_owned(), false)]
+        );
+        assert!(
+            !s.dirty,
+            "an icon arriving is not a change to the selection"
+        );
+        s.set_pack_icon("alpha.zip", None);
+        assert!(s.available[0].icon.is_none());
     }
 
     #[test]
@@ -944,8 +1334,12 @@ mod tests {
         assert_eq!((a.x, a.right()), (854 / 2 - 202, 854 / 2 - 2));
         let b = s.row_rect(PackColumn::Selected, 0);
         assert_eq!((b.x, b.right()), (854 / 2 + 6, 854 / 2 + 206));
-        assert_eq!(a.y, 32 + 4 + HEADER_PADDING);
-        assert_eq!(s.row_rect(PackColumn::Available, 1).y, 85);
+        // Vanilla's lists start at y = 32; the search field moves them down to `LISTS_TOP`.
+        assert_eq!(a.y, LISTS_TOP + 4 + HEADER_PADDING);
+        assert_eq!(
+            s.row_rect(PackColumn::Available, 1).y,
+            LISTS_TOP + 4 + HEADER_PADDING + ROW_HEIGHT
+        );
         assert_eq!(s.lists[0].scrollbar_x(), 854 / 2 - 10);
         assert_eq!(s.lists[1].scrollbar_x(), 854 / 2 + 198);
         assert_eq!(s.done.rect.x, 854 / 2 + 4);
@@ -1014,9 +1408,12 @@ mod tests {
         assert_eq!(list.header_padding, 13);
         assert!(list.has_header);
         assert_eq!(list.content_height(), 6 * ROW_HEIGHT + 13);
-        assert_eq!(list.max_scroll(), 6 * ROW_HEIGHT + 13 - (149 - 32 - 4));
-        assert_eq!(s.row_rect(PackColumn::Available, 0).y, 49);
-        assert_eq!(s.header_position(PackColumn::Available).1, 35);
+        assert_eq!(
+            list.max_scroll(),
+            6 * ROW_HEIGHT + 13 - (149 - LISTS_TOP - 4)
+        );
+        assert_eq!(s.row_rect(PackColumn::Available, 0).y, LISTS_TOP + 4 + 13);
+        assert_eq!(s.header_position(PackColumn::Available).1, LISTS_TOP + 3);
     }
 
     #[test]
@@ -1612,7 +2009,188 @@ mod tests {
         for list in &s.lists {
             let bar = list.scrollbar().expect("six rows plus header overflow");
             assert_eq!(bar.x, list.right - 6);
-            assert_eq!((bar.track_top, bar.track_bottom), (32, 149));
+            assert_eq!((bar.track_top, bar.track_bottom), (LISTS_TOP, 149));
         }
+    }
+
+    // ---- the search field -----------------------------------------------------------------
+
+    fn named(name: &str, description: &str) -> PackEntry {
+        PackEntry::new(name, description, true)
+    }
+
+    fn names(s: &ResourcePacksScreen, column: PackColumn) -> Vec<String> {
+        s.shown(column)
+            .iter()
+            .map(|&i| s.column(column)[i].name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_search_matches_every_word_in_the_name_or_description_whatever_the_case_or_codes() {
+        let pack = named(
+            "Crisp 32x.zip",
+            "\u{a7}6The \u{a7}lcrisp\u{a7}r look, doubled",
+        );
+        assert!(pack_matches(&pack, ""));
+        assert!(pack_matches(&pack, "   "));
+        assert!(pack_matches(&pack, "CRIS"));
+        assert!(pack_matches(&pack, "32X"), "the name");
+        assert!(pack_matches(&pack, "crisp doubled"), "a word from each");
+        assert!(
+            pack_matches(&pack, "the crisp look"),
+            "codes between words are ignored"
+        );
+        assert!(pack_matches(&pack, "\u{a7}6cris"), "and in the query");
+        assert!(
+            !pack_matches(&pack, "crisp pvp"),
+            "every word must be there"
+        );
+        assert!(!pack_matches(&pack, "6the"), "a code's letter is not text");
+    }
+
+    /// The filter hides rows only: a click on a row moves the pack that row shows, the move is
+    /// vanilla's over the whole column, and the settings get the whole selection.
+    #[test]
+    fn the_search_filters_both_columns_and_a_click_moves_the_pack_its_row_shows() {
+        let packs = vec![
+            named("beta.zip", "second"),
+            named("gamma.zip", "third"),
+            named("alpha.zip", "first"),
+            named("delta.zip", "fourth"),
+        ];
+        let mut s = ResourcePacksScreen::new(packs, &["alpha.zip".into(), "delta.zip".into()]);
+        s.init(&ctx(), &Language::new("en_US"));
+        assert_eq!(names(&s, PackColumn::Available), ["beta.zip", "gamma.zip"]);
+
+        // gamma is the second available pack but the first row shown.
+        s.set_search("THIRD");
+        assert_eq!(names(&s, PackColumn::Available), ["gamma.zip"]);
+        assert!(names(&s, PackColumn::Selected).is_empty());
+        let row = s.row_rect(PackColumn::Available, 1);
+        assert_eq!(row, s.lists[0].slot_rect(0));
+        s.mouse_clicked(row.x + 4, row.y + 4, 0);
+        assert_eq!(
+            s.to_settings_order(),
+            ["alpha.zip", "delta.zip", "gamma.zip"],
+            "gamma, on top"
+        );
+        assert_eq!(names(&s, PackColumn::Selected), ["gamma.zip"]);
+        assert!(names(&s, PackColumn::Available).is_empty());
+
+        // Out again: back to the top of the available column, still shown.
+        let row = s.row_rect(PackColumn::Selected, 0);
+        s.mouse_clicked(row.x + 4, row.y + 20, 0);
+        assert_eq!(s.to_settings_order(), ["alpha.zip", "delta.zip"]);
+        assert_eq!(names(&s, PackColumn::Available), ["gamma.zip"]);
+
+        // A search with no result hides everything; clearing it shows everything again.
+        s.set_search("zzz");
+        assert!(names(&s, PackColumn::Available).is_empty());
+        assert!(names(&s, PackColumn::Selected).is_empty());
+        s.set_search("");
+        assert_eq!(names(&s, PackColumn::Available), ["gamma.zip", "beta.zip"]);
+        assert_eq!(
+            names(&s, PackColumn::Selected),
+            ["delta.zip", "alpha.zip", "Default"]
+        );
+        let mut settings = GameSettings::default();
+        s.apply(&mut settings);
+        assert_eq!(settings.resource_packs, ["alpha.zip", "delta.zip"]);
+    }
+
+    #[test]
+    fn typing_edits_the_search_and_escape_clears_it_before_the_screen_closes() {
+        let mut s = ResourcePacksScreen::new(found(), &[]);
+        s.init(&ctx(), &Language::new("en_US"));
+        let mut clipboard = keys::MemoryClipboard::default();
+        let none = Modifiers::NONE;
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert!(
+            !s.key_typed(None, keys::ESCAPE, none, &mut clipboard),
+            "no search: Escape closes the screen"
+        );
+        for c in "Al".chars() {
+            assert!(s.key_typed(Some(c), 0, none, &mut clipboard));
+        }
+        assert_eq!(s.search(), "Al");
+        assert_eq!(names(&s, PackColumn::Available), ["alpha.zip"]);
+        assert!(s.key_typed(None, keys::BACKSPACE, none, &mut clipboard));
+        assert_eq!(s.search(), "A");
+        // Not typed: the section sign and control characters.
+        for c in ['\u{a7}', '\t', '\u{7f}'] {
+            assert!(!s.key_typed(Some(c), 0, none, &mut clipboard), "{c:?}");
+        }
+        assert_eq!(s.search(), "A");
+        // Ctrl+A, then a character replaces the query; Ctrl+V pastes what may be typed.
+        assert!(s.key_typed(Some('\u{1}'), keys::A, ctrl, &mut clipboard));
+        assert!(s.key_typed(Some('o'), 0, none, &mut clipboard));
+        assert_eq!(s.search(), "o");
+        clipboard.set("ld\u{a7}c\n zip");
+        assert!(s.key_typed(Some('\u{16}'), keys::V, ctrl, &mut clipboard));
+        assert_eq!(s.search(), "oldc zip");
+        assert!(names(&s, PackColumn::Available).is_empty());
+        s.set_search(&"x".repeat(60));
+        assert_eq!(s.search().chars().count(), SEARCH_MAX_CHARS);
+        // Escape with a search clears it and keeps the screen; the next one closes it.
+        assert!(s.key_typed(None, keys::ESCAPE, none, &mut clipboard));
+        assert!(!s.searching());
+        assert_eq!(names(&s, PackColumn::Available).len(), 3);
+        assert!(!s.key_typed(None, keys::ESCAPE, none, &mut clipboard));
+    }
+
+    #[test]
+    fn the_cross_clears_the_search_and_the_field_takes_its_clicks() {
+        let mut s = ResourcePacksScreen::new(found(), &[]);
+        s.init(&ctx(), &Language::new("en_US"));
+        s.set_search("beta");
+        let field = s.search_rect;
+        assert!(field.bottom() < LISTS_TOP, "above the lists");
+        assert_eq!(s.mouse_clicked(field.x + 4, field.y + 4, 0), Action::None);
+        assert!(s.searching(), "the field itself keeps the query");
+        let cross = s.search_clear_rect();
+        assert!(field.contains(cross.x, cross.y));
+        s.mouse_clicked(cross.x + cross.width / 2, cross.y + cross.height / 2, 0);
+        assert!(!s.searching());
+        assert_eq!(names(&s, PackColumn::Available).len(), 3);
+    }
+
+    /// The field draws a placeholder while empty, the query once typed, and the cross with it.
+    #[test]
+    fn the_field_draws_its_placeholder_then_the_query_and_the_cross() {
+        let mut s = ResourcePacksScreen::new(found(), &[]);
+        s.init(&ctx(), &Language::new("en_US"));
+        let field = s.search_rect;
+        let draw = |s: &mut ResourcePacksScreen| {
+            let mut d = DrawList::new();
+            s.draw(
+                &mut d,
+                &mut uniform_font(),
+                &ctx(),
+                (0, 0),
+                &Language::new("en_US"),
+            );
+            d.vertices()
+                .iter()
+                .filter(|v| {
+                    v.pos[0] >= field.x as f32
+                        && v.pos[0] <= field.right() as f32
+                        && v.pos[1] >= field.y as f32
+                        && v.pos[1] <= field.bottom() as f32
+                })
+                .count()
+        };
+        let empty = draw(&mut s);
+        assert!(empty > 0, "the pill, the magnifier and the placeholder");
+        s.set_search("beta");
+        let typed = draw(&mut s);
+        assert!(typed > 0);
+        assert_ne!(
+            typed, empty,
+            "the query and the cross instead of the placeholder"
+        );
     }
 }

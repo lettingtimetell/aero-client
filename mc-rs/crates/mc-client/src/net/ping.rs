@@ -10,7 +10,7 @@
 //! can draw.
 
 use std::time::Duration;
-use std::{future::Future, net::SocketAddr, process::Command};
+use std::{future::Future, net::SocketAddr};
 
 use base64::Engine as _;
 use mc_ui::font::component::ChatComponent;
@@ -37,6 +37,17 @@ pub const DEFAULT_SERVER_PORT: i32 = 25_565;
 /// idle `ReadTimeoutHandler`; the outer budget also prevents a resolver/connect attempt or a
 /// fallback socket from surviving forever after the row has stopped being visible.
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a server address waits for its SRV answer (`_minecraft._tcp.<host>`) before taking
+/// vanilla's fallback, the address as typed.
+///
+/// Windows' DNS client asks again 1, 2 and 4 seconds after its first query while no answer has
+/// come (once more at 8, and it gives up at 10). Five seconds covers a working DNS server listed
+/// behind dead ones (a stale VPN adapter's, say) and up to three lost queries in a row, with a
+/// second left for the answer to arrive. The wait holds one of the server list's five pinger slots,
+/// so it is also what a network that never answers SRV queries costs each row: waiting for the
+/// last retry as well would double that, for an answer that only comes after four lost queries.
+const SRV_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The result of Java 1.8.9's `ServerAddress.fromString`, before its optional DNS SRV lookup.
 ///
@@ -718,36 +729,84 @@ where
 
 /// Resolve Minecraft's SRV record through the operating system's DNS client.
 ///
-/// Java 1.8.9 catches every JNDI/DNS failure and keeps the original host and port. Spawning the
-/// platform `nslookup` utility provides the same system-resolver boundary without adding a second
-/// DNS stack or hard-coding a public resolver. Missing utility, timeout/process failure, NXDOMAIN,
-/// and an unparseable response therefore all return `None` and take Java's fallback path.
+/// Java 1.8.9 catches every JNDI/DNS failure and keeps the original host and port, so no record,
+/// a name that doesn't exist, no answer within [`SRV_LOOKUP_TIMEOUT`] and a failed lookup all
+/// return `None` and take Java's fallback path.
 async fn resolve_minecraft_srv(host: &str) -> Option<(String, u16)> {
-    let query = format!("_minecraft._tcp.{host}");
-    let lookup = tokio::task::spawn_blocking(move || {
-        let mut command = Command::new("nslookup");
-        command.arg("-type=SRV").arg(&query);
-        // A console program. Started from the windowed client without this flag, it gets a
-        // console window of its own from Windows: a terminal flashing up on every server-list
-        // ping and every join to a server on the default port.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let output = command.output().ok()?;
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-        parse_nslookup_srv(&text)
-    });
-    tokio::time::timeout(Duration::from_secs(3), lookup)
-        .await
-        .ok()?
-        .ok()
-        .flatten()
+    srv_lookup_with(host, system_srv_lookup, SRV_LOOKUP_TIMEOUT).await
 }
 
+/// [`resolve_minecraft_srv`] with its blocking lookup (given the query name, the target and port
+/// of the record vanilla picks) and its wait as parameters.
+async fn srv_lookup_with<L>(host: &str, lookup: L, limit: Duration) -> Option<(String, u16)>
+where
+    L: FnOnce(String) -> Option<(String, u16)> + Send + 'static,
+{
+    // java: `ServerAddress.getServerAddress` gives the host to JNDI's DNS client, whose names
+    // refuse a character above U+00FF ("two-byte char") and carry Latin-1 ones as raw octets, a
+    // name no DNS registry serves: a host that isn't ASCII always takes the fallback there.
+    if !host.is_ascii() {
+        return None;
+    }
+    let query = format!("_minecraft._tcp.{host}");
+    // Off the runtime's workers: the system's DNS client blocks the thread that asks.
+    let lookup = tokio::task::spawn_blocking(move || lookup(query));
+    match tokio::time::timeout(limit, lookup).await {
+        Ok(Ok(Some((target, port)))) => Some((jndi_srv_target(&target), port)),
+        Ok(_) => None,
+        Err(_) => {
+            tracing::warn!(
+                host,
+                ?limit,
+                "no SRV answer in time; using the address as typed"
+            );
+            None
+        }
+    }
+}
+
+/// One SRV lookup through Windows' own DNS client (`DnsQuery_W`): the resolver every other
+/// program uses, with the network adapters' DNS servers, their retries and the system's cache.
+#[cfg(windows)]
+fn system_srv_lookup(query: String) -> Option<(String, u16)> {
+    match mc_shell::dns::srv_records(&query) {
+        Ok(records) => vanilla_srv_choice(records),
+        Err(error) => {
+            tracing::debug!(query, %error, "no SRV record");
+            None
+        }
+    }
+}
+
+/// One SRV lookup through the `nslookup` program, which asks the system's DNS servers.
+#[cfg(not(windows))]
+fn system_srv_lookup(query: String) -> Option<(String, u16)> {
+    let output = std::process::Command::new("nslookup")
+        .arg("-type=SRV")
+        .arg(&query)
+        .output()
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    parse_nslookup_srv(&text)
+}
+
+/// Vanilla 1.8.9's pick from an SRV answer: `attributes.get("srv").get()`, the first record as the
+/// answer lists it, with neither RFC 2782's priority order nor its weighted choice.
+#[cfg(any(windows, test))]
+fn vanilla_srv_choice(records: Vec<mc_shell::dns::SrvRecord>) -> Option<(String, u16)> {
+    let first = records.into_iter().next()?;
+    Some((first.target, first.port))
+}
+
+/// An SRV target as JNDI writes it, the text vanilla connects to and puts in the handshake: fully
+/// qualified, so ending in the root's dot (`.` alone for the root itself). Windows' DNS client
+/// leaves the dot off; BIND's `nslookup` prints it.
+fn jndi_srv_target(target: &str) -> String {
+    format!("{}.", target.strip_suffix('.').unwrap_or(target))
+}
+
+#[cfg(any(not(windows), test))]
 fn parse_nslookup_srv(output: &str) -> Option<(String, u16)> {
     let lines: Vec<&str> = output.lines().collect();
 
@@ -1834,6 +1893,171 @@ _minecraft._tcp.example.test SRV service location:
             None,
             "Java's catch(Throwable) falls back; it does not scan for a later usable value"
         );
+    }
+
+    #[test]
+    fn the_dns_clients_answer_gives_vanillas_first_record_without_rfc_reselection() {
+        let record = |priority, weight, port, target: &str| mc_shell::dns::SrvRecord {
+            priority,
+            weight,
+            port,
+            target: target.to_owned(),
+        };
+        // As with the nslookup text above: the answer's order is binding, so neither a lower
+        // priority nor a heavier weight later in it wins.
+        assert_eq!(
+            vanilla_srv_choice(vec![
+                record(20, 0, 25_570, "first.example"),
+                record(0, 100, 25_571, "tempting.example"),
+            ]),
+            Some(("first.example".to_owned(), 25_570))
+        );
+        assert_eq!(vanilla_srv_choice(Vec::new()), None);
+    }
+
+    #[test]
+    fn srv_targets_end_in_the_root_dot_as_jndi_writes_them() {
+        for (target, jndi) in [
+            ("mc.example.test", "mc.example.test."),
+            ("mc.example.test.", "mc.example.test."),
+            ("", "."),
+            (".", "."),
+        ] {
+            assert_eq!(jndi_srv_target(target), jndi, "{target:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_srv_lookup_asks_for_the_minecraft_service_and_answers_with_jndis_target() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observer = asked.clone();
+        let found = srv_lookup_with(
+            "example.test",
+            move |query| {
+                observer.lock().unwrap().push(query);
+                Some(("target.example.test".to_owned(), 25_570))
+            },
+            SRV_LOOKUP_TIMEOUT,
+        )
+        .await;
+        assert_eq!(found, Some(("target.example.test.".to_owned(), 25_570)));
+        assert_eq!(&*asked.lock().unwrap(), &["_minecraft._tcp.example.test"]);
+
+        let missing = srv_lookup_with("example.test", |_| None, SRV_LOOKUP_TIMEOUT).await;
+        assert_eq!(missing, None);
+        let failed = srv_lookup_with(
+            "example.test",
+            |_: String| -> Option<(String, u16)> { panic!("a lookup that fails hard") },
+            SRV_LOOKUP_TIMEOUT,
+        )
+        .await;
+        assert_eq!(failed, None, "a lookup that panics takes the fallback too");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_isnt_ascii_takes_the_fallback_without_a_lookup() {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for host in ["ma\u{f1}ana.example", "manana.example"] {
+            let observer = asked.clone();
+            let found = srv_lookup_with(
+                host,
+                move |_| {
+                    observer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(("target.example.test".to_owned(), 25_570))
+                },
+                SRV_LOOKUP_TIMEOUT,
+            )
+            .await;
+            assert_eq!(found.is_some(), host.is_ascii(), "{host:?}");
+        }
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the ASCII host is looked up"
+        );
+    }
+
+    /// The `nslookup` program this replaced had three seconds, and on many home networks it
+    /// needs longer (before its query it looks up its DNS server's own name, which many routers
+    /// never answer); the address then silently fell back to the one typed. An answer that comes
+    /// later than that is used now.
+    #[tokio::test]
+    async fn an_srv_answer_slower_than_the_old_three_seconds_is_used() {
+        let started = std::time::Instant::now();
+        let found = srv_lookup_with(
+            "example.test",
+            |_| {
+                std::thread::sleep(Duration::from_millis(3_500));
+                Some(("target.example.test".to_owned(), 25_570))
+            },
+            SRV_LOOKUP_TIMEOUT,
+        )
+        .await;
+        assert_eq!(found, Some(("target.example.test.".to_owned(), 25_570)));
+        assert!(started.elapsed() >= Duration::from_millis(3_500));
+    }
+
+    #[tokio::test]
+    async fn an_srv_lookup_that_never_answers_takes_the_fallback_at_its_limit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let found = srv_lookup_with(
+            "example.test",
+            move |_| {
+                let _ = held.recv();
+                Some(("late.example.test".to_owned(), 25_570))
+            },
+            Duration::from_millis(100),
+        )
+        .await;
+        let waited = started.elapsed();
+        drop(release);
+        assert_eq!(found, None);
+        assert!(waited < Duration::from_millis(1_500), "{waited:?}");
+    }
+
+    /// Each lookup has a thread of its own, so the server list's rows never queue behind each
+    /// other's slow lookups (the list itself pings five rows at a time, as vanilla does).
+    #[tokio::test]
+    async fn slow_srv_lookups_run_side_by_side() {
+        let started = std::time::Instant::now();
+        let lookups: Vec<_> = (0..16)
+            .map(|row| {
+                tokio::spawn(async move {
+                    srv_lookup_with(
+                        &format!("row{row}.example.test"),
+                        |_| {
+                            std::thread::sleep(Duration::from_millis(300));
+                            Some(("target.example.test".to_owned(), 25_570))
+                        },
+                        SRV_LOOKUP_TIMEOUT,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        for lookup in lookups {
+            assert!(lookup.await.expect("lookup task").is_some());
+        }
+        // One after another, they would take 4.8 seconds.
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(2_400), "{elapsed:?}");
+    }
+
+    /// A real lookup through the system's DNS client (DNS only: nothing connects). Run it by hand
+    /// with a server name that publishes a `_minecraft._tcp` SRV record in `MC_SRV_TEST_HOST`:
+    /// `cargo test -p mc-client --lib net::ping::tests::real_dns -- --ignored`.
+    #[tokio::test]
+    #[ignore = "asks the network's DNS servers"]
+    async fn real_dns_resolves_a_published_minecraft_srv_record() {
+        let name = std::env::var("MC_SRV_TEST_HOST")
+            .expect("MC_SRV_TEST_HOST: a server name that publishes an SRV record");
+        let (host, port) = resolve_server_address(&name)
+            .await
+            .expect("a valid address");
+        // The fallback would be the address as typed, without the trailing dot.
+        assert!(host.ends_with('.'), "{host}");
+        assert_ne!(port, 0);
     }
 
     /// **Regression test for a bug a real server found.**

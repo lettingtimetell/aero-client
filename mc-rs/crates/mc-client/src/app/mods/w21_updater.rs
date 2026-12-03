@@ -171,12 +171,35 @@ impl UpdateUi {
     }
 }
 
+/// The card's generation while it shows a card of the client's own (`sync_notice`'s `other`):
+/// the updater's generations, counted from 1, never reach it.
+pub(crate) const OTHER_CARD: u64 = u64::MAX;
+
+/// Give the card the updater's `view` as of `generation`, or `other` while the updater has
+/// nothing to say. Cloned only when the card changes.
+fn show(
+    notice: &mut UpdateNotice,
+    generation: u64,
+    view: Option<&NoticeView>,
+    other: Option<&NoticeView>,
+) {
+    let (generation, view) = match (view, other) {
+        (None, Some(other)) => (OTHER_CARD, Some(other)),
+        (view, _) => (generation, view),
+    };
+    if notice.generation() != generation {
+        notice.set_view(generation, view.cloned());
+    }
+}
+
 /// Bring the title screen's update card up to date (title-screen
-/// frames only; see the module docs for the cost).
+/// frames only; see the module docs for the cost). `other` is a card of the client's own (the
+/// Graphics API's, `graphics_api.rs`), shown while the updater has nothing to say.
 pub(crate) fn sync_notice(
     ui: &mut UpdateUi,
     notice: &mut UpdateNotice,
     settings: &mc_mods::ModSettings,
+    other: Option<&NoticeView>,
 ) {
     ui.follow_setting(settings);
     #[cfg(test)]
@@ -188,9 +211,7 @@ pub(crate) fn sync_notice(
         return;
     }
     let Some(updater) = ui.updater.as_ref() else {
-        if notice.generation() != 0 {
-            notice.set_view(0, None);
-        }
+        show(notice, 0, None, other);
         return;
     };
     let generation = updater.generation();
@@ -203,9 +224,7 @@ pub(crate) fn sync_notice(
         ui.rebuild_view(&status, can_install);
         ui.status = Some(status);
     }
-    if notice.generation() != ui.view_generation {
-        notice.set_view(ui.view_generation, ui.view.clone());
-    }
+    show(notice, ui.view_generation, ui.view.as_ref(), other);
     if let Some((done, total)) = progress {
         notice.set_progress(done, total);
     }
@@ -241,9 +260,15 @@ impl Client {
         if !screen.notice.has_press() {
             return None;
         }
+        let other = screen.notice.generation() == OTHER_CARD;
         if let Some(clicked) = screen.notice.mouse_released(x, y, button) {
             self.play_button_press();
-            self.upd_clicked(clicked);
+            if other {
+                // The client's own card has one button, OK.
+                self.graphics_api.dismiss_notice();
+            } else {
+                self.upd_clicked(clicked);
+            }
         }
         Some(true)
     }
@@ -542,9 +567,36 @@ mod tests {
         assert!(settings.bool("aero_title", CHECK_OPTION));
         let mut ui = UpdateUi::default();
         let mut notice = UpdateNotice::default();
-        sync_notice(&mut ui, &mut notice, &settings);
+        sync_notice(&mut ui, &mut notice, &settings, None);
         assert!(ui.updater.is_none());
         assert!(ui.unavailable);
         assert_eq!(notice.generation(), 0);
+    }
+
+    /// A card of the client's own (the Graphics API's) shows while the updater has nothing to
+    /// say, gives way to the updater's card, and comes back after it.
+    #[test]
+    fn the_clients_own_card_shows_while_the_updater_says_nothing() {
+        let mut notice = UpdateNotice::default();
+        let own = NoticeView {
+            title: "DirectX 12 couldn't start on this PC".to_owned(),
+            detail: String::new(),
+            progress: false,
+            buttons: vec![NoticeButton::Ok],
+        };
+        show(&mut notice, 0, None, None);
+        assert_eq!(notice.generation(), 0, "nothing at all");
+        show(&mut notice, 0, None, Some(&own));
+        assert_eq!(notice.generation(), OTHER_CARD);
+        let update = NoticeView {
+            title: "Aero Client 9.9.9 is available".to_owned(),
+            ..own.clone()
+        };
+        show(&mut notice, 5, Some(&update), Some(&own));
+        assert_eq!(notice.generation(), 5, "the updater's card wins");
+        show(&mut notice, 6, None, Some(&own));
+        assert_eq!(notice.generation(), OTHER_CARD, "and gives the place back");
+        show(&mut notice, 6, None, None);
+        assert_eq!(notice.generation(), 6, "closed: the updater's (empty) card");
     }
 }

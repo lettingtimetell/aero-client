@@ -107,10 +107,20 @@ pub const CHECK_FOR_UPDATES: OptionDescriptor = OptionDescriptor {
     label: "Check for updates",
     kind: OptionKind::Toggle,
     default: OptionValue::Bool(true),
-    description: "Look for a new Aero Client version on GitHub when the title screen opens (at \
-                  most every 6 hours) and show it at the bottom left. Nothing is downloaded \
-                  unless you click Update.",
+    description: UPDATES_DESCRIPTION,
 };
+
+/// [`CHECK_FOR_UPDATES`]'s description.
+#[cfg(windows)]
+const UPDATES_DESCRIPTION: &str = "Look for a new Aero Client version on GitHub when the title \
+                                   screen opens (at most every 6 hours) and show it at the bottom \
+                                   left. Nothing is downloaded unless you click Update.";
+
+/// Elsewhere only the Windows package updates itself (`mc_update::install`), and the option says
+/// so rather than promise a check that never happens.
+#[cfg(not(windows))]
+const UPDATES_DESCRIPTION: &str = "Windows only for now: this version never checks for updates. \
+                                   New versions are on Aero Client's releases page on GitHub.";
 
 #[cfg(test)]
 mod tests {

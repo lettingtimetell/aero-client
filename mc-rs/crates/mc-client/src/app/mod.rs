@@ -47,6 +47,8 @@ pub mod interact;
 pub mod loading;
 // 1.7.10 sessions: the local player's own skin and cape.
 pub(crate) mod own_profile_v5;
+// The Resource Packs screen's rows and icons, read off the game thread.
+pub(crate) mod pack_list;
 pub mod particles;
 // 1.7.10 sessions: the particle range gate (origin and exemptions).
 mod particles_v5;

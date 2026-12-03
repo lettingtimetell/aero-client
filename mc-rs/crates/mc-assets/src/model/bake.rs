@@ -1299,6 +1299,35 @@ pub fn reinstall_keyed(assets: BakedAssets, key: Option<String>) -> u64 {
     generation
 }
 
+/// The bake published under `key` by an earlier install or reload, if any; nothing changes.
+#[must_use]
+pub fn published_bake(key: &str) -> Option<&'static BakedAssets> {
+    REGISTRY.published_under(key)
+}
+
+/// Publish again the bake (and its item models) an earlier install or reload published under
+/// `key`, and return it; `None`, changing nothing, when there is none. A reload back to a pack
+/// stack used earlier in the run needs no new bake: [`reinstall_keyed`] would only drop it for
+/// the earlier one.
+pub fn reinstall_published(key: &str) -> Option<&'static BakedAssets> {
+    let assets = REGISTRY.republish(key)?;
+    if !super::item::republish_item_models(key) {
+        // The first bake of a run publishes its item models without a key (`bake_all` installs
+        // them on its way out, and `install` is first-wins): publish the bake's own, as
+        // `reinstall_keyed` does, under the key from now on.
+        let missing_uv = assets
+            .sprites
+            .get(&missing_texture_location())
+            .map_or(UvRect::FULL, |sprite| sprite.uv);
+        super::item::reinstall_item_models_keyed(
+            assets.item_models.clone(),
+            missing_item_model(missing_uv),
+            Some(key.to_owned()),
+        );
+    }
+    Some(assets)
+}
+
 /// How many baked-asset sets the registry has published, and so keeps
 /// (each is leaked; see [`super::HotSwap`]).
 #[must_use]

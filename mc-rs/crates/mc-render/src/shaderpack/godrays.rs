@@ -131,7 +131,8 @@ impl LightRays {
     /// The shader source.
     pub const WGSL: &'static str = include_str!("godrays.wgsl");
 
-    /// Build the pipelines. Targets come on the first [`LightRays::record`].
+    /// Build the pipelines. Targets come on the first [`LightRays::prepare`] or
+    /// [`LightRays::record`].
     #[must_use]
     pub fn new(gpu: &Gpu) -> LightRays {
         let device = &gpu.device;
@@ -251,14 +252,11 @@ impl LightRays {
         self.records
     }
 
-    /// Record the mask and both blurs for a frame of size `full`. Reads the shared depth buffer.
-    pub fn record(
-        &mut self,
-        gpu: &Gpu,
-        enc: &mut wgpu::CommandEncoder,
-        full: (u32, u32),
-        params: &RaysParams,
-    ) {
+    /// Make the targets (and their bind groups) for a frame of size `full` now, if the ones held
+    /// do not fit it, without recording anything. A pack calls it every frame its rays are
+    /// switched on, light on screen or not, so the frame the light first comes into view only
+    /// records: making the targets there cost a frame spike mid-game, on a flick toward the sun.
+    pub fn prepare(&mut self, gpu: &Gpu, full: (u32, u32)) {
         let depth = gpu.depth_texture();
         let fits = self
             .targets
@@ -267,7 +265,24 @@ impl LightRays {
         if !fits {
             self.targets = Some(self.make_targets(gpu, full));
         }
-        let targets = self.targets.as_ref().expect("built above");
+    }
+
+    /// Whether the targets exist (after a [`LightRays::prepare`] or [`LightRays::record`]).
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.targets.is_some()
+    }
+
+    /// Record the mask and both blurs for a frame of size `full`. Reads the shared depth buffer.
+    pub fn record(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        full: (u32, u32),
+        params: &RaysParams,
+    ) {
+        self.prepare(gpu, full);
+        let targets = self.targets.as_ref().expect("prepared above");
         let uniform = RaysUniform {
             sun: [
                 params.light_uv.x,

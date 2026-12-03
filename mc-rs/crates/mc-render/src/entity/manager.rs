@@ -1499,17 +1499,47 @@ impl RenderManager {
         }
     }
 
+    /// `LayerDeadmau5Head`'s own yaw `f` for [`Self::emit_deadmau5_ears`], in degrees: the entity's
+    /// `rotationYaw` minus its `renderYawOffset`, each lerped between its two tick samples.
+    ///
+    /// java: the layer lerps both plainly, after `EntityLivingBase.onUpdate` has moved each
+    /// previous sample to within half a turn of the current one; [`interpolate_rotation`] is that
+    /// lerp (at most whole turns away from it, which is the same rotation).
+    ///
+    /// [`interpolate_rotation`]: super::anim::interpolate_rotation
+    #[must_use]
+    pub fn deadmau5_layer_yaw(
+        prev_yaw: f32,
+        yaw: f32,
+        prev_body_yaw: f32,
+        body_yaw: f32,
+        partial_ticks: f32,
+    ) -> f32 {
+        super::anim::interpolate_rotation(prev_yaw, yaw, partial_ticks)
+            - super::anim::interpolate_rotation(prev_body_yaw, body_yaw, partial_ticks)
+    }
+
     /// Emits the two skin-textured ears from `LayerDeadmau5Head`.
     ///
-    /// Java draws `ModelPlayer.bipedDeadmau5Head` twice from the already-established player
-    /// body matrix.  The layer first follows the interpolated head yaw/pitch, translates one
-    /// ear to either side and up, then cancels those rotations before rendering the flat box at
-    /// `4/3` scale.  The account-name, loaded-skin and invisibility gates belong to the client
-    /// caller because this geometry manager deliberately has no profile state.
+    /// java: `LayerDeadmau5Head.doRenderLayer` draws `ModelPlayer.bipedDeadmau5Head` twice from
+    /// the already-established player body matrix. For each ear it rotates by the layer's yaw
+    /// `f` and the pitch `f1`, moves to one side and up, rotates back by both and scales by
+    /// `4/3`: that only places the ear. `ModelPlayer.renderDeadmau5Head` then copies the posed
+    /// head's angles and pivot onto the ear (`copyModelAngles`), zeroes the pivot's X and Y and
+    /// renders it, so `ModelRenderer.render` turns the flat box by the head's yaw and pitch.
+    /// Without that last turn the ears kept facing the body's way while the head turned.
+    ///
+    /// `layer_yaw` is the layer's own `f`, in degrees: `rotationYaw` minus `renderYawOffset`,
+    /// each lerped plainly between its two tick samples. It places the ears; the head angles
+    /// that turn them come from `params` (`netHeadYaw`, from `rotationYawHead`). The two agree
+    /// unless the entity's yaw and its head yaw differ, as a remote player's do mid-turn. The
+    /// account-name, loaded-skin and invisibility gates belong to the client caller because
+    /// this geometry manager deliberately has no profile state.
     pub fn emit_deadmau5_ears(
         &mut self,
         kind: ModelKind,
         params: &AnimParams,
+        layer_yaw: f32,
         base: Mat4,
         out: &mut Vec<EntityVertex>,
     ) {
@@ -1518,12 +1548,21 @@ impl RenderManager {
         }
 
         let model = self.layer_model_mut(kind, 0.0);
-        let Some(ear) = model.model().find("deadmau5") else {
+        // java: the layer reads the main model, which `RendererLivingEntity.doRender` posed for
+        // this entity with these arguments before drawing it. Of that pose the ear takes only the
+        // head's angles and pivot.
+        model.set_rotation_angles(params);
+        let parts = model.model_mut();
+        let (Some(head), Some(ear)) = (parts.find("head"), parts.find("deadmau5")) else {
             return;
         };
-        model.model_mut().get_mut(ear).show_model = true;
+        parts.copy_angles(head, ear);
+        let ear_part = parts.get_mut(ear);
+        ear_part.rotation_point[0] = 0.0;
+        ear_part.rotation_point[1] = 0.0;
+        ear_part.show_model = true;
 
-        let yaw = params.net_head_yaw.to_radians();
+        let yaw = layer_yaw.to_radians();
         let pitch = params.head_pitch.to_radians();
         for side in [-1.0_f32, 1.0] {
             let matrix = base
@@ -2142,7 +2181,13 @@ mod tests {
         let mut manager = RenderManager::new();
         let mut params = AnimParams::still();
         let mut neutral = Vec::new();
-        manager.emit_deadmau5_ears(ModelKind::Player, &params, Mat4::IDENTITY, &mut neutral);
+        manager.emit_deadmau5_ears(
+            ModelKind::Player,
+            &params,
+            0.0,
+            Mat4::IDENTITY,
+            &mut neutral,
+        );
 
         // One one-cube ModelRenderer is six quads / twelve triangles / 36 vertices. Java calls
         // renderDeadmau5Head exactly twice, once at each 0.375-block X offset.
@@ -2184,13 +2229,66 @@ mod tests {
         params.net_head_yaw = 37.0;
         params.head_pitch = -21.0;
         let mut looking = Vec::new();
-        manager.emit_deadmau5_ears(ModelKind::PlayerSlim, &params, Mat4::IDENTITY, &mut looking);
+        manager.emit_deadmau5_ears(
+            ModelKind::PlayerSlim,
+            &params,
+            params.net_head_yaw,
+            Mat4::IDENTITY,
+            &mut looking,
+        );
         assert_eq!(looking.len(), 72);
         assert_ne!(looking[0].pos, neutral[0].pos);
 
         let mut non_player = Vec::new();
-        manager.emit_deadmau5_ears(ModelKind::Zombie, &params, Mat4::IDENTITY, &mut non_player);
+        manager.emit_deadmau5_ears(
+            ModelKind::Zombie,
+            &params,
+            params.net_head_yaw,
+            Mat4::IDENTITY,
+            &mut non_player,
+        );
         assert!(non_player.is_empty());
+    }
+
+    /// Bug report: "deadmau5 ears are diagonal". java: `ModelPlayer.renderDeadmau5Head`
+    /// copies the head's angles onto the ear, so each flat ear turns with the head: the ear is
+    /// a 6x6x1 box, thin along the head's own Z. Without the copy, a head turned to the side
+    /// kept both ears facing the body's way.
+    #[test]
+    fn deadmau5_ears_turn_with_the_head() {
+        // Each ear's size along X, Y and Z.
+        fn extents(ear: &[EntityVertex]) -> [f32; 3] {
+            std::array::from_fn(|axis| {
+                let values = ear.iter().map(|vertex| vertex.pos[axis]);
+                let max = values.clone().fold(f32::MIN, f32::max);
+                let min = values.fold(f32::MAX, f32::min);
+                max - min
+            })
+        }
+        let wide = 6.0 * 0.0625 * 4.0 / 3.0;
+        let thin = 0.0625 * 4.0 / 3.0;
+        let close = |got: [f32; 3], want: [f32; 3], what: &str| {
+            for axis in 0..3 {
+                assert!(
+                    (got[axis] - want[axis]).abs() < 1.0e-5,
+                    "{what}: extents {got:?}, want {want:?}"
+                );
+            }
+        };
+        let mut manager = RenderManager::new();
+        let mut params = AnimParams::still();
+        for (yaw, pitch, want, what) in [
+            (0.0, 0.0, [wide, wide, thin], "straight ahead"),
+            (90.0, 0.0, [thin, wide, wide], "head turned a quarter"),
+            (0.0, 90.0, [wide, thin, wide], "looking straight down"),
+        ] {
+            params.net_head_yaw = yaw;
+            params.head_pitch = pitch;
+            let mut out = Vec::new();
+            manager.emit_deadmau5_ears(ModelKind::Player, &params, yaw, Mat4::IDENTITY, &mut out);
+            close(extents(&out[..36]), want, what);
+            close(extents(&out[36..]), want, what);
+        }
     }
 
     /// Exercises the public renderer dispatch rather than merely comparing the object helper:

@@ -389,6 +389,9 @@ impl Client {
             // The browser's "This leaves mc.example.net".
             let server = self.current_server_address.clone().unwrap_or_default();
             screen.set_in_game(server);
+        } else if self.replay_is_active() {
+            // Over the replay being watched: watching or exporting another one leaves it.
+            screen.set_over_replay();
         }
         // The order and view the player left it in, and (this session) the
         // folders it showed.
@@ -497,6 +500,10 @@ impl Client {
             return true;
         }
         overlay.key(press.lwjgl, press.typed, press.mods, now);
+        // Esc asks before leaving: the question needs the pointer, so the free camera lands.
+        if overlay.leaving() {
+            self.tw_view.flying = false;
+        }
         true
     }
 
@@ -526,12 +533,13 @@ impl Client {
         // The free camera: hold the right button to look around and fly.
         if button == 1 {
             let free = self.replay_camera_mode() == ReplayCameraMode::Free;
-            let exporting = self
+            // Not under the export window or the question before leaving.
+            let busy = self
                 .tw_view
                 .overlay
                 .as_ref()
-                .is_some_and(ReplayViewerOverlay::exporting);
-            self.tw_view.flying = pressed && free && !exporting;
+                .is_some_and(|overlay| overlay.exporting() || overlay.leaving());
+            self.tw_view.flying = pressed && free && !busy;
             return true;
         }
         let Ok(button) = u8::try_from(button) else {
@@ -1552,11 +1560,30 @@ mod client_tests {
         client.handle_screen_input(&mut input, SIZE.0, SIZE.1);
         assert!(client.tw_view.flying);
         assert!(!client.reconcile_cursor_grab(&mut input, SIZE.0, SIZE.1));
+        // Space flies it up, and never plays the replay; K still does.
+        client.build_ui(&gpu, 0.0);
+        key(&mut client, KeyCode::Space, Some(' '));
+        client.build_ui(&gpu, 0.0);
+        assert!(!client.replay_is_playing(), "Space in the free camera");
+        key(&mut client, KeyCode::KeyK, Some('k'));
+        client.build_ui(&gpu, 0.0);
+        assert!(client.replay_is_playing(), "K plays");
+        key(&mut client, KeyCode::KeyK, Some('k'));
+        client.build_ui(&gpu, 0.0);
         input.on_mouse_button(MouseButton::Right, false);
         client.handle_screen_input(&mut input, SIZE.0, SIZE.1);
         assert!(client.reconcile_cursor_grab(&mut input, SIZE.0, SIZE.1));
-        // Esc leaves the replay, back to the browser on it.
+        // Esc asks before leaving (the replay stays open); Esc again is No, Enter is Yes:
+        // back to the browser on the replay.
         key(&mut client, KeyCode::Escape, None);
+        client.build_ui(&gpu, 0.0);
+        assert!(client.replay_is_active(), "Esc only asks");
+        key(&mut client, KeyCode::Escape, None);
+        client.build_ui(&gpu, 0.0);
+        assert!(client.replay_is_active(), "No: still watching");
+        key(&mut client, KeyCode::Escape, None);
+        client.build_ui(&gpu, 0.0);
+        key(&mut client, KeyCode::Enter, None);
         client.build_ui(&gpu, 0.0);
         assert!(!client.replay_is_active(), "the replay closed");
         assert!(
@@ -1569,6 +1596,44 @@ mod client_tests {
             _ => None,
         };
         assert_eq!(selected, Some(id_of(&path)), "on the replay just watched");
+    }
+
+    /// The browser opened over a replay being watched (the Replay mod's "Replay viewer: Open")
+    /// asks for a second click before Watch leaves that replay, as it does in game.
+    #[test]
+    fn the_browser_over_a_replay_asks_before_leaving_it() {
+        let Some(gpu) = gpu(SIZE) else { return };
+        let Some((mut client, dir)) = offline_client() else {
+            return;
+        };
+        write_replay(dir.path(), "game", "SkyWars", false);
+        let mut phases = PhaseList::new();
+        client.install(&gpu, &mut phases, SIZE.0, SIZE.1);
+        client.open_replay_browser();
+        wait_for_listing(&mut client, &gpu);
+        key(&mut client, KeyCode::Enter, None);
+        client.build_ui(&gpu, 0.0);
+        assert!(client.replay_is_active(), "watching");
+        client.ui = Ui::InGame;
+        client.open_replay_browser();
+        wait_for_listing(&mut client, &gpu);
+        key(&mut client, KeyCode::Enter, None);
+        client.build_ui(&gpu, 0.0);
+        let Ui::ReplayBrowser(screen) = &client.ui else {
+            panic!("still the browser");
+        };
+        assert_eq!(
+            screen.message(),
+            Some("This leaves the replay you are watching \u{b7} click again to go ahead")
+        );
+        assert!(client.replay_is_active(), "the replay is still open");
+        key(&mut client, KeyCode::Enter, None);
+        client.build_ui(&gpu, 0.0);
+        assert!(
+            client.replay_is_active(),
+            "the second Enter watches it again"
+        );
+        assert!(client.tw_view.overlay.is_some());
     }
 
     /// The Folders view through the real client: real files in a folder

@@ -17,12 +17,24 @@ const AUDIO_CHUNK_FRAMES: u64 = 4096;
 /// Video frames a hardware encoder may hold (handed to Media Foundation, not yet
 /// encoded) before the encoder thread waits to hand it the next one. See [`EncoderPace`].
 const PACE_FRAMES: u64 = 8;
-/// How long the encoder may finish no frame at all while it holds its limit
-/// before the wait gives up and lets it hold twice as many: an encoder that needs more frames in
-/// hand before it outputs one costs this wait once per doubling, never a stall.
+/// Video frames Windows' software encoder ("Processor only") may hold. It works on many frames at
+/// once and outputs nothing until it holds 18 (measured at 720p and 1080p, 60 and 360 fps, on a
+/// 16-thread processor, also with the process held to 4 of them); with 20 to 32 it runs at full
+/// speed (`examples/queue_probe.rs`). A processor that makes it need more costs one doubling.
+const SOFTWARE_PACE_FRAMES: u64 = 32;
+/// How long the encoder may finish no frame at all while it holds its limit,
+/// before its first frame of the file, until the wait gives up and lets it hold twice as many: an
+/// encoder that needs more frames in hand before it outputs one costs this wait once per
+/// doubling, never a stall.
 const PACE_STALL: Duration = Duration::from_millis(250);
-/// Above this many frames the pacing stops for the file, and the sink writer's
-/// own throttling is left alone (as before this pacing existed).
+/// The same once the encoder has output frames: a slow encoder (4K on the processor) can go this
+/// long between frames without being handed more of them.
+const PACE_STALL_STEADY: Duration = Duration::from_secs(2);
+/// The raw frames held inside Media Foundation are kept under this many bytes (never fewer than
+/// [`PACE_MAX_FRAMES`] frames): the limit doubles up to it, and past it the pacing stops for the
+/// file and the sink writer's own throttling is left alone (as before this pacing existed).
+const PACE_MAX_BYTES: u64 = 1 << 30;
+/// The limit may always double up to this many frames.
 const PACE_MAX_FRAMES: u64 = 64;
 /// How often the wait looks at the encoder.
 const PACE_POLL: Duration = Duration::from_micros(500);
@@ -303,6 +315,7 @@ impl Worker {
     ) -> Result<EncodeSummary, VideoError> {
         let frame_rate = config.frame_rate;
         let audio_config = config.audio;
+        let frame_bytes = config.nv12_frame_bytes();
         let mut writer = match Mp4Writer::create(config) {
             Ok(writer) => {
                 let _ = ready.send(Ok(writer.info().clone()));
@@ -316,8 +329,8 @@ impl Worker {
         drop(ready);
         let mut audio = audio_config.map(|_| audio.unwrap_or_else(|| Box::new(SilentAudio)));
         let mut pcm = Vec::new();
-        // A hardware encoder gets its frames at its own pace (`EncoderPace`).
-        let mut pace = EncoderPace::new(writer.info().hardware);
+        // The encoder gets its frames at its own pace (`EncoderPace`).
+        let mut pace = EncoderPace::new(writer.info().hardware, frame_bytes);
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
@@ -368,8 +381,8 @@ impl Worker {
     }
 }
 
-/// Hands a hardware encoder its frames one at a time,
-/// at the pace it encodes them.
+/// Hands the encoder its frames one at a time, at the
+/// pace it encodes them.
 ///
 /// Media Foundation's sink writer has a throttle of its own, but a deep one with hysteresis
 /// (measured with NVIDIA's encoder and Windows' software one, `examples/sink_probe.rs`): it takes
@@ -382,58 +395,112 @@ impl Worker {
 /// The encoder gets the same frames with the same times in the same order: only when it is
 /// handed them changes.
 ///
-/// The sink writer's throttle stays on as the safety net. Windows' software encoder outputs in
-/// large batches and nothing for its first hundred-odd frames, so it is not paced ("Processor
-/// only" is exactly as before); an encoder that outputs nothing until it holds more than
-/// [`PACE_FRAMES`] gets twice as many after [`PACE_STALL`], and the pacing stops for the file
-/// past [`PACE_MAX_FRAMES`]. `MC_W19_R1_ENCODER_PACE=0` (read once) switches it off.
+/// The sink writer's throttle stays on as the safety net. An encoder that outputs nothing until
+/// it holds more than its limit gets twice as many after [`PACE_STALL`] (before its first frame)
+/// or [`PACE_STALL_STEADY`] (after it), and the pacing stops for the file past
+/// [`PACE_MAX_BYTES`] of frames. `MC_W19_R1_ENCODER_PACE=0` (read once) switches it off.
+///
+/// # Windows' software encoder
+///
+/// "Processor only" is paced too, at [`SOFTWARE_PACE_FRAMES`]. The sink writer's throttle counts
+/// video *time*, not frames, so without this the software encoder was handed 2.3 s of frames at
+/// any frame rate: 827 frames (2.6 GB) at 1080p and 360 fps, measured, and by the same 2.3 s
+/// about 4,600 (14 GB) at 2000 fps or 28 GB at 4K and 1000 fps. An export at a high rate filled
+/// the PC's memory, Windows paged it out and in, and the export crawled. With the limit the
+/// software encoder holds what it needs to work (about 850 MB of its own at 1080p, whatever the
+/// frame rate) plus 32 frames, at the same speed.
 struct EncoderPace {
     /// Frames the encoder may hold; `None`: not pacing.
     limit: Option<u64>,
+    /// The limit doubles up to this many frames; past it the pacing stops.
+    most: u64,
+    /// How long the encoder may output nothing while it holds the limit (before and after its
+    /// first frame) before it gets more.
+    stall_first: Duration,
+    stall_steady: Duration,
+    poll: Duration,
+}
+
+/// What [`EncoderPace`] reads from the writer (a stand-in in the tests).
+trait VideoCounts {
+    /// Video frames handed to the encoder, and frames it has output, so far; `None` when the
+    /// writer cannot say.
+    fn video_counts(&self) -> Option<(u64, u64)>;
+}
+
+impl VideoCounts for Mp4Writer {
+    fn video_counts(&self) -> Option<(u64, u64)> {
+        self.video_encoder_counts()
+    }
 }
 
 impl EncoderPace {
-    fn new(hardware: bool) -> Self {
+    fn new(hardware: bool, frame_bytes: usize) -> Self {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| {
             std::env::var("MC_W19_R1_ENCODER_PACE").map_or(true, |value| value.trim() != "0")
         });
+        let mut pace = Self::with_limit(hardware, frame_bytes);
+        if !enabled {
+            pace.limit = None;
+        }
+        pace
+    }
+
+    /// The pacing for an encoder of this kind and frames of this size, switch or no switch.
+    fn with_limit(hardware: bool, frame_bytes: usize) -> Self {
+        let most = (PACE_MAX_BYTES / (frame_bytes.max(1) as u64)).max(PACE_MAX_FRAMES);
         Self {
-            limit: (hardware && enabled).then_some(PACE_FRAMES),
+            limit: Some(if hardware {
+                PACE_FRAMES
+            } else {
+                SOFTWARE_PACE_FRAMES
+            }),
+            most,
+            stall_first: PACE_STALL,
+            stall_steady: PACE_STALL_STEADY,
+            poll: PACE_POLL,
         }
     }
 
     /// Wait until the encoder holds fewer frames than the limit. `false`: cancelled meanwhile.
-    fn wait(&mut self, writer: &Mp4Writer, cancel: &AtomicBool) -> bool {
+    fn wait(&mut self, writer: &impl VideoCounts, cancel: &AtomicBool) -> bool {
         let Some(limit) = self.limit else {
             return true;
         };
-        let Some(mut held) = writer.video_frames_in_encoder() else {
+        let Some((received, mut encoded)) = writer.video_counts() else {
             return true;
         };
+        let mut held = received.saturating_sub(encoded);
         let mut progress = Instant::now();
         while held >= limit {
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            std::thread::sleep(PACE_POLL);
-            let Some(now) = writer.video_frames_in_encoder() else {
+            std::thread::sleep(self.poll);
+            let Some((received, now)) = writer.video_counts() else {
                 return true;
             };
-            if now < held {
+            let patience = if now == 0 {
+                self.stall_first
+            } else {
+                self.stall_steady
+            };
+            if now > encoded {
                 progress = Instant::now();
-            } else if progress.elapsed() >= PACE_STALL {
+            } else if progress.elapsed() >= patience {
                 // This encoder outputs nothing until it holds more: let it (it cannot be waited
                 // on for a frame it is never handed).
                 let more = limit * 2;
-                self.limit = (more <= PACE_MAX_FRAMES).then_some(more);
+                self.limit = (more <= self.most).then_some(more);
                 tracing::debug!(
                     frames = ?self.limit,
                     "encoder pacing: the encoder holds more frames"
                 );
                 return true;
             }
-            held = now;
+            encoded = now;
+            held = received.saturating_sub(now);
         }
         true
     }
@@ -459,4 +526,221 @@ fn write_audio(
         writer.write_audio_track(track, pcm)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// An encoder that outputs a frame each time it is looked at while it holds at least `needs`
+    /// frames, and nothing otherwise (Windows' software encoder needs 18 on a 16-thread
+    /// processor); `None` never outputs anything.
+    struct Batching {
+        received: Cell<u64>,
+        encoded: Cell<u64>,
+        needs: Option<u64>,
+        most_held: Cell<u64>,
+    }
+
+    impl Batching {
+        fn new(needs: Option<u64>) -> Self {
+            Self {
+                received: Cell::new(0),
+                encoded: Cell::new(0),
+                needs,
+                most_held: Cell::new(0),
+            }
+        }
+
+        fn write(&self) {
+            self.received.set(self.received.get() + 1);
+            let held = self.received.get() - self.encoded.get();
+            self.most_held.set(self.most_held.get().max(held));
+        }
+    }
+
+    impl VideoCounts for Batching {
+        fn video_counts(&self) -> Option<(u64, u64)> {
+            let held = self.received.get() - self.encoded.get();
+            if self.needs.is_some_and(|needs| held >= needs) {
+                self.encoded.set(self.encoded.get() + 1);
+            }
+            Some((self.received.get(), self.encoded.get()))
+        }
+    }
+
+    const FRAME_1080P: usize = 1920 * 1080 * 3 / 2;
+    const FRAME_4K: usize = 3840 * 2160 * 3 / 2;
+
+    fn quick(hardware: bool, frame_bytes: usize) -> EncoderPace {
+        let mut pace = EncoderPace::with_limit(hardware, frame_bytes);
+        pace.stall_first = Duration::from_millis(20);
+        pace.stall_steady = Duration::from_secs(10);
+        pace.poll = Duration::from_micros(50);
+        pace
+    }
+
+    fn feed(pace: &mut EncoderPace, encoder: &impl VideoCounts, write: impl Fn(), frames: u64) {
+        let cancel = AtomicBool::new(false);
+        for _ in 0..frames {
+            assert!(pace.wait(encoder, &cancel));
+            write();
+        }
+    }
+
+    #[test]
+    fn the_software_encoder_is_paced_and_the_hardware_one_as_before() {
+        assert_eq!(EncoderPace::with_limit(true, FRAME_1080P).limit, Some(8));
+        assert_eq!(EncoderPace::with_limit(false, FRAME_1080P).limit, Some(32));
+    }
+
+    /// The software encoder gets 32 frames at most, at any frame rate: the limit counts frames,
+    /// where the sink writer's own throttle counts video time.
+    #[test]
+    fn a_software_encoder_holds_32_frames_at_most() {
+        let encoder = Batching::new(Some(18));
+        let mut pace = quick(false, FRAME_1080P);
+        feed(&mut pace, &encoder, || encoder.write(), 5000);
+        assert_eq!(pace.limit, Some(32), "never needed more");
+        assert!(encoder.most_held.get() <= 32, "{}", encoder.most_held.get());
+        assert!(encoder.encoded.get() >= 5000 - 32);
+    }
+
+    /// An encoder that needs more frames than its limit gets them, doubled, once.
+    #[test]
+    fn an_encoder_that_needs_more_gets_twice_as_many() {
+        let encoder = Batching::new(Some(40));
+        let mut pace = quick(false, FRAME_1080P);
+        feed(&mut pace, &encoder, || encoder.write(), 2000);
+        assert_eq!(pace.limit, Some(64));
+        assert!(encoder.most_held.get() <= 64, "{}", encoder.most_held.get());
+        assert!(encoder.encoded.get() >= 2000 - 64);
+    }
+
+    /// An encoder that never outputs anything is never waited on forever: past the memory
+    /// ceiling the pacing stops for the file (the sink writer's own throttle remains).
+    #[test]
+    fn an_encoder_that_never_outputs_ends_the_pacing_at_the_memory_ceiling() {
+        let encoder = Batching::new(None);
+        let mut pace = quick(true, FRAME_4K);
+        // 4K: 1 GiB is 86 frames, so the limit goes 8, 16, 32, 64, then off.
+        assert_eq!(pace.most, 86);
+        feed(&mut pace, &encoder, || encoder.write(), 200);
+        assert_eq!(pace.limit, None);
+        assert_eq!(encoder.received.get(), 200);
+    }
+
+    /// Whatever the limit grows to while pacing, the frames it lets the encoder hold stay under
+    /// the memory ceiling (or 64 frames, for frames over 16 MB).
+    #[test]
+    fn the_ceiling_is_a_gigabyte_of_frames_or_64_of_them() {
+        for (bytes, most) in [
+            (1280 * 720 * 3 / 2, 776),
+            (FRAME_1080P, 345),
+            (FRAME_4K, 86),
+            (7680 * 4320 * 3 / 2, 64),
+        ] {
+            let pace = EncoderPace::with_limit(false, bytes);
+            assert_eq!(pace.most, most, "{bytes}");
+            assert!(pace.most * bytes as u64 <= PACE_MAX_BYTES.max(PACE_MAX_FRAMES * bytes as u64));
+        }
+    }
+
+    /// Once it outputs frames, an encoder that pauses for a while (a slow one: 4K on the
+    /// processor) keeps its limit: only before the first frame does a short silence double it.
+    #[test]
+    fn a_pause_after_the_first_frame_does_not_double_the_limit() {
+        struct Pausing {
+            inner: Batching,
+            paused: Cell<Option<Instant>>,
+        }
+        impl VideoCounts for Pausing {
+            fn video_counts(&self) -> Option<(u64, u64)> {
+                // Silent for 60 ms after its 100th frame, then working again.
+                if self.inner.encoded.get() == 100 {
+                    let since = self.paused.get().unwrap_or_else(Instant::now);
+                    self.paused.set(Some(since));
+                    if since.elapsed() < Duration::from_millis(60) {
+                        return Some((self.inner.received.get(), self.inner.encoded.get()));
+                    }
+                }
+                self.inner.video_counts()
+            }
+        }
+        let encoder = Pausing {
+            inner: Batching::new(Some(18)),
+            paused: Cell::new(None),
+        };
+        // The first-frame patience (20 ms) is shorter than the pause; the steady one is not.
+        let mut pace = quick(false, FRAME_1080P);
+        feed(&mut pace, &encoder, || encoder.inner.write(), 400);
+        assert!(encoder.paused.get().is_some(), "the pause happened");
+        assert_eq!(pace.limit, Some(32));
+        // Control: with the steady patience as short as the first one, the same pause raises it
+        // (once or more, depending on how many 20 ms waits fit in the pause).
+        let encoder = Pausing {
+            inner: Batching::new(Some(18)),
+            paused: Cell::new(None),
+        };
+        let mut pace = quick(false, FRAME_1080P);
+        pace.stall_steady = pace.stall_first;
+        feed(&mut pace, &encoder, || encoder.inner.write(), 400);
+        assert!(
+            pace.limit.is_some_and(|limit| limit > 32),
+            "the control kept {:?}",
+            pace.limit
+        );
+    }
+
+    /// The real software encoder at 2000 fps: paced, it never holds more than its limit (plus
+    /// the frame just handed over); unpaced, the sink writer lets it take far more.
+    #[cfg(windows)]
+    #[test]
+    fn media_foundation_software_encoder_at_2000_fps_stays_within_the_limit() {
+        use crate::{EncoderConfig, EncoderPreference, FrameRate, RateControl, VideoCodec};
+        if crate::probe::codec_support(VideoCodec::H264).is_none() {
+            eprintln!("no H.264 encoder on this PC: skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join("mc-video-pace-tests");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let most_held = |paced: bool| -> u64 {
+            let path = dir.join(format!("pace-{paced}.mp4"));
+            let mut config =
+                EncoderConfig::new(&path, 640, 360, FrameRate::whole(2000), VideoCodec::H264);
+            config.encoder = EncoderPreference::SoftwareOnly;
+            config.rate = RateControl::Quality {
+                quality: 80,
+                max_bitrate: None,
+            };
+            let frame_bytes = config.nv12_frame_bytes();
+            let mut writer = Mp4Writer::create(config).expect("software encoder");
+            let mut pace = EncoderPace::with_limit(false, frame_bytes);
+            if !paced {
+                pace.limit = None;
+            }
+            let cancel = AtomicBool::new(false);
+            let mut frame = vec![16_u8; frame_bytes];
+            let mut most = 0;
+            for index in 0..400_usize {
+                assert!(pace.wait(&writer, &cancel));
+                // Some movement, so the encoder has work to do.
+                frame[(index * 7919) % (640 * 360)] = (index % 200) as u8 + 30;
+                writer.write_frame(&frame).expect("frame");
+                most = most.max(writer.video_frames_in_encoder().expect("statistics"));
+            }
+            drop(writer);
+            let _ = std::fs::remove_file(&path);
+            most
+        };
+        let paced = most_held(true);
+        assert!(paced <= 33, "paced: held {paced}");
+        let unpaced = most_held(false);
+        assert!(
+            unpaced > 100,
+            "the control should queue far more: held {unpaced}"
+        );
+    }
 }

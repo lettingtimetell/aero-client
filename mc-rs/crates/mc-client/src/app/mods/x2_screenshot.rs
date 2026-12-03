@@ -394,8 +394,14 @@ fn set_clipboard_image_locked(dib: &[u8], png: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Copying an image needs the Windows clipboard.
-#[cfg(not(windows))]
+/// Linux: the PNG alone, as a picture (`app::clipboard`).
+#[cfg(target_os = "linux")]
+fn set_clipboard_image_locked(_dib: &[u8], png: &[u8]) -> Result<(), String> {
+    crate::app::clipboard::set_image_png_locked(png)
+}
+
+/// Copying an image needs the Windows or Linux clipboard.
+#[cfg(not(any(windows, target_os = "linux")))]
 fn set_clipboard_image_locked(_dib: &[u8], _png: &[u8]) -> Result<(), String> {
     Err("copying images is only supported on Windows".to_owned())
 }

@@ -1066,6 +1066,11 @@ fn panic_slot() -> &'static Mutex<Option<CrashReport>> {
     LAST_PANIC.get_or_init(|| Mutex::new(None))
 }
 
+/// Taken by every test that installs the panic hook, so that one test putting the default hook
+/// back cannot remove another test's hook half-way.
+#[cfg(test)]
+pub(crate) static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Install a panic hook that turns any panic — on **any** thread — into a [`CrashReport`].
 ///
 /// java: `Minecraft.crashed(CrashReport)` (`:751`) sets `hasCrashed`/`crashReporter` and the run
@@ -1110,6 +1115,12 @@ pub fn install_panic_hook() {
             previous(info);
             return;
         }
+        // During a start's first seconds, the Graphics API start check keeps whether this crash
+        // is the GPU's: only that switches the API (`app/mods/graphics_api.rs`).
+        crate::app::driver::mods::graphics_api::note_crash(
+            info.location().map(|location| location.file()),
+            &panic_message(info),
+        );
         let report = CrashReport::from_panic(info);
         if let Ok(mut slot) = panic_slot().lock() {
             // Keep the *first* panic: a panic during unwinding of another is a consequence, and
@@ -1253,7 +1264,8 @@ fn operating_system_name_and_version() -> (String, String) {
     let Some(output) = output.ok().filter(|output| output.status.success()) else {
         return (std::env::consts::OS.to_owned(), "unknown".to_owned());
     };
-    let mut fields = String::from_utf8_lossy(&output.stdout).split_whitespace();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut fields = stdout.split_whitespace();
     let name = fields.next().unwrap_or(std::env::consts::OS).to_owned();
     let version = fields.next().unwrap_or("unknown").to_owned();
     (name, version)
@@ -1989,6 +2001,9 @@ mod tests {
     /// network task or a rayon mesher would land.
     #[test]
     fn the_panic_hook_records_a_panic_from_any_thread() {
+        let _hook = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Take anything an earlier test in this binary left behind.
         let _ = take_recorded_crash();
         install_panic_hook();

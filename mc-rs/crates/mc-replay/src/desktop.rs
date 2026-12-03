@@ -229,6 +229,7 @@ impl Shared {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -387,7 +388,7 @@ fn run(source: DesktopSource, shared: &Arc<Shared>) {
     {
         let _ = source;
         shared.set_status(DesktopStatus::Unavailable(
-            "desktop audio recording needs Windows 10 version 2004 or newer".into(),
+            "desktop audio recording works on Windows only for now".into(),
         ));
     }
 }
@@ -395,6 +396,7 @@ fn run(source: DesktopSource, shared: &Arc<Shared>) {
 // ---- the timeline ----------------------------------------------------------------------------
 
 /// How far the device's delivery may lag or jitter before a gap is filled with silence (40 ms).
+#[cfg_attr(not(windows), allow(dead_code))]
 const TOLERANCE: u64 = SAMPLE_RATE as u64 / 25;
 
 /// Puts the device's packets on one continuous 24 kHz timeline that starts when the capture
@@ -404,6 +406,7 @@ const TOLERANCE: u64 = SAMPLE_RATE as u64 / 25;
 /// that ends now but starts after the timeline's end gets silence in front of it; a timeline that
 /// falls behind the clock while nothing arrives is topped up with silence, a little behind the
 /// clock so a late packet still fits.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct Delivery {
     started: Instant,
@@ -414,6 +417,7 @@ pub(crate) struct Delivery {
     scratch: Vec<i16>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Delivery {
     pub(crate) fn new(started: Instant, rate: u32, channels: u16) -> Delivery {
         Delivery {
@@ -486,6 +490,7 @@ impl Delivery {
 /// Converts interleaved 16-bit device samples (any rate, any channel count) to 24 kHz mono:
 /// a straight copy when the device already delivers that, otherwise a downmix, a one-pole
 /// low-pass against aliasing and linear interpolation.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 struct Converter {
     channels: usize,
@@ -499,6 +504,7 @@ struct Converter {
     alpha: f32,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Converter {
     fn new(rate: u32, channels: u16) -> Converter {
         let rate = rate.max(1);

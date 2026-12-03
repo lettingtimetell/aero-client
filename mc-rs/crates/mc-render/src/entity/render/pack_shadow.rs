@@ -11,11 +11,13 @@
 //! vanilla's lighting, so a player standing in shade is never darkened.
 //!
 //! Nothing here runs or allocates unless a shader pack has entity shadows on: the pipeline is
-//! built on the first call, and [`EntityPhase::record`] never looks at it.
+//! built on the first call (the pack's first shadow frame, with or without an entity in view, so
+//! the first player to come into view never builds it mid-game), and [`EntityPhase::record`]
+//! never looks at it.
 
 use super::{EntityPhase, ENTITY_VERTEX_LAYOUT};
 use crate::entity::layers::LayerBlend;
-use crate::shaderpack::shadow::SHADOW_FORMAT;
+use crate::shaderpack::shadow::{CasterExtent, SHADOW_FORMAT};
 use crate::shaderpack::COMMON_WGSL;
 use crate::Gpu;
 
@@ -139,6 +141,13 @@ fn build(gpu: &Gpu, texture_layout: &wgpu::BindGroupLayout) -> EntityShadowGpu {
 }
 
 impl EntityPhase {
+    /// Whether the entity shadow pipeline exists (tests: built on the first call of
+    /// [`EntityPhase::record_pack_shadow`], entities or not).
+    #[must_use]
+    pub fn pack_shadow_ready(&self) -> bool {
+        self.pack_shadow.is_some()
+    }
+
     /// Draw this frame's shadow-casting entity geometry into `target` (a depth map that already
     /// holds the terrain's shadow casters), from the light, with `shadow_uniform`'s receiver
     /// matrix. Returns how many batches were drawn.
@@ -149,15 +158,29 @@ impl EntityPhase {
         target: &wgpu::TextureView,
         shadow_uniform: &wgpu::Buffer,
     ) -> usize {
+        self.record_pack_shadow_extent(gpu, enc, target, shadow_uniform)
+            .0
+    }
+
+    /// [`EntityPhase::record_pack_shadow`], and the camera-relative box every vertex it drew
+    /// lies in ([`CasterExtent`]): the shadow map puts its terrain back only there next frame.
+    pub fn record_pack_shadow_extent(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        shadow_uniform: &wgpu::Buffer,
+    ) -> (usize, CasterExtent) {
+        if self.pack_shadow.is_none() {
+            self.pack_shadow = Some(build(gpu, &self.texture_layout));
+        }
         let Some(buffer) = self.buffer.as_ref() else {
-            return 0;
+            return (0, CasterExtent::Nothing);
         };
         if self.uploaded == 0 || !self.batches.iter().any(|b| casts(b.blend)) {
-            return 0;
+            return (0, CasterExtent::Nothing);
         }
-        let built = self
-            .pack_shadow
-            .get_or_insert_with(|| build(gpu, &self.texture_layout));
+        let built = self.pack_shadow.as_mut().expect("built above");
         if built
             .group0
             .as_ref()
@@ -200,6 +223,8 @@ impl EntityPhase {
         let fallback = self.texture_entry(&self.fallback);
         let mut bound: Option<*const wgpu::BindGroup> = None;
         let mut drawn = 0;
+        let (mut min, mut max) = (glam::Vec3::INFINITY, glam::Vec3::NEG_INFINITY);
+        let mut bounded = true;
         for batch in &self.batches {
             if !casts(batch.blend) {
                 continue;
@@ -230,8 +255,28 @@ impl EntityPhase {
                 pass.draw(batch.start..batch.end, 0..1);
             }
             drawn += 1;
+            // The vertices drawn: what this frame's entity depth can cover in the map.
+            let vertices = self
+                .verts
+                .get(batch.start as usize..batch.end as usize)
+                .unwrap_or_default();
+            if vertices.len() != (batch.end - batch.start) as usize {
+                bounded = false;
+            }
+            for vertex in vertices {
+                let p = glam::Vec3::from(vertex.pos);
+                min = min.min(p);
+                max = max.max(p);
+            }
         }
-        drawn
+        let extent = if drawn == 0 {
+            CasterExtent::Nothing
+        } else if bounded && min.is_finite() && max.is_finite() {
+            CasterExtent::Within(min, max)
+        } else {
+            CasterExtent::Unknown
+        };
+        (drawn, extent)
     }
 }
 

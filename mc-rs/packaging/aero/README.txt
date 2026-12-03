@@ -88,6 +88,11 @@ IF SOMETHING GOES WRONG
       Your saved sign-in has run out or can't be opened on this PC. Open the Accounts screen,
       click "Sign in again" and sign in once more.
 
+  The game runs badly on your graphics card, or says "... didn't start last time"
+      Aero Client draws with Vulkan or DirectX 12. Open Options > Video Settings, click
+      "Graphics API" until it shows the other one, then click "Restart now". Auto picks one by
+      your graphics card's maker, and switches by itself if one fails to start.
+
   "Microsoft sign-in isn't set up in this build of Aero Client"
       This copy was built without sign-in. Get Aero Client from its official download page.
 

@@ -36,6 +36,8 @@ pub(crate) mod m1_hud;
 pub(crate) mod m2_interface;
 pub(crate) mod m3_controls;
 pub(crate) mod m4_visual;
+// The Weather Changer and the packs' rain and snow.
+pub(crate) mod wx_weather;
 pub(crate) mod m5_animations;
 pub(crate) mod m6_particles;
 pub(crate) mod m7_postfx;
@@ -111,6 +113,8 @@ pub(crate) mod w21_accounts;
 pub(crate) mod w21_updater;
 // Background FPS: the frame cap while the window is in the background.
 pub(crate) mod background_fps;
+// The Graphics API option (Video Settings): status, restart, fallback, the start check.
+pub(crate) mod graphics_api;
 // The version the client plays (1.8.9 or 1.7.10): the title screen's slider, the mod menu's
 // Game version row, `--gameVersion`, and what a connection takes from them.
 pub(crate) mod game_version;

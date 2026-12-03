@@ -5,7 +5,8 @@
 //! smooths the rays' dither): it records SB's mask and blurs at quarter resolution and adds
 //! `rays x sun colour x strength x on-screen visibility` onto the frame with an additive blend,
 //! so it needs no scene copy. It records nothing while the sun is behind the camera, off screen,
-//! below the horizon or hidden by rain.
+//! below the horizon or hidden by rain. Its pipelines and targets are still built on its first
+//! enabled frame, so the frame the sun first comes into view never builds them mid-game.
 //!
 //! Off (the default, and whenever Classic does not run) it allocates nothing.
 
@@ -120,6 +121,15 @@ impl RaysPhase {
         self.gpu.is_some()
     }
 
+    /// Whether everything a frame with the sun on screen draws with exists: the pipelines, the
+    /// rays' targets and the composite's bind group (tests: built before the sun is in view).
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|g| g.rays.ready() && g.group.is_some())
+    }
+
     /// Drop everything while the pack does not run.
     pub fn release_if_idle(&mut self) {
         if !self.enabled() {
@@ -221,6 +231,55 @@ impl RaysPhase {
             group: None,
         }
     }
+
+    /// Build everything the rays draw with for this frame's size, sun on screen or not: the
+    /// pipelines, the rays' targets and the composite's bind group. Called on every enabled
+    /// frame, so the frame the sun first comes into view (a flick toward it) only records: the
+    /// build there cost a 2-3 ms frame mid-fight with a warm driver cache, tens of ms cold.
+    fn prepare(&mut self, gpu: &Gpu) {
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|g| g.format != gpu.config.format)
+        {
+            self.gpu = Some(Self::build(gpu));
+        }
+        let built = self.gpu.as_mut().expect("built above");
+        let full = (gpu.config.width.max(1), gpu.config.height.max(1));
+        built.rays.prepare(gpu, full);
+        built.sync_group(gpu);
+    }
+}
+
+impl Gpu2 {
+    /// The composite's bind group for the rays' current output, made when that changed.
+    fn sync_group(&mut self, gpu: &Gpu) {
+        let Some(output) = self.rays.output() else {
+            return;
+        };
+        if self.group.as_ref().is_some_and(|(v, _)| v == output) {
+            return;
+        }
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shaderpack/rays composite"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(output),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(self.rays.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.uniform.as_entire_binding(),
+                },
+            ],
+        });
+        self.group = Some((output.clone(), group));
+    }
 }
 
 impl RenderPhase for RaysPhase {
@@ -239,6 +298,7 @@ impl RenderPhase for RaysPhase {
         view: &wgpu::TextureView,
         cam: &Camera,
     ) {
+        self.prepare(gpu);
         let frame = self.core.frame();
         if !frame.light_is_sun || frame.light_strength <= 0.01 {
             return;
@@ -249,14 +309,7 @@ impl RenderPhase for RaysPhase {
         let Some(on_screen) = light_on_screen(&unjittered, frame.sun_disc) else {
             return;
         };
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|g| g.format != gpu.config.format)
-        {
-            self.gpu = Some(Self::build(gpu));
-        }
-        let built = self.gpu.as_mut().expect("built above");
+        let built = self.gpu.as_mut().expect("prepared above");
         let full = (gpu.config.width.max(1), gpu.config.height.max(1));
         built.rays.record(
             gpu,
@@ -278,9 +331,9 @@ impl RenderPhase for RaysPhase {
                 },
             },
         );
-        let Some(output) = built.rays.output() else {
+        if built.rays.output().is_none() {
             return;
-        };
+        }
         // The direct light's colour, warm at sunset, as a display-space glow.
         let colour = self
             .core
@@ -295,28 +348,9 @@ impl RenderPhase for RaysPhase {
             gpu.write_buffer_staged(&built.uniform, 0, bytemuck::bytes_of(&uniform));
             built.uploaded = Some(uniform);
         }
-        if built.group.as_ref().is_none_or(|(v, _)| v != output) {
-            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shaderpack/rays composite"),
-                layout: &built.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(output),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(built.rays.sampler()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: built.uniform.as_entire_binding(),
-                    },
-                ],
-            });
-            built.group = Some((output.clone(), group));
-        }
-        let group = &built.group.as_ref().expect("built above").1;
+        // Current since `prepare` (the record above reuses the targets it made).
+        built.sync_group(gpu);
+        let group = &built.group.as_ref().expect("synced above").1;
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(Self::NAME),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

@@ -96,7 +96,9 @@ impl Client {
     /// background.
     pub(crate) fn background_fps_cap(&self, minimized: bool) -> Option<u32> {
         let loading = self.is_loading() || self.tw_loading_frame_cap().is_some();
-        let diagnostic = self.config.diagnostic_simulation.is_some();
+        // The `MC_REPLAY_BENCH` frame-time harness runs in an unfocused window: a diagnostic run.
+        let diagnostic =
+            self.config.diagnostic_simulation.is_some() || super::super::replay_bench::active();
         if always_full_speed(self.tw_export_uncapped(), loading, diagnostic) {
             return None;
         }

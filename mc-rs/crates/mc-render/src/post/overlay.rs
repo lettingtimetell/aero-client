@@ -2083,10 +2083,10 @@ impl RenderPhase for OverlayPhase {
                     1.0,
                 ])
             })
-            // java: the colour goes through `GlStateManager.color`, and
-            // fixed-function GL clamps the vertex colour to [0, 1] before the texture modulate.
-            // Outside a world border the warning strength `1 - distance / warningDistance`
-            // exceeds 1; unclamped, the red edge was far stronger than vanilla's (pinned by `tests/x7_vignette_java_parity.rs`).
+            // java: the colour goes through `GlStateManager.color`, and fixed-function GL clamps
+            // the vertex colour to [0, 1] before the texture modulate. Outside a world border the
+            // warning strength `1 - distance / warningDistance` exceeds 1; unclamped, the red edge
+            // was far stronger than vanilla's (pinned by `tests/x7_vignette_java_parity.rs`).
             .map(|color| color.map(|channel| channel.clamp(0.0, 1.0)));
         let textured_vignette = vignette_color.filter(|_| self.vignette.is_some());
         if let Some(alpha) = portal_alpha {

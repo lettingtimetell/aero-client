@@ -995,6 +995,7 @@ impl Client {
             &mut self.aero.update,
             &mut screen.notice,
             &self.mods.settings,
+            self.graphics_api.notice(),
         );
         let text = self.aero.text.get_or_insert_with(MenuText::load);
         let title_font = self.aero.title_font.get_or_insert_with(TitleFont::embedded);

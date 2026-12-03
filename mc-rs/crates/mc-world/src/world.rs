@@ -1524,6 +1524,16 @@ impl World {
         std::mem::take(&mut self.dirty).into_iter().collect()
     }
 
+    /// [`Self::drain_dirty_sections`] as a sorted `Vec`: the same sections in the same order,
+    /// without building a tree. A column unload dirties 144 sections (and a row of them a
+    /// thousand or more in one tick); sorting a flat list is several times cheaper per section.
+    pub fn drain_dirty_sections_sorted(&mut self) -> Vec<ChunkSectionPos> {
+        let mut sections: Vec<ChunkSectionPos> =
+            std::mem::take(&mut self.dirty).into_iter().collect();
+        sections.sort_unstable();
+        sections
+    }
+
     /// A newly-loaded column has to re-mesh its **neighbours** too, or their faces
     /// on the shared boundary keep the geometry and the sky-light-15 they were built with while
     /// this column was still "unloaded = air". The body is

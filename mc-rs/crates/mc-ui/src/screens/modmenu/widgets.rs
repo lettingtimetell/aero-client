@@ -224,6 +224,20 @@ pub(super) fn draw_switch(painter: &mut Painter<'_>, rect: Rect, t: f32, hover: 
     painter.circle(cx, rect.y + r, knob_r, white(0.78 + 0.2 * t));
 }
 
+/// The width a badge's arrow takes at each end, in design pixels.
+const BADGE_ARROW_W: f32 = 12.0;
+
+/// Where a click on a selector badge with arrows steps back and where it steps forward:
+/// `area` is the badge grown by `margin` on every side (its click area), and each zone runs from
+/// that area's end up to where the badge's text starts.
+pub(super) fn badge_arrow_zones(area: Rect, margin: f32, s: f32) -> (Rect, Rect) {
+    let reach = margin + (BADGE_ARROW_W + 4.0) * s;
+    (
+        Rect::new(area.x, area.y, reach, area.h),
+        Rect::new(area.right() - reach, area.y, reach, area.h),
+    )
+}
+
 /// A right-aligned value badge (`.badge`), vertically centred in a `line_h` line ending at
 /// `right`. Returns its rectangle.
 #[allow(clippy::too_many_arguments)]
@@ -241,7 +255,7 @@ pub(super) fn draw_badge(
     let style = TextStyle::new(11.0 * s);
     let tw = env.text.measure(text, style, env.mc_font);
     let (_, lh) = env.text.metrics(style);
-    let arrow_w = if arrows { 12.0 * s } else { 0.0 };
+    let arrow_w = if arrows { BADGE_ARROW_W * s } else { 0.0 };
     let w = tw + 16.0 * s + arrow_w * 2.0;
     let h = lh + 6.0 * s;
     let rect = Rect::new(right - w, y + (line_h - h) * 0.5, w, h);

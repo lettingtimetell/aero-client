@@ -22,6 +22,8 @@ pub use bake::{
 // A reload with the same inputs reuses the
 // generation it already published instead of leaking another copy.
 pub use bake::{distinct_generations, install_keyed, reinstall_keyed};
+// A reload back to a stack baked earlier in the run publishes that bake again without baking.
+pub use bake::{published_bake, reinstall_published};
 // A private bake, read per thread.
 pub use bake::{bake_all_unpublished, thread_registry_overridden, with_thread_registry};
 pub use blockmodel::ModelResolveError;
@@ -229,6 +231,32 @@ impl<T: Send + Sync + 'static> HotSwap<T> {
         })
     }
 
+    /// The value this slot published under `key`, if any, without publishing anything.
+    #[must_use]
+    pub fn published_under(&self, key: &str) -> Option<&'static T> {
+        self.published()
+            .iter()
+            .find(|(earlier, _)| earlier.as_deref() == Some(key))
+            .map(|&(_, earlier)| earlier)
+    }
+
+    /// Publish again the value this slot published under `key` and return it, or change nothing
+    /// and return `None` when there is none. What [`HotSwap::reinstall_keyed`] does for a key it
+    /// knows, for a caller that has not made a new value: a reload back to an input used earlier
+    /// in the run need not rebuild what it will be given anyway. The generation advances as after
+    /// any other swap.
+    pub fn republish(&self, key: &str) -> Option<&'static T> {
+        let mut guard = match self.current.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let earlier = self.published_under(key)?;
+        *guard = Some(earlier);
+        self.generation.fetch_add(1, Ordering::Release);
+        drop(guard);
+        Some(earlier)
+    }
+
     /// [`HotSwap::reinstall`], except that when `same(&value, published)` holds for a value this
     /// slot published before, that one is published again and `value` is dropped. For values
     /// small enough to compare whole on every reload (the colormaps).
@@ -411,6 +439,38 @@ mod hot_swap_tests {
         assert_eq!(slot.load(), Some(&3));
         // Monotonic, so a thread-local cache keyed on it can never confuse two generations.
         assert!(slot.generation() > 1);
+    }
+
+    /// A value published under a key can be found by it, and published again by it without a new
+    /// value: the very same `&'static`, nothing more leaked, the generation moved on. An unknown
+    /// key (or a value published with none) changes nothing.
+    #[test]
+    fn a_published_key_can_be_found_and_published_again_without_a_new_value() {
+        let slot: HotSwap<String> = HotSwap::new();
+        assert!(slot.install_keyed(Some("vanilla".to_owned()), "vanilla #1".to_owned()));
+        let first: &'static String = slot.load().expect("installed");
+        slot.reinstall_keyed(Some("pack".to_owned()), "pack #1".to_owned());
+        slot.reinstall(String::from("no key"));
+        assert!(std::ptr::eq(
+            slot.published_under("vanilla").expect("found"),
+            first
+        ));
+        assert_eq!(slot.published_under("other"), None);
+
+        let generation = slot.generation();
+        let again = slot.republish("vanilla").expect("published before");
+        assert!(std::ptr::eq(again, first), "the very same value");
+        assert!(std::ptr::eq(slot.load().expect("current"), first));
+        assert_eq!(slot.generation(), generation + 1);
+        assert_eq!(slot.distinct_published(), 3, "nothing new published");
+
+        assert_eq!(slot.republish("other"), None);
+        assert!(std::ptr::eq(slot.load().expect("current"), first));
+        assert_eq!(
+            slot.generation(),
+            generation + 1,
+            "an unknown key changes nothing"
+        );
     }
 
     /// A reload with the inputs of an earlier generation publishes that

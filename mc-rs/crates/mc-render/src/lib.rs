@@ -82,11 +82,16 @@ pub mod particle;
 pub mod pipeline;
 pub mod post;
 pub mod settings;
+// Tests: every shader compiled entry point by entry point (FXC rejects what Vulkan takes).
+#[cfg(test)]
+mod shader_check;
 // Shader packs.
 pub mod shaderpack;
 pub mod shell;
 pub mod sky;
 pub mod terrain;
+// A thread's CPU cycles, for frame-time measurements on a busy machine.
+pub mod thread_cycles;
 // Within-run A/B interleave of its switches (measurement).
 pub mod w18_ob_ab;
 // Render-side memory (switches, measurement aid).

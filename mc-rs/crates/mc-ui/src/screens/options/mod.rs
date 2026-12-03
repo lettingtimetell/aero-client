@@ -9,6 +9,7 @@
 //! pressing it does. Everything here is layout on top of that.
 
 pub mod controls;
+pub mod graphics_api;
 pub mod language;
 pub mod model;
 pub mod packs;
@@ -741,6 +742,10 @@ pub struct OptionList {
     /// The row of the slider pressed last: the arrow keys move it when none is hovered
     /// (X1, item 33).
     last_slider: Option<usize>,
+    /// The running session's side of [`OptionId::GraphicsApi`], when the list holds it.
+    graphics_api: Option<graphics_api::GraphicsApiStatus>,
+    /// That option's tooltip (as of the last layout).
+    graphics_api_tooltip: Vec<String>,
 }
 
 impl OptionList {
@@ -759,7 +764,27 @@ impl OptionList {
             scrolling: true,
             events: Vec::new(),
             last_slider: None,
+            graphics_api: None,
+            graphics_api_tooltip: Vec::new(),
         }
+    }
+
+    /// An option's label: vanilla's, or for the Graphics API what the session adds to it.
+    fn label(&self, option: OptionId, settings: &GameSettings, lang: &Language) -> String {
+        match (option, &self.graphics_api) {
+            (OptionId::GraphicsApi, Some(status)) => {
+                graphics_api::label(settings.graphics_api, status)
+            }
+            _ => option.display_string(settings, lang),
+        }
+    }
+
+    /// The Graphics API row's button, when the list has one.
+    fn graphics_api_button(&self) -> Option<&Button> {
+        self.rows.iter().find_map(|row| match row {
+            OptionRow::Button(OptionId::GraphicsApi, button) => Some(button),
+            _ => None,
+        })
     }
 
     /// Build the fixed two-column grid used by `ScreenChatOptions`.
@@ -778,6 +803,9 @@ impl OptionList {
 
     /// Lay the rows out for a screen size.
     pub fn init(&mut self, ctx: &ScreenCtx, settings: &GameSettings, lang: &Language) {
+        if let Some(status) = &self.graphics_api {
+            self.graphics_api_tooltip = graphics_api::tooltip(settings.graphics_api, status);
+        }
         let (w, h) = (ctx.width, ctx.height);
         let (top, bottom) = if self.scrolling {
             (32, h - 32)
@@ -823,6 +851,18 @@ impl OptionList {
                     }
                     OptionRow::Slider(opt, slider)
                 }
+                // Alone on the last row, across both columns: its label is the longest.
+                OptionKind::Cycle { .. } if opt == OptionId::GraphicsApi => OptionRow::Button(
+                    opt,
+                    Button::sized(
+                        i as i32,
+                        w / 2 - 155,
+                        y,
+                        310,
+                        20,
+                        self.label(opt, settings, lang),
+                    ),
+                ),
                 _ => OptionRow::Button(
                     opt,
                     Button::sized(i as i32, x, y, 150, 20, opt.display_string(settings, lang)),
@@ -845,14 +885,16 @@ impl OptionList {
     pub fn relayout(&mut self, settings: &GameSettings, lang: &Language) {
         for i in 0..self.rows.len() {
             let y = self.row_y(i);
+            let option = self.rows[i].id();
+            let label = self.label(option, settings, lang);
             match &mut self.rows[i] {
-                OptionRow::Slider(opt, s) => {
+                OptionRow::Slider(_, s) => {
                     s.button.rect.y = y;
-                    s.button.text = opt.display_string(settings, lang);
+                    s.button.text = label;
                 }
-                OptionRow::Button(opt, b) => {
+                OptionRow::Button(_, b) => {
                     b.rect.y = y;
-                    b.text = opt.display_string(settings, lang);
+                    b.text = label;
                 }
             }
         }
@@ -869,8 +911,8 @@ impl OptionList {
         if y < self.list.top || y > self.list.bottom {
             return None;
         }
-        for (index, row) in self.rows.iter_mut().enumerate() {
-            match row {
+        for index in 0..self.rows.len() {
+            match &mut self.rows[index] {
                 OptionRow::Slider(opt, s) => {
                     if s.mouse_pressed(x, y) {
                         commit_slider(*opt, s, settings, lang);
@@ -883,9 +925,12 @@ impl OptionList {
                 }
                 OptionRow::Button(opt, b) => {
                     if b.mouse_pressed(x, y) {
-                        opt.cycle(settings, 1);
-                        b.text = opt.display_string(settings, lang);
                         let changed = *opt;
+                        changed.cycle(settings, 1);
+                        let label = self.label(changed, settings, lang);
+                        if let OptionRow::Button(_, b) = &mut self.rows[index] {
+                            b.text = label;
+                        }
                         self.list.enabled = false;
                         self.record_change(changed);
                         return Some(changed);
@@ -1030,6 +1075,37 @@ pub struct OptionListScreen {
     /// `GuiCustomizeSkin` uses a shorter layout than `ScreenChatOptions`; scrolling pages
     /// replace this with their bottom-anchored control in [`Self::init`].
     fixed_done_y_offset: i32,
+    /// Video Settings' Restart now, while the Graphics API takes a restart to apply.
+    restart: RestartRow,
+}
+
+/// Video Settings' bottom row while the Graphics API option takes a restart to apply: Done and
+/// Restart now, with "Restart to apply" under the title. In a world or replay, Restart now asks
+/// first: "Leave and restart?", with Leave and restart and Cancel.
+#[derive(Debug)]
+struct RestartRow {
+    /// A restart is needed (as of the last layout).
+    shown: bool,
+    /// "Leave and restart?" is up.
+    confirming: bool,
+    /// Restart now, or Leave and restart while confirming.
+    restart: Button,
+    /// Cancel, while confirming.
+    cancel: Button,
+    /// The line under the title (as of the last layout).
+    notice: Option<String>,
+}
+
+impl RestartRow {
+    fn new() -> Self {
+        Self {
+            shown: false,
+            confirming: false,
+            restart: Button::sized(201, 0, 0, 150, 20, "Restart now"),
+            cancel: Button::sized(202, 0, 0, 150, 20, "Cancel"),
+            notice: None,
+        }
+    }
 }
 
 impl OptionListScreen {
@@ -1048,6 +1124,7 @@ impl OptionListScreen {
             in_world,
             done: Button::new(200, 0, 0, "Done"),
             fixed_done_y_offset: 120,
+            restart: RestartRow::new(),
         }
     }
 
@@ -1063,6 +1140,7 @@ impl OptionListScreen {
             in_world,
             done: Button::new(200, 0, 0, "Done"),
             fixed_done_y_offset: 96,
+            restart: RestartRow::new(),
         }
     }
 
@@ -1075,7 +1153,52 @@ impl OptionListScreen {
             in_world,
             done: Button::new(200, 0, 0, "Done"),
             fixed_done_y_offset: 120,
+            restart: RestartRow::new(),
         }
+    }
+
+    /// Video Settings with the Graphics API option below vanilla's rows (Windows; see
+    /// [`graphics_api`]), for a session running as `status` says.
+    #[must_use]
+    pub fn with_graphics_api(mut self, status: graphics_api::GraphicsApiStatus) -> Self {
+        if !self.list.options.contains(&OptionId::GraphicsApi) {
+            self.list.options.push(OptionId::GraphicsApi);
+        }
+        self.list.graphics_api = Some(status);
+        self
+    }
+
+    /// Whether the Graphics API option, as `settings` has it, takes a restart to apply.
+    fn restart_needed(&self, settings: &GameSettings) -> bool {
+        self.list
+            .graphics_api
+            .as_ref()
+            .is_some_and(|status| status.restart_needed(settings.graphics_api))
+    }
+
+    /// Whether the pointer is on the Graphics API option inside the list's viewport. Its
+    /// rectangle as laid out now, not the button's hover flag: a row scrolled out of view keeps
+    /// the flag of the last time it was drawn.
+    fn graphics_api_hovered(&self, mouse: (i32, i32)) -> bool {
+        let (top, bottom) = (self.list.list.top, self.list.list.bottom);
+        self.list.graphics_api_button().is_some_and(|button| {
+            button.visible && button.contains(mouse.0, mouse.1) && (top..=bottom).contains(&mouse.1)
+        })
+    }
+
+    /// The line under the title while a restart is needed, or "Leave and restart?" is up.
+    #[must_use]
+    pub fn restart_notice(&self, settings: &GameSettings) -> Option<String> {
+        if self.restart.confirming {
+            return Some("Leave and restart Aero Client?".to_owned());
+        }
+        let status = self.list.graphics_api.as_ref()?;
+        status.restart_needed(settings.graphics_api).then(|| {
+            format!(
+                "Restart to apply the Graphics API ({})",
+                status.runs_on(settings.graphics_api).label()
+            )
+        })
     }
 
     /// Drain host-owned side effects in the order the UI produced them.
@@ -1101,6 +1224,28 @@ impl OptionListScreen {
             done_y,
             lang.tr("gui.done").to_owned(),
         );
+        // A Graphics API change takes a restart: Done and Restart now share the row (Leave and
+        // restart and Cancel while that question is up). A change back cancels the question.
+        self.restart.shown = self.restart_needed(settings);
+        if !self.restart.shown {
+            self.restart.confirming = false;
+        }
+        self.restart.notice = self.restart_notice(settings);
+        if !self.restart.shown {
+            return;
+        }
+        let (left, right) = (ctx.width / 2 - 155, ctx.width / 2 + 5);
+        self.done = Button::sized(200, left, done_y, 150, 20, lang.tr("gui.done").to_owned());
+        let restart_label = if self.restart.confirming {
+            "Leave and restart"
+        } else {
+            "Restart now"
+        };
+        let restart_x = if self.restart.confirming { left } else { right };
+        self.restart.restart = Button::sized(201, restart_x, done_y, 150, 20, restart_label);
+        self.restart.cancel = Button::sized(202, right, done_y, 150, 20, "Cancel");
+        self.done.visible = !self.restart.confirming;
+        self.restart.cancel.visible = self.restart.confirming;
     }
 
     /// Handle a click.
@@ -1114,6 +1259,23 @@ impl OptionListScreen {
     ) -> Action {
         if button != 0 {
             return Action::None;
+        }
+        if self.restart.shown {
+            if self.restart.restart.mouse_pressed(x, y) {
+                // In a world or replay, ask first; the second press restarts.
+                if self.in_world && !self.restart.confirming {
+                    self.restart.confirming = true;
+                    return Action::None;
+                }
+                return Action::RestartGame;
+            }
+            if self.restart.confirming {
+                // Only the question's two buttons answer while it is up.
+                if self.restart.cancel.mouse_pressed(x, y) {
+                    self.restart.confirming = false;
+                }
+                return Action::None;
+            }
         }
         // java: `GuiVideoSettings.actionPerformed` id 200 — `saveOptions()` then
         // `displayGuiScreen(parentGuiScreen)`. The save is the caller's (it owns the path
@@ -1165,9 +1327,45 @@ impl OptionListScreen {
             if self.list.scrolling { 5 } else { 20 },
             TITLE_COLOR,
         );
+        if let Some(notice) = &self.restart.notice {
+            // Between the title and the list, in yellow (`§e`).
+            draw_centered_string(d, font, notice, ctx.width / 2, 18, NOTICE_COLOR);
+        }
         self.done.draw(d, font, mouse.0, mouse.1);
+        if self.restart.shown {
+            self.restart.restart.draw(d, font, mouse.0, mouse.1);
+            self.restart.cancel.draw(d, font, mouse.0, mouse.1);
+        }
+        // The Graphics API option's tooltip, over everything.
+        if self.graphics_api_hovered(mouse) && !self.restart.confirming {
+            use crate::screens::container::tooltip_box;
+            let lines = &self.list.graphics_api_tooltip;
+            if let Some(mut layout) =
+                tooltip_box::layout(font, lines, mouse.0, mouse.1, ctx.width, ctx.height)
+            {
+                layout.x = tooltip_left(layout.x, layout.width, ctx.width);
+                tooltip_box::draw_layout(d, font, lines, &layout);
+            }
+        }
     }
 }
+
+/// Where a tooltip `width` wide starts so that its panel stays on a screen `screen_width` wide:
+/// vanilla's place (`x`) when it fits, else as near it as fits. Vanilla's `drawHoveringText`
+/// flips a box that is too wide for the right of the pointer to its left and lets it run off the
+/// screen there; the Graphics API tooltip's lines are long enough for that at large GUI scales.
+fn tooltip_left(x: i32, width: i32, screen_width: i32) -> i32 {
+    // The panel reaches 4 pixels past the text on each side (`TooltipLayout::panel`).
+    let (min, max) = (4, screen_width - width - 4);
+    if max < min {
+        min
+    } else {
+        x.clamp(min, max)
+    }
+}
+
+/// The colour of Video Settings' "Restart to apply" line: `§e`'s yellow.
+const NOTICE_COLOR: i32 = 0x00FF_FF55;
 
 #[cfg(test)]
 mod tests {
@@ -2217,5 +2415,198 @@ mod tests {
         s.slider_key(keys::LEFT, false, &mut settings, &l);
         s.slider_key(keys::LEFT, false, &mut settings, &l);
         assert_eq!(settings.render_distance_chunks, 7);
+    }
+
+    // ---- the Graphics API option (Video Settings, Windows) ----------------------------------
+
+    /// A session on Vulkan, on an NVIDIA GPU (Auto is Vulkan there, and recommended).
+    fn vulkan_session() -> graphics_api::GraphicsApiStatus {
+        let recommended =
+            mc_render::context::recommended_api(mc_render::context::NVIDIA_VENDOR_ID, true);
+        graphics_api::GraphicsApiStatus {
+            active: wgpu::Backend::Vulkan,
+            adapter: "Test GPU".to_owned(),
+            auto_choice: mc_render::context::BackendOverride::Vulkan,
+            recommended,
+            env: None,
+            fell_back_from: None,
+        }
+    }
+
+    /// The Graphics API row's button.
+    fn graphics_api_button(s: &OptionListScreen) -> Button {
+        s.list
+            .graphics_api_button()
+            .expect("the Graphics API row")
+            .clone()
+    }
+
+    fn click(s: &mut OptionListScreen, b: &Button, settings: &mut GameSettings) -> Action {
+        s.mouse_clicked(b.rect.x + 1, b.rect.y + 1, 0, settings, &lang())
+    }
+
+    /// The option is one more row below vanilla's sixteen, across both columns, and plain
+    /// Video Settings (no session given) keeps vanilla's rows only.
+    #[test]
+    fn the_graphics_api_row_spans_both_columns_below_vanillas_rows() {
+        let settings = GameSettings::default();
+        let mut plain = OptionListScreen::video(false);
+        plain.init(&ctx(), &settings, &lang());
+        assert_eq!(plain.list.rows.len(), VIDEO_OPTIONS.len());
+        assert!(plain.list.graphics_api_button().is_none());
+
+        let mut s = OptionListScreen::video(false).with_graphics_api(vulkan_session());
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(s.list.rows.len(), VIDEO_OPTIONS.len() + 1);
+        let button = graphics_api_button(&s);
+        assert_eq!((button.rect.x, button.rect.width), (854 / 2 - 155, 310));
+        assert_eq!(button.text, "Graphics API: Auto (Vulkan)");
+        assert!(s.restart_notice(&settings).is_none());
+        assert_eq!(s.done.rect.width, 200, "vanilla's Done while nothing waits");
+    }
+
+    /// Choosing another API than the session's offers Restart now beside Done, with "Restart to
+    /// apply" under the title; Restart now restarts; choosing the session's API again takes it
+    /// all back.
+    #[test]
+    fn a_graphics_api_change_offers_a_restart_now() {
+        let mut settings = GameSettings::default();
+        let mut s = OptionListScreen::video(false).with_graphics_api(vulkan_session());
+        s.init(&ctx(), &settings, &lang());
+        let button = graphics_api_button(&s);
+        assert_eq!(click(&mut s, &button, &mut settings), Action::SaveSettings);
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(
+            graphics_api_button(&s).text,
+            "Graphics API: Vulkan (Recommended)"
+        );
+        assert!(!s.restart.shown, "Vulkan is what runs");
+
+        let button = graphics_api_button(&s);
+        click(&mut s, &button, &mut settings);
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(
+            settings.graphics_api,
+            mc_render::context::BackendOverride::Dx12
+        );
+        assert_eq!(graphics_api_button(&s).text, "Graphics API: DirectX 12");
+        assert!(s.restart.shown);
+        assert_eq!(
+            s.restart_notice(&settings).as_deref(),
+            Some("Restart to apply the Graphics API (DirectX 12)")
+        );
+        assert_eq!((s.done.rect.x, s.done.rect.width), (854 / 2 - 155, 150));
+        let restart = s.restart.restart.clone();
+        assert_eq!(
+            (restart.rect.x, restart.text.as_str()),
+            (854 / 2 + 5, "Restart now")
+        );
+        assert_eq!(click(&mut s, &restart, &mut settings), Action::RestartGame);
+
+        // Back to Auto: Vulkan here, so nothing waits any more.
+        let button = graphics_api_button(&s);
+        click(&mut s, &button, &mut settings);
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(
+            settings.graphics_api,
+            mc_render::context::BackendOverride::Auto
+        );
+        assert!(!s.restart.shown);
+        assert!(s.restart_notice(&settings).is_none());
+        assert_eq!(s.done.rect.width, 200);
+    }
+
+    /// The tooltip follows the option's place as laid out now: on it, yes; scrolled out of the
+    /// list's view (where the button's last hover flag may still say yes), no.
+    #[test]
+    fn the_tooltip_shows_only_over_the_option_in_view() {
+        let settings = GameSettings::default();
+        // A short window: the option's row is below the list's view until scrolled to.
+        let short = ScreenCtx::new(ScaledResolution::new(854, 200, 1, false), 0.0);
+        let mut s = OptionListScreen::video(false).with_graphics_api(vulkan_session());
+        s.init(&short, &settings, &lang());
+        let button = graphics_api_button(&s);
+        let on = (button.rect.x + 5, button.rect.y + 5);
+        assert!(on.1 > s.list.list.bottom, "out of view at first");
+        assert!(!s.graphics_api_hovered(on));
+        for _ in 0..10 {
+            s.list.mouse_wheel(-1.0, &settings, &lang());
+        }
+        let button = graphics_api_button(&s);
+        let on = (button.rect.x + 5, button.rect.y + 5);
+        assert!(
+            (s.list.list.top..=s.list.list.bottom).contains(&on.1),
+            "scrolled into view"
+        );
+        assert!(s.graphics_api_hovered(on));
+        assert!(
+            !s.graphics_api_hovered((button.rect.x - 5, on.1)),
+            "beside it"
+        );
+    }
+
+    /// The tooltip's panel stays on the screen: vanilla's place when it fits, else the nearest
+    /// place that does (vanilla lets a box flipped left of the pointer run off the screen).
+    #[test]
+    fn the_tooltip_stays_on_the_screen() {
+        assert_eq!(tooltip_left(100, 200, 427), 100, "fits: vanilla's place");
+        assert_eq!(tooltip_left(-100, 258, 427), 4, "flipped off the left edge");
+        assert_eq!(
+            tooltip_left(300, 258, 427),
+            427 - 258 - 4,
+            "past the right edge"
+        );
+        assert_eq!(
+            tooltip_left(50, 500, 427),
+            4,
+            "wider than the screen: from the left"
+        );
+    }
+
+    /// In a world or a replay, Restart now asks "Leave and restart?" first; Cancel goes back.
+    #[test]
+    fn in_a_world_restart_now_asks_first() {
+        let mut settings = GameSettings {
+            graphics_api: mc_render::context::BackendOverride::Dx12,
+            ..GameSettings::default()
+        };
+        let mut s = OptionListScreen::video(true).with_graphics_api(vulkan_session());
+        s.init(&ctx(), &settings, &lang());
+        let restart = s.restart.restart.clone();
+        assert_eq!(click(&mut s, &restart, &mut settings), Action::None);
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(
+            s.restart_notice(&settings).as_deref(),
+            Some("Leave and restart Aero Client?")
+        );
+        let (leave, cancel) = (s.restart.restart.clone(), s.restart.cancel.clone());
+        assert_eq!(
+            (leave.rect.x, leave.text.as_str()),
+            (854 / 2 - 155, "Leave and restart")
+        );
+        assert_eq!(
+            (cancel.rect.x, cancel.text.as_str()),
+            (854 / 2 + 5, "Cancel")
+        );
+        assert!(!s.done.visible, "only the question's buttons");
+        // The option itself does not answer while the question is up.
+        let button = graphics_api_button(&s);
+        assert_eq!(click(&mut s, &button, &mut settings), Action::None);
+        assert_eq!(
+            settings.graphics_api,
+            mc_render::context::BackendOverride::Dx12
+        );
+
+        assert_eq!(click(&mut s, &cancel, &mut settings), Action::None);
+        s.init(&ctx(), &settings, &lang());
+        assert!(!s.restart.confirming);
+        assert!(s.done.visible);
+        assert_eq!(s.restart.restart.text, "Restart now");
+
+        let restart = s.restart.restart.clone();
+        click(&mut s, &restart, &mut settings);
+        s.init(&ctx(), &settings, &lang());
+        let leave = s.restart.restart.clone();
+        assert_eq!(click(&mut s, &leave, &mut settings), Action::RestartGame);
     }
 }

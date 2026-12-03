@@ -75,3 +75,5 @@ pub mod shaders_underwater;
 pub mod smart_disconnect;
 // A low frame cap while the game window is in the background.
 pub mod background_fps;
+// The weather you see, whatever the server's.
+pub mod weather_changer;

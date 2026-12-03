@@ -164,12 +164,15 @@ impl Client {
         terrain.borrow_mut().set_shader_core(Some(core.clone()));
         let mut shadow = ShadowPhase::new(core.clone(), Rc::clone(terrain));
         // Entities cast into a per-frame copy of the cached terrain map (only while the running
-        // pack has entity shadows on; the entity phase is not recording at this point).
+        // pack has entity shadows on; the entity phase is not recording at this point), and say
+        // where they drew, so the next frame puts the terrain map back only there.
         let entities = entities.clone();
         shadow.set_entity_casters(Box::new(move |gpu, enc, target| {
             entities.with(|phase| {
-                phase.record_pack_shadow(gpu, enc, &target.view, &target.uniform);
-            });
+                phase
+                    .record_pack_shadow_extent(gpu, enc, &target.view, &target.uniform)
+                    .1
+            })
         }));
         phases.insert(order::SHADOW, Box::new(shadow));
         let glow = Shared::new(SkyGlowPhase::new(core.clone(), PackId::Classic));
@@ -183,6 +186,9 @@ impl Client {
         self.tw_shaders.final_phase = Some(final_phase);
         // Register your phases here (one line each), after the core's.
         self.install_tw_dreamy(phases, &self.tw_shaders.core().clone());
+        // Classic's and Dreamy's rain and snow (after Dreamy's atmosphere at
+        // `order::WORLD`, so the particles are drawn over its haze).
+        self.install_wx_weather(phases, &self.tw_shaders.core().clone());
         self.tw_shaders.seen = 0;
     }
 

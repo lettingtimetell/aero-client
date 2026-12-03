@@ -42,6 +42,15 @@
 //! Nothing here runs for any other start: a command line with arguments (a developer's client,
 //! the benchmarks and the profile training, a launcher that passes options) or a client without
 //! the marker beside it (every development build) starts exactly as before.
+//!
+//! # Linux
+//!
+//! The Linux archive has the same layout (`app/mc-client` beside its marker, `game/` made on the
+//! first start) and the same steps, with Linux's folders: the official launcher's `~/.minecraft`,
+//! the choice remembered in `$XDG_CONFIG_HOME/aero-client/launcher-settings.json` (`~/.config`
+//! without it), any full path outside the archive's folder (symbolic links resolved first), the
+//! messages and the picker from `zenity` or `kdialog` ([`mc_shell::dialog`]), the logs folder
+//! opened with `xdg-open`. There is no Settings > Apps entry to keep up.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -64,7 +73,11 @@ pub const TITLE: &str = "Aero Client";
 pub const FRAMES_ENV: &str = "AERO_LAUNCHER_FRAMES";
 
 /// The folder in `%LOCALAPPDATA%` where the game files folder is remembered.
+#[cfg(windows)]
 pub const SETTINGS_FOLDER: &str = "Aero Client";
+/// The folder in `$XDG_CONFIG_HOME` where the game files folder is remembered.
+#[cfg(not(windows))]
+pub const SETTINGS_FOLDER: &str = "aero-client";
 /// The file in [`SETTINGS_FOLDER`].
 pub const SETTINGS_FILE: &str = "launcher-settings.json";
 /// The key in [`SETTINGS_FILE`].
@@ -102,11 +115,23 @@ pub const WRONG_FOLDER: &str = "That folder doesn't have the Minecraft 1.8.9 gam
     once in your launcher so it downloads them, then start Aero Client again.";
 
 /// The message after a run that ended with exit code `code`.
+#[cfg(windows)]
 #[must_use]
 pub fn crashed_message(code: u8) -> String {
     format!(
         "Aero Client closed because of an error (code {code}).\n\nLogs were saved in the \
          game\\logs folder. If you ask for help, send latest-launch.log and \
+         latest-launch.errors.log from there.\n\nOpen the logs folder now?"
+    )
+}
+
+/// The message after a run that ended with exit code `code`.
+#[cfg(not(windows))]
+#[must_use]
+pub fn crashed_message(code: u8) -> String {
+    format!(
+        "Aero Client closed because of an error (code {code}).\n\nLogs were saved in the \
+         game/logs folder. If you ask for help, send latest-launch.log and \
          latest-launch.errors.log from there.\n\nOpen the logs folder now?"
     )
 }
@@ -230,16 +255,47 @@ fn plain_path(path: &Path) -> PathBuf {
 /// or change the real one).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartEnv {
-    /// `%LOCALAPPDATA%`, where the game files folder is remembered.
+    /// `%LOCALAPPDATA%`, where the game files folder is remembered (Linux: `$XDG_CONFIG_HOME`).
     pub local_app_data: Option<PathBuf>,
-    /// `%APPDATA%`, where the official launcher keeps `.minecraft`.
+    /// `%APPDATA%`, where the official launcher keeps `.minecraft` (Linux: `$HOME`).
     pub app_data: Option<PathBuf>,
     /// [`FRAMES_ENV`].
     pub frames: Option<u64>,
 }
 
+#[cfg(not(windows))]
 impl StartEnv {
     /// This process's environment. A folder variable that is not a full path counts as unset.
+    #[must_use]
+    pub fn from_process() -> StartEnv {
+        StartEnv::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// [`StartEnv::from_process`] with the variables `var` gives: the settings in
+    /// `$XDG_CONFIG_HOME` (`$HOME/.config` without it), the official launcher's folder in
+    /// `$HOME`.
+    #[must_use]
+    pub fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> StartEnv {
+        let folder = |name: &str| {
+            var(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let home = folder("HOME");
+        StartEnv {
+            local_app_data: folder("XDG_CONFIG_HOME")
+                .or_else(|| home.as_ref().map(|home| home.join(".config"))),
+            app_data: home,
+            frames: var(FRAMES_ENV)
+                .and_then(|text| text.into_string().ok())
+                .and_then(|text| frames_from(&text)),
+        }
+    }
+}
+
+impl StartEnv {
+    /// This process's environment. A folder variable that is not a full path counts as unset.
+    #[cfg(windows)]
     #[must_use]
     pub fn from_process() -> StartEnv {
         let folder = |name: &str| {
@@ -330,10 +386,29 @@ fn folder_key(path: &Path) -> Option<String> {
     Some(format!("{}\\", path.to_str()?.trim_end_matches('\\')).to_lowercase())
 }
 
+/// Linux: a usable game files folder, as its full path with symbolic links resolved: a folder
+/// given by its full path, outside the archive's folder `root` (which other players' files can
+/// come in with, also through a link), that holds the Minecraft 1.8.9 files.
+#[cfg(not(windows))]
+#[must_use]
+pub fn game_files_dir(dir: &Path, root: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let full = std::fs::canonicalize(dir).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    if full.starts_with(&root) {
+        return None;
+    }
+    find_vanilla_files(&full)?;
+    Some(full)
+}
+
 /// A usable game files folder, as its full path: a folder on a local drive given by its full
 /// path (never a network path, which Windows would sign in to, a device path or a relative one),
 /// outside the `Aero Client` folder `root` (which other players' files can come in with), that
 /// holds the Minecraft 1.8.9 files. The path is checked before anything on it is touched.
+#[cfg(windows)]
 #[must_use]
 pub fn game_files_dir(dir: &Path, root: &Path) -> Option<PathBuf> {
     if !is_drive_path(dir.to_str()?, &['\\', '/']) {
@@ -424,6 +499,25 @@ pub trait StartUi {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShellUi;
 
+/// Linux: the desktop's dialogs ([`mc_shell::dialog`]) and its file manager, through `xdg-open`.
+#[cfg(not(windows))]
+impl StartUi for ShellUi {
+    fn message(&self, text: &str, icon: Icon, buttons: Buttons) -> Answer {
+        mc_shell::dialog::message(TITLE, text, icon, buttons)
+    }
+
+    fn pick_folder(&self, title: &str) -> Option<PathBuf> {
+        mc_shell::dialog::pick_folder(title)
+    }
+
+    fn open_folder(&self, folder: &Path) {
+        if let Err(error) = Command::new("xdg-open").arg(folder).spawn() {
+            tracing::warn!(%error, "the file manager could not be opened");
+        }
+    }
+}
+
+#[cfg(windows)]
 impl StartUi for ShellUi {
     fn message(&self, text: &str, icon: Icon, buttons: Buttons) -> Answer {
         mc_shell::dialog::message(TITLE, text, icon, buttons)
@@ -1440,5 +1534,259 @@ mod tests {
         for bad in ["", "5x", "-1", " 5", "+5"] {
             assert_eq!(frames_from(bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod linux_tests {
+    //! The packaged start's Linux rules: where the folders come from, which game files folder
+    //! counts, and the start's steps with scripted answers. Everything happens in a temporary
+    //! folder; no real game files, settings or dialogs are touched.
+
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// A stand-in game files folder: the index and the jar where the official launcher keeps it,
+    /// or under `libraries`.
+    fn game_files(dir: &Path, libraries: bool) -> PathBuf {
+        let indexes = dir.join("assets").join("indexes");
+        std::fs::create_dir_all(&indexes).unwrap();
+        std::fs::write(indexes.join("1.8.json"), "{\"objects\":{}}").unwrap();
+        let jar = if libraries {
+            dir.join("libraries/com/mojang/minecraft/1.8.9/minecraft-1.8.9-client.jar")
+        } else {
+            dir.join("versions/1.8.9/1.8.9.jar")
+        };
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(jar, "a stand-in, not a jar").unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    /// A stand-in archive folder: `app/mc-client` and the marker.
+    fn package(dir: &Path) -> Packaged {
+        let root = dir.join("Aero-Client-1.1.0-linux-x86_64");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/mc-client"), "exe").unwrap();
+        std::fs::write(root.join("app/aero-install.json"), "{}").unwrap();
+        Packaged { root }
+    }
+
+    #[derive(Default)]
+    struct ScriptedUi {
+        answers: RefCell<VecDeque<Answer>>,
+        picked: RefCell<Option<PathBuf>>,
+        shown: RefCell<Vec<String>>,
+        opened: RefCell<Vec<PathBuf>>,
+    }
+
+    impl ScriptedUi {
+        fn answering(answers: &[Answer], picked: Option<PathBuf>) -> ScriptedUi {
+            ScriptedUi {
+                answers: RefCell::new(answers.iter().copied().collect()),
+                picked: RefCell::new(picked),
+                ..ScriptedUi::default()
+            }
+        }
+    }
+
+    impl StartUi for ScriptedUi {
+        fn message(&self, text: &str, _icon: Icon, _buttons: Buttons) -> Answer {
+            self.shown.borrow_mut().push(text.to_owned());
+            self.answers
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Answer::Cancel)
+        }
+
+        fn pick_folder(&self, title: &str) -> Option<PathBuf> {
+            assert_eq!(title, PICKER_TITLE);
+            self.picked.borrow_mut().take()
+        }
+
+        fn open_folder(&self, folder: &Path) {
+            self.opened.borrow_mut().push(folder.to_path_buf());
+        }
+    }
+
+    /// Linux has no Settings > Apps entry: reads find nothing, and a write would be a bug.
+    struct NoEntry;
+
+    impl UninstallEntry for NoEntry {
+        fn read(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn write(&self, _name: &str, _value: &str) -> bool {
+            panic!("Linux has no Settings > Apps entry to write")
+        }
+    }
+
+    fn env_in(home: &Path) -> StartEnv {
+        StartEnv {
+            local_app_data: Some(home.join(".config")),
+            app_data: Some(home.to_path_buf()),
+            frames: None,
+        }
+    }
+
+    fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[test]
+    fn the_folders_come_from_xdg_config_home_and_home() {
+        let env = StartEnv::from_vars(vars(&[
+            ("HOME", "/home/someone"),
+            ("XDG_CONFIG_HOME", "/home/someone/conf"),
+            (FRAMES_ENV, "30"),
+        ]));
+        assert_eq!(
+            env.settings_path(),
+            Some(PathBuf::from(
+                "/home/someone/conf/aero-client/launcher-settings.json"
+            ))
+        );
+        assert_eq!(
+            env.official_dir(),
+            Some(PathBuf::from("/home/someone/.minecraft"))
+        );
+        assert_eq!(env.frames, Some(30));
+        // Without XDG_CONFIG_HOME, or with a relative one: ~/.config.
+        let env = StartEnv::from_vars(vars(&[
+            ("HOME", "/home/someone"),
+            ("XDG_CONFIG_HOME", "conf"),
+        ]));
+        assert_eq!(
+            env.settings_path(),
+            Some(PathBuf::from(
+                "/home/someone/.config/aero-client/launcher-settings.json"
+            ))
+        );
+        // No usable HOME: nothing is remembered and there is no official folder to look in.
+        let env = StartEnv::from_vars(vars(&[("HOME", "relative")]));
+        assert_eq!(env.settings_path(), None);
+        assert_eq!(env.official_dir(), None);
+    }
+
+    #[test]
+    fn a_game_files_folder_is_a_full_path_outside_the_archive_with_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let packaged = package(dir.path());
+        let official = game_files(&dir.path().join("home/.minecraft"), false);
+        let under_libraries = game_files(&dir.path().join("home/Games/Minecraft"), true);
+        assert_eq!(
+            game_files_dir(&official, &packaged.root),
+            Some(official.clone())
+        );
+        assert_eq!(
+            game_files_dir(&under_libraries, &packaged.root),
+            Some(under_libraries.clone())
+        );
+        // `..` and `.` are resolved before the folder is compared or used.
+        let roundabout = dir.path().join("home/./.local/../.minecraft");
+        assert_eq!(
+            game_files_dir(&roundabout, &packaged.root),
+            Some(official.clone())
+        );
+        // Relative, missing, or without the files.
+        assert_eq!(
+            game_files_dir(Path::new("home/.minecraft"), &packaged.root),
+            None
+        );
+        assert_eq!(
+            game_files_dir(&dir.path().join("nowhere"), &packaged.root),
+            None
+        );
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(game_files_dir(&empty, &packaged.root), None);
+        // Inside the archive's folder: never, not even through a link from outside it.
+        let inside = game_files(&packaged.root.join("game/files"), false);
+        assert_eq!(game_files_dir(&inside, &packaged.root), None);
+        let link = dir.path().join("link-to-inside");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert_eq!(game_files_dir(&link, &packaged.root), None);
+    }
+
+    #[test]
+    fn the_official_folder_is_found_and_remembered_and_the_game_gets_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let packaged = package(dir.path());
+        let home = dir.path().join("home");
+        let official = game_files(&home.join(".minecraft"), false);
+        let env = env_in(&home);
+        let ui = ScriptedUi::default();
+        let config = prepare(&packaged, &env, &ui, &NoEntry).expect("a configuration");
+        assert!(ui.shown.borrow().is_empty(), "{:?}", ui.shown.borrow());
+        assert_eq!(config.game_dir, packaged.game());
+        assert_eq!(
+            config.version_jar,
+            Some(official.join("versions/1.8.9/1.8.9.jar"))
+        );
+        assert_eq!(
+            read_saved_dir(&env.settings_path().unwrap()),
+            Some(official.clone())
+        );
+    }
+
+    #[test]
+    fn without_files_the_player_is_asked_and_a_picked_folder_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let packaged = package(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let picked = game_files(&home.join("Games/Minecraft"), true);
+        let env = env_in(&home);
+        // Cancel: nothing starts.
+        let ui = ScriptedUi::default();
+        assert!(find_game_files_dir(&packaged.root, &env, &ui).is_none());
+        assert_eq!(*ui.shown.borrow(), [MISSING_FILES]);
+        // OK, then the picker: a folder with the jar under `libraries`.
+        let ui = ScriptedUi::answering(&[Answer::Ok], Some(picked.clone()));
+        assert_eq!(
+            find_game_files_dir(&packaged.root, &env, &ui),
+            Some(picked.clone())
+        );
+        // A picked folder without the files is refused with the message that says so.
+        let ui = ScriptedUi::answering(&[Answer::Ok], Some(home.clone()));
+        assert_eq!(find_game_files_dir(&packaged.root, &env, &ui), None);
+        assert_eq!(*ui.shown.borrow(), [MISSING_FILES, WRONG_FOLDER]);
+    }
+
+    #[test]
+    fn a_crash_offers_the_logs_folder_named_the_linux_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let packaged = package(dir.path());
+        let ui = ScriptedUi::answering(&[Answer::Yes], None);
+        report_exit(&packaged, 0, &ui);
+        assert!(ui.shown.borrow().is_empty());
+        report_exit(&packaged, 255, &ui);
+        assert_eq!(*ui.shown.borrow(), [crashed_message(255)]);
+        assert!(crashed_message(255).contains("game/logs folder"));
+        assert_eq!(*ui.opened.borrow(), [packaged.logs()]);
+    }
+
+    #[test]
+    fn the_archive_is_detected_only_without_arguments_beside_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let packaged = package(dir.path());
+        let exe = packaged.app().join("mc-client");
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            Packaged::detect(args(&["mc-client"]), &exe),
+            Some(packaged.clone())
+        );
+        assert_eq!(
+            Packaged::detect(args(&["mc-client", "--frames", "5"]), &exe),
+            None
+        );
+        std::fs::remove_file(packaged.marker()).unwrap();
+        assert_eq!(Packaged::detect(args(&["mc-client"]), &exe), None);
     }
 }

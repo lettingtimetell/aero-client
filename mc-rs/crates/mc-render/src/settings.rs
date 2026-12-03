@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::context::PresentPreference;
+use crate::context::{BackendOverride, PresentPreference};
 use crate::input::KeyBindings;
 use crate::RenderError;
 
@@ -208,6 +208,11 @@ pub struct GameSettings {
     /// with; 1 is the low-latency choice (see [`crate::context::DEFAULT_FRAME_LATENCY`]).
     /// Applied live, together with `enableVsync` and `presentMode`.
     pub frame_latency: u32,
+    /// `graphicsApi` — **not a vanilla key**: the Video Settings option Graphics API, one of
+    /// `auto`, `vulkan`, `dx12`. Read when the window's GPU context is built, so a change applies
+    /// at the next start; `MC_GPU_BACKEND` wins over it, and it is ignored off Windows. See
+    /// [`BackendOverride`].
+    pub graphics_api: BackendOverride,
     /// `realmsNotifications`. Realms is permanently out of scope (§2); kept for compatibility.
     pub realms_notifications: bool,
     /// `soundCategory_*`, 0..1 per category. See [`SOUND_CATEGORIES`].
@@ -251,7 +256,10 @@ pub struct GameSettings {
 }
 
 impl Default for GameSettings {
-    /// Vanilla's out-of-the-box settings. java: the `GameSettings` field initialisers
+    /// What a new player starts with (no `options.txt`): vanilla's out-of-the-box settings
+    /// (java: the `GameSettings` field initialisers), except that VSync is off and Max Framerate
+    /// is Unlimited, as Aero Client ships. A file always holds both keys (`enableVsync`,
+    /// `maxFps`), so a player's saved values are kept.
     fn default() -> Self {
         Self {
             mouse_sensitivity: 0.5,
@@ -267,7 +275,9 @@ impl Default for GameSettings {
             particles: 0,
             view_bobbing: true,
             anaglyph: false,
-            limit_framerate: 120,
+            // Vanilla: 120. Aero Client: Unlimited (menus without a world keep vanilla's 30 FPS
+            // cap, the title and loading screens run at the monitor's refresh rate).
+            limit_framerate: FRAMERATE_UNLIMITED,
             fbo_enable: true,
             difficulty: 2,
             fancy_graphics: true,
@@ -284,7 +294,8 @@ impl Default for GameSettings {
             chat_opacity: 1.0,
             snooper_enabled: true,
             fullscreen: false,
-            enable_vsync: true,
+            // Vanilla: on. Aero Client: off.
+            enable_vsync: false,
             use_vbo: false,
             hide_server_address: false,
             advanced_item_tooltips: false,
@@ -305,6 +316,7 @@ impl Default for GameSettings {
             use_native_transport: true,
             entity_shadows: true,
             frame_latency: crate::context::DEFAULT_FRAME_LATENCY,
+            graphics_api: BackendOverride::Auto,
             realms_notifications: true,
             sound_levels: SOUND_CATEGORIES
                 .iter()
@@ -602,6 +614,12 @@ impl GameSettings {
                     self.frame_latency = v;
                 }
             }
+            // An unrecognised value keeps Auto.
+            "graphicsApi" => {
+                if let Some(api) = BackendOverride::parse(value) {
+                    self.graphics_api = api;
+                }
+            }
             "realmsNotifications" => self.realms_notifications = value == "true",
             "msaaSamples" => {
                 if let Ok(v) = value.trim().parse::<u32>() {
@@ -735,6 +753,7 @@ impl GameSettings {
         }
         // Non-vanilla keys this port added after the original set; kept out of the vanilla run.
         put("frameLatency", &self.frame_latency.to_string());
+        put("graphicsApi", self.graphics_api.as_str());
         for (k, v) in &self.unknown {
             put(k, v);
         }
@@ -1654,6 +1673,61 @@ resourcePacks:[broken
             assert!(parsed
                 .to_options_txt()
                 .contains(&format!("frameLatency:{good}{OPTIONS_LINE_ENDING}")));
+        }
+    }
+
+    /// New players (no `options.txt`) get VSync off and Unlimited FPS; a player's file, which
+    /// always holds both keys, keeps what it says.
+    #[test]
+    fn new_players_get_vsync_off_and_unlimited_fps_and_saved_values_stay() {
+        let new_player = GameSettings::default();
+        assert!(!new_player.enable_vsync);
+        assert_eq!(new_player.limit_framerate, FRAMERATE_UNLIMITED);
+        assert_eq!(new_player.framerate_limit(), None, "no cap");
+        let written = new_player.to_options_txt();
+        assert!(written.contains(&format!("enableVsync:false{OPTIONS_LINE_ENDING}")));
+        assert!(written.contains(&format!("maxFps:260{OPTIONS_LINE_ENDING}")));
+
+        let saved = GameSettings::parse("enableVsync:true\nmaxFps:120\n");
+        assert!(saved.enable_vsync, "a saved VSync stays on");
+        assert_eq!(saved.framerate_limit(), Some(120), "a saved cap stays");
+        let vanilla = GameSettings::parse(VANILLA_SAMPLE);
+        assert_eq!(
+            vanilla.limit_framerate, 120,
+            "vanilla's own file keeps its 120"
+        );
+    }
+
+    /// `graphicsApi`: absent or unrecognised keeps Auto; every value round-trips; it is
+    /// modelled, not an unknown key, and is written among the non-vanilla keys.
+    #[test]
+    fn graphics_api_defaults_to_auto_and_round_trips() {
+        assert_eq!(GameSettings::default().graphics_api, BackendOverride::Auto);
+        assert_eq!(
+            GameSettings::parse(VANILLA_SAMPLE).graphics_api,
+            BackendOverride::Auto
+        );
+        assert!(GameSettings::default()
+            .to_options_txt()
+            .contains(&format!("graphicsApi:auto{OPTIONS_LINE_ENDING}")));
+        for bad in ["metal", "opengl", "dx11", "12"] {
+            assert_eq!(
+                GameSettings::parse(&format!("graphicsApi:{bad}\n")).graphics_api,
+                BackendOverride::Auto,
+                "{bad:?}"
+            );
+        }
+        for api in BackendOverride::ALL {
+            let parsed = GameSettings::parse(&format!("graphicsApi:{}\n", api.as_str()));
+            assert_eq!(parsed.graphics_api, api);
+            assert!(!parsed
+                .unknown_keys()
+                .iter()
+                .any(|(key, _)| key == "graphicsApi"));
+            assert!(parsed.to_options_txt().contains(&format!(
+                "graphicsApi:{}{OPTIONS_LINE_ENDING}",
+                api.as_str()
+            )));
         }
     }
 

@@ -291,6 +291,8 @@ pub struct ExportDialog {
     h265_available: bool,
     /// The fps box's text while it is being typed in.
     fps_text: String,
+    /// The file name when its box started taking keys (Esc puts it back).
+    name_before: Option<String>,
     focus: Focus,
     /// The progress of the job this window started.
     progress: Option<ExportProgress>,
@@ -336,6 +338,7 @@ impl ExportDialog {
             has_desktop: false,
             clip,
             h265_available: true,
+            name_before: None,
             focus: Focus::None,
             progress: None,
             running_since: None,
@@ -375,6 +378,12 @@ impl ExportDialog {
     #[must_use]
     pub fn fps_field_rect(&self) -> Option<Rect> {
         self.hits.rect_of(Target::FpsField)
+    }
+
+    /// The file name box in the last frame (where a click starts typing a name).
+    #[must_use]
+    pub fn name_field_rect(&self) -> Option<Rect> {
+        self.hits.rect_of(Target::NameField)
     }
 
     /// Whether a job is running or finished (the progress view shows).
@@ -498,7 +507,10 @@ impl ExportDialog {
                 self.commit_fps();
                 self.focus = Focus::None;
             }
-            (Focus::Name, _) => self.focus = Focus::None,
+            (Focus::Name, _) => {
+                self.name_before = None;
+                self.focus = Focus::None;
+            }
             (Focus::None, _) => {}
         }
         self.pressed = target;
@@ -570,7 +582,17 @@ impl ExportDialog {
             }
             Focus::Name => {
                 match code {
-                    key::ESCAPE | key::ENTER | key::NUMPAD_ENTER => self.focus = Focus::None,
+                    // Esc cancels the typing, as in the frame rate box: the name comes back.
+                    key::ESCAPE => {
+                        if let Some(before) = self.name_before.take() {
+                            self.settings.file_name = before;
+                        }
+                        self.focus = Focus::None;
+                    }
+                    key::ENTER | key::NUMPAD_ENTER => {
+                        self.name_before = None;
+                        self.focus = Focus::None;
+                    }
                     key::BACKSPACE => {
                         self.settings.file_name.pop();
                     }
@@ -641,7 +663,12 @@ impl ExportDialog {
                 }
             }
             Target::Tracks => s.separate_tracks = !s.separate_tracks,
-            Target::NameField => self.focus = Focus::Name,
+            Target::NameField => {
+                if self.focus != Focus::Name {
+                    self.name_before = Some(self.settings.file_name.clone());
+                }
+                self.focus = Focus::Name;
+            }
             Target::Export => self.start(now),
             Target::Cancel => {
                 if self.running() {

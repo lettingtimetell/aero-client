@@ -290,15 +290,20 @@ def main() -> int:
                 users[number - 1].append(f"{pkg['name']} {pkg['version']}")
 
     feature_note = " ".join(features) if features else "default features"
+    # The package's own file names: the Windows zip's, or the Linux archive's.
+    if "windows" in a.target:
+        licence_file, program_file = "app\\LICENSE.txt", "app\\mc-client.exe"
+    else:
+        licence_file, program_file = "app/LICENSE.txt", "app/mc-client"
     out: list[str] = [
         "Aero Client - third-party notices",
         "",
         "Aero Client is free software: you can redistribute it and/or modify it under the terms of",
         "the GNU General Public License as published by the Free Software Foundation, either",
         "version 3 of the License, or (at your option) any later version (GPL-3.0-or-later).",
-        "Copyright (C) 2026 pvps and contributors. The licence text is app\\LICENSE.txt.",
+        f"Copyright (C) 2026 pvps and contributors. The licence text is {licence_file}.",
         "",
-        "Aero Client's program (app\\mc-client.exe) also contains open-source Rust libraries (one",
+        f"Aero Client's program ({program_file}) also contains open-source Rust libraries (one",
         "of them compiles the zlib C library into it), the Inter typeface, a math routine derived",
         "from fdlibm, shader code that follows published code and the Discord logo. Each keeps its",
         "own licence; their licence and notice texts follow.",

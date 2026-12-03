@@ -29,6 +29,17 @@ pub(super) const KEY_DOWN: i32 = 208;
 /// The longest search, in characters.
 pub(super) const SEARCH_MAX_CHARS: usize = 40;
 
+/// Which way a click steps a selector (a choice badge, a cycling row): a right click and the
+/// mouse's Back button (3) step back, its Forward button (4) steps forward, and any other button
+/// follows the badge arrow it landed on, forward on the rest of the badge.
+pub(super) fn steps_forward(button: u8, arrow: Option<bool>) -> bool {
+    match button {
+        1 | 3 => false,
+        4 => true,
+        _ => arrow.unwrap_or(true),
+    }
+}
+
 impl ModMenuScreen {
     // ---- input -----------------------------------------------------------------------
 
@@ -888,16 +899,20 @@ impl ModMenuScreen {
                 }
                 self.focus_option(m, o);
             }
-            Target::Choice(m, o) => {
+            Target::Choice(m, o) | Target::ChoiceArrow(m, o, _) => {
+                let arrow = match target {
+                    Target::ChoiceArrow(_, _, ahead) => Some(ahead),
+                    _ => None,
+                };
                 if let (Some(OptionValue::Choice(index)), OptionKind::Choice { choices }) = (
                     input.settings.value_at(m, o).cloned(),
                     catalog[m].options[o].kind,
                 ) {
                     let n = choices.len().max(1);
-                    let next = if right {
-                        (index + n - 1) % n
-                    } else {
+                    let next = if steps_forward(button, arrow) {
                         (index + 1) % n
+                    } else {
+                        (index + n - 1) % n
                     };
                     input.settings.set_value_at(m, o, OptionValue::Choice(next));
                 }
@@ -944,7 +959,7 @@ impl ModMenuScreen {
             Target::DynCycle(m, row) => input.events.push(ModEvent::RowCycle {
                 mod_id: catalog[m].id,
                 row,
-                forward: !right,
+                forward: steps_forward(button, None),
             }),
             Target::DynAction(m, row, action) => {
                 if left {

@@ -335,6 +335,20 @@ impl ReplayBrowserScreen {
         self.back_label = "Back to game";
     }
 
+    /// Opened over a replay being watched (the Replay mod's "Replay viewer: Open"): watching or
+    /// exporting another one leaves it, so those buttons ask for a second click too, and the
+    /// Back button goes back to it.
+    pub fn set_over_replay(&mut self) {
+        self.leave_first = Some("the replay you are watching".to_owned());
+        self.back_label = "Back to the replay";
+    }
+
+    /// The message at the bottom of the window, while one is set.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.toast.as_ref().map(|(text, _, _)| text.as_str())
+    }
+
     /// Open on the clips tab instead.
     #[must_use]
     pub fn on_tab(mut self, tab: Tab) -> ReplayBrowserScreen {

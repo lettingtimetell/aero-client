@@ -131,14 +131,25 @@ static HUD: [HudElementDescriptor; 1] = [HudElementDescriptor {
     default_placement: HudPlacement::new(HudAnchor::BottomRight, -2.0, -16.0),
 }];
 
+/// The catalog entry's description.
+#[cfg(windows)]
+const DESCRIPTION: &str = "The song that's playing, with the cover and progress: from Spotify, or \
+                           from whatever player your media controls show. Open chat to click \
+                           play/pause, skip or the volume.";
+
+/// Elsewhere `mc-media` has no player source yet (Windows' media controls only), and the mod says
+/// so rather than show nothing without a word.
+#[cfg(not(windows))]
+const DESCRIPTION: &str = "Windows only for now: on this system it finds no player and shows \
+                           nothing. On Windows: the song that's playing, with the cover and \
+                           progress, from Spotify or your media controls.";
+
 /// The catalog entry.
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "spotify",
     name: "Now Playing",
     category: Category::Hud,
-    description: "The song that's playing, with the cover and progress: from Spotify, or from \
-                  whatever player your media controls show. Open chat to click play/pause, skip \
-                  or the volume.",
+    description: DESCRIPTION,
     default_enabled: false,
     options: &OPTIONS,
     hud_elements: &HUD,

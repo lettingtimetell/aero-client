@@ -231,8 +231,10 @@ static OPTIONS: &[OptionDescriptor] = &[
         label: "Export clips to video",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(true),
-        description: "Turns each clip into a video file by itself when you are back on the title \
-                      screen. Off: export clips from the replay viewer.",
+        description: "Turns each clip you save into a video file by itself, once you are back on \
+                      the title screen and leave it for a few seconds; any key or click stops \
+                      it. Clips from earlier sessions, and any it did not finish, are exported \
+                      from the replay viewer.",
     },
     OptionDescriptor {
         id: ids::CLIP_FPS,

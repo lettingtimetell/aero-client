@@ -9,10 +9,13 @@ members = ["crates/*"]
 # A tool run from inside `crates/` (log4j in a Java oracle writes `logs/latest.log` into its
 # working directory) once made `crates/logs` a glob "member" without a Cargo.toml, and every
 # cargo command in the workspace failed until it was deleted.
-exclude = ["crates/logs"]
+# `vendor/wgpu-hal` is a patched third-party crate (see `[patch.crates-io]` below): not a member, so
+# clippy, tests and the third-party notices treat it like any other dependency. `cargo fmt --all`
+# still reaches it as a local path dependency; it is rustfmt-clean, so that changes nothing.
+exclude = ["crates/logs", "vendor/wgpu-hal"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 publish = false           # never published to crates.io
 license = "GPL-3.0-or-later"
@@ -178,3 +181,9 @@ lto = false
 codegen-units = 16
 incremental = true
 debug = "line-tables-only"
+
+# wgpu-hal 30.0.0 with one DirectX 12 fix: an image dropped without a present gives back the
+# frame-latency slot its acquire took, so a resize no longer shrinks the frame queue for good
+# (vendor/wgpu-hal/AERO-PATCH.md). Delete both once a wgpu release carries an equivalent fix.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

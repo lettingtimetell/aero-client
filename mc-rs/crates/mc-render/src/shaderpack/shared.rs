@@ -222,6 +222,13 @@ impl ShaderCore {
         state.shadow.view()
     }
 
+    /// `(whole copies, rectangle restores)` made into the entity casters' combined shadow map so
+    /// far (tests: the whole copy happens only after the terrain map changed).
+    #[must_use]
+    pub fn entity_shadow_stats(&self) -> (u64, u64) {
+        self.inner.borrow().shadow.entity_stats()
+    }
+
     /// Run `f` with the shadow map state (the terrain variant renders and samples it).
     pub(crate) fn with_shadow<R>(&self, f: impl FnOnce(&mut ShadowMap) -> R) -> R {
         f(&mut self.inner.borrow_mut().shadow)

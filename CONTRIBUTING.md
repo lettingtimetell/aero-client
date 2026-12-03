@@ -82,7 +82,7 @@ Security problems are not reported in pull requests or issues: see section 18.
 
 | You need | For | Notes |
 |---|---|---|
-| Windows 10/11 x64 and a GPU with a Vulkan or DirectX 12 driver | everything | wgpu chooses the backend |
+| Windows 10/11 x64 and a GPU with a Vulkan or DirectX 12 driver | everything | Video Settings > Graphics API picks the backend (Auto by default; `MC_GPU_BACKEND` overrides it) |
 | [Rust](https://rustup.rs) via rustup, target `x86_64-pc-windows-msvc` | everything | `mc-rs\rust-toolchain.toml` selects the stable toolchain with rustfmt and clippy; rustup installs it on the first `cargo` command |
 | Visual Studio 2022 Build Tools, workload **Desktop development with C++** | everything | the MSVC linker, and the C compiler for the `mimalloc` allocator |
 | `rustup component add llvm-tools-preview` | PGO builds | provides `llvm-profdata`, which merges the training profiles |
@@ -462,10 +462,16 @@ and `.../releases/latest/download/Aero-Client-Portable.zip`, which always downlo
 release's file of exactly that name. A release without them, or one published as a draft or a
 prerelease (which `latest` skips), breaks those buttons.
 
+`mc-rs/packaging/linux/build-aero.sh` packs the client for x86_64 Linux as
+`Aero-Client-<version>-linux-x86_64.tar.gz`: the packaged start, a launcher (`aero-client`) and a
+script that adds a menu entry for the player. It has been run only under WSL 2, and the archive
+needs the build machine's glibc or newer, so an archive for other people must be built on an older
+distribution. There is no Linux release yet.
+
 `mc-rs\packaging\` also holds the earlier generic packaging scripts (`windows\build.ps1`,
 `linux\build.sh`, `macos\build.sh`), which stage the client with a launcher that looks for the
-platform's standard Minecraft folder (`MC_RS_MINECRAFT_DIR` overrides it). Only the Windows script
-has ever been run.
+platform's standard Minecraft folder (`MC_RS_MINECRAFT_DIR` overrides it). Of these only the
+Windows script has ever been run.
 
 ## 12. Releases and updates
 

@@ -9,6 +9,9 @@
 //! are no Minecraft files: the client writes the question it would have asked to
 //! `game\logs\latest-launch.log` and exits without starting the game.
 
+// The tests that use these helpers start the Windows update helper; elsewhere they are idle.
+#![cfg_attr(not(windows), allow(unused_imports, dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};

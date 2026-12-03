@@ -140,7 +140,7 @@ fn main() {
         u32_of(&params, &CODECAPI_AVEncCommonRateControlMode, quality_mode);
         u32_of(&params, &CODECAPI_AVEncCommonQuality, 80);
         u32_of(&params, &CODECAPI_AVEncMPVGOPSize, fps.min(600));
-        u32_of(&params, &CODECAPI_AVEncCommonQualityVsSpeed, 70);
+        u32_of(&params, &CODECAPI_AVEncCommonQualityVsSpeed, 50);
         writer
             .SetInputMediaType(video, &vin, &params)
             .expect("video input");

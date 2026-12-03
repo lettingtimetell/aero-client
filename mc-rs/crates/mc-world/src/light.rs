@@ -739,6 +739,7 @@ impl<'w> FillView<'w> {
         }
         chunk.section_or_insert(si);
         if created {
+            mc_core::profile_scope!("light.fill_new_section");
             // `World::generate_skylight_map(cpos)` on the column already in hand.
             if let Some((lo, hi)) = chunk.generate_skylight_map(has_sky) {
                 let (x, z) = (cpos.x * 16, cpos.z * 16);
@@ -1291,6 +1292,7 @@ impl World {
 
     /// The flood fill proper, on resolved columns.
     fn check_light_for_fill(&mut self, kind: SkyBlock, p: BlockPos) {
+        mc_core::profile_scope!("light.fill");
         let has_sky = self.has_sky_light();
         // Taken out exactly as the reference engine does; see there.
         let mut list = std::mem::take(&mut self.light_update_block_list);
@@ -1313,6 +1315,7 @@ impl World {
     /// the origin would run, against the state every earlier origin left, so a cell written by
     /// an earlier fill is seen exactly as the sequential calls would see it.
     fn check_sky_light_column(&mut self, x: i32, z: i32, lo: i32, hi: i32) {
+        mc_core::profile_scope!("light.sky_column");
         if self.uses_reference_light_engine() {
             for y in lo..=hi {
                 self.check_light_for(SkyBlock::Sky, BlockPos::new(x, y, z));
@@ -2079,9 +2082,11 @@ impl World {
     /// `World.setBlockState:369` — note the `!isRemote` guard there covers only the
     /// *neighbour-notify* half, never `checkLight`.
     pub(crate) fn set_block_lit(&mut self, p: BlockPos, s: BlockState) {
+        mc_core::profile_scope!("light.set_block");
         let cpos = p.chunk_pos();
         let (x, z) = local_xz(p);
         let outcome = {
+            mc_core::profile_scope!("light.chunk_set");
             let Some(chunk) = self.chunks.get_mut(&cpos).map(Arc::make_mut) else {
                 return;
             };
@@ -2097,9 +2102,11 @@ impl World {
         };
 
         if regenerate_skylight {
+            mc_core::profile_scope!("light.skylight_map");
             self.generate_skylight_map(cpos);
         } else {
             if let Some(y) = relight_at {
+                mc_core::profile_scope!("light.relight_block");
                 self.relight_block(cpos, x, y, z);
             }
             // java: `if (j1 != k1 && (j1 < k1 || getLightFor(SKY, pos) > 0 ||
@@ -2114,6 +2121,7 @@ impl World {
                     || self.light_for(SkyBlock::Sky, p) > 0
                     || self.light_for(SkyBlock::Block, p) > 0)
             {
+                mc_core::profile_scope!("light.occlusion");
                 if let Some(chunk) = self.chunks.get_mut(&cpos).map(Arc::make_mut) {
                     chunk.propagate_skylight_occlusion(x, z);
                 }
@@ -2124,6 +2132,7 @@ impl World {
         //        block.getLightValue() != block1.getLightValue()) this.checkLight(pos);`
         let (np, op) = (s.props(), old.props());
         if np.light_opacity != op.light_opacity || np.light_emission != op.light_emission {
+            mc_core::profile_scope!("light.check");
             self.check_light(p);
         }
 

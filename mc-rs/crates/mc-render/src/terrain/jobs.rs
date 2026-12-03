@@ -398,7 +398,7 @@ impl std::error::Error for MeshQueueDiagnosticsError {}
 #[derive(Debug, Default)]
 struct MeshQueueDiagnosticsState {
     frame_index: Option<u64>,
-    age_start: HashMap<ChunkSectionPos, u64>,
+    age_start: mc_core::FastMap<ChunkSectionPos, u64>,
     enqueued: u64,
     enqueue_overflow: u64,
     deferred_promoted: u64,
@@ -411,7 +411,7 @@ struct MeshQueueDiagnosticsState {
 }
 
 fn oldest_age<'a, I>(
-    ages: &HashMap<ChunkSectionPos, u64>,
+    ages: &mc_core::FastMap<ChunkSectionPos, u64>,
     current_frame: Option<u64>,
     positions: I,
 ) -> Option<u64>
@@ -443,7 +443,7 @@ pub struct MeshQueue {
     pending: Vec<ChunkSectionPos>,
     /// Membership index for `pending`. Kept in step with it on every mutation; the invariant is
     /// asserted by `the_membership_index_matches_the_queue`.
-    queued: HashSet<ChunkSectionPos>,
+    queued: mc_core::FastSet<ChunkSectionPos>,
     /// Dirty sections observed after the Java-shaped pending queue filled. A failed direct
     /// [`Self::enqueue`] offer is retained here as well as reported to its caller: this is the
     /// queue-local equivalent of Java leaving the failed task in `RenderGlobal.chunksToUpdate`,
@@ -455,16 +455,16 @@ pub struct MeshQueue {
     deferred: Vec<ChunkSectionPos>,
     /// Membership index for `deferred`; kept separate from `queued` so `len()` remains the
     /// caller-visible pending queue size and never exceeds [`MAX_PENDING`].
-    deferred_set: HashSet<ChunkSectionPos>,
+    deferred_set: mc_core::FastSet<ChunkSectionPos>,
     settings: MeshSettings,
     allow_block_alternatives: bool,
     /// Latest lifecycle revision known for each section.  A revision remains present after
     /// cancellation so a result already on the worker's stack cannot become uploadable again.
-    revisions: HashMap<ChunkSectionPos, MeshRevision>,
+    revisions: mc_core::FastMap<ChunkSectionPos, MeshRevision>,
     /// Tasks currently owned by the two-worker dispatcher.  They are deliberately separate from
     /// `pending`: a frame may hand work to the workers and return while those tasks are still
     /// compiling, exactly as `ChunkRenderDispatcher.updateChunkLater` does.
-    in_flight: HashMap<ChunkSectionPos, InFlightMeshTask>,
+    in_flight: mc_core::FastMap<ChunkSectionPos, InFlightMeshTask>,
     /// Blank results for dirty sections that had no block storage when they were admitted (an
     /// unloaded column, or a section the server never sent). They never take a `pending` or
     /// `in_flight` slot, a snapshot or a worker; the next poll or drain hands them over, still
@@ -507,13 +507,13 @@ impl Default for MeshQueue {
         let (result_tx, result_rx) = mpsc::channel();
         Self {
             pending: Vec::new(),
-            queued: HashSet::new(),
+            queued: mc_core::FastSet::default(),
             deferred: Vec::new(),
-            deferred_set: HashSet::new(),
+            deferred_set: mc_core::FastSet::default(),
             settings: MeshSettings::default(),
             allow_block_alternatives: true,
-            revisions: HashMap::new(),
-            in_flight: HashMap::new(),
+            revisions: mc_core::FastMap::default(),
+            in_flight: mc_core::FastMap::default(),
             absent_ready: Vec::new(),
             absent_compact_at: ABSENT_COMPACT_MIN,
             result_rx,
@@ -804,11 +804,11 @@ impl MeshQueue {
 
         let (result_tx, result_rx) = mpsc::channel();
         self.pending = Vec::new();
-        self.queued = HashSet::new();
+        self.queued = mc_core::FastSet::default();
         self.deferred = Vec::new();
-        self.deferred_set = HashSet::new();
-        self.revisions = HashMap::new();
-        self.in_flight = HashMap::new();
+        self.deferred_set = mc_core::FastSet::default();
+        self.revisions = mc_core::FastMap::default();
+        self.in_flight = mc_core::FastMap::default();
         self.absent_ready = Vec::new();
         self.absent_compact_at = ABSENT_COMPACT_MIN;
         self.result_rx = result_rx;
@@ -835,7 +835,11 @@ impl MeshQueue {
         mc_core::profile_scope!("terrain.enqueue_dirty");
         self.retry_deferred();
         let mut retained = 0;
-        for pos in world.drain_dirty_sections() {
+        let dirty = {
+            mc_core::profile_scope!("terrain.drain_dirty");
+            world.drain_dirty_sections_sorted()
+        };
+        for pos in dirty {
             if self.queued.contains(&pos) || self.deferred_set.contains(&pos) {
                 continue;
             }
@@ -1016,6 +1020,7 @@ impl MeshQueue {
 
     /// Hand over the blank absent-section results that are still current, in admission order.
     fn take_absent_ready(&mut self) -> Vec<MeshTaskResult> {
+        mc_core::profile_scope!("terrain.absent_results");
         let mut ready = std::mem::take(&mut self.absent_ready);
         let mut current = Vec::with_capacity(ready.len());
         for waiting in ready.drain(..) {

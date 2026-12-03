@@ -26,6 +26,7 @@
 //! A panic on the worker is contained: the state goes empty and the game goes on (the client's
 //! panic hook checks [`panic_is_being_contained`]).
 
+#[cfg_attr(not(windows), allow(dead_code))]
 mod apps;
 mod art;
 #[cfg(windows)]

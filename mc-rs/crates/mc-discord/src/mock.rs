@@ -1,6 +1,7 @@
 //! A stand-in for the Discord app in tests: a named pipe server under a name Discord never uses
 //! (`\\.\pipe\aero-discord-test-<process>-<n>-0`), answering the way Discord does and writing
-//! down every connection and frame it sees.
+//! down every connection and frame it sees. On Unix it is a socket in the temporary folder
+//! (`aero-discord-test-<process>-<n>-0`).
 //!
 //! It serves one client at a time on the first name of its [`Endpoint`], and polls its pipe
 //! instead of blocking in a read, so a test can hang up on the client at any moment.
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::frame::{self, Frame, Stream, OP_CLOSE, OP_FRAME, OP_HANDSHAKE, OP_PING};
 use crate::pipe::{Endpoint, PipeStream};
+#[cfg(windows)]
 use crate::sys::server;
 
 /// What the mock saw, in order. Frames carry the connection's number (from 1) and their JSON.
@@ -31,6 +33,8 @@ pub(crate) enum Seen {
     /// The connection ended (the client closed it, or the mock hung up).
     Closed(usize),
     /// How far the connection's client lets the pipe's server act as it (`Script::check_level`).
+    /// Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Level(usize, u32),
 }
 
@@ -50,7 +54,8 @@ pub(crate) struct Script {
     pub(crate) stale_first: bool,
     /// Wait this long before each answer to a `SET_ACTIVITY`.
     pub(crate) answer_delay: Duration,
-    /// After the handshake, note the client's impersonation level ([`Seen::Level`]).
+    /// After the handshake, note the client's impersonation level ([`Seen::Level`]). Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) check_level: bool,
     /// Wait this long before the `READY`.
     pub(crate) ready_delay: Duration,
@@ -86,6 +91,7 @@ pub(crate) struct MockDiscord {
 
 impl MockDiscord {
     /// A pipe prefix no other test (and never Discord) uses.
+    #[cfg(windows)]
     pub(crate) fn unique_prefix() -> String {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         format!(
@@ -93,6 +99,22 @@ impl MockDiscord {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         )
+    }
+
+    /// A socket path prefix no other test (and never Discord) uses, in the temporary folder.
+    #[cfg(unix)]
+    pub(crate) fn unique_prefix() -> String {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "aero-discord-test-{}-{}-",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        std::env::temp_dir()
+            .join(name)
+            .to_str()
+            .expect("a Unicode temporary folder")
+            .to_owned()
     }
 
     /// A mock under a fresh name.
@@ -178,10 +200,13 @@ impl Drop for MockDiscord {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !thread.is_finished() && Instant::now() < deadline {
             // A server waiting for its next client wakes up when one comes.
+            #[cfg(windows)]
             let _ = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&name);
+            #[cfg(unix)]
+            let _ = std::os::unix::net::UnixStream::connect(&name);
             std::thread::sleep(Duration::from_millis(5));
         }
         if thread.is_finished() {
@@ -190,7 +215,34 @@ impl Drop for MockDiscord {
     }
 }
 
+/// The server: one connection at a time from a listening socket, until stopped. The socket
+/// file is gone again when it returns.
+#[cfg(unix)]
+fn serve(shared: &Shared, name: &str, ready: mpsc::Sender<()>) {
+    let _ = std::fs::remove_file(name);
+    let listener = std::os::unix::net::UnixListener::bind(name)
+        .unwrap_or_else(|error| panic!("mock socket {name}: {error}"));
+    let _ = ready.send(());
+    let mut number = 0;
+    for client in listener.incoming() {
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(client) = client else {
+            continue;
+        };
+        number += 1;
+        shared.hang_up.store(false, Ordering::SeqCst);
+        shared.note(Seen::Connected(number));
+        talk(shared, &mut PipeStream::from_socket(client), number);
+        shared.note(Seen::Closed(number));
+    }
+    drop(listener);
+    let _ = std::fs::remove_file(name);
+}
+
 /// The server: one pipe instance per client, until stopped.
+#[cfg(windows)]
 fn serve(shared: &Shared, name: &str, ready: mpsc::Sender<()>) {
     let mut number = 0;
     let mut ready = Some(ready);
@@ -217,6 +269,7 @@ fn serve(shared: &Shared, name: &str, ready: mpsc::Sender<()>) {
 /// # Panics
 ///
 /// When none could be made in 10 seconds.
+#[cfg(windows)]
 fn create_soon(name: &str, first: bool) -> std::fs::File {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -268,6 +321,7 @@ fn talk(shared: &Shared, stream: &mut PipeStream, conn: usize) {
                 return;
             }
             OP_HANDSHAKE => {
+                #[cfg(windows)]
                 if script.check_level {
                     // Windows answers this only once the server has read from the pipe.
                     let level = server::client_impersonation_level(stream.file())

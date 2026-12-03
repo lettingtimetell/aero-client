@@ -4,12 +4,28 @@
 //! On Windows the title bar uses the small icon (16 logical pixels) and the taskbar and Alt+Tab the
 //! big one (32 logical pixels). Handing each a picture drawn at its exact pixel size keeps it sharp:
 //! Windows would otherwise scale one picture itself. Elsewhere winit takes one picture, the big one.
+//!
+//! Linux desktops show the icon of the window's `.desktop` entry instead (Wayland has no window
+//! icons at all), and find that entry by the window's id ([`DESKTOP_ID`]).
 
 use winit::window::{Icon, Window};
 
 /// The logical sizes of the title bar's icon and of the taskbar's (and Alt+Tab's).
 const SMALL_LOGICAL: f64 = 16.0;
 const BIG_LOGICAL: f64 = 32.0;
+
+/// Linux: the window's id, the Wayland app id and the X11 `WM_CLASS`, by which the desktop finds
+/// its `aero-client.desktop` entry (the name and the icon a dock or task switcher shows).
+pub const DESKTOP_ID: &str = "aero-client";
+
+/// Linux: `attrs` with the window's id ([`DESKTOP_ID`]).
+#[cfg(all(unix, not(target_os = "macos")))]
+#[must_use]
+pub fn with_desktop_id(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    use winit::platform::wayland::WindowAttributesExtWayland as _;
+    // One field serves both: winit's X11 back-end reads it for `WM_CLASS` too.
+    attrs.with_name(DESKTOP_ID, DESKTOP_ID)
+}
 
 /// One icon at several square sizes, each straight (not premultiplied) RGBA8, row by row.
 #[derive(Clone, Default)]

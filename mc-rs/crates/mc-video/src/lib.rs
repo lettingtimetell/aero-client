@@ -139,6 +139,11 @@ impl Mp4Writer {
     }
 
     /// Unreachable off Windows.
+    pub fn video_encoder_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Unreachable off Windows.
     pub fn extra_audio_tracks(&self) -> usize {
         0
     }

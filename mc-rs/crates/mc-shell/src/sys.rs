@@ -1,12 +1,13 @@
 //! Every `unsafe` call of the crate (Windows only; the crate root denies `unsafe_code` elsewhere).
 //!
 //! The message box, the folder picker, COM and the foreground permission use the `windows`
-//! crate's bindings. The registry and standard-handle functions are imported here with that
-//! crate's own `link!` macro (the raw-dylib import every one of its bindings uses): their binding
-//! modules are `windows` features no other crate of the client enables, and a new feature would
-//! rebuild `windows` and everything above it (wgpu, cpal, the renderer) for every build of the
-//! client. Their declarations are the documented Win32 signatures, with the registry key handle
-//! as a pointer-sized integer.
+//! crate's bindings. The registry, standard-handle and DNS client functions are imported here
+//! with that crate's own `link!` macro (the raw-dylib import every one of its bindings uses):
+//! their binding modules are `windows` features no other crate of the client enables, and a new
+//! feature would rebuild `windows` and everything above it (wgpu, cpal, the renderer) for every
+//! build of the client. Their declarations are the documented Win32 signatures, with the
+//! registry key handle as a pointer-sized integer and the DNS record list as an untyped pointer;
+//! the part of `DNS_RECORDW` that is read is declared below.
 #![allow(unsafe_code)]
 
 use std::ffi::{c_void, OsString};
@@ -32,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialog::{Answer, Buttons, Icon};
+use crate::dns::SrvRecord;
 
 /// A registry key handle (`HKEY`).
 type Hkey = isize;
@@ -48,6 +50,18 @@ const MAX_REGISTRY_STRING_BYTES: u32 = 64 * 1024;
 /// `STD_OUTPUT_HANDLE` and `STD_ERROR_HANDLE`: `(DWORD)-11` and `(DWORD)-12`.
 const STD_OUTPUT_HANDLE: u32 = -11_i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+/// `DNS_TYPE_SRV`.
+const DNS_TYPE_SRV: u16 = 33;
+/// `DNS_QUERY_TREAT_AS_FQDN`, on top of `DNS_QUERY_STANDARD` (0): the name is asked for as given,
+/// with none of the network's DNS suffixes appended.
+const DNS_QUERY_TREAT_AS_FQDN: u32 = 0x0000_1000;
+/// `DnsFreeRecordList`: `DnsFree` releases the whole list, its strings included.
+const DNS_FREE_RECORD_LIST: i32 = 1;
+/// A record's section, the low two bits of its `Flags`: `DnsSectionAuthority` and
+/// `DnsSectionAddtional` (so spelled) are outside the answer.
+const DNS_SECTION_MASK: u32 = 0x3;
+const DNS_SECTION_AUTHORITY: u32 = 2;
+const DNS_SECTION_ADDITIONAL: u32 = 3;
 
 windows::core::link!("advapi32.dll" "system" fn RegGetValueW(
     hkey: isize, lpsubkey: *const u16, lpvalue: *const u16, dwflags: u32, pdwtype: *mut u32,
@@ -61,6 +75,63 @@ windows::core::link!("advapi32.dll" "system" fn RegSetValueExW(
 windows::core::link!("advapi32.dll" "system" fn RegCloseKey(hkey: isize) -> u32);
 windows::core::link!("kernel32.dll" "system" fn SetStdHandle(
     nstdhandle: u32, hhandle: *mut c_void) -> i32);
+windows::core::link!("dnsapi.dll" "system" fn DnsQuery_W(
+    pszname: *const u16, wtype: u16, options: u32, pextra: *mut c_void,
+    ppqueryresults: *mut *mut c_void, preserved: *mut *mut c_void) -> i32);
+windows::core::link!("dnsapi.dll" "system" fn DnsFree(pdata: *mut c_void, freetype: i32));
+
+/// The fields every `DNS_RECORDW` begins with, whatever its type.
+#[repr(C)]
+struct DnsRecordHeader {
+    /// `pNext`: the next record of the list, or null.
+    next: *const DnsRecordHeader,
+    _name: *const u16,
+    /// `wType`.
+    record_type: u16,
+    _data_length: u16,
+    /// `Flags`: the record's section in the low two bits.
+    flags: u32,
+    _ttl: u32,
+    _reserved: u32,
+}
+
+/// `DNS_SRV_DATAW`.
+#[repr(C)]
+struct DnsSrvData {
+    /// `pNameTarget`.
+    target: *const u16,
+    priority: u16,
+    weight: u16,
+    port: u16,
+    _pad: u16,
+}
+
+/// A `DNS_RECORDW` of type SRV: the header, then its `Data` union read as `DNS_SRV_DATAW`. Both
+/// are pointer-aligned and the header's size is a multiple of that, so the data begins right after
+/// the header, as in C.
+#[repr(C)]
+struct DnsSrvRecord {
+    _header: DnsRecordHeader,
+    data: DnsSrvData,
+}
+
+// `Data` begins 32 bytes into a `DNS_RECORDW` on 64-bit Windows, 24 on 32-bit.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::offset_of!(DnsSrvRecord, data) == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::offset_of!(DnsSrvRecord, data) == 24);
+
+/// A record list from `DnsQuery_W`, released with `DnsFree` when dropped.
+struct RecordList(*mut c_void);
+
+impl Drop for RecordList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the list came from DnsQuery_W; it is released once, here, and not used after.
+            unsafe { DnsFree(self.0, DNS_FREE_RECORD_LIST) };
+        }
+    }
+}
 
 /// `text` as a null-terminated UTF-16 string (an embedded NUL would end it early).
 fn wide(text: &str) -> Vec<u16> {
@@ -302,4 +373,71 @@ pub(crate) fn set_std_handles(out: File, err: File) -> io::Result<()> {
 pub(crate) fn allow_set_foreground(pid: u32) -> bool {
     // SAFETY: no pointers; it fails harmlessly when this process may not grant the permission.
     unsafe { AllowSetForegroundWindow(pid) }.is_ok()
+}
+
+/// The SRV records of `name` from `DnsQuery_W`, in the order of its answer.
+pub(crate) fn srv_records(name: &str) -> io::Result<Vec<SrvRecord>> {
+    // `DnsQuery_W` reads the name up to its first NUL: one inside would ask a shorter name.
+    if name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a DNS name holding a NUL",
+        ));
+    }
+    let name = wide(name);
+    let mut list: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the name is a null-terminated UTF-16 buffer that outlives the call, `list` is a
+    // writable slot for the result, and the extra and reserved arguments are null as documented.
+    let status = unsafe {
+        DnsQuery_W(
+            name.as_ptr(),
+            DNS_TYPE_SRV,
+            DNS_QUERY_TREAT_AS_FQDN,
+            std::ptr::null_mut(),
+            &mut list,
+            std::ptr::null_mut(),
+        )
+    };
+    // Released however this ends: a failure can come with records too (the SOA of a name that
+    // has no SRV records).
+    let list = RecordList(list);
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    let mut records = Vec::new();
+    let mut record = list.0.cast_const().cast::<DnsRecordHeader>();
+    while !record.is_null() {
+        // SAFETY: every record of the list, which stays allocated until `list` drops, begins with
+        // the common header.
+        let header = unsafe { &*record };
+        let section = header.flags & DNS_SECTION_MASK;
+        if header.record_type == DNS_TYPE_SRV
+            && section != DNS_SECTION_AUTHORITY
+            && section != DNS_SECTION_ADDITIONAL
+        {
+            // SAFETY: the data of a record of type SRV is a DNS_SRV_DATAW right after the header.
+            let data = unsafe { &(*record.cast::<DnsSrvRecord>()).data };
+            if data.target.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an SRV record without a target",
+                ));
+            }
+            // SAFETY: a target is a null-terminated UTF-16 string of the list.
+            let target = unsafe { PCWSTR(data.target).to_string() }.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an SRV target that isn't UTF-16",
+                )
+            })?;
+            records.push(SrvRecord {
+                priority: data.priority,
+                weight: data.weight,
+                port: data.port,
+                target,
+            });
+        }
+        record = header.next;
+    }
+    Ok(records)
 }

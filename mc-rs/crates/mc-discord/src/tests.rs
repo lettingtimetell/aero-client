@@ -1,6 +1,6 @@
-//! The presence end to end against the mock Discord ([`crate::mock`]): a real named pipe under a
-//! name Discord never uses, so these tests never reach a Discord app on the machine that runs
-//! them (`Endpoint::discord` panics in tests).
+//! The presence end to end against the mock Discord ([`crate::mock`]): a real named pipe (a Unix
+//! socket on Linux and macOS) under a name Discord never uses, so these tests never reach a
+//! Discord app on the machine that runs them (`Endpoint::discord` panics in tests).
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -608,7 +608,9 @@ fn switching_off_and_on_keeps_within_the_update_limit() {
 }
 
 /// The pipe is opened for identification only: whoever serves it (Discord, or a program that took
-/// its name) may learn who the player is, but never act as them.
+/// its name) may learn who the player is, but never act as them. (Windows: a Unix socket gives
+/// its server no way to act as the client.)
+#[cfg(windows)]
 #[test]
 fn the_pipe_lets_its_server_identify_the_player_never_act_as_them() {
     let mock = MockDiscord::start(Script {

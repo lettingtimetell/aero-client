@@ -22,8 +22,9 @@ use super::paint::{self, black, css, white, Fill, Painter, Rect};
 use super::state::{NavRow, Pane, Target, View};
 use super::text::{TextStyle, Weight};
 use super::widgets::{
-    argb_to_hsva, draw_badge, draw_checker, draw_focus_ring, draw_icon, draw_pin,
-    draw_slider_track, draw_switch, draw_wrapped, hsva_to_argb, ms_since, shadowed, still_armed,
+    argb_to_hsva, badge_arrow_zones, draw_badge, draw_checker, draw_focus_ring, draw_icon,
+    draw_pin, draw_slider_track, draw_switch, draw_wrapped, hsva_to_argb, ms_since, shadowed,
+    still_armed,
 };
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 
@@ -819,8 +820,16 @@ impl ModMenuScreen {
                     hover,
                     true,
                 );
-                if let Some(hit) = area.hit(painter, badge.inset(-3.0 * s)) {
+                let click_area = badge.inset(-3.0 * s);
+                if let Some(hit) = area.hit(painter, click_area) {
                     self.hits.push((hit, Target::Choice(m, o)));
+                }
+                // The arrows step their own way; pushed after the badge, so they win there.
+                let (back, forward) = badge_arrow_zones(click_area, 3.0 * s, s);
+                for (zone, ahead) in [(back, false), (forward, true)] {
+                    if let Some(hit) = area.hit(painter, zone) {
+                        self.hits.push((hit, Target::ChoiceArrow(m, o, ahead)));
+                    }
                 }
             }
             OptionKind::Keybind => {

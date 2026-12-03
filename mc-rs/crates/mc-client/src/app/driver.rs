@@ -78,7 +78,7 @@ use mc_ui::screens::multiplayer::{
 };
 use mc_ui::screens::options::controls::ControlsScreen;
 use mc_ui::screens::options::language::LanguageScreen;
-use mc_ui::screens::options::packs::{PackEntry, ResourcePacksScreen};
+use mc_ui::screens::options::packs::ResourcePacksScreen;
 use mc_ui::screens::options::sounds::SoundOptionsScreen;
 use mc_ui::screens::options::{
     OptionListEvent, OptionListScreen, OptionsPage, OptionsScreen, SnooperScreen,
@@ -194,6 +194,10 @@ mod tile_crack_tests;
 #[cfg(test)]
 #[path = "tile_mining_tests.rs"]
 mod tile_mining_tests;
+// A frame-time harness for mid-game play: a replay watched at real time, with scripted flicks
+// (`MC_REPLAY_BENCH`). A child of this module for `Client`'s fields.
+#[path = "replay_bench.rs"]
+pub mod replay_bench;
 
 /// Legacy count used by old deterministic callers; the live client uses the Java-shaped
 /// nanosecond deadline in [`MeshQueue::drain_for_frame`].
@@ -1090,17 +1094,7 @@ fn world_overlay_allowed(
         && !server_pack_loading
 }
 
-fn resource_pack_icon_key(name: &str) -> UiTexture {
-    UiTexture::Resource(mc_assets::ResourceLocation::minecraft(format!(
-        "resourcepacks/{name}/icon"
-    )))
-}
-
-fn default_resource_pack_icon_key() -> UiTexture {
-    UiTexture::Resource(mc_assets::ResourceLocation::minecraft(
-        "resourcepacks/default/icon",
-    ))
-}
+use crate::app::pack_list::{default_resource_pack_icon_key, resource_pack_icon_key};
 
 /// Java's `TeamSelectionObject` derives its head-background swatch from the formatting prefix,
 /// not from the numeric team-colour field. Keep the valid lowercase path byte-for-byte familiar
@@ -2471,6 +2465,13 @@ pub struct Client {
     /// [`Client::reload_resource_packs`]). java: `scheduleResourcesRefresh`, which is likewise a
     /// deferral rather than an immediate call.
     pending_pack_reload: bool,
+    /// The Resource Packs screen's rows and icons, read off the game thread and kept between
+    /// visits (`app/pack_list.rs`).
+    pack_list: crate::app::pack_list::PackList,
+    /// A Resource Packs screen waiting for the rows of new or changed packs: the parent it
+    /// returns to and the screen it was asked from ([`Ui::name`]). It opens on the frame the rows
+    /// are read, if that screen is still up ([`Client::open_waiting_pack_screen`]).
+    pack_screen_waiting: Option<(OptionsParent, &'static str, Instant)>,
     /// `GameSettings.mipmap_levels` as of the last frame that could reload, `None` until the
     /// first one. A change schedules the same deferred refresh as a pack change (§7.6 /
     /// ATLAS-4); java: `GameSettings.setOptionFloatValue(MIPMAP_LEVELS)` ends in
@@ -2738,6 +2739,9 @@ pub struct Client {
     pub(crate) m3: mods::m3_controls::M3State,
     /// Visual mods (fullbright, time changer, fire height, block overlay, crosshair, shiny pots).
     pub(crate) m4: mods::m4_visual::M4State,
+    // The Weather Changer and the Classic and Dreamy packs' rain and snow. See
+    // `app/mods/wx_weather.rs`.
+    pub(crate) wx: mods::wx_weather::WxState,
     // The Crosshair mod's custom image: the picked PNG, decoded, and the
     // crosshairs folder's listing. See `app/mods/w28_crosshair.rs`.
     pub(crate) w28_crosshair: mods::w28_crosshair::CrosshairImages,
@@ -2837,6 +2841,8 @@ pub struct Client {
     pub(crate) acc: mods::w21_accounts::AccountsState,
     /// Background FPS's settings as the frame cap reads them. See `app/mods/background_fps.rs`.
     background_fps: std::cell::Cell<mods::background_fps::BackgroundFpsSnapshot>,
+    /// The Graphics API option's session side. See `app/mods/graphics_api.rs`.
+    pub(crate) graphics_api: mods::graphics_api::GraphicsApiState,
 }
 
 /// The pair of numbers vanilla recomputes on each one-second boundary for the debug line.
@@ -4573,6 +4579,8 @@ impl Client {
             achievement_statistics_received: false,
             tab_list_held: false,
             pending_pack_reload: false,
+            pack_list: crate::app::pack_list::PackList::default(),
+            pack_screen_waiting: None,
             atlas_mipmap_levels_seen: None,
             tiles: None,
             beacons: None,
@@ -4658,6 +4666,7 @@ impl Client {
             m2: Default::default(),
             m3: m3_state,
             m4: Default::default(),
+            wx: Default::default(),
             w28_crosshair: Default::default(),
             m5: Default::default(),
             m6: Default::default(),
@@ -4698,6 +4707,7 @@ impl Client {
             tw_export: Default::default(),
             acc,
             background_fps: Default::default(),
+            graphics_api: Default::default(),
         })
     }
 
@@ -9305,6 +9315,10 @@ impl Client {
                             },
                         );
                         uploads.extend(upload);
+                        // java: `TeamSelectionObject.func_178662_A_` is `!field_178675_d.isEmpty()`:
+                        // any member with a tab-list row, spectators included. Only the list it
+                        // opens (`new TeleportToPlayer(field_178675_d)`) leaves spectators out.
+                        let any_online = !online.is_empty();
                         let members = online
                             .into_iter()
                             .filter(|info| {
@@ -9326,12 +9340,14 @@ impl Client {
                                 entry
                             })
                             .collect();
-                        SpectatorEntry::team(
+                        let mut entry = SpectatorEntry::team(
                             &team.display_name,
                             members,
                             texture,
                             spectator_team_color(&team.prefix),
-                        )
+                        );
+                        entry.enabled = any_online;
+                        entry
                     })
                     .collect();
                 (players, teams)
@@ -9386,6 +9402,16 @@ impl Client {
             SpectatorEntry::player(username, *uuid.as_bytes(), texture),
             upload,
         )
+    }
+
+    /// `GuiSpectator`'s clock (`Minecraft.getSystemTime()`), read by the input that stamps the
+    /// bar and by the frame that fades it: the HUD's clock, the one `build_ui` hands
+    /// `draw_ingame_overlay`. While a replay records it is the pinned glint clock and while one
+    /// plays back it is the replay's, so a key stamped with the bare process clock met a frame
+    /// on another clock: the first frame after it saw the bar long expired and closed it.
+    fn spectator_clock_ms(&self) -> i64 {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.tw_rb_hud_clock_ms(mc_render::entity::item::animation_clock_ms(now_ms)) as i64
     }
 
     fn handle_spectator_action(&mut self, action: SpectatorAction) {
@@ -10242,12 +10268,17 @@ impl Client {
 
         let was_sign_editor = matches!(self.ui, Ui::EditSign(_));
         let was_command_block_editor = matches!(self.ui, Ui::CommandBlock(_));
+        // The Resource Packs search (Aero's) takes Escape while it has a query to clear.
+        let clears_pack_search = press.lwjgl == uikeys::ESCAPE
+            && matches!(&self.ui, Ui::ResourcePacks(screen)
+                if screen.searching() && !screen.confirmation_open());
         let action = self.screen_key_typed(press.typed, press.lwjgl, press.mods);
         // Whether the screen itself claimed the key. `GuiControls` is the one options screen that
         // overrides `keyTyped`, and it answers Escape two different ways — unbind while armed,
         // close otherwise — so running the inherited fallback below on top of its answer would
         // pop *two* levels of the options tree on one keypress.
-        let handled_by_screen = was_sign_editor || was_command_block_editor || !action.is_none();
+        let handled_by_screen =
+            was_sign_editor || was_command_block_editor || clears_pack_search || !action.is_none();
         self.handle_action(action);
         // An arrow-key slider step's side effects, as after a drag (the
         // live volume, the chat relayout); both return at once on any other screen.
@@ -10489,6 +10520,12 @@ impl Client {
             // java: GuiStats does not override GuiScreen.keyTyped. Its inventory binding is not
             // a close shortcut, so keep this explicit no-op beside the achievement route.
             Ui::Stats(_) => Action::None,
+            // Aero's search field: vanilla's screen takes no keys but Escape. An Escape that
+            // clears a query is claimed by the caller (`clears_pack_search`).
+            Ui::ResourcePacks(screen) => {
+                screen.key_typed(typed, key, mods, &mut self.clipboard);
+                Action::None
+            }
             _ => Action::None,
         }
     }
@@ -10938,6 +10975,7 @@ impl Client {
         let (x, y) = self.cursor;
         // java: `runTick:1863` — `thePlayer.isSpectator()`, the tab-list predicate (H2).
         let spectator = self.player_is_spectator();
+        let spectator_now = self.spectator_clock_ms();
         match &mut self.ui {
             Ui::InGame => {
                 // java: `int j = Mouse.getEventDWheel(); if (j != 0) { ... }` (`:1859-1881`), once
@@ -10962,8 +11000,7 @@ impl Client {
                         // java: `Minecraft.runTick:1867-1869` routes the signed wheel notch to
                         // `GuiSpectator.func_175259_b(-j)` only while the menu exists. A closed
                         // spectator bar changes flight speed instead of selecting a hotbar slot.
-                        self.spectator_hud
-                            .scroll(-sign, self.started.elapsed().as_millis() as i64);
+                        self.spectator_hud.scroll(-sign, spectator_now);
                     } else if let Some(session) = &mut self.session {
                         // java: `Minecraft.runTick:1871-1875` changes capabilities directly; no
                         // C13 is sent. `Session::push_server_movement_state` forwards this value
@@ -11181,10 +11218,8 @@ impl Client {
                 // java: `runTick:2079` asks `thePlayer.isSpectator()` (tab list), H2.
                 if self.player_is_spectator() {
                     self.refresh_spectator_entries();
-                    let action = self.spectator_hud.select_slot(
-                        i32::from(slot - 1),
-                        self.started.elapsed().as_millis() as i64,
-                    );
+                    let now = self.spectator_clock_ms();
+                    let action = self.spectator_hud.select_slot(i32::from(slot - 1), now);
                     self.handle_spectator_action(action);
                 } else {
                     self.select_hotbar_slot(slot - 1);
@@ -11273,9 +11308,8 @@ impl Client {
                 // java: `runTick:1845` asks `thePlayer.isSpectator()` (tab list), H2.
                 if self.player_is_spectator() {
                     self.refresh_spectator_entries();
-                    let action = self
-                        .spectator_hud
-                        .activate_selected(self.started.elapsed().as_millis() as i64);
+                    let now = self.spectator_clock_ms();
+                    let action = self.spectator_hud.activate_selected(now);
                     self.handle_spectator_action(action);
                 } else {
                     // java: `Minecraft.middleClickMouse` (`:2159`, `:2499`).
@@ -15692,6 +15726,7 @@ impl Client {
                     cape: cape_upload.as_ref().map(|_| cape_state),
                     cape_texture,
                     sees_own_invisible_body,
+                    deadmau5: state.local.username == "deadmau5",
                 };
             }
 
@@ -16602,6 +16637,9 @@ impl Client {
         if self.last_lightning_bolt > 0 {
             self.last_lightning_bolt -= 1;
         }
+        // (the Weather Changer's Thunder: a client-side strike now and then, after
+        // the flash counter's decrement as a bolt's own update is; one u64 compare while off)
+        self.wx_tick();
         self.tick_potion_effects();
         // java: the two counters at the top of `runTick` and inside its mouse block.
         self.controller.tick();
@@ -17217,11 +17255,8 @@ impl Client {
             let sky = SkyEnvironment {
                 world_time: self.mod_display_world_time(env.client_world_time()),
                 dimension,
-                weather: mc_render::sky::Weather {
-                    rain_strength: env.rain_strength,
-                    thunder_strength: env.effective_thunder_strength(),
-                    last_lightning_bolt: self.last_lightning_bolt,
-                },
+                // The Weather Changer's rain and thunder (off: the server's).
+                weather: self.mod_display_weather(env),
             };
             let view_position = session.render_view_position(1.0)?;
             Some((
@@ -17317,7 +17352,11 @@ impl Client {
             let predictor = session.predictor()?;
             // A 1.7.10 pass centres on the eye's block (`app/particles_v5.rs`).
             let centre = session.particle_origin_v5().unwrap_or(predictor.state.pos);
-            Some((centre, session.state().env.rain_strength))
+            // The Weather Changer's rain (none in its Snow; off: the server's).
+            Some((
+                centre,
+                self.mod_splash_rain(session.state().env.rain_strength),
+            ))
         }) else {
             return;
         };
@@ -17387,7 +17426,8 @@ impl Client {
                     floor_f64(player_pos.z),
                 ),
                 barrier_reveal_enabled(session.state().local.abilities.creative_mode, held),
-                session.state().env.is_raining(),
+                // The leaves' drips follow the Weather Changer (off: the server's).
+                self.mod_display_raining(session.state().env.is_raining()),
             ))
         }) else {
             return;
@@ -17832,12 +17872,10 @@ impl Client {
             // moon phase. Passing only time-of-day pins every night to the same moon.
             world_time: self.mod_display_world_time(env.client_world_time()),
             dimension,
-            weather: mc_render::sky::Weather {
-                rain_strength: env.rain_strength,
-                thunder_strength: env.effective_thunder_strength(),
-                // This was hard-coded `0`, so `Environment::lightning_flash` could never fire.
-                last_lightning_bolt: self.last_lightning_bolt,
-            },
+            // The Weather Changer's rain and thunder (off: the server's). The
+            // lightning counter rides along (it was once hard-coded `0`, so
+            // `Environment::lightning_flash` could never fire).
+            weather: self.mod_display_weather(env),
         };
         // `level_type` was set from `JoinGame`/`Respawn` and read by nothing.
         // java: `World.getHorizon` (`:3702`) is `worldInfo.getTerrainType() == WorldType.FLAT
@@ -18375,6 +18413,10 @@ impl Client {
         self.drive_x8();
         // (shader packs: one u64 compare and one Option test while all are off)
         self.shader_packs_frame(gpu, camera, partial_ticks);
+        // (Weather Changer and the packs' rain and snow: a u64 compare and three
+        // field reads while the mod is off and no pack runs; after the packs' frame, whose
+        // `PackFrame` it reads)
+        self.wx_frame(gpu);
         // (Underwater pack: one u64 compare and one bool while off; after
         // `drive_atmosphere`, whose overlay and translucent fog it may override)
         self.tw_underwater_frame(camera, partial_ticks);
@@ -18869,20 +18911,26 @@ impl Client {
         let uploaded_count;
         match meshes {
             TerrainMeshes::Async(meshes) => {
-                let (unloaded, meshes): (Vec<MeshTaskResult>, Vec<MeshTaskResult>) =
-                    meshes.into_iter().partition(|mesh| {
-                        !session
-                            .state()
-                            .world
-                            .is_chunk_loaded(mesh.pos().chunk_pos())
+                let mut meshes = meshes;
+                {
+                    mc_core::profile_scope!("client.upload_terrain.unloaded");
+                    // The results of unloaded columns, in order, become removals; the rest keep
+                    // their order for the upload below. Filtered in place: a column unload hands
+                    // over a thousand or more blank results in one frame, and each one is large.
+                    let world = &session.state().world;
+                    let uploaded_sections = &mut self.uploaded_sections;
+                    meshes.retain(|mesh| {
+                        if world.is_chunk_loaded(mesh.pos().chunk_pos()) {
+                            return true;
+                        }
+                        // `remove` also cancels a completed mesh retained by the renderer but not
+                        // resident yet. That state has no entry in `uploaded_sections`, so call
+                        // it unconditionally.
+                        if terrain.remove_if_revision(mesh.pos(), mesh.revision()) {
+                            uploaded_sections.remove(&mesh.pos());
+                        }
+                        false
                     });
-                for mesh in &unloaded {
-                    // `remove` also cancels a completed mesh retained by the renderer but not
-                    // resident yet. That state has no entry in `uploaded_sections`, so call it
-                    // unconditionally.
-                    if terrain.remove_if_revision(mesh.pos(), mesh.revision()) {
-                        self.uploaded_sections.remove(&mesh.pos());
-                    }
                 }
                 // Java's `ChunkRenderDispatcher.runChunkUploads` drains ready tasks by the same
                 // absolute nanosecond deadline as the preceding meshing work, not by a fresh
@@ -18934,6 +18982,7 @@ impl Client {
                 uploaded_count = uploaded_positions.len();
             }
         }
+        mc_core::profile_scope!("client.upload_terrain.track");
         // java: `RenderChunk.renderChunksUpdated` counts rebuilds that actually reached the GPU.
         // A deadline-deferred task is retained by the renderer, so only positions reported as
         // uploaded become resident here and only those uploads enter the F3 counter.
@@ -20651,9 +20700,25 @@ impl Client {
                             .get(&local_uuid)
                             .is_some_and(|info| info.username == "deadmau5");
                     if deadmau5_visible {
+                        // java: the layer's `rotationYaw` lerp. Mouse look moves the local
+                        // player's `rotationYaw` and `prevRotationYaw` together (`setAngles`) and
+                        // a tick does not turn it, so the lerp is the live yaw.
+                        let local_render = session.local_render_state();
+                        let layer_yaw = mc_render::entity::RenderManager::deadmau5_layer_yaw(
+                            predictor.state.yaw,
+                            predictor.state.yaw,
+                            local_render.prev_body_yaw,
+                            local_render.body_yaw,
+                            partial_ticks,
+                        );
                         layer_verts.clear();
-                        self.models
-                            .emit_deadmau5_ears(desc.model, &params, base, &mut layer_verts);
+                        self.models.emit_deadmau5_ears(
+                            desc.model,
+                            &params,
+                            layer_yaw,
+                            base,
+                            &mut layer_verts,
+                        );
                         push_entity_geometry_lit(
                             gpu,
                             render,
@@ -21252,10 +21317,10 @@ impl Client {
     fn drive_atmosphere(&mut self, gpu: &Gpu, camera: &Camera, partial_ticks: f32) {
         mc_core::profile_scope!("client.drive_atmosphere");
         let Some(render) = &self.render else { return };
-        let rain = self
-            .session
-            .as_ref()
-            .map_or(0.0, |session| session.state().env.rain_strength);
+        // The Weather Changer's rain (off: the server's).
+        let rain = self.session.as_ref().map_or(0.0, |session| {
+            self.mod_display_rain(session.state().env.rain_strength)
+        });
         // The wall clock live, the recording's in replays (the
         // forcefield's scroll too).
         let border_now = self
@@ -21705,8 +21770,9 @@ impl Client {
             if self.precip_key != Some(key) {
                 self.precip_key = Some(key);
                 let columns = if rain > 0.0 {
+                    // The Weather Changer's Snow snows in every column.
                     mc_render::sky::build_columns(
-                        &WorldColumns(&session.state().world),
+                        &self.mod_weather_columns(&session.state().world),
                         view_pos,
                         self.tick as i64,
                         self.settings.fancy_graphics,
@@ -21744,11 +21810,7 @@ impl Client {
                 1 => Dimension::End,
                 _ => Dimension::Overworld,
             },
-            weather: mc_render::sky::Weather {
-                rain_strength: env.rain_strength,
-                thunder_strength: env.effective_thunder_strength(),
-                last_lightning_bolt: self.last_lightning_bolt,
-            },
+            weather: self.mod_display_weather(env),
         };
         render.particles.with(|phase| {
             // java: World.updateSkylightSubtracted calculates this at partialTicks=1.0.
@@ -21846,18 +21908,34 @@ impl Client {
             spectator,
             crosshair_state,
         );
-        if spectator {
+        // java: `renderGameOverlay` draws the bar (`GuiSpectator.renderTooltip`) while
+        // `playerController.isSpectator()`, and its caption (`renderSelectedItem`) in the held item
+        // name's place: while `thePlayer.isSpectator()` (the tab-list row), unless
+        // `heldItemTooltips && !playerController.isSpectator()` picks the item name instead.
+        let spectator_caption =
+            !(self.settings.held_item_tooltips && !spectator) && self.player_is_spectator();
+        if spectator || spectator_caption {
             let different_scale = hotbar_ctx.resolution != ctx.resolution;
             if different_scale {
                 list.push_transform(hotbar_ctx.resolution.transform_to(ctx.resolution));
             }
-            self.spectator_hud.draw(
-                list,
-                &mut self.font,
-                &hotbar_ctx,
-                hotbar_labels,
-                now_ms as i64,
-            );
+            if spectator {
+                self.spectator_hud.draw_bar(
+                    list,
+                    &mut self.font,
+                    &hotbar_ctx,
+                    hotbar_labels,
+                    now_ms as i64,
+                );
+            }
+            if spectator_caption {
+                self.spectator_hud.draw_selected_text(
+                    list,
+                    &mut self.font,
+                    &hotbar_ctx,
+                    now_ms as i64,
+                );
+            }
             if different_scale {
                 list.pop_transform();
             }
@@ -22668,6 +22746,25 @@ impl Client {
                     })
             })
             .collect();
+        // The Resource Packs screen's icons, decoded off the game thread (`app/pack_list.rs`):
+        // the GUI copies to drop because their pack changed, the built-in row's image, and every
+        // row's icon in row order (the ones the GUI already holds are skipped below).
+        let pack_icons = match &self.ui {
+            Ui::ResourcePacks(screen) => Some((
+                self.pack_list.take_stale(),
+                self.pack_list.default_icon(),
+                self.pack_list.icon_uploads(
+                    screen
+                        .selected
+                        .iter()
+                        .chain(screen.available.iter())
+                        .filter(|entry| !entry.is_default())
+                        .map(|entry| entry.name.as_str()),
+                ),
+            )),
+            _ => None,
+        };
+        let mut icons_given: Vec<String> = Vec::new();
         ui_phase.with(|phase| {
             phase.set_resolution(resolution);
             phase.set_scale_options(
@@ -22685,12 +22782,13 @@ impl Client {
                     }
                 }
             }
-            if let Ui::ResourcePacks(screen) = &self.ui {
+            if let Some((stale, default_icon, uploads)) = &pack_icons {
+                for name in stale {
+                    phase.renderer.invalidate(&resource_pack_icon_key(name));
+                }
                 let default_key = default_resource_pack_icon_key();
-                if !phase.renderer.has_texture(&default_key) {
-                    if let Some(icon) =
-                        crate::app::assets::load_default_resource_pack_ui(&self.config).icon
-                    {
+                if let Some(icon) = default_icon {
+                    if !phase.renderer.has_texture(&default_key) {
                         phase.renderer.upload(
                             gpu,
                             default_key,
@@ -22700,25 +22798,21 @@ impl Client {
                         );
                     }
                 }
-                for entry in screen.available.iter().chain(screen.selected.iter()) {
-                    let Some(key) = entry.icon.clone() else {
-                        continue;
-                    };
-                    if entry.is_default() || phase.renderer.has_texture(&key) {
+                // A few a frame, in the rows' order, so the rows on screen come first.
+                let mut budget = crate::app::pack_list::ICON_UPLOADS_PER_FRAME;
+                for (name, icon) in uploads {
+                    let key = resource_pack_icon_key(name);
+                    if phase.renderer.has_texture(&key) {
                         continue;
                     }
-                    let Some(path) =
-                        crate::app::assets::user_resource_pack_path(&self.config, &entry.name)
-                    else {
-                        continue;
-                    };
-                    if let Ok(data) = crate::app::assets::load_user_resource_pack_ui(&path) {
-                        if let Some(icon) = data.icon {
-                            phase
-                                .renderer
-                                .upload(gpu, key, &icon.rgba, icon.width, icon.height);
-                        }
+                    if budget == 0 {
+                        break;
                     }
+                    budget -= 1;
+                    phase
+                        .renderer
+                        .upload(gpu, key, &icon.rgba, icon.width, icon.height);
+                    icons_given.push(name.clone());
                 }
             }
             for (map_id, rgba) in &gui_map_uploads {
@@ -22750,6 +22844,21 @@ impl Client {
                 phase.record_build_cpu(started.elapsed());
             }
         });
+        // The rows whose icon the GUI holds now show it from the next frame; a changed pack
+        // whose new icon is not up yet shows the default one meanwhile.
+        if let (Ui::ResourcePacks(screen), Some((stale, _, _))) = (&mut self.ui, &pack_icons) {
+            for name in stale {
+                if !icons_given.contains(name) {
+                    screen.set_pack_icon(name, None);
+                }
+            }
+            for name in &icons_given {
+                screen.set_pack_icon(name, Some(resource_pack_icon_key(name)));
+            }
+        }
+        for name in &icons_given {
+            self.pack_list.uploaded(name);
+        }
         // The Shift+Tab menu, drawn by its own phase after the UI (a `bool` test
         // while it is closed).
         self.build_mod_menu(gpu);
@@ -23106,17 +23215,19 @@ impl Client {
 
     /// wgpu has no OpenGL `GL_VERSION` string, so expose the active backend and driver metadata
     /// in the same line. This keeps the field populated on every backend while preserving the
-    /// adapter-provided version when a driver supplies one.
+    /// adapter-provided version when a driver supplies one. The backend by the name the Graphics
+    /// API option uses ("Vulkan", "DirectX 12").
     fn debug_gpu_api_version(info: &wgpu::AdapterInfo) -> String {
+        let api = mc_render::context::backend_label(info.backend);
         let detail = if !info.driver_info.trim().is_empty() {
             info.driver_info.trim()
         } else {
             info.driver.trim()
         };
         if detail.is_empty() {
-            info.backend.to_string()
+            api.to_owned()
         } else {
-            format!("{} {detail}", info.backend)
+            format!("{api} {detail}")
         }
     }
 
@@ -23556,6 +23667,8 @@ impl Client {
         match action {
             Action::None => {}
             Action::Quit => self.quit(),
+            // Video Settings' Restart now, after a Graphics API change (`app/mods/graphics_api.rs`).
+            Action::RestartGame => self.graphics_api_restart(),
             // From the pause menu the list opens over the live game.
             Action::OpenMultiplayer => {
                 self.x3_note_multiplayer_open();
@@ -23689,6 +23802,13 @@ impl Client {
                     Ui::Pause(_) => OptionsParent::Pause,
                     _ => OptionsParent::MainMenu,
                 };
+                // Vanilla reads every new pack here, on the game thread. New or changed packs are
+                // read off it instead: this screen stays up until their rows are in, and the
+                // Resource Packs screen opens on that frame (`open_waiting_pack_screen`).
+                if matches!(page, OptionsPage::ResourcePacks) && !self.refresh_pack_list() {
+                    self.pack_screen_waiting = Some((parent, self.ui.name(), Instant::now()));
+                    return;
+                }
                 match self.build_options_page(page) {
                     Some(screen) => {
                         self.options_parents.push(parent);
@@ -24053,10 +24173,20 @@ impl Client {
     ///
     /// java: the `new Gui...(this, this.game_settings_1)` half of each of
     /// `GuiOptions.actionPerformed`'s cases.
-    fn build_options_page(&self, page: OptionsPage) -> Option<Ui> {
+    fn build_options_page(&mut self, page: OptionsPage) -> Option<Ui> {
         let in_world = self.session.is_some();
         Some(match page {
-            OptionsPage::Video => Ui::OptionList(page, Box::new(OptionListScreen::video(in_world))),
+            // Vanilla's rows, and the Graphics API option on Windows (`app/mods/graphics_api.rs`).
+            OptionsPage::Video => {
+                let video = OptionListScreen::video(in_world);
+                Ui::OptionList(
+                    page,
+                    Box::new(match self.graphics_api_status() {
+                        Some(status) => video.with_graphics_api(status),
+                        None => video,
+                    }),
+                )
+            }
             OptionsPage::Chat => Ui::OptionList(page, Box::new(OptionListScreen::chat(in_world))),
             OptionsPage::SkinCustomisation => {
                 Ui::OptionList(page, Box::new(OptionListScreen::skin(in_world)))
@@ -24070,15 +24200,17 @@ impl Client {
                     .with_in_world(self.session.is_some()),
             )),
             OptionsPage::ResourcePacks => {
-                let default = crate::app::assets::load_default_resource_pack_ui(&self.config);
+                // `OpenOptionsPage` has the rows read off the game thread before it gets here; a
+                // direct call reads what is missing first.
+                if !self.pack_list.rows_ready() && !self.refresh_pack_list() {
+                    self.pack_list.wait();
+                }
+                let entries = self.pack_list.entries(self.pack_icon_resident());
                 Ui::ResourcePacks(Box::new(
-                    ResourcePacksScreen::new(
-                        self.installed_resource_packs(),
-                        &self.settings.resource_packs,
-                    )
-                    .with_default_icon(default_resource_pack_icon_key())
-                    .with_default_description(default.description)
-                    .with_touchscreen(self.settings.touchscreen),
+                    ResourcePacksScreen::new(entries, &self.settings.resource_packs)
+                        .with_default_icon(default_resource_pack_icon_key())
+                        .with_default_description(self.pack_list.default_description())
+                        .with_touchscreen(self.settings.touchscreen),
                 ))
             }
             OptionsPage::Snooper => Ui::Snooper(Box::new(SnooperScreen::new(in_world))),
@@ -24114,36 +24246,53 @@ impl Client {
         out
     }
 
-    /// Packs in the client and standard Minecraft resource-pack folders.
+    /// Whether the GUI holds a pack's icon (none before the render stack exists). Owns its handle
+    /// on the GUI phase, so it can be passed while the pack list is borrowed.
+    fn pack_icon_resident(&self) -> impl Fn(&str) -> bool + 'static {
+        let ui = self.render.as_ref().map(|render| render.ui.clone());
+        move |name: &str| {
+            ui.as_ref().is_some_and(|ui| {
+                ui.with(|phase| phase.renderer.has_texture(&resource_pack_icon_key(name)))
+            })
+        }
+    }
+
+    /// List the client and standard Minecraft resource-pack folders and start reading what is
+    /// new or changed off the game thread; `true` when every row is known already.
     ///
     /// java: `ResourcePackRepository.updateRepositoryEntriesAll` — every directory or
     /// lower-case `.zip` whose repository entry opens, with its metadata and compatibility.
-    fn installed_resource_packs(&self) -> Vec<PackEntry> {
-        let mut out = Vec::new();
-        for (name, path) in crate::app::assets::user_resource_pack_candidates(&self.config) {
-            // java: `Entry.updateResourcePack` is the single candidate/metadata boundary.
-            // Missing or malformed metadata is omitted; valid JSON without a `pack` section
-            // remains visible as the red invalid-metadata row.
-            let data = match crate::app::assets::load_user_resource_pack_ui(&path) {
-                Ok(data) => data,
-                Err(error) => {
-                    tracing::debug!(pack = %path.display(), %error, "resource pack unreadable");
-                    continue;
-                }
-            };
-            let entry = PackEntry::new(&name, data.description, false);
-            let entry = match data.pack_format {
-                Some(format) => entry.with_pack_format(format),
-                None => entry,
-            };
-            out.push(if data.icon.is_some() {
-                entry.with_icon(resource_pack_icon_key(&name))
-            } else {
-                entry
-            });
+    /// Missing or malformed metadata is omitted; valid JSON without a `pack` section remains
+    /// visible as the red invalid-metadata row (`app/pack_list.rs`).
+    fn refresh_pack_list(&mut self) -> bool {
+        let resident = self.pack_icon_resident();
+        self.pack_list.refresh(&self.config, resident)
+    }
+
+    /// Once per frame: take in what the pack list's readers finished, and open a Resource Packs
+    /// screen that was waiting for its rows. It opens only over the screen it was asked from; a
+    /// player who left that screen in the meantime does not get it.
+    fn open_waiting_pack_screen(&mut self) {
+        self.pack_list.poll();
+        let Some((parent, asked_from, asked_at)) = self.pack_screen_waiting else {
+            return;
+        };
+        if self.ui.name() != asked_from {
+            self.pack_screen_waiting = None;
+            return;
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+        if !self.pack_list.rows_ready() {
+            return;
+        }
+        self.pack_screen_waiting = None;
+        if let Some(screen) = self.build_options_page(OptionsPage::ResourcePacks) {
+            self.options_parents.push(parent);
+            self.ui = screen;
+            tracing::info!(
+                ms = asked_at.elapsed().as_secs_f64() * 1000.0,
+                "resource packs screen opened once its rows were read"
+            );
+        }
     }
 
     /// Re-derive everything a GUI-scale, font or language change invalidates.
@@ -24421,6 +24570,14 @@ impl Client {
             crate::app::assets::MAX_ATLAS_DIMENSION,
             Gpu::atlas_max_dimension,
         );
+        // Where a pack switch's time goes, for the one log line at the end.
+        let started = std::time::Instant::now();
+        let mut lap = started;
+        let mut lap_ms = || {
+            let ms = lap.elapsed().as_secs_f64() * 1000.0;
+            lap = std::time::Instant::now();
+            ms
+        };
         let outcome = self.assets.reload_packs_with_atlas_dimension(
             &self.config,
             &mut self.settings,
@@ -24432,11 +24589,13 @@ impl Client {
         if outcome.reverted {
             self.save_settings_quietly();
         }
+        let assets_ms = lap_ms();
 
         // java: `SoundHandler` is itself an `IResourceManagerReloadListener`, so `refreshResources`
         // re-derives the event table from the new pack stack. `GameAssets::reload_packs` has
         // already re-parsed every `sounds.json`; this adopts the result.
         self.refresh_sound_registry();
+        let sounds_ms = lap_ms();
 
         let unicode = self.assets.language.is_unicode() || self.settings.force_unicode_font;
         self.font
@@ -24455,6 +24614,7 @@ impl Client {
                     "standard galactic font: {error}"
                 )))
             })?;
+        let fonts_ms = lap_ms();
 
         match (gpu, phases) {
             (Some(gpu), Some(phases)) => {
@@ -24495,6 +24655,7 @@ impl Client {
             }
             (None, _) => {}
         }
+        let phases_ms = lap_ms();
 
         // Reinstall seeds every phase, while the no-PhaseList path keeps the existing stack.
         // Either way, one post-reload fanout preserves the selected setting for all resident
@@ -24511,6 +24672,16 @@ impl Client {
         if let Some(gpu) = gpu {
             self.drive_shader(gpu);
         }
+        let shader_ms = lap_ms();
+        tracing::info!(
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            assets_ms,
+            sounds_ms,
+            fonts_ms,
+            phases_ms,
+            shader_ms,
+            "resource pack switch"
+        );
 
         // No `GuiNewChat.refreshChat` here either: `Minecraft.refreshResources` never calls it, so
         // a pack reload leaves the drawn chat lines (and the chat scroll) exactly as they were.
@@ -24542,6 +24713,11 @@ impl Client {
             // Discord Rich Presence clears the activity (up to 500 ms; nothing to wait for while
             // it has never been on or Discord is not running).
             self.discord_shutdown();
+            // A bake made this run reaches the cache, so the next start reads it (up to 5 s;
+            // nothing to wait for unless a bake was made in the last moments).
+            if !crate::app::assets::finish_bake_saves(Duration::from_secs(5)) {
+                tracing::warn!("a bake was still being written to the cache at exit");
+            }
             let report = shutdown::run(self);
             self.shutdown_report = Some(report);
         }
@@ -25884,8 +26060,25 @@ fn emit_entity_layer_with_equipment(
             if state.invisible || !ctx.skin_ready || ctx.username != Some("deadmau5") {
                 return;
             }
+            // The layer places the ears with the entity's own yaw, `rotationYaw`, which a remote
+            // player's interpolation lets lag its head yaw mid-turn. Without a tracker record
+            // there is only the head's.
+            let layer_yaw = tracked.map_or(params.net_head_yaw, |tracked| {
+                let yaw = ctx
+                    .world
+                    .ecs
+                    .get::<&mc_world::entity::Rotation>(tracked.entity)
+                    .map_or(tracked.target_yaw, |rotation| rotation.yaw);
+                mc_render::entity::RenderManager::deadmau5_layer_yaw(
+                    tracked.prev_rotation_yaw,
+                    yaw,
+                    tracked.render.prev_body_yaw,
+                    tracked.render.body_yaw,
+                    params.partial_ticks,
+                )
+            });
             scratch.clear();
-            models.emit_deadmau5_ears(model_kind, params, base, scratch);
+            models.emit_deadmau5_ears(model_kind, params, layer_yaw, base, scratch);
             if !scratch.is_empty() {
                 push(body_texture, layer.blend(), scratch);
             }
@@ -26468,6 +26661,8 @@ impl mc_render::ShellApp for Client {
     }
 
     fn begin_diagnostic_frame(&mut self) {
+        // The `MC_REPLAY_BENCH` harness's per-frame work clock (one cached load while unset).
+        replay_bench::note_frame_start();
         self.frame_diagnostics_enabled = true;
         self.diagnostic_upload_rejections = Some((0, 0, false));
         self.mesh_queue.set_diagnostics_enabled(true);
@@ -26502,6 +26697,9 @@ impl mc_render::ShellApp for Client {
 
     fn diagnostic_work(&self) -> mc_render::frame::telemetry::FrameWorkStats {
         use mc_render::frame::telemetry::FrameWorkStats;
+
+        // Once per traced present, like this method: the `MC_REPLAY_BENCH` CSV's row.
+        replay_bench::note_traced_frame();
 
         let mut work = FrameWorkStats {
             mesh_pending: Some(self.mesh_queue_len() as u64),
@@ -26567,6 +26765,9 @@ impl mc_render::ShellApp for Client {
     }
 
     fn diagnostic_phase(&self) -> &'static str {
+        if let Some(label) = replay_bench::label() {
+            return label;
+        }
         if self.is_loading()
             || (self.diagnostic_progress.is_some() && self.diagnostic_frame_loading)
         {
@@ -26592,12 +26793,20 @@ impl mc_render::ShellApp for Client {
         }
     }
 
+    // The Graphics API start check names each API before the context opens it
+    // (`app/mods/graphics_api.rs`).
+    fn graphics_api_opening(&mut self, backend: Option<wgpu::Backend>) {
+        self.graphics_api_opening_backend(backend);
+    }
+
     fn init(&mut self, gpu: &Gpu, phases: &mut PhaseList) {
         self.frame_diagnostics_enabled = false;
         self.diagnostic_frame_index = 0;
         self.diagnostic_queue_error = None;
         self.diagnostic_upload_rejections = None;
         self.mesh_queue.set_diagnostics_enabled(false);
+        // The Graphics API the context runs on (`app/mods/graphics_api.rs`).
+        self.graphics_api_context_ready(gpu);
         if self.is_loading() {
             // Only the UI phase exists yet: there is no atlas to build terrain from. The rest is
             // registered from `frame`, through `FrameCtx::phases`.
@@ -26692,6 +26901,17 @@ impl mc_render::ShellApp for Client {
             event.text.as_ref().and_then(|text| text.chars().next()),
             sequence,
         );
+    }
+
+    // A video export steps the clock like a diagnostic run, but the player
+    // may stop it (Esc; any key or click for an automatic clip export). A diagnostic run, export
+    // or not, never hears the OS.
+    fn input_while_clock_driven(&self) -> bool {
+        self.export_running() && self.diagnostic_progress.is_none()
+    }
+
+    fn on_clock_driven_mouse_button(&mut self, _button: winit::event::MouseButton, pressed: bool) {
+        self.tw_export_clock_driven_click(pressed);
     }
 
     fn on_focus_changed(&mut self, focused: bool) {
@@ -26828,7 +27048,14 @@ impl mc_render::ShellApp for Client {
         self.tw_loading_shell_frame(ctx.phases, ctx.input);
         // Video export: a finished encode, the clip queue, `MC_RD_EXPORT`.
         self.tw_export_frame(ctx.gpu, ctx.input);
+        // The `MC_REPLAY_BENCH` harness (one cached load while it is unset).
+        self.replay_bench_frame();
         self.diagnostic_frame_loading = self.is_loading();
+        // Loaded, on the title screen or in a world: after a few seconds of that, this start's
+        // graphics API works (a flag test once confirmed; `app/mods/graphics_api.rs`).
+        if !self.diagnostic_frame_loading {
+            self.graphics_api_frame_loaded();
+        }
         // The shell reported a monitor since the last frame (a `bool` test otherwise): build its
         // fractional GUI scales' pipelines now. A load still running ends with `install`, which
         // does the same.
@@ -26877,6 +27104,9 @@ impl mc_render::ShellApp for Client {
         {
             self.handle_screen_input(ctx.input, width, height);
         }
+        // The Resource Packs screen opens on the frame its packs' rows are read (an `Option`
+        // test and an empty channel read otherwise).
+        self.open_waiting_pack_screen();
         // §7.6 / ATLAS-4: a changed `mipmapLevels` re-stitches the atlas through the same
         // deferred refresh. The first frame here only records the value the bake already used.
         let mipmap_levels = self.settings.mipmap_levels;
@@ -26972,6 +27202,8 @@ impl mc_render::ShellApp for Client {
     /// readback (one copy + `map_async`, no wait); later frames hand the mapped buffer to an
     /// encoder thread and post vanilla's chat line plus `[COPY]` (`app/mods/x2_screenshot.rs`).
     fn after_render(&mut self, gpu: &Gpu, frame: &mc_render::AcquiredFrame) {
+        // The `MC_REPLAY_BENCH` harness's per-frame work clock (one cached load while unset).
+        replay_bench::note_after_render();
         self.x2_screenshot_after_render(gpu, frame);
         // (a video export captures the frame; one `Option` test otherwise)
         self.tw_export_after_render(gpu, frame);
@@ -26992,6 +27224,9 @@ impl mc_render::ShellApp for Client {
     fn device_lost(&mut self, reason: &str) -> Option<String> {
         // The run ends with a report: leave the shutdown to `main`.
         crate::app::stability::note_device_lost();
+        // In the first seconds of a start, the start check says the GPU failed, before anything
+        // can end the process (`app/mods/graphics_api.rs`).
+        self.graphics_api_device_lost();
         self.tw_export_device_lost(reason)
     }
 
@@ -27311,6 +27546,7 @@ mod tests {
     }
 
     use super::*;
+    use mc_ui::screens::options::packs::PackEntry;
     use std::time::Duration;
 
     /// The per-tick binding-sync fast path must report "in sync" exactly when the slow
@@ -40438,6 +40674,9 @@ mod tests {
         let config = ClientConfig {
             game_dir: dir.path().to_path_buf(),
             login: LoginMode::Offline("Dev".to_owned()),
+            // The test's own folder, and never the machine's own Minecraft packs.
+            resource_pack_dir: dir.path().join("resourcepacks"),
+            resource_pack_fallback_dir: None,
             ..ClientConfig::default()
         }
         .with_discovered_assets();
@@ -41466,6 +41705,17 @@ mod tests {
         ));
     }
 
+    /// `Action::OpenOptionsPage` as the player gets it. Resource Packs opens on the frame its
+    /// packs' rows have been read off the game thread (`Client::open_waiting_pack_screen`), so
+    /// for that page this waits for the readers and runs that frame's hook.
+    fn open_options_page(client: &mut Client, page: OptionsPage) {
+        client.handle_action(Action::OpenOptionsPage(page));
+        if matches!(page, OptionsPage::ResourcePacks) {
+            client.pack_list.wait();
+            client.open_waiting_pack_screen();
+        }
+    }
+
     /// Before this, `Action::OpenOptions` and `Action::OpenOptionsPage` both fell through
     /// `handle_action`'s `other => tracing::debug!(...)` catch-all, so ~2,700 lines of
     /// implemented, unit-tested options screens were unreachable and clicking "Options" on
@@ -41492,7 +41742,7 @@ mod tests {
             (OptionsPage::Snooper, "snooper"),
             (OptionsPage::SkinCustomisation, "skin_customisation"),
         ] {
-            client.handle_action(Action::OpenOptionsPage(page));
+            open_options_page(&mut client, page);
             assert_eq!(client.ui.name(), name, "{page:?} must open its screen");
             client.handle_action(Action::Back);
             assert_eq!(
@@ -42683,6 +42933,166 @@ mod tests {
         );
     }
 
+    /// Bug report: the spectator menu did not come up on the number keys. With Replay's auto
+    /// start on, every game is recorded, and while a replay records the HUD's clock is the pinned
+    /// glint clock (`tw_rb_hud_clock_ms`). The key stamped the bar with the process clock, so
+    /// the first frame after it found the bar long expired and closed it before drawing it.
+    /// java: `GuiSpectator` reads `Minecraft.getSystemTime()` for both.
+    #[test]
+    fn a_spectator_key_opens_a_bar_that_outlives_its_first_frame_while_a_replay_records() {
+        use mc_protocol::play::s2c::GameMode;
+        use mc_render::input::keys as bind;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (session, to_game, _to_net) = offline_session(mc_world::World::new());
+        client.session = Some(session);
+        to_game
+            .try_send(crate::net::ToGame::Packet(
+                mc_protocol::play::S2CPlay::JoinGame(mc_protocol::play::s2c::JoinGame {
+                    entity_id: 1,
+                    hardcore_mode: false,
+                    game_mode: 3,
+                    dimension: 0,
+                    difficulty: 2,
+                    max_players: 20,
+                    level_type: "default".into(),
+                    reduced_debug_info: false,
+                }),
+            ))
+            .expect("join channel");
+        client.poll();
+        to_game
+            .try_send(crate::net::ToGame::Packet(
+                mc_protocol::play::S2CPlay::PlayerPositionLook(
+                    mc_protocol::play::s2c::PlayerPositionLook {
+                        x: 0.5,
+                        y: 64.0,
+                        z: 0.5,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        flags: 0,
+                    },
+                ),
+            ))
+            .expect("position channel");
+        client.poll();
+        let session = client.session.as_mut().expect("live test session");
+        let uuid = session.state().local.uuid;
+        session
+            .state_mut()
+            .players
+            .apply(&mc_protocol::play::s2c::PlayerListItem::AddPlayer(vec![
+                mc_protocol::play::s2c::AddPlayerEntry {
+                    uuid,
+                    username: "Dev".into(),
+                    properties: Vec::new(),
+                    game_mode: GameMode::Spectator,
+                    ping: 0,
+                    display_name: None,
+                },
+            ]))
+            .expect("the local spectator row applies");
+        assert!(matches!(client.ui, Ui::InGame));
+        assert!(!client.session.as_ref().unwrap().terrain_download_active());
+        assert!(client.is_spectator() && client.player_is_spectator());
+        let Ok(gpu) = mc_render::Gpu::headless(
+            320,
+            240,
+            mc_render::GpuOptions {
+                vsync: false,
+                sample_count: 1,
+                low_power: false,
+            },
+        ) else {
+            eprintln!("skip: no wgpu adapter available on this machine");
+            return;
+        };
+        client.install(&gpu, &mut PhaseList::new(), 320, 240);
+
+        // A recording starts and a frame begins: the recorder pins the glint clock, which is
+        // the HUD's clock while it records. Pin it far from the process clock, as the wall
+        // clock modulo four hours almost always is.
+        client.replay_debug_start_capture();
+        let _ = client.tw_rb_frame_begin(0.0);
+        mc_render::entity::item::pin_item_glint_clock(Some(9_000_000));
+
+        let mut keys = client.settings.keys.clone();
+        let one = keys.get(&bind::hotbar(1)).expect("hotbar one").binding();
+        keys.set_state(one, true);
+        client.handle_game_input(&InputState::new(), &mut keys);
+        let opened = client.spectator_hud.is_open();
+        client.build_ui(&gpu, 0.0);
+        let after_frame = client.spectator_hud.is_open();
+        let fade = client.spectator_hud.fade(9_000_000);
+        let _ = client.replay_debug_finish_capture();
+
+        assert!(opened, "the first key opens GuiSpectator");
+        assert!(
+            after_frame,
+            "the frame that draws the new bar must not expire it"
+        );
+        assert_eq!(fade, 1.0, "a bar pressed this frame is fully shown");
+    }
+
+    /// java: a team whose listed members are all spectators can still be chosen:
+    /// `TeamSelectionObject.func_178662_A_` counts every member with a tab-list row. The list
+    /// it opens is empty, because `TeleportToPlayer` leaves spectators out.
+    #[test]
+    fn a_team_of_listed_spectators_can_be_chosen_and_opens_an_empty_member_list() {
+        use mc_protocol::play::s2c::{
+            AddPlayerEntry, GameMode, PlayerListItem, TeamInfo, Teams, TeamsAction,
+        };
+
+        let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        let ghost = uuid::Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000);
+        let session = client.session.as_mut().expect("connected test session");
+        session
+            .state_mut()
+            .players
+            .apply(&PlayerListItem::AddPlayer(vec![AddPlayerEntry {
+                uuid: ghost,
+                username: "ghost".to_owned(),
+                properties: Vec::new(),
+                game_mode: GameMode::Spectator,
+                ping: 0,
+                display_name: None,
+            }]))
+            .expect("player-list rows decode");
+        session
+            .state_mut()
+            .scoreboard
+            .apply(&crate::sync::ScoreboardEvent::Teams(Box::new(Teams {
+                team_name: "blue".to_owned(),
+                action: TeamsAction::Create {
+                    info: TeamInfo {
+                        display_name: "Blue team".to_owned(),
+                        prefix: "\u{a7}9".to_owned(),
+                        suffix: String::new(),
+                        friendly_flags: 0,
+                        name_tag_visibility: "always".to_owned(),
+                        color: 9,
+                    },
+                    players: vec!["ghost".to_owned()],
+                },
+            })));
+        client.refresh_spectator_entries();
+
+        let hud = &mut client.spectator_hud;
+        hud.select_slot(0, 1); // open
+        hud.select_slot(1, 2);
+        hud.select_slot(1, 3); // "Teleport to team member"
+        assert_eq!(hud.caption(), "Select a team to teleport to");
+        hud.select_slot(0, 4);
+        hud.select_slot(0, 5); // the team
+        assert_eq!(hud.caption(), "Select a player to teleport to");
+        assert_eq!(hud.select_slot(0, 6), SpectatorAction::None);
+        assert_eq!(hud.selected_slot(), -1, "no member to select");
+    }
+
     /// **W-GAMEMODE / F-P1-entity.player-05-4.** Vanilla uses spectator wheel input for flight
     /// speed while the bar is closed, and switches to menu selection once it exists. Neither
     /// branch changes the inventory slot or emits C09.
@@ -43022,7 +43432,8 @@ mod tests {
             Some(OptionsPage::Snooper),
         ] {
             if let Some(page) = page {
-                client.handle_action(Action::OpenOptionsPage(page));
+                open_options_page(&mut client, page);
+                assert_ne!(client.ui.name(), "options", "{page:?} must open its screen");
             }
             let name = client.ui.name();
             client.build_ui(&gpu, 0.0);
@@ -56889,6 +57300,88 @@ mod tests {
         assert_eq!(screen.lan_servers()[0].address, "192.0.2.9:25567");
     }
 
+    /// A folder pack named `name` in the test client's pack folder.
+    fn write_folder_pack(client: &Client, name: &str, description: &str) {
+        let pack = client.config.resource_pack_dir.join(name);
+        std::fs::create_dir_all(&pack).expect("pack folder");
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            format!(r#"{{"pack":{{"pack_format":1,"description":"{description}"}}}}"#),
+        )
+        .expect("pack metadata");
+    }
+
+    /// Opening Resource Packs over packs not read yet reads none of them on the game thread: the
+    /// Options screen stays up until a worker has read their rows, and the screen opens on the
+    /// next frame after, with every row. A second visit with nothing changed opens at once and
+    /// reads nothing again.
+    #[test]
+    fn resource_packs_open_once_their_new_rows_are_read_off_the_game_thread() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        for index in 0..3 {
+            write_folder_pack(
+                &client,
+                &format!("Pack {index}"),
+                &format!("number {index}"),
+            );
+        }
+        client.settings.resource_packs = vec!["Pack 1".to_owned()];
+        client.handle_action(Action::OpenOptions);
+        client.handle_action(Action::OpenOptionsPage(OptionsPage::ResourcePacks));
+        assert!(
+            matches!(client.ui, Ui::Options(_)),
+            "the new packs are read off the game thread first, got {}",
+            client.ui.name()
+        );
+        client.pack_list.wait();
+        client.open_waiting_pack_screen();
+        let Ui::ResourcePacks(screen) = &client.ui else {
+            panic!(
+                "the screen opens once the rows are in, got {}",
+                client.ui.name()
+            );
+        };
+        let names = |column: &[PackEntry]| {
+            column
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&screen.available), ["Pack 0", "Pack 2"]);
+        assert_eq!(names(&screen.selected), ["Pack 1", "Default"]);
+        assert_eq!(screen.available[1].description, "number 2\u{a7}r");
+
+        let reads = client.pack_list.reads();
+        client.handle_action(Action::Back);
+        assert!(matches!(client.ui, Ui::Options(_)));
+        client.handle_action(Action::OpenOptionsPage(OptionsPage::ResourcePacks));
+        assert!(
+            matches!(client.ui, Ui::ResourcePacks(_)),
+            "nothing new: the screen opens at once"
+        );
+        assert_eq!(client.pack_list.reads(), reads, "and nothing is read again");
+    }
+
+    /// A player who leaves the Options screen before the rows are in does not get the Resource
+    /// Packs screen later.
+    #[test]
+    fn a_waiting_resource_packs_screen_is_dropped_when_its_screen_is_left() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        write_folder_pack(&client, "Late", "late");
+        client.handle_action(Action::OpenOptions);
+        client.handle_action(Action::OpenOptionsPage(OptionsPage::ResourcePacks));
+        client.handle_action(Action::Back);
+        let left_to = client.ui.name();
+        client.pack_list.wait();
+        client.open_waiting_pack_screen();
+        assert_eq!(client.ui.name(), left_to);
+        assert!(client.pack_screen_waiting.is_none());
+    }
+
     #[test]
     fn resource_pack_screen_receives_builtin_metadata_and_icon_key() {
         let Some((mut client, _dir)) = offline_client() else {
@@ -56967,6 +57460,263 @@ mod tests {
         };
         assert_eq!(held, scrolled, "leaving the active column pauses its drag");
         client.mouse_released(0);
+    }
+
+    /// The Resource Packs search: typed characters reach it, Escape clears a query and keeps
+    /// the screen, and the next Escape closes it as vanilla's inherited `keyTyped` does.
+    #[test]
+    fn escape_clears_the_resource_pack_search_before_it_closes_the_screen() {
+        use crate::app::input::KeyPress;
+        use mc_ui::screens::options::packs::PackColumn;
+        use mc_ui::widget::keys::Modifiers;
+        use winit::keyboard::KeyCode;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let packs = vec![
+            PackEntry::new("alpha.zip", "first", true),
+            PackEntry::new("beta.zip", "second", true),
+        ];
+        client.ui = Ui::ResourcePacks(Box::new(ResourcePacksScreen::new(packs, &[])));
+        let press = |code, lwjgl, typed| KeyPress {
+            sequence: 0,
+            code,
+            lwjgl,
+            typed,
+            mods: Modifiers::NONE,
+            repeat: false,
+        };
+        client.key_pressed(press(KeyCode::KeyB, 48, Some('b')));
+        let Ui::ResourcePacks(screen) = &client.ui else {
+            panic!("a typed key keeps the screen, got {}", client.ui.name());
+        };
+        assert_eq!(screen.search(), "b");
+        assert_eq!(screen.shown(PackColumn::Available), [1]);
+        client.key_pressed(press(KeyCode::Escape, 1, None));
+        let Ui::ResourcePacks(screen) = &client.ui else {
+            panic!(
+                "Escape with a search keeps the screen, got {}",
+                client.ui.name()
+            );
+        };
+        assert!(!screen.searching());
+        assert_eq!(screen.shown(PackColumn::Available), [0, 1]);
+        client.key_pressed(press(KeyCode::Escape, 1, None));
+        assert!(
+            !matches!(client.ui, Ui::ResourcePacks(_)),
+            "the second Escape closes the screen"
+        );
+    }
+
+    /// Render `client`'s UI alone over a magenta clear, through the installed UI phase, and read
+    /// the pixels back (RGBA rows). `MC_GUI_SHOT_DIR` keeps a copy as `<name>.png`.
+    fn render_ui_offscreen(client: &mut Client, gpu: &mut Gpu, name: &str) -> Vec<u8> {
+        let (width, height) = (gpu.config.width, gpu.config.height);
+        let mut phases = PhaseList::new();
+        phases.clear_color = wgpu::Color {
+            r: 1.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        phases.insert(
+            PhaseOrder::UI,
+            Box::new(client.render.as_ref().expect("installed").ui.clone()),
+        );
+        let mut camera = Camera::default();
+        camera.set_viewport(width, height);
+        client.build_ui(gpu, 0.0);
+        let frame = gpu.acquire().expect("headless frame");
+        phases.render(gpu, frame.view(), &camera, 0.0);
+        frame.present(&gpu.queue);
+        let pixels = gpu.read_pixels().expect("frame readback");
+        if let Some(dir) = std::env::var_os("MC_GUI_SHOT_DIR") {
+            std::fs::create_dir_all(&dir).expect("shot dir");
+            image::save_buffer(
+                std::path::Path::new(&dir).join(format!("{name}.png")),
+                &pixels,
+                width,
+                height,
+                image::ColorType::Rgba8,
+            )
+            .expect("png");
+        }
+        pixels
+    }
+
+    fn headless_gpu(width: u32, height: u32) -> Option<Gpu> {
+        let gpu = Gpu::headless(
+            width,
+            height,
+            mc_render::GpuOptions {
+                vsync: false,
+                sample_count: 1,
+                low_power: false,
+            },
+        );
+        if gpu.is_err() {
+            eprintln!("skip: no wgpu adapter available on this machine");
+        }
+        gpu.ok()
+    }
+
+    /// One window row of RGB pixels, from a `width`-wide RGBA readback.
+    fn pixel_row(pixels: &[u8], width: usize, y: usize) -> Vec<[u8; 3]> {
+        (0..width)
+            .map(|x| {
+                let i = (y * width + x) * 4;
+                [pixels[i], pixels[i + 1], pixels[i + 2]]
+            })
+            .collect()
+    }
+
+    /// On screen: the Resource Packs search field draws under the title, and a query hides the
+    /// rows it does not match while the field shows it.
+    #[test]
+    fn the_resource_pack_search_is_drawn_and_filters_the_rows_on_screen() {
+        use mc_ui::screens::options::packs::{PackColumn, LISTS_TOP};
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let Some(mut gpu) = headless_gpu(854, 480) else {
+            return;
+        };
+        client.install(&gpu, &mut PhaseList::new(), 854, 480);
+        client.settings.gui_scale = 2;
+        let packs = vec![
+            PackEntry::new("Crisp 32x.zip", "\u{a7}6The crisp look", true),
+            PackEntry::new("PvP Pack.zip", "Short swords, clear water", true),
+            PackEntry::new("Bright Ores.zip", "Ores you can see", true),
+        ];
+        client.ui = Ui::ResourcePacks(Box::new(ResourcePacksScreen::new(packs, &[])));
+        let all = render_ui_offscreen(&mut client, &mut gpu, "resource_packs_all");
+        let Ui::ResourcePacks(screen) = &mut client.ui else {
+            unreachable!()
+        };
+        screen.set_search("pvp");
+        assert_eq!(screen.shown(PackColumn::Available), [1]);
+        let filtered = render_ui_offscreen(&mut client, &mut gpu, "resource_packs_pvp");
+
+        // GUI scale 2 on 854 x 480: the field spans window x 226..626 and y 54..90; its glass
+        // darkens the dirt band. Compare the band's mean brightness inside and beside it.
+        let field_row = pixel_row(&filtered, 854, 36 * 2 + 1);
+        let mean = |pixels: &[[u8; 3]]| {
+            pixels
+                .iter()
+                .map(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]))
+                .sum::<u32>() as f32
+                / pixels.len() as f32
+        };
+        let inside = mean(&field_row[400..454]);
+        let beside = mean(&field_row[150..204]);
+        assert!(
+            inside < beside * 0.9,
+            "the field is drawn over the dirt band ({inside} vs {beside})"
+        );
+        // The first row of the left list showed Crisp and now shows PvP: its text differs.
+        let first_row = ((LISTS_TOP + 4 + 13 + 6) * 2 + 1) as usize;
+        assert_ne!(
+            pixel_row(&all, 854, first_row),
+            pixel_row(&filtered, 854, first_row),
+            "the filtered list draws another row"
+        );
+    }
+
+    /// On screen: while a replay records, the spectator bar a number key opens is drawn on the
+    /// next frame (the bug report: "spectating menu doesn't come up when pressing numbers").
+    #[test]
+    fn the_spectator_bar_is_on_screen_after_a_key_while_a_replay_records() {
+        use mc_protocol::play::s2c::GameMode;
+        use mc_render::input::keys as bind;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (session, to_game, _to_net) = offline_session(mc_world::World::new());
+        client.session = Some(session);
+        let join = mc_protocol::play::s2c::JoinGame {
+            entity_id: 1,
+            hardcore_mode: false,
+            game_mode: 3,
+            dimension: 0,
+            difficulty: 2,
+            max_players: 20,
+            level_type: "default".into(),
+            reduced_debug_info: false,
+        };
+        to_game
+            .try_send(crate::net::ToGame::Packet(
+                mc_protocol::play::S2CPlay::JoinGame(join),
+            ))
+            .expect("join channel");
+        client.poll();
+        to_game
+            .try_send(crate::net::ToGame::Packet(
+                mc_protocol::play::S2CPlay::PlayerPositionLook(
+                    mc_protocol::play::s2c::PlayerPositionLook {
+                        x: 0.5,
+                        y: 64.0,
+                        z: 0.5,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        flags: 0,
+                    },
+                ),
+            ))
+            .expect("position channel");
+        client.poll();
+        let session = client.session.as_mut().expect("live test session");
+        let uuid = session.state().local.uuid;
+        session
+            .state_mut()
+            .players
+            .apply(&mc_protocol::play::s2c::PlayerListItem::AddPlayer(vec![
+                mc_protocol::play::s2c::AddPlayerEntry {
+                    uuid,
+                    username: "Dev".into(),
+                    properties: Vec::new(),
+                    game_mode: GameMode::Spectator,
+                    ping: 0,
+                    display_name: None,
+                },
+            ]))
+            .expect("the local spectator row applies");
+        let Some(mut gpu) = headless_gpu(854, 480) else {
+            return;
+        };
+        client.install(&gpu, &mut PhaseList::new(), 854, 480);
+        client.settings.gui_scale = 2;
+        client.replay_debug_start_capture();
+        let _ = client.tw_rb_frame_begin(0.0);
+        mc_render::entity::item::pin_item_glint_clock(Some(9_000_000));
+        let before = render_ui_offscreen(&mut client, &mut gpu, "spectator_before_key");
+
+        let mut keys = client.settings.keys.clone();
+        let one = keys.get(&bind::hotbar(1)).expect("hotbar one").binding();
+        keys.set_state(one, true);
+        client.handle_game_input(&InputState::new(), &mut keys);
+        let after = render_ui_offscreen(&mut client, &mut gpu, "spectator_after_key");
+        let _ = client.replay_debug_finish_capture();
+
+        // The bar: 182 x 22 GUI pixels at the bottom centre, 364 x 44 window pixels here.
+        let bar_pixels = |pixels: &[u8]| {
+            let mut drawn = 0;
+            for y in 480 - 40..480 - 4 {
+                for pixel in &pixel_row(pixels, 854, y)[427 - 170..427 + 170] {
+                    if *pixel != [255, 0, 255] {
+                        drawn += 1;
+                    }
+                }
+            }
+            drawn
+        };
+        assert_eq!(bar_pixels(&before), 0, "no bar before the key");
+        assert!(
+            bar_pixels(&after) > 340 * 36 / 2,
+            "the bar covers its place after the key"
+        );
     }
 
     /// `build_ui` rebuilds the spectator menu only when this key moves. Score and

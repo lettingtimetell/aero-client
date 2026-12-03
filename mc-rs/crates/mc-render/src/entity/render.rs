@@ -991,7 +991,8 @@ impl TextureInterner {
 
 /// A contiguous run of vertices sharing one texture *and* one blend mode.
 mod indexed_experiment;
-// Shader packs: entities casting sun shadows. A child module so it can read this file's private batches and texture slots.
+// Shader packs: entities casting sun shadows. A child module so it can read this file's private
+// batches and texture slots.
 mod pack_shadow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

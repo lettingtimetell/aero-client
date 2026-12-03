@@ -58,10 +58,12 @@
 //! `BakedAssets::from_parts`/`to_parts` pair.
 //! `mc-client`'s `AssetLoader` is the caller; see `app::assets`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
@@ -319,11 +321,21 @@ impl BakeInputs {
     /// a pack whose identity is unknown is precisely the stale cache this module exists to
     /// prevent.
     pub fn push_path(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref();
+        self.push_path_with(path.as_ref(), None);
+    }
+
+    /// [`BakeInputs::push_path`], reading again only the files `memo` cannot vouch for: the
+    /// stamp, and so the key, is exactly the one [`BakeInputs::push_path`] makes. See
+    /// [`StampMemo`].
+    pub fn push_path_remembered(&mut self, path: impl AsRef<Path>, memo: &StampMemo) {
+        self.push_path_with(path.as_ref(), Some(memo));
+    }
+
+    fn push_path_with(&mut self, path: &Path, memo: Option<&StampMemo>) {
         let stamp = if path.is_dir() {
-            stamp_dir(path, self.full_hash_limit)
+            stamp_dir(path, self.full_hash_limit, memo)
         } else {
-            stamp_file(path, self.full_hash_limit)
+            stamp_file(path, self.full_hash_limit, memo)
         };
         match stamp {
             Ok(stamp) => self.packs.push(stamp),
@@ -338,7 +350,7 @@ impl BakeInputs {
     /// that and is willing to pay for it (measured at ~4.5 GiB/s in release, ~1.8 ms for the
     /// 8.1 MiB vanilla jar).
     pub fn push_file_hashed(&mut self, path: impl AsRef<Path>) {
-        match stamp_file(path.as_ref(), u64::MAX) {
+        match stamp_file(path.as_ref(), u64::MAX, None) {
             Ok(stamp) => self.packs.push(stamp),
             Err(reason) => self.unstampable = Some(reason),
         }
@@ -447,15 +459,129 @@ fn hash_file_content(
     Ok((full, hash))
 }
 
+/// Content hashes kept between stamps of the same files within one run, so restamping a pack
+/// stack (every resource reload does) does not read every byte of every unchanged pack again.
+///
+/// A remembered hash is used again only while the file's size and modification time are what
+/// they were when it was read, and a hash is remembered only for a file that had been left alone
+/// for [`StampMemo::SETTLED`] before it was read and was still the same afterwards. A write after
+/// that read lands on a later tick of any filesystem's clock (the coarsest, FAT's, ticks every
+/// 2 s), so it moves the time and the file is read again: same size and time means same bytes. A
+/// file written just before it was read, as tests and tools do, is read again every time: that
+/// is the same-tick collision [`stamp_dir`] describes, and the memo never sees it. Nothing about
+/// the key changes; the memo only saves the reading.
+#[derive(Debug, Default)]
+pub struct StampMemo {
+    files: Mutex<HashMap<PathBuf, Remembered>>,
+}
+
+/// One file's remembered hash and what it was taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Remembered {
+    len: u64,
+    modified: SystemTime,
+    full_hash_limit: u64,
+    full: bool,
+    hash: u64,
+}
+
+impl StampMemo {
+    /// How long a file must have been left alone before its hash is remembered.
+    pub const SETTLED: Duration = Duration::from_secs(5);
+
+    /// How many files have a remembered hash.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether no file has a remembered hash.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Remembered>> {
+        self.files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn recall(
+        &self,
+        path: &Path,
+        len: u64,
+        modified: SystemTime,
+        limit: u64,
+    ) -> Option<(bool, u64)> {
+        let remembered = *self.lock().get(path)?;
+        (remembered.len == len
+            && remembered.modified == modified
+            && remembered.full_hash_limit == limit)
+            .then_some((remembered.full, remembered.hash))
+    }
+}
+
+/// Hash `path` (listed with `len` and `modified`), or recall its hash from `memo`.
+fn hash_path(
+    path: &Path,
+    len: u64,
+    modified: Option<SystemTime>,
+    full_hash_limit: u64,
+    memo: Option<&StampMemo>,
+    cannot_open: &'static str,
+) -> Result<(bool, u64), &'static str> {
+    if let (Some(memo), Some(modified)) = (memo, modified) {
+        if let Some(known) = memo.recall(path, len, modified, full_hash_limit) {
+            return Ok(known);
+        }
+    }
+    let started = SystemTime::now();
+    let mut file = fs::File::open(path).map_err(|_| cannot_open)?;
+    let (full, hash) = hash_file_content(&mut file, len, full_hash_limit)?;
+    if let (Some(memo), Some(modified)) = (memo, modified) {
+        let settled = started
+            .duration_since(modified)
+            .is_ok_and(|age| age >= StampMemo::SETTLED);
+        // Still as listed after the read: nothing wrote it meanwhile.
+        let unchanged = settled
+            && fs::metadata(path)
+                .is_ok_and(|meta| meta.len() == len && meta.modified().ok() == Some(modified));
+        if unchanged {
+            memo.lock().insert(
+                path.to_path_buf(),
+                Remembered {
+                    len,
+                    modified,
+                    full_hash_limit,
+                    full,
+                    hash,
+                },
+            );
+        }
+    }
+    Ok((full, hash))
+}
+
 /// Stamp one pack file, hashing it in full when it is no larger than `full_hash_limit`.
-fn stamp_file(path: &Path, full_hash_limit: u64) -> Result<PackStamp, &'static str> {
+fn stamp_file(
+    path: &Path,
+    full_hash_limit: u64,
+    memo: Option<&StampMemo>,
+) -> Result<PackStamp, &'static str> {
     let meta = fs::metadata(path).map_err(|_| "a pack file could not be stat'd")?;
     if !meta.is_file() {
         return Err("a pack path is neither a file nor a directory");
     }
     let len = meta.len();
-    let mut file = fs::File::open(path).map_err(|_| "a pack file could not be opened")?;
-    let (full, sample) = hash_file_content(&mut file, len, full_hash_limit)?;
+    let (full, sample) = hash_path(
+        path,
+        len,
+        meta.modified().ok(),
+        full_hash_limit,
+        memo,
+        "a pack file could not be opened",
+    )?;
     Ok(PackStamp {
         label: sanitise(&file_label(path)),
         kind: if full { "hash" } else { "file" },
@@ -505,8 +631,16 @@ fn file_label(path: &Path) -> String {
 /// to reason about. This costs a real read of the tree on every stamp, which is the deliberate
 /// trade this function makes: correctness (never missing a same-length, same-tick edit) over the
 /// mtime shortcut's speed, matching "invalidation is the feature; speed is the side effect" above.
-fn stamp_dir(root: &Path, full_hash_limit: u64) -> Result<PackStamp, &'static str> {
-    let mut entries: Vec<(String, u64, bool, u64)> = Vec::new();
+///
+/// The files are read on a few threads (a folder pack of a few thousand small files is mostly
+/// waiting on opens), and with a [`StampMemo`] only the files it cannot vouch for are read; the
+/// fold is over the sorted list either way, so neither changes the stamp.
+fn stamp_dir(
+    root: &Path,
+    full_hash_limit: u64,
+    memo: Option<&StampMemo>,
+) -> Result<PackStamp, &'static str> {
+    let mut files: Vec<(String, PathBuf, u64, Option<SystemTime>)> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let listing = fs::read_dir(&dir).map_err(|_| "a folder pack could not be listed")?;
@@ -519,7 +653,7 @@ fn stamp_dir(root: &Path, full_hash_limit: u64) -> Result<PackStamp, &'static st
             if meta.is_dir() {
                 stack.push(path);
             } else {
-                if entries.len() >= MAX_DIR_ENTRIES {
+                if files.len() >= MAX_DIR_ENTRIES {
                     return Err("a folder pack has more entries than the stamp budget");
                 }
                 let rel = path
@@ -527,14 +661,16 @@ fn stamp_dir(root: &Path, full_hash_limit: u64) -> Result<PackStamp, &'static st
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let len = meta.len();
-                let mut file =
-                    fs::File::open(&path).map_err(|_| "a folder pack entry could not be opened")?;
-                let (full, content) = hash_file_content(&mut file, len, full_hash_limit)?;
-                entries.push((rel, len, full, content));
+                files.push((rel, path, meta.len(), meta.modified().ok()));
             }
         }
     }
+    let hashes = hash_files(&files, full_hash_limit, memo)?;
+    let mut entries: Vec<(String, u64, bool, u64)> = files
+        .into_iter()
+        .zip(hashes)
+        .map(|((rel, _, len, _), (full, content))| (rel, len, full, content))
+        .collect();
     entries.sort();
     let mut hash = FNV_OFFSET;
     let mut len = 0u64;
@@ -554,6 +690,50 @@ fn stamp_dir(root: &Path, full_hash_limit: u64) -> Result<PackStamp, &'static st
         len,
         modified_ms: entries.len() as u64,
         sample: hash,
+    })
+}
+
+/// Below this many files a folder pack is hashed on the calling thread alone.
+const PARALLEL_HASH_MIN_FILES: usize = 64;
+
+/// [`hash_path`] for every listed file, in the list's order, on up to eight threads.
+fn hash_files(
+    files: &[(String, PathBuf, u64, Option<SystemTime>)],
+    full_hash_limit: u64,
+    memo: Option<&StampMemo>,
+) -> Result<Vec<(bool, u64)>, &'static str> {
+    let one = |(_, path, len, modified): &(String, PathBuf, u64, Option<SystemTime>)| {
+        hash_path(
+            path,
+            *len,
+            *modified,
+            full_hash_limit,
+            memo,
+            "a folder pack entry could not be opened",
+        )
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8);
+    if files.len() < PARALLEL_HASH_MIN_FILES || threads < 2 {
+        return files.iter().map(one).collect();
+    }
+    let chunk = files.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
+            .collect();
+        let mut out = Vec::with_capacity(files.len());
+        for worker in workers {
+            let part = worker
+                .join()
+                .map_err(|_| "a folder pack entry could not be read")?;
+            for hashed in part {
+                out.push(hashed?);
+            }
+        }
+        Ok(out)
     })
 }
 
@@ -904,6 +1084,32 @@ pub fn save(path: &Path, inputs: &BakeInputs, snapshot: &BakedSnapshot) -> Resul
         CacheError::io(path, e)
     })?;
     Ok(())
+}
+
+/// Whether the file at `path` is this build's cache for exactly `inputs`, judged from its header
+/// alone: for a writer deciding whether storing a bake would only write the same answer again.
+/// The payload is not read, so a file whose payload is damaged still says yes; [`load`] is what
+/// finds that out (and a miss there bakes and stores again).
+#[must_use]
+pub fn holds_key(path: &Path, inputs: &BakeInputs) -> bool {
+    if inputs.unstampable.is_some() {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    if file.read_exact(&mut head).is_err() || head[..MAGIC.len()] != MAGIC {
+        return false;
+    }
+    let field =
+        |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let expected = inputs.key();
+    if field(8) != FORMAT_VERSION || field(12) as usize != expected.len() {
+        return false;
+    }
+    let mut key = vec![0u8; expected.len()];
+    file.read_exact(&mut key).is_ok() && key == expected.as_bytes()
 }
 
 /// Read the cache at `path`, but only if it is an answer to exactly `inputs`.
@@ -1582,6 +1788,23 @@ mod tests {
         assert_eq!(back.sprites[0].texture_metadata, expected);
     }
 
+    /// The header check agrees with a full load about which question a file answers, without
+    /// reading the payload.
+    #[test]
+    fn the_header_says_which_stack_a_file_answers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("baked.bin");
+        assert!(!holds_key(&path, &inputs()), "no file");
+        save(&path, &inputs(), &snapshot()).expect("save");
+        assert!(holds_key(&path, &inputs()));
+        assert!(matches!(load(&path, &inputs()), CacheRead::Hit(_)));
+        let mut other = inputs();
+        other.push_opaque("user-pack.zip", b"classic 32x");
+        assert!(!holds_key(&path, &other));
+        fs::write(&path, b"MCRSBAKE").expect("truncate");
+        assert!(!holds_key(&path, &inputs()), "a truncated header");
+    }
+
     #[test]
     fn a_different_pack_stack_is_a_miss_and_says_so() {
         let dir = std::env::temp_dir().join(format!("mc-rs-cache-{}", std::process::id()));
@@ -1894,6 +2117,134 @@ mod tests {
         c.push_path(&dir);
         assert_ne!(b.key(), c.key());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Put a file's modification time `age` into the past.
+    fn age_file(path: &Path, age: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(SystemTime::now() - age)
+            .expect("set the time");
+    }
+
+    /// A folder pack big enough to be hashed on several threads, and a pack file beside it.
+    fn memo_fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let folder = root.join("Folder Pack");
+        let blocks = folder.join("assets/minecraft/textures/blocks");
+        fs::create_dir_all(&blocks).expect("mkdir");
+        fs::write(folder.join("pack.mcmeta"), b"{}").expect("write");
+        for index in 0..(PARALLEL_HASH_MIN_FILES * 3) {
+            fs::write(
+                blocks.join(format!("b{index}.png")),
+                vec![index as u8; 100 + index],
+            )
+            .expect("write");
+        }
+        let file = root.join("pack.zip");
+        fs::write(&file, vec![3u8; 70_000]).expect("write");
+        (folder, file)
+    }
+
+    fn files_under(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("list").flatten() {
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    out.push(entry.path());
+                }
+            }
+        }
+        out
+    }
+
+    fn key_of(paths: &[&Path], memo: Option<&StampMemo>) -> String {
+        let mut inputs = BakeInputs::new(2048);
+        for path in paths {
+            match memo {
+                Some(memo) => inputs.push_path_remembered(path, memo),
+                None => inputs.push_path(path),
+            }
+        }
+        assert!(inputs.is_stampable());
+        inputs.key()
+    }
+
+    /// A remembered stamp is exactly the plain one, with or without what the memo remembers, and
+    /// the folder's many files (hashed on several threads) fold to the same key.
+    #[test]
+    fn a_remembered_stamp_is_exactly_the_plain_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (folder, file) = memo_fixture(dir.path());
+        let memo = StampMemo::default();
+        let plain = key_of(&[&folder, &file], None);
+        assert_eq!(key_of(&[&folder, &file], Some(&memo)), plain);
+        assert!(
+            memo.is_empty(),
+            "files written just now are never remembered"
+        );
+
+        for path in files_under(dir.path()) {
+            age_file(&path, Duration::from_secs(60));
+        }
+        let aged = key_of(&[&folder, &file], None);
+        assert_eq!(
+            key_of(&[&folder, &file], Some(&memo)),
+            aged,
+            "read and remembered"
+        );
+        assert_eq!(memo.len(), PARALLEL_HASH_MIN_FILES * 3 + 2);
+        assert_eq!(key_of(&[&folder, &file], Some(&memo)), aged, "recalled");
+    }
+
+    /// A remembered file is read again as soon as its size or time moves; a file written within
+    /// [`StampMemo::SETTLED`] is never remembered, so two writes in one clock tick (the collision
+    /// `stamp_dir` documents) still give two keys.
+    #[test]
+    fn a_remembered_hash_is_used_only_while_size_and_time_hold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (folder, file) = memo_fixture(dir.path());
+        for path in files_under(dir.path()) {
+            age_file(&path, Duration::from_secs(60));
+        }
+        let memo = StampMemo::default();
+        let before = key_of(&[&folder, &file], Some(&memo));
+
+        // New bytes, same length, a new time: read again.
+        let block = folder.join("assets/minecraft/textures/blocks/b5.png");
+        fs::write(&block, vec![0xEE; 105]).expect("write");
+        let changed = key_of(&[&folder, &file], Some(&memo));
+        assert_ne!(changed, before);
+        assert_eq!(changed, key_of(&[&folder, &file], None));
+
+        // Written just now, so not remembered: a second same-length write in the same tick is
+        // still seen.
+        fs::write(&block, vec![0xDD; 105]).expect("write");
+        let again = key_of(&[&folder, &file], Some(&memo));
+        assert_ne!(again, changed);
+        assert_eq!(again, key_of(&[&folder, &file], None));
+
+        // What the memo does vouch for: a settled file whose size and time are put back is taken
+        // as unchanged (the documented trade; nothing writes a file and restores its time).
+        fs::write(&file, vec![4u8; 70_000]).expect("write");
+        age_file(&file, Duration::from_secs(60));
+        let settled = key_of(&[&folder, &file], Some(&memo));
+        assert_eq!(settled, key_of(&[&folder, &file], None));
+        let modified = fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .expect("time");
+        fs::write(&file, vec![5u8; 70_000]).expect("write");
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(modified))
+            .expect("restore the time");
+        assert_eq!(key_of(&[&folder, &file], Some(&memo)), settled);
+        assert_ne!(key_of(&[&folder, &file], None), settled);
     }
 
     #[test]

@@ -25,7 +25,14 @@ wgpu.workspace      = true
 [target.'cfg(windows)'.dev-dependencies]
 # Tests/tracks.rs asks Windows' media playback stack (what the
 # Media Player app is built on) which audio track of a multi-track export it plays. Tests only.
-windows = { version = "0.62", features = ["Foundation", "Media_Core", "Media_Playback"] }
+# Win32_System_Ole: examples/rate_settings_probe.rs reads the encoder's settings back
+# (`ICodecAPI::GetValue`). Examples and tests only; the library does not use it.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media_Core",
+    "Media_Playback",
+    "Win32_System_Ole",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # 0.62.2 is already in the graph (cpal, wgpu-hal, mc-media). New features, scoped here:

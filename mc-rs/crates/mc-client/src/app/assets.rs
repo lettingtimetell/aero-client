@@ -58,7 +58,7 @@ use crate::error::ClientError;
 pub const MAX_ATLAS_DIMENSION: u32 = 2048;
 
 /// User pack roots in precedence order. The client folder wins over standard Minecraft.
-fn user_pack_roots(config: &ClientConfig) -> impl Iterator<Item = &Path> {
+pub(crate) fn user_pack_roots(config: &ClientConfig) -> impl Iterator<Item = &Path> {
     std::iter::once(config.resource_pack_dir.as_path()).chain(
         config
             .resource_pack_fallback_dir
@@ -108,6 +108,10 @@ fn is_plain_pack_name(name: &str) -> bool {
 }
 
 /// Discover packs in both folders, retaining the primary entry for duplicate names.
+///
+/// The Resource Packs screen lists the folders itself, with each entry's size and time
+/// (`app/pack_list.rs`); its tests check that listing against this one.
+#[cfg(test)]
 pub(crate) fn user_resource_pack_candidates(config: &ClientConfig) -> Vec<(String, PathBuf)> {
     let mut entries = std::collections::BTreeMap::new();
     for root in user_pack_roots(config) {
@@ -294,6 +298,21 @@ pub struct AssetLoader {
     /// off (`MC_RS_NO_BAKE_CACHE`) or the pack stack could not be stamped precisely enough to key
     /// one on. See [`bake_cache_inputs`].
     cache: Option<(PathBuf, BakeInputs)>,
+    /// Write a new bake to the cache on a writer thread ([`finish_bake_saves`]) rather than in
+    /// the frame that baked it: the windowed start and every reload. [`GameAssets::load`], whose
+    /// callers read the cache file straight after, writes it before returning.
+    save_in_background: bool,
+    /// A reload: a stack this run baked before is published again instead of read or baked
+    /// ([`reinstall_published`]). A start (nothing published yet) keeps to the cache and the
+    /// bake.
+    reuse_published: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Full bakes the asset loader started on this thread (tests run in parallel; each counts
+    /// its own).
+    static BAKES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Test builds only: the process-wide model registry's generation moves on every install, and
@@ -322,6 +341,135 @@ fn install_or_reinstall(baked: mc_assets::BakedAssets, key: Option<String>) {
     } else {
         mc_assets::model::reinstall_keyed(baked, key);
     }
+}
+
+/// The bake an earlier install or reload of this run published under `key`, published again:
+/// exactly what [`install_or_reinstall`] would publish after baking the same stack once more.
+/// `None` on a cold process or for a stack this run has not baked.
+fn reinstall_published(key: &str) -> Option<&'static mc_assets::BakedAssets> {
+    #[cfg(test)]
+    let _generation_guard = installed_generation_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if mc_assets::model::installed_generation() == 0 {
+        return None;
+    }
+    mc_assets::model::reinstall_published(key)
+}
+
+/// Pack contents already hashed this run, so a reload does not read every unchanged pack again
+/// to key the bake cache (see [`mc_assets::cache::StampMemo`]).
+fn stamp_memo() -> &'static mc_assets::cache::StampMemo {
+    static MEMO: std::sync::OnceLock<mc_assets::cache::StampMemo> = std::sync::OnceLock::new();
+    MEMO.get_or_init(mc_assets::cache::StampMemo::default)
+}
+
+/// One bake waiting for the cache writer.
+struct BakeSave {
+    path: PathBuf,
+    inputs: BakeInputs,
+    baked: &'static mc_assets::BakedAssets,
+}
+
+/// Bakes queued for the writer and not written yet, and the signal [`finish_bake_saves`] waits
+/// on.
+fn pending_bake_saves() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static PENDING: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+/// Store a bake for the next start on the cache writer thread (one for the whole run, so two
+/// saves of one path never overlap; the later one lands last). Encoding and writing a bake took
+/// 10 to 290 ms of the frame that baked it (a 128x pack's cache is 160 MB). A failure is logged
+/// and dropped, as before: a cache that cannot be written is a slower start, not a broken game.
+fn save_bake_later(path: PathBuf, inputs: BakeInputs, baked: &'static mc_assets::BakedAssets) {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<BakeSave>>> =
+        std::sync::OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<BakeSave>();
+        std::thread::Builder::new()
+            .name("bake-cache".to_owned())
+            .spawn(move || {
+                for job in receiver {
+                    let started = std::time::Instant::now();
+                    let written = mc_core::panic_scope::contain(|| {
+                        // A stack published again may be what the file already holds.
+                        if mc_assets::cache::holds_key(&job.path, &job.inputs) {
+                            return Ok(false);
+                        }
+                        mc_assets::cache::save(
+                            &job.path,
+                            &job.inputs,
+                            &BakedSnapshot::of(job.baked),
+                        )
+                        .map(|()| true)
+                    });
+                    match written {
+                        Ok(Ok(false)) => {}
+                        Ok(Ok(true)) => tracing::info!(
+                            path = %job.path.display(),
+                            ms = started.elapsed().as_secs_f64() * 1000.0,
+                            "baked assets cached"
+                        ),
+                        Ok(Err(error)) => tracing::warn!(
+                            path = %job.path.display(), %error, "could not cache the bake"
+                        ),
+                        Err(_) => tracing::warn!("writing the bake cache panicked"),
+                    }
+                    let (count, done) = pending_bake_saves();
+                    let mut count = count
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *count = count.saturating_sub(1);
+                    done.notify_all();
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    let job = BakeSave {
+        path,
+        inputs,
+        baked,
+    };
+    {
+        let (count, _) = pending_bake_saves();
+        *count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    }
+    let unsent = match writer {
+        Some(sender) => sender.send(job).err().map(|error| error.0),
+        None => Some(job),
+    };
+    if let Some(job) = unsent {
+        // No writer thread: write it here, as before.
+        if let Err(error) =
+            mc_assets::cache::save(&job.path, &job.inputs, &BakedSnapshot::of(job.baked))
+        {
+            tracing::warn!(path = %job.path.display(), %error, "could not cache the bake");
+        }
+        let (count, done) = pending_bake_saves();
+        let mut count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        done.notify_all();
+    }
+}
+
+/// Wait at most `timeout` for queued bakes to reach the cache (shutdown, so the next start reads
+/// the bake this run made). Returns whether none is left.
+pub fn finish_bake_saves(timeout: Duration) -> bool {
+    let (count, done) = pending_bake_saves();
+    let count = count
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (count, _) = done
+        .wait_timeout_while(count, timeout, |pending| *pending > 0)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *count == 0
 }
 
 impl AssetLoader {
@@ -429,6 +577,38 @@ impl AssetLoader {
                         inputs.push_opaque("connected_textures", CTM_BAKE_KEY);
                     }
                 }
+                // A reload to a stack this run baked or read before (switching back to a pack):
+                // its bake is still published, and `reinstall_keyed` would only drop a new one
+                // for it.
+                let published = if self.reuse_published {
+                    self.bake_key().as_deref().and_then(reinstall_published)
+                } else {
+                    None
+                };
+                if let Some(published) = published {
+                    tracing::info!(
+                        packs = ?assets.resources.pack_names(),
+                        "baked assets published again; this stack was baked earlier in this run"
+                    );
+                    // The cache holds the stack stored last, which may be another one: the next
+                    // start with this selection must find it (the writer skips a file that
+                    // already holds it).
+                    if let Some((path, inputs)) = self.cache.as_ref() {
+                        save_bake_later(path.clone(), inputs.clone(), published);
+                    }
+                    assets.atlas = published.atlas.clone();
+                    assets.bake = BakeReport {
+                        failures: Vec::new(),
+                        model_failures: Vec::new(),
+                        model_states_considered: model_states_considered(),
+                    };
+                    assets.models_installed = true;
+                    self.stages.finish_stage();
+                    if self.stages.done() {
+                        assets.ready = true;
+                    }
+                    return Ok(());
+                }
                 if let Some(mut baked) = self.load_cached_bake(assets) {
                     if assets.connected_textures {
                         baked.attach_ctm(&assets.resources);
@@ -449,6 +629,9 @@ impl AssetLoader {
                     return Ok(());
                 }
 
+                let started = std::time::Instant::now();
+                #[cfg(test)]
+                BAKES_ON_THIS_THREAD.with(|bakes| bakes.set(bakes.get() + 1));
                 let (baked, bake) = mc_assets::model::bake_all_with_ctm(
                     &assets.resources,
                     self.atlas_max_dimension,
@@ -456,6 +639,11 @@ impl AssetLoader {
                     assets.connected_textures,
                 )
                 .map_err(assets_err)?;
+                tracing::info!(
+                    ms = started.elapsed().as_secs_f64() * 1000.0,
+                    atlas = ?(baked.atlas.w, baked.atlas.h),
+                    "block models baked"
+                );
                 assets.atlas = baked.atlas.clone();
                 if !bake.is_clean() {
                     // java: `ModelBakery` logs each failure and substitutes the missing model.
@@ -473,13 +661,24 @@ impl AssetLoader {
                 // A bake that fell back to the missing model somewhere is never reused (the same
                 // rule as the on-disk cache): a later reload with the same inputs bakes again.
                 let key = if bake.is_clean() {
-                    self.save_bake(&baked);
+                    if !self.save_in_background {
+                        self.save_bake(&baked);
+                    }
                     self.bake_key()
                 } else {
                     None
                 };
                 assets.bake = bake;
-                install_or_reinstall(baked, key);
+                install_or_reinstall(baked, key.clone());
+                // The game goes on while a writer thread stores what is now published under the
+                // key (the same bake, or an equal one published earlier).
+                if self.save_in_background {
+                    if let (Some(key), Some((path, inputs))) = (key, self.cache.as_ref()) {
+                        if let Some(published) = mc_assets::model::published_bake(&key) {
+                            save_bake_later(path.clone(), inputs.clone(), published);
+                        }
+                    }
+                }
                 assets.models_installed = true;
             }
             Some(STAGE_COLORMAPS) => {
@@ -1787,10 +1986,24 @@ pub fn bake_cache_inputs_for_atlas(
     atlas_max_dimension: u32,
 ) -> Option<BakeInputs> {
     let (_, sources) = build_pack_stack_with_sources(config, settings);
+    bake_cache_inputs_for_sources(settings, &sources, atlas_max_dimension)
+}
+
+/// [`bake_cache_inputs_for_atlas`] for a stack already built from `sources` (stack order).
+///
+/// Each pack is stamped as [`BakeInputs::push_path`] stamps it, but a file this run already hashed
+/// and that has not changed since is not read again ([`stamp_memo`]): a reload used to read every
+/// byte of the version jar and of every selected pack (every file of a folder pack: 0.3 s warm,
+/// seconds cold, for a 3,800-file pack) only to find them unchanged.
+fn bake_cache_inputs_for_sources(
+    settings: &GameSettings,
+    sources: &[PathBuf],
+    atlas_max_dimension: u32,
+) -> Option<BakeInputs> {
     let mut inputs = BakeInputs::new(atlas_max_dimension);
     inputs.set_mipmap_levels(atlas_mipmap_levels(settings));
-    for source in &sources {
-        inputs.push_path(source);
+    for source in sources {
+        inputs.push_path_remembered(source, stamp_memo());
     }
     inputs.is_stampable().then_some(inputs)
 }
@@ -1818,11 +2031,32 @@ fn bake_cache_slot(
     settings: &GameSettings,
     atlas_max_dimension: u32,
 ) -> Option<(PathBuf, BakeInputs)> {
+    bake_cache_slot_with(config, || {
+        bake_cache_inputs_for_atlas(config, settings, atlas_max_dimension)
+    })
+}
+
+/// [`bake_cache_slot`] for a stack already built from `sources`, which it does not open again.
+fn bake_cache_slot_for_sources(
+    config: &ClientConfig,
+    settings: &GameSettings,
+    sources: &[PathBuf],
+    atlas_max_dimension: u32,
+) -> Option<(PathBuf, BakeInputs)> {
+    bake_cache_slot_with(config, || {
+        bake_cache_inputs_for_sources(settings, sources, atlas_max_dimension)
+    })
+}
+
+fn bake_cache_slot_with(
+    config: &ClientConfig,
+    inputs: impl FnOnce() -> Option<BakeInputs>,
+) -> Option<(PathBuf, BakeInputs)> {
     if !bake_cache_enabled() {
         tracing::info!("{NO_BAKE_CACHE_ENV} is set; baking block models every start");
         return None;
     }
-    match bake_cache_inputs_for_atlas(config, settings, atlas_max_dimension) {
+    match inputs() {
         Some(inputs) => Some((config.bake_cache_path(), inputs)),
         None => {
             tracing::info!(
@@ -1881,25 +2115,70 @@ pub fn load_default_resource_pack_ui(config: &ClientConfig) -> ResourcePackUiDat
 /// The pack path itself could not be opened as a folder or zip resource pack. Icon failures are
 /// not returned because vanilla keeps the row and falls back to the default image.
 pub fn load_user_resource_pack_ui(path: &Path) -> Result<ResourcePackUiData, ClientError> {
-    open_user_pack(path)?;
-    let metadata = read_user_pack_metadata(path)?;
-    let description = metadata
-        .as_ref()
-        .map(|metadata| metadata.description.clone())
-        .unwrap_or_else(|| "\u{a7}cInvalid pack.mcmeta (or missing 'pack' section)".to_owned());
-    let pack_format = metadata.map(|metadata| metadata.pack_format);
-
-    let icon = match read_user_pack_icon(path).and_then(|bytes| decode_pack_icon(&bytes)) {
+    let row = read_user_resource_pack_row(path)?;
+    let icon = match row.icon.and_then(|bytes| decode_pack_icon(&bytes)) {
         Ok(icon) => Some(icon),
         Err(error) => {
             tracing::debug!(pack = %path.display(), %error, "resource-pack icon unavailable; using default");
             None
         }
     };
-
     Ok(ResourcePackUiData {
+        description: row.description,
+        pack_format: row.pack_format,
+        icon,
+    })
+}
+
+/// One installed pack's row before its icon is decoded: [`load_user_resource_pack_ui`] in two
+/// halves, so the Resource Packs screen can list the rows first and decode icons after.
+#[derive(Debug)]
+pub(crate) struct UserPackRow {
+    /// Flattened `pack.mcmeta` description, or vanilla's red text for metadata with no `pack`.
+    pub(crate) description: String,
+    /// Declared pack format, or `None` when the metadata had no `pack` section.
+    pub(crate) pack_format: Option<i64>,
+    /// The root `pack.png`'s bytes, not decoded yet, or why there are none.
+    pub(crate) icon: Result<Vec<u8>, ClientError>,
+}
+
+/// Read one installed pack's row and the bytes of its icon, opening the pack once.
+///
+/// The same reads, limits and outcomes as opening the pack ([`open_user_pack`]), reading its
+/// metadata ([`read_user_pack_metadata`]) and then its icon, one after the other, which opened a
+/// zip pack (and parsed its whole directory) three times. The one zip open uses the icon's entry
+/// limit, which only lowers the cap for `pack.png`: the entry-count limit, the name checks and
+/// the `pack.mcmeta` cap are the default open's.
+///
+/// # Errors
+///
+/// What [`load_user_resource_pack_ui`] returns for a pack vanilla's repository omits: the path
+/// is not a pack, cannot be opened, or its metadata is missing or malformed.
+pub(crate) fn read_user_resource_pack_row(path: &Path) -> Result<UserPackRow, ClientError> {
+    let (metadata_bytes, icon) = if path.is_dir() && path.join("pack.mcmeta").is_file() {
+        FolderResourcePack::open(path).map_err(assets_err)?;
+        let metadata = read_capped_file(&path.join("pack.mcmeta"), mc_assets::MAX_MCMETA_BYTES)?;
+        let icon = read_capped_file(&path.join("pack.png"), MAX_PACK_ICON_FILE_BYTES);
+        (metadata, icon)
+    } else if is_user_resource_pack_candidate(path) {
+        let limits = ZipLimits {
+            max_entry_size: MAX_PACK_ICON_FILE_BYTES,
+            ..ZipLimits::default()
+        };
+        let pack = ZipResourcePack::open_with_limits(path, limits).map_err(assets_err)?;
+        let metadata = pack.read_raw("pack.mcmeta").map_err(assets_err)?;
+        (metadata, pack.read_raw("pack.png").map_err(assets_err))
+    } else {
+        return Err(not_a_user_resource_pack(path));
+    };
+    let metadata = parse_user_pack_metadata(&metadata_bytes)?;
+    let description = metadata
+        .as_ref()
+        .map(|metadata| metadata.description.clone())
+        .unwrap_or_else(|| "\u{a7}cInvalid pack.mcmeta (or missing 'pack' section)".to_owned());
+    Ok(UserPackRow {
         description,
-        pack_format,
+        pack_format: metadata.map(|metadata| metadata.pack_format),
         icon,
     })
 }
@@ -1969,7 +2248,12 @@ fn read_user_pack_metadata(path: &Path) -> Result<Option<mc_assets::PackMetadata
         let pack = ZipResourcePack::open(path).map_err(assets_err)?;
         pack.read_raw("pack.mcmeta").map_err(assets_err)?
     };
-    let root: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+    parse_user_pack_metadata(&bytes)
+}
+
+/// [`read_user_pack_metadata`]'s verdict on `pack.mcmeta` bytes already read.
+fn parse_user_pack_metadata(bytes: &[u8]) -> Result<Option<mc_assets::PackMetadata>, ClientError> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
         ClientError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid pack.mcmeta: {error}"),
@@ -1984,22 +2268,9 @@ fn read_user_pack_metadata(path: &Path) -> Result<Option<mc_assets::PackMetadata
     if !object.contains_key("pack") {
         return Ok(None);
     }
-    mc_assets::PackMetadata::parse(&bytes)
+    mc_assets::PackMetadata::parse(bytes)
         .map(Some)
         .map_err(assets_err)
-}
-
-fn read_user_pack_icon(path: &Path) -> Result<Vec<u8>, ClientError> {
-    if path.is_dir() {
-        read_capped_file(&path.join("pack.png"), MAX_PACK_ICON_FILE_BYTES)
-    } else if path.is_file() {
-        read_zip_pack_icon(path)
-    } else {
-        Err(ClientError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("resource pack {} does not exist", path.display()),
-        )))
-    }
 }
 
 fn read_zip_pack_icon(path: &Path) -> Result<Vec<u8>, ClientError> {
@@ -2027,7 +2298,7 @@ fn read_capped_file(path: &Path, limit: u64) -> Result<Vec<u8>, ClientError> {
     Ok(bytes)
 }
 
-fn decode_pack_icon(bytes: &[u8]) -> Result<PackIconImage, ClientError> {
+pub(crate) fn decode_pack_icon(bytes: &[u8]) -> Result<PackIconImage, ClientError> {
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_PACK_ICON_DIMENSION);
@@ -2048,7 +2319,7 @@ fn decode_pack_icon(bytes: &[u8]) -> Result<PackIconImage, ClientError> {
     })
 }
 
-fn missing_pack_icon() -> PackIconImage {
+pub(crate) fn missing_pack_icon() -> PackIconImage {
     const SIZE: u32 = 16;
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
@@ -2139,6 +2410,8 @@ impl GameAssets {
     ) -> Result<GameAssets, ClientError> {
         mc_core::profile_scope!("assets.load");
         let (mut assets, mut loader) = GameAssets::boot(config, settings, progress)?;
+        // Whoever loads synchronously reads the cache file next: it is written before returning.
+        loader.save_in_background = false;
         while !loader.is_done() {
             progress(loader.message(), loader.percent());
             // This synchronous/test path has no GPU yet, so retain the conservative documented
@@ -2230,6 +2503,8 @@ impl GameAssets {
                 stages,
                 atlas_max_dimension: MAX_ATLAS_DIMENSION,
                 cache: bake_cache_slot(config, settings, MAX_ATLAS_DIMENSION),
+                save_in_background: true,
+                reuse_published: false,
             },
         ))
     }
@@ -2274,12 +2549,24 @@ impl GameAssets {
         mc_core::profile_scope!("assets.reload_packs");
         let generation = self.resources.generation();
         let mut reverted = false;
+        // What each stage cost, for the one log line a reload writes (a pack switch freezes the
+        // game while this runs, so where the time goes is worth a line every time).
+        let started = std::time::Instant::now();
+        let mut stage_ms: Vec<(&'static str, f64)> = Vec::new();
+        let mut lap = std::time::Instant::now();
+        let mut record = |stage: &'static str, lap: &mut std::time::Instant| {
+            stage_ms.push((stage, lap.elapsed().as_secs_f64() * 1000.0));
+            *lap = std::time::Instant::now();
+        };
 
         progress(STAGE_PACKS, 0);
-        self.resources.reload(build_pack_stack(config, settings));
+        let (packs, sources) = build_pack_stack_with_sources(config, settings);
+        self.resources.reload(packs);
+        record(STAGE_PACKS, &mut lap);
 
         progress(STAGE_LANGUAGE, 2);
         let mut language = load_language(&self.resources, settings);
+        record(STAGE_LANGUAGE, &mut lap);
 
         progress(STAGE_FONTS, 4);
         let font = match FontData::load(&self.resources) {
@@ -2299,6 +2586,7 @@ impl GameAssets {
         };
         self.language = language;
         self.font = font;
+        record(STAGE_FONTS, &mut lap);
 
         // The remaining stages are exactly the ones a cold load runs, driven by the same code so
         // a reload and a restart cannot diverge. `ready`/`models_installed` end up true either
@@ -2321,14 +2609,23 @@ impl GameAssets {
             // without a server pack the slot describes the defaults exactly.
             cache: if reverted && active_server_resource_pack_path(config).is_some() {
                 None
-            } else {
+            } else if reverted {
                 bake_cache_slot(config, settings, atlas_max_dimension)
+            } else {
+                // The stack loaded above: keyed without opening every pack a second time.
+                bake_cache_slot_for_sources(config, settings, &sources, atlas_max_dimension)
             },
+            save_in_background: true,
+            reuse_published: true,
         };
         let mut loader = reload_loader(settings, reverted);
+        record("Identifying the packs for the bake cache", &mut lap);
         while !loader.is_done() {
             progress(loader.message(), loader.percent());
-            if let Err(error) = loader.step(self, atlas_max_dimension, config, settings) {
+            let stage = loader.message();
+            let stepped = loader.step(self, atlas_max_dimension, config, settings);
+            record(stage, &mut lap);
+            if let Err(error) = stepped {
                 // java: the same `catch (RuntimeException)` covers the
                 // stitch (`StitcherException`): a pack with a texture larger than the device's
                 // atlas is dropped with every other user pack, instead of leaving the stack half
@@ -2349,6 +2646,11 @@ impl GameAssets {
             }
         }
         progress("Done", 100);
+        tracing::info!(
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            stages = ?stage_ms,
+            "resource pack stack reloaded"
+        );
 
         debug_assert_ne!(self.resources.generation(), generation);
         Ok(ReloadOutcome {
@@ -2721,6 +3023,90 @@ mod tests {
             .reload_packs(&config, &mut settings, &mut |_, _| {})
             .expect("reload back");
         assert_eq!(assets.language.tr("menu.multiplayer"), "Multiplayer");
+    }
+
+    /// A reload to a new stack bakes once and the bake reaches the cache from the writer thread,
+    /// byte for byte what the frame used to write; switching back to a stack this run already
+    /// baked publishes that bake again instead of baking it once more (the same atlas either
+    /// way: an equal key was always answered with the bake published for it).
+    #[test]
+    fn switching_back_reuses_the_bake_and_new_bakes_are_cached_off_the_frame() {
+        let Some(mut config) = config() else {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        config.game_dir = dir.path().to_path_buf();
+        config.resource_pack_dir = dir.path().join("resourcepacks");
+        config.resource_pack_fallback_dir = None;
+        let pack = config.resource_pack_dir.join("Blue Stone");
+        let blocks = pack.join("assets/minecraft/textures/blocks");
+        std::fs::create_dir_all(&blocks).expect("mkdir");
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            br#"{"pack":{"pack_format":1,"description":"blue"}}"#,
+        )
+        .expect("write mcmeta");
+        let mut stone = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 230, 255]))
+            .write_to(&mut Cursor::new(&mut stone), image::ImageFormat::Png)
+            .expect("encode");
+        std::fs::write(blocks.join("stone.png"), stone).expect("write texture");
+
+        let mut settings = GameSettings::default();
+        let mut assets =
+            GameAssets::load(&config, &settings, &mut |_, _| {}).expect("initial load");
+        let vanilla_atlas = assets.atlas.texture.clone();
+        let bakes = || BAKES_ON_THIS_THREAD.with(std::cell::Cell::get);
+
+        settings.resource_packs.push("Blue Stone".to_owned());
+        let before = bakes();
+        assets
+            .reload_packs(&config, &mut settings, &mut |_, _| {})
+            .expect("reload to the pack");
+        assert_eq!(bakes(), before + 1, "a new stack is baked");
+        assert_ne!(
+            assets.atlas.texture, vanilla_atlas,
+            "the pack's stone is in the atlas"
+        );
+        let blue_atlas = assets.atlas.texture.clone();
+        assert!(
+            finish_bake_saves(Duration::from_secs(60)),
+            "the writer finished"
+        );
+        let blue_inputs = bake_cache_inputs(&config, &settings).expect("stampable");
+        let published = mc_assets::model::published_bake(&blue_inputs.key()).expect("published");
+        let CacheRead::Hit(on_disk) =
+            mc_assets::cache::load(&config.bake_cache_path(), &blue_inputs)
+        else {
+            panic!("the writer thread stored the new bake");
+        };
+        assert!(
+            on_disk.encode() == BakedSnapshot::of(published).encode(),
+            "the cache holds exactly the published bake"
+        );
+
+        settings.resource_packs.clear();
+        let back = assets
+            .reload_packs(&config, &mut settings, &mut |_, _| {})
+            .expect("reload back");
+        assert_eq!(bakes(), before + 1, "switching back bakes nothing");
+        assert_eq!(assets.atlas.texture, vanilla_atlas);
+        assert!(
+            back.model_generation >= 3,
+            "the models were published again"
+        );
+
+        settings.resource_packs.push("Blue Stone".to_owned());
+        assets
+            .reload_packs(&config, &mut settings, &mut |_, _| {})
+            .expect("reload to the pack again");
+        assert_eq!(
+            bakes(),
+            before + 1,
+            "and neither does switching to it again"
+        );
+        assert_eq!(assets.atlas.texture, blue_atlas);
     }
 
     #[test]

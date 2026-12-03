@@ -108,6 +108,27 @@ fn level_guard_on() -> bool {
     *ON.get_or_init(|| std::env::var("MC_W19_R2_LEVEL").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `CODECAPI_AVEncCommonQualityVsSpeed` (0 fastest, 100 best). Against 70, the value before, on
+/// 180 real 1080p frames at quality 80 (`examples/rate_settings_probe.rs`): NVIDIA's encoder went
+/// from 263-274 to 438-467 frames/s at the same bitrate (17.0 Mbit/s) and 0.04 dB less luma PSNR
+/// (39.62 to 39.58 dB); Windows' software encoder from 283 to 384 frames/s, 0.015 dB less and
+/// 2.7% larger. At 70 the encoder held the export back: in the game (a 60 s replay range at
+/// 1080p60, quality High) NVIDIA's went from 255 to 367 frames/s with the same file, the
+/// software one from 279 to 377, 5.7% larger. A size limit's lowest bitrate is the same at 50
+/// (587 kbit/s for 586 on those frames).
+const QUALITY_VS_SPEED: u32 = 50;
+
+/// [`QUALITY_VS_SPEED`], or `MC_VIDEO_QUALITY_VS_SPEED` (0-100; A/B timing only, read once).
+fn quality_vs_speed() -> u32 {
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("MC_VIDEO_QUALITY_VS_SPEED")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .map_or(QUALITY_VS_SPEED, |value| value.min(100))
+    })
+}
+
 /// Whether `nominal` frames a second at `width` x `height` stay within H.264
 /// level 5.2's macroblock rate. Measured on this PC's encoders: NVIDIA's takes 1080p at 254 fps
 /// and refuses 255, takes 720p at 576 and refuses 577 (exactly this limit); AMD's takes both and
@@ -584,6 +605,14 @@ impl Mp4Writer {
     /// a hardware encoder with it (`thread.rs`, `EncoderPace`).
     #[must_use]
     pub fn video_frames_in_encoder(&self) -> Option<u64> {
+        self.video_encoder_counts()
+            .map(|(received, encoded)| received.saturating_sub(encoded))
+    }
+
+    /// Video frames handed to Media Foundation, and frames its encoder has output, so far (the
+    /// sink writer's statistics), or `None` when it cannot say.
+    #[must_use]
+    pub fn video_encoder_counts(&self) -> Option<(u64, u64)> {
         use windows::Win32::Media::MediaFoundation::MF_SINK_WRITER_STATISTICS;
         let writer = self.writer.as_ref()?;
         let mut stats = MF_SINK_WRITER_STATISTICS {
@@ -593,11 +622,7 @@ impl Mp4Writer {
         // SAFETY: a live writer, a stream index from `AddStream`, and a statistics block whose
         // size is in `cb`.
         unsafe { writer.GetStatistics(self.video_stream, &mut stats) }.ok()?;
-        Some(
-            stats
-                .qwNumSamplesReceived
-                .saturating_sub(stats.qwNumSamplesEncoded),
-        )
+        Some((stats.qwNumSamplesReceived, stats.qwNumSamplesEncoded))
     }
 
     /// Append the next video frame: NV12, exactly [`EncoderConfig::nv12_frame_bytes`] long. Its
@@ -947,7 +972,11 @@ fn encoding_parameters(
         "keyframe interval",
     )?;
     if full {
-        params.u32(&CODECAPI_AVEncCommonQualityVsSpeed, 70, "quality vs speed")?;
+        params.u32(
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            quality_vs_speed(),
+            "quality vs speed",
+        )?;
     }
     Ok(params)
 }

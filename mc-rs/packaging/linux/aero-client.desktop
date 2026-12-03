@@ -1,0 +1,15 @@
+[Desktop Entry]
+# A template: install-desktop-entry.sh writes a copy with this folder's full paths to
+# ~/.local/share/applications (a menu entry needs full paths).
+Type=Application
+Name=Aero Client
+GenericName=Minecraft PvP client
+Comment=A Minecraft 1.8.9 and 1.7.10 PvP client that uses your own Minecraft game files
+Exec=@EXEC@
+Icon=aero-client
+Terminal=false
+Categories=Game;
+Keywords=Minecraft;PvP;
+StartupNotify=true
+# The window's id (mc-render's DESKTOP_ID): the desktop matches the window to this entry.
+StartupWMClass=aero-client

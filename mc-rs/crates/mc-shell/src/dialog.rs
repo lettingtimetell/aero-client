@@ -68,7 +68,15 @@ pub fn message(title: &str, text: &str, icon: Icon, buttons: Buttons) -> Answer 
     {
         crate::sys::message_box(title, text, icon, buttons)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(answer) = crate::desktop::message(title, text, icon, buttons) {
+            return answer;
+        }
+        eprintln!("{title}: {}", printed(icon, text));
+        Answer::Cancel
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = buttons;
         eprintln!("{title}: {}", printed(icon, text));
@@ -87,7 +95,11 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
     {
         crate::sys::pick_folder(title)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::desktop::pick_folder(title).flatten()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = title;
         None

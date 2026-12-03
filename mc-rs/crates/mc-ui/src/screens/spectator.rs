@@ -275,11 +275,15 @@ impl SpectatorHud {
 
     /// Replace the root data, for example after a player-list update.
     ///
-    /// Vanilla reconstructs category objects whenever the menu is opened; this explicit seam lets
-    /// the driver do the same without letting the UI borrow client state.
+    /// Vanilla builds the categories once, when the menu opens: `GuiSpectator.func_175260_a`
+    /// constructs a `SpectatorMenu`, whose `BaseSpectatorGroup` builds `TeleportToPlayer` and
+    /// `TeleportToTeam` from the tab list and the scoreboard of that moment, and nothing rebuilds
+    /// them until the menu closes. A closed bar therefore takes the new data for its next
+    /// opening, while an open one keeps the players and teams it opened with, its view, page and
+    /// selection included. Only the player heads follow the new data: a `PlayerMenuObject` binds
+    /// its skin texture once, and that texture changes in place when the skin has downloaded.
     pub fn replace_entries(&mut self, players: Vec<SpectatorEntry>, teams: Vec<SpectatorEntry>) {
-        let was_root = self.view.caption == self.root.caption;
-        self.root = SpectatorView::new(
+        let root = SpectatorView::new(
             ROOT_CAPTION,
             vec![
                 SpectatorEntry::players(players),
@@ -287,17 +291,16 @@ impl SpectatorHud {
             ],
         );
         if !self.open {
-            self.view = self.root.clone();
+            self.view = root.clone();
+            self.root = root;
             self.selected = -1;
             self.page = 0;
-        } else if was_root {
-            // The driver refreshes player skins/data while the overlay is visible. Replacing the
-            // root must not turn the first hotbar press back into an unselected menu before the
-            // second press arrives; Java's menu object keeps its selected slot/page until the
-            // recipient closes it. The new root data is still adopted so removals cannot leave
-            // an activatable stale object.
-            self.view = self.root.clone();
+            return;
         }
+        let mut heads = Vec::new();
+        collect_player_heads(&root, &mut heads);
+        refresh_player_heads(&mut self.root, &heads);
+        refresh_player_heads(&mut self.view, &heads);
     }
 
     /// Route a hotbar key. First use opens the menu; later uses select/activate that slot.
@@ -364,8 +367,25 @@ impl SpectatorHud {
         }
     }
 
-    /// Draw the bar and caption. This also performs vanilla's lazy five-second close.
+    /// Draw the bar and then the caption, the two halves below. This also performs vanilla's
+    /// lazy five-second close.
     pub fn draw(
+        &mut self,
+        d: &mut DrawList,
+        font: &mut FontRenderer,
+        ctx: &ScreenCtx,
+        hotbar_labels: &[String; 9],
+        now_ms: i64,
+    ) {
+        self.draw_bar(d, font, ctx, hotbar_labels, now_ms);
+        self.draw_selected_text(d, font, ctx, now_ms);
+    }
+
+    /// The bar, its nine cells and their key labels; and vanilla's lazy five-second close.
+    ///
+    /// java: `GuiSpectator.renderTooltip`, which `GuiIngame.renderGameOverlay` calls only while
+    /// `PlayerControllerMP.isSpectator()`.
+    pub fn draw_bar(
         &mut self,
         d: &mut DrawList,
         font: &mut FontRenderer,
@@ -425,18 +445,33 @@ impl SpectatorHud {
                 font.draw_string_with_shadow(d, label, label_x as f32, y + 9.0, tint as i32);
             }
         }
+    }
 
-        if alpha > 3 {
-            if let Some(text) = self.selected_text() {
-                let x = (ctx.width - font.string_width(text)) / 2;
-                font.draw_string_with_shadow(
-                    d,
-                    text,
-                    x as f32,
-                    (ctx.height - 35) as f32,
-                    tint as i32,
-                );
-            }
+    /// The selected object's name above the bar, or the view's prompt while nothing is selected.
+    ///
+    /// java: `GuiSpectator.renderSelectedItem`, which `GuiIngame.renderGameOverlay` calls in place
+    /// of the held item's name when `thePlayer.isSpectator()` (the player's own tab-list row) and
+    /// not both `heldItemTooltips` and `!PlayerControllerMP.isSpectator()`.
+    pub fn draw_selected_text(
+        &self,
+        d: &mut DrawList,
+        font: &mut FontRenderer,
+        ctx: &ScreenCtx,
+        now_ms: i64,
+    ) {
+        let alpha = (self.fade(now_ms) * 255.0) as u32;
+        if alpha <= 3 {
+            return;
+        }
+        if let Some(text) = self.selected_text() {
+            let x = (ctx.width - font.string_width(text)) / 2;
+            font.draw_string_with_shadow(
+                d,
+                text,
+                x as f32,
+                (ctx.height - 35) as f32,
+                (alpha << 24 | 0x00FF_FFFF) as i32,
+            );
         }
     }
 
@@ -598,6 +633,38 @@ fn draw_skin_layer(d: &mut DrawList, texture: &UiTexture, x: f32, y: f32, u: f32
     );
 }
 
+/// Every player head in `view` and in the views it opens: the C18 target and its texture.
+fn collect_player_heads(view: &SpectatorView, out: &mut Vec<([u8; 16], UiTexture)>) {
+    for entry in &view.entries {
+        match &entry.command {
+            SpectatorCommand::Spectate(uuid) => {
+                if let SpectatorIcon::PlayerHead { texture, .. } = &entry.icon {
+                    out.push((*uuid, texture.clone()));
+                }
+            }
+            SpectatorCommand::Open(next) => collect_player_heads(next, out),
+        }
+    }
+}
+
+/// Give every player head in `view`, and in the views it opens, the texture `heads` has for that
+/// player now. Which entries there are, their order and everything else about them stay.
+fn refresh_player_heads(view: &mut SpectatorView, heads: &[([u8; 16], UiTexture)]) {
+    for entry in &mut view.entries {
+        match &mut entry.command {
+            SpectatorCommand::Spectate(uuid) => {
+                let fresh = heads.iter().find(|(id, _)| *id == *uuid);
+                if let (Some((_, fresh)), SpectatorIcon::PlayerHead { texture, .. }) =
+                    (fresh, &mut entry.icon)
+                {
+                    texture.clone_from(fresh);
+                }
+            }
+            SpectatorCommand::Open(next) => refresh_player_heads(next, heads),
+        }
+    }
+}
+
 /// Compare UUIDs like Java 8's `UUID.compareTo`, with signed 64-bit halves.
 #[must_use]
 pub fn java_uuid_cmp(a: &[u8; 16], b: &[u8; 16]) -> Ordering {
@@ -663,6 +730,131 @@ mod tests {
 
         assert_eq!(hud.select_slot(0, 130), SpectatorAction::None);
         assert_eq!(hud.select_slot(0, 140), SpectatorAction::Spectate(uuid));
+    }
+
+    fn head(entry: &SpectatorEntry) -> &UiTexture {
+        match &entry.icon {
+            SpectatorIcon::PlayerHead { texture, .. } => texture,
+            SpectatorIcon::Widget { .. } => panic!("not a head: {}", entry.name),
+        }
+    }
+
+    /// java: `BaseSpectatorGroup` builds `TeleportToPlayer` from the tab list once, when the
+    /// menu opens. A player who joins (or leaves) while it is open changes nothing until the
+    /// menu has closed and opens again.
+    #[test]
+    fn an_open_menu_keeps_the_players_it_opened_with_until_it_closes() {
+        let mut hud = SpectatorHud::new(vec![player(1)], Vec::new());
+        hud.select_slot(0, 0); // open
+        hud.replace_entries(vec![player(2)], Vec::new());
+        hud.select_slot(0, 1);
+        hud.select_slot(0, 2); // the player view
+        assert_eq!(hud.caption(), PLAYER_CAPTION);
+        hud.select_slot(0, 3);
+        assert_eq!(
+            hud.select_slot(0, 4),
+            SpectatorAction::Spectate([1; 16]),
+            "the list the menu opened with"
+        );
+
+        // Closed, the next opening reads the new list.
+        hud.select_slot(8, 5);
+        hud.select_slot(8, 6);
+        assert!(!hud.is_open());
+        hud.replace_entries(vec![player(2)], Vec::new());
+        for now in 7..10 {
+            hud.select_slot(0, now);
+        }
+        hud.select_slot(0, 10);
+        assert_eq!(hud.select_slot(0, 11), SpectatorAction::Spectate([2; 16]));
+    }
+
+    /// The frozen menu's heads still pick up a skin that finished downloading after it opened,
+    /// in the view on screen and in the views it can still open.
+    #[test]
+    fn an_open_menu_takes_new_head_textures_for_its_own_players() {
+        let skinned = |n: u8| {
+            SpectatorEntry::player(
+                format!("player {n}"),
+                [n; 16],
+                UiTexture::gui(&format!("skins/downloaded-{n}.png")),
+            )
+        };
+        let team =
+            |members, icon: &str| SpectatorEntry::team("Red", members, UiTexture::gui(icon), None);
+        let mut hud = SpectatorHud::new(
+            vec![player(1), player(2)],
+            vec![team(vec![player(1)], "skins/team.png")],
+        );
+        hud.select_slot(0, 0);
+        hud.select_slot(0, 1);
+        hud.select_slot(0, 2); // the player view, a copy taken when it opened
+        hud.replace_entries(
+            vec![skinned(1), skinned(3)],
+            vec![team(vec![skinned(1)], "skins/team-new.png")],
+        );
+        let shown = hud.view.entries();
+        assert_eq!(shown.len(), 2, "player 3 joined after the menu opened");
+        assert_eq!(head(&shown[0]), &UiTexture::gui("skins/downloaded-1.png"));
+        assert_eq!(
+            head(&shown[1]),
+            &UiTexture::gui("skins/test.png"),
+            "player 2 has no new data"
+        );
+        let SpectatorCommand::Open(teams) = &hud.root.entries()[1].command else {
+            panic!("the team category opens a view");
+        };
+        let SpectatorCommand::Open(members) = &teams.entries()[0].command else {
+            panic!("a team opens its members");
+        };
+        assert_eq!(
+            head(&members.entries()[0]),
+            &UiTexture::gui("skins/downloaded-1.png")
+        );
+        assert_eq!(
+            head(&teams.entries()[0]),
+            &UiTexture::gui("skins/team.png"),
+            "a team's own icon stays the one it opened with"
+        );
+    }
+
+    /// The caption is its own half (`renderSelectedItem`), drawn under a different gate from the
+    /// bar (`renderTooltip`); the bar half draws no caption text.
+    #[test]
+    fn the_bar_and_the_caption_are_separate_halves() {
+        let ctx = ScreenCtx::new(ScaledResolution::new(854, 480, 1, false), 0.0);
+        let mut font = uniform_font();
+        let mut hud = SpectatorHud::new(Vec::new(), Vec::new());
+        hud.select_slot(0, 1_000);
+
+        let mut both = DrawList::new();
+        hud.draw(&mut both, &mut font, &ctx, &labels(), 1_000);
+        let mut bar = DrawList::new();
+        hud.draw_bar(&mut bar, &mut font, &ctx, &labels(), 1_000);
+        let mut caption = DrawList::new();
+        hud.draw_selected_text(&mut caption, &mut font, &ctx, 1_000);
+        assert!(!caption.vertices().is_empty());
+        assert_eq!(
+            both.vertices().len(),
+            bar.vertices().len() + caption.vertices().len()
+        );
+        // The caption sits on the line 35 pixels above the bottom, where the bar never draws.
+        let caption_top = ctx.height as f32 - 35.0;
+        assert!(
+            caption
+                .vertices()
+                .iter()
+                .all(|vertex| vertex.pos[1] < ctx.height as f32 - 22.0
+                    && vertex.pos[1] >= caption_top)
+        );
+
+        // Faded out, neither half draws; the bar half closes the menu.
+        let mut late = DrawList::new();
+        hud.draw_selected_text(&mut late, &mut font, &ctx, 6_000);
+        assert!(late.vertices().is_empty());
+        hud.draw_bar(&mut late, &mut font, &ctx, &labels(), 6_000);
+        assert!(late.vertices().is_empty());
+        assert!(!hud.is_open());
     }
 
     #[test]

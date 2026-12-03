@@ -492,6 +492,8 @@ pub struct DreamyAtmospherePhase {
     rays: Option<LightRays>,
     uploaded: Option<AtmosphereUniform>,
     passes: u64,
+    /// How many times the composite's bind group was built.
+    bindings: u64,
 }
 
 impl std::fmt::Debug for DreamyAtmospherePhase {
@@ -524,6 +526,7 @@ impl DreamyAtmospherePhase {
             rays: None,
             uploaded: None,
             passes: 0,
+            bindings: 0,
         }
     }
 
@@ -609,6 +612,20 @@ impl DreamyAtmospherePhase {
         )
     }
 
+    /// Whether the light rays' pipelines and targets exist (tests: they are built with the pack,
+    /// before the light comes on screen).
+    #[must_use]
+    pub fn rays_ready(&self) -> bool {
+        self.rays.as_ref().is_some_and(LightRays::ready)
+    }
+
+    /// How many times the composite's bind group has been built (tests: the light coming on or
+    /// off screen rebuilds nothing).
+    #[must_use]
+    pub fn bindings_built(&self) -> u64 {
+        self.bindings
+    }
+
     fn fog_light(&self, frame: &PackFrame, fog: &FogSettings) -> FogLight {
         let direct = self
             .core
@@ -663,10 +680,16 @@ impl DreamyAtmospherePhase {
             fog.record(gpu, enc, cam, full);
         }
 
-        // Light rays: only while the light is on screen and shining.
+        // Light rays: drawn only while the light is on screen and shining, but built (pipelines
+        // and targets) on every frame they are switched on, so the frame the light first comes
+        // into view (a flick toward the sun or moon) only records: building there cost a 2-3 ms
+        // frame mid-fight with a warm driver cache, tens of ms cold.
         let mut rays_colour = Vec3::ZERO;
         let mut rays_on = false;
         if let Some(rays) = settings.rays {
+            self.rays
+                .get_or_insert_with(|| LightRays::new(gpu))
+                .prepare(gpu, full);
             let light = frame.light_dir;
             let strength = frame.light_strength * rays.strength.clamp(0.0, 1.0);
             if strength > 0.0 {
@@ -717,11 +740,13 @@ impl DreamyAtmospherePhase {
             .fog
             .and(self.fog.as_ref())
             .and_then(|fog| Some((fog.fog_view()?.clone(), fog.dist_view()?.clone())));
-        let rays_view = if rays_on {
-            self.rays.as_ref().and_then(|rays| rays.output().cloned())
-        } else {
-            None
-        };
+        // The rays' output stays bound while the rays are switched on, light on screen or not:
+        // the shader reads it only with `switches.z` set (`rays_on`), so the picture is the same,
+        // and the light crossing the screen's edge (a flick past the sun) rebuilds no bind group.
+        let rays_view = settings
+            .rays
+            .and(self.rays.as_ref())
+            .and_then(|rays| rays.output().cloned());
         let depth = gpu.depth_texture();
         let fits = self.binding.as_ref().is_some_and(|binding| {
             binding.scene == *scene.color
@@ -777,6 +802,7 @@ impl DreamyAtmospherePhase {
                 rays: rays_view.clone(),
                 group,
             });
+            self.bindings += 1;
         }
 
         let eye_rel = eye_relative(cam);

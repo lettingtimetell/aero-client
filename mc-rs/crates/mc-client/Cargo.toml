@@ -144,3 +144,10 @@ rustc-demangle = "0.1"
 # `forbid(unsafe_code)`.
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
+
+# The Linux clipboard (`app/clipboard.rs`): `copypasta` without its x11/wayland features has no
+# Linux back-end. arboard 3.6.1 is already in Cargo.lock (eframe's egui-winit, for mc-launcher),
+# so this adds no crate; it speaks X11, which Wayland desktops also serve through XWayland.
+# `image-data` (the screenshot [COPY]) is the feature egui-winit already enables.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }

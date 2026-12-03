@@ -99,6 +99,8 @@ pub fn allow_set_foreground(pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// Windows paths (the starter is Windows' `Aero Client.exe`; elsewhere `\` is no separator).
+    #[cfg(windows)]
     #[test]
     fn a_zip_viewers_temporary_copy_is_recognised() {
         let temp = Path::new(r"C:\Users\Player\AppData\Local\Temp");

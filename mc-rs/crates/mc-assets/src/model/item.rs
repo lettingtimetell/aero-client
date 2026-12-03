@@ -872,6 +872,11 @@ pub(super) fn reinstall_item_models_keyed(
     ITEM_MODELS.reinstall_keyed(key, InstalledItemModels { models, missing });
 }
 
+/// Publish again the item models published under `key` (see [`super::reinstall_published`]).
+pub(super) fn republish_item_models(key: &str) -> bool {
+    ITEM_MODELS.republish(key).is_some()
+}
+
 /// The baked model for an item's default (undamaged, subtype-0) appearance.
 ///
 /// Additive S09 API — items aren't in the frozen `model_for`/`sprite` contract (which is

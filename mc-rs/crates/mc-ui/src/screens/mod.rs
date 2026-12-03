@@ -165,6 +165,9 @@ pub enum Action {
     /// The Accounts screen and the title screen's account corner (no vanilla
     /// equivalent): open the screen, add, switch to or remove an account.
     Accounts(accounts::AccountsAction),
+    /// Start the game again the way it was started, then quit (leaving the world or replay
+    /// first): Video Settings' Restart now, after a Graphics API change. Not vanilla.
+    RestartGame,
 }
 
 impl Action {

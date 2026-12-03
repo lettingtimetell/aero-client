@@ -156,8 +156,8 @@ pub fn clamp_frame_latency(requested: u32) -> u32 {
 }
 
 /// Environment variable that forces one wgpu backend for the windowed context: `vulkan`, `dx12`,
-/// or `auto` (the default, unset). A measurement switch for the Windows Vulkan-vs-DX12 question
-/// (PRESENT-5); see [`BackendOverride`].
+/// or `auto`. It wins over the Graphics API option (`graphicsApi` in `options.txt`); unset, the
+/// option decides. A measurement and testing switch (PRESENT-5); see [`BackendOverride`].
 pub const GPU_BACKEND_ENV: &str = "MC_GPU_BACKEND";
 
 /// Environment variable that lowers the device's `max_buffer_size` to this many
@@ -176,23 +176,28 @@ fn parse_limit_mb(raw: &str) -> Option<u64> {
     (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
 }
 
-/// Which backend [`Gpu::for_window_with`] opens first.
+/// Which backend [`Gpu::for_window_choosing`] opens first: the Graphics API option
+/// (`graphicsApi` in `options.txt`), or [`GPU_BACKEND_ENV`], which wins over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendOverride {
-    /// The historical policy: Vulkan alone when it reaches a discrete GPU, otherwise every
-    /// backend and wgpu's own choice. Byte-for-byte the pre-existing behaviour.
+    /// The automatic choice: the API the GPU's vendor gets ([`API_RECOMMENDATIONS`]: DirectX 12
+    /// for every AMD GPU on Windows), otherwise the earlier policy: Vulkan alone when it reaches
+    /// a discrete GPU, otherwise every backend and wgpu's own choice.
     #[default]
     Auto,
-    /// Vulkan only (any adapter type). Falls back to every backend if Vulkan finds nothing.
+    /// Vulkan (any adapter type). If Vulkan can't start, DirectX 12, then every backend.
     Vulkan,
-    /// DirectX 12 only (any adapter type). Falls back to every backend if DX12 finds nothing,
-    /// which is always the case off Windows.
+    /// DirectX 12 (any adapter type). If DirectX 12 can't start (always the case off Windows),
+    /// Vulkan, then every backend.
     Dx12,
 }
 
 impl BackendOverride {
-    /// Parse a [`GPU_BACKEND_ENV`] value. Case-insensitive; `None` for anything unrecognised so
-    /// the caller keeps [`BackendOverride::Auto`].
+    /// Every value, in the order the Video Settings option cycles through them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Vulkan, Self::Dx12];
+
+    /// Parse a [`GPU_BACKEND_ENV`] or `options.txt` value. Case-insensitive; `None` for anything
+    /// unrecognised, so the caller keeps its default.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -203,19 +208,42 @@ impl BackendOverride {
         }
     }
 
+    /// The spelling `options.txt` keeps (`graphicsApi`). Lower-case and stable; do not change it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vulkan => "vulkan",
+            Self::Dx12 => "dx12",
+        }
+    }
+
+    /// The name players read ("Auto", "Vulkan", "DirectX 12").
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Vulkan => backend_label(wgpu::Backend::Vulkan),
+            Self::Dx12 => backend_label(wgpu::Backend::Dx12),
+        }
+    }
+
+    /// [`GPU_BACKEND_ENV`] when it is set to a value it understands. Read when a context is
+    /// built, never per frame.
+    #[must_use]
+    pub fn env_value() -> Option<Self> {
+        let value = std::env::var(GPU_BACKEND_ENV).ok()?;
+        let parsed = Self::parse(&value);
+        if parsed.is_none() {
+            tracing::warn!(value = %value, "unrecognised {GPU_BACKEND_ENV}; ignored");
+        }
+        parsed
+    }
+
     /// Read [`GPU_BACKEND_ENV`] once. Unset or unrecognised means [`BackendOverride::Auto`].
     #[must_use]
     pub fn from_env() -> Self {
-        std::env::var(GPU_BACKEND_ENV)
-            .ok()
-            .and_then(|value| {
-                let parsed = Self::parse(&value);
-                if parsed.is_none() {
-                    tracing::warn!(value = %value, "unrecognised {GPU_BACKEND_ENV}; using auto");
-                }
-                parsed
-            })
-            .unwrap_or_default()
+        Self::env_value().unwrap_or_default()
     }
 
     /// The backends this override opens first, or `None` for [`BackendOverride::Auto`].
@@ -226,6 +254,158 @@ impl BackendOverride {
             Self::Vulkan => Some(wgpu::Backends::VULKAN),
             Self::Dx12 => Some(wgpu::Backends::DX12),
         }
+    }
+
+    /// The backend this names, or `None` for [`BackendOverride::Auto`].
+    #[must_use]
+    pub fn backend(self) -> Option<wgpu::Backend> {
+        match self {
+            Self::Auto => None,
+            Self::Vulkan => Some(wgpu::Backend::Vulkan),
+            Self::Dx12 => Some(wgpu::Backend::Dx12),
+        }
+    }
+
+    /// The explicit choice naming `backend`: Vulkan or DirectX 12, `None` for any other.
+    #[must_use]
+    pub fn for_backend(backend: wgpu::Backend) -> Option<Self> {
+        match backend {
+            wgpu::Backend::Vulkan => Some(Self::Vulkan),
+            wgpu::Backend::Dx12 => Some(Self::Dx12),
+            _ => None,
+        }
+    }
+
+    /// The other explicit API (Vulkan and DirectX 12 swap); Auto stays Auto.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Auto => Self::Auto,
+            Self::Vulkan => Self::Dx12,
+            Self::Dx12 => Self::Vulkan,
+        }
+    }
+}
+
+/// The name players read for a wgpu backend: "Vulkan", "DirectX 12", "Metal", "OpenGL".
+#[must_use]
+pub fn backend_label(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Dx12 => "DirectX 12",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        wgpu::Backend::Noop => "none",
+    }
+}
+
+/// PCI vendor id of AMD (and ATI) GPUs.
+pub const AMD_VENDOR_ID: u32 = 0x1002;
+
+/// PCI vendor id of NVIDIA GPUs.
+pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// The graphics API one GPU vendor gets on Windows ([`API_RECOMMENDATIONS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiRecommendation {
+    /// The PCI vendor id.
+    pub vendor: u32,
+    /// What the Video Settings option calls the vendor's GPUs ("recommended for your AMD
+    /// Radeon").
+    pub gpu_name: &'static str,
+    /// The API [`BackendOverride::Auto`] picks for the vendor's GPUs, and the one the option
+    /// marks as recommended. Never [`BackendOverride::Auto`].
+    pub api: BackendOverride,
+}
+
+/// Which graphics API each GPU vendor gets on Windows: what [`BackendOverride::Auto`] picks for
+/// its GPUs, and what the Video Settings option recommends. The one table to change after a
+/// measurement. A vendor not listed (Intel, and the rest) has no recommendation, and Auto keeps
+/// the earlier policy for it: Vulkan for a discrete GPU, otherwise wgpu's own choice.
+///
+/// * **AMD: DirectX 12**, every AMD GPU, integrated ones too. On a Radeon RX 7900 XTX (1440p,
+///   borderless fullscreen, frame latency 2), ms per frame (mean / p99): SkyWars 0.854 / 1.638
+///   on Vulkan and 0.636 / 1.159 on DirectX 12, Terrain 1.130 / 2.002 and 0.891 / 1.465; the gap
+///   is wider in a window, where Vulkan on Windows waits on the CPU after every swap-chain
+///   acquire. On an integrated Radeon, SkyWars at 720p took 1.44 ms per frame on Vulkan and
+///   1.04 ms on DirectX 12. DirectX 12 needs the vendored wgpu-hal fix
+///   (`vendor/wgpu-hal/AERO-PATCH.md`): without it every resize shrinks the frame queue. Costs
+///   about a second more at startup, because DirectX 12 compiles every shader with FXC.
+/// * **NVIDIA: Vulkan**, the client's default since before the option existed; provisional,
+///   until Vulkan and DirectX 12 are measured side by side on NVIDIA cards.
+pub const API_RECOMMENDATIONS: [ApiRecommendation; 2] = [
+    ApiRecommendation {
+        vendor: AMD_VENDOR_ID,
+        gpu_name: "AMD Radeon",
+        api: BackendOverride::Dx12,
+    },
+    ApiRecommendation {
+        vendor: NVIDIA_VENDOR_ID,
+        gpu_name: "NVIDIA GeForce",
+        api: BackendOverride::Vulkan,
+    },
+];
+
+/// [`API_RECOMMENDATIONS`]' entry for a GPU from `vendor`, on Windows only (`windows`): the one
+/// platform with both APIs. A pure function of the adapter's vendor, so it is tested without one.
+#[must_use]
+pub fn recommended_api(vendor: u32, windows: bool) -> Option<ApiRecommendation> {
+    if !windows {
+        return None;
+    }
+    API_RECOMMENDATIONS
+        .iter()
+        .copied()
+        .find(|entry| entry.vendor == vendor & 0xFFFF)
+}
+
+/// Whether [`BackendOverride::Auto`] swaps an adapter it found on `backend` for the same GPU
+/// under DirectX 12: a GPU whose vendor is recommended DirectX 12 (every AMD GPU, integrated
+/// ones too), on Windows. Every other GPU keeps the earlier choice.
+#[must_use]
+pub fn auto_prefers_dx12(backend: wgpu::Backend, vendor: u32, windows: bool) -> bool {
+    backend != wgpu::Backend::Dx12
+        && recommended_api(vendor, windows).is_some_and(|entry| entry.api == BackendOverride::Dx12)
+}
+
+/// What [`BackendOverride::Auto`] picks for a GPU from `vendor`: the vendor's recommendation, or
+/// Vulkan, the earlier policy's first choice. (Without a Vulkan driver Auto takes what wgpu
+/// finds instead; a context built with Auto reports what it really got.)
+#[must_use]
+pub fn auto_api_for(vendor: u32, windows: bool) -> BackendOverride {
+    recommended_api(vendor, windows).map_or(BackendOverride::Vulkan, |entry| entry.api)
+}
+
+/// The API asked for that a context did not get: `requested` when it names an API other than
+/// `active`'s (it could not start, and the context fell back), otherwise `None`. Auto never
+/// falls back in this sense: trying the next API in its own order is what Auto means.
+#[must_use]
+pub fn fallback_from(requested: BackendOverride, active: wgpu::Backend) -> Option<BackendOverride> {
+    let wanted = requested.backend()?;
+    (wanted != active).then_some(requested)
+}
+
+/// How the window's graphics API was chosen ([`Gpu::graphics_api`]): for the Video Settings
+/// option, F3 and the log. Together with [`Gpu::adapter_info`]'s backend it says what was asked
+/// for and what runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GraphicsApiReport {
+    /// The Graphics API option the context was built with (Auto off Windows, where it is
+    /// ignored).
+    pub setting: BackendOverride,
+    /// [`GPU_BACKEND_ENV`], when it named an API: it wins over `setting`.
+    pub env: Option<BackendOverride>,
+    /// The API asked for (`env`, else `setting`) when it could not start on this PC (no
+    /// adapter, device or surface) and another one runs instead ([`fallback_from`]).
+    pub fell_back_from: Option<BackendOverride>,
+}
+
+impl GraphicsApiReport {
+    /// What the context was asked for: [`GPU_BACKEND_ENV`] when set, else the option.
+    #[must_use]
+    pub fn requested(&self) -> BackendOverride {
+        self.env.unwrap_or(self.setting)
     }
 }
 
@@ -499,6 +679,282 @@ fn adapter_named_in_env(
     }
 }
 
+/// One way a window's context can open: an instance, a surface for the window on it, and an
+/// adapter that can present to that surface.
+type WindowAdapter = (wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter);
+
+/// Open `backends` and ask for the adapter wgpu prefers for `window`.
+fn request_window_adapter(
+    window: &Arc<winit::window::Window>,
+    backends: wgpu::Backends,
+    power_preference: wgpu::PowerPreference,
+) -> Result<WindowAdapter, RenderError> {
+    let instance = new_instance(backends);
+    let surface = instance
+        .create_surface(Arc::clone(window))
+        .map_err(RenderError::CreateSurface)?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|_| RenderError::NoAdapter)?;
+    Ok((instance, surface, adapter))
+}
+
+/// A GPU as every API names it (PCI vendor and device id, kind of GPU), and the API it was
+/// found on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FoundGpu {
+    backend: wgpu::Backend,
+    vendor: u32,
+    device: u32,
+    device_type: wgpu::DeviceType,
+}
+
+impl FoundGpu {
+    fn of(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            backend: info.backend,
+            vendor: info.vendor,
+            device: info.device,
+            device_type: info.device_type,
+        }
+    }
+}
+
+/// Which of `adapters` (on any API) is `gpu`: the same PCI vendor and device id; failing that,
+/// the same vendor and kind of GPU.
+fn same_gpu_index(adapters: &[FoundGpu], gpu: FoundGpu) -> Option<usize> {
+    adapters
+        .iter()
+        .position(|other| other.vendor == gpu.vendor && other.device == gpu.device)
+        .or_else(|| {
+            adapters.iter().position(|other| {
+                other.vendor == gpu.vendor && other.device_type == gpu.device_type
+            })
+        })
+}
+
+/// `gpu` opened under `backends` with a surface for `window`, or `None` when that API does not
+/// reach it or cannot present to the window.
+fn same_gpu_on(
+    window: &Arc<winit::window::Window>,
+    backends: wgpu::Backends,
+    gpu: FoundGpu,
+) -> Option<WindowAdapter> {
+    let instance = new_instance(backends);
+    let surface = instance.create_surface(Arc::clone(window)).ok()?;
+    let mut adapters: Vec<wgpu::Adapter> =
+        pollster::block_on(instance.enumerate_adapters(backends))
+            .into_iter()
+            .filter(|adapter| adapter.is_surface_supported(&surface))
+            .collect();
+    let gpus: Vec<FoundGpu> = adapters
+        .iter()
+        .map(|adapter| FoundGpu::of(&adapter.get_info()))
+        .collect();
+    let index = same_gpu_index(&gpus, gpu)?;
+    let adapter = adapters.swap_remove(index);
+    Some((instance, surface, adapter))
+}
+
+/// One place a window's context looks for an adapter ([`candidate_steps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateStep {
+    /// [`GPU_ADAPTER_ENV`]'s adapter (testing; nothing when it is unset).
+    Named,
+    /// Auto's first look: Vulkan alone, kept only when it reaches a discrete GPU. Opening every
+    /// backend starts OpenGL and DirectX 12 as well, and their threads then idle for the life of
+    /// the process.
+    DiscreteVulkan,
+    /// One API, any adapter type.
+    Only(wgpu::Backends),
+    /// Every backend, and wgpu's own choice among them.
+    Every,
+    /// A GPU that Auto found on another API and tried under DirectX 12 first
+    /// ([`WindowCandidates::queue`]), opened again on the API it was found on.
+    FoundAgain(FoundGpu),
+}
+
+/// Where a window's context looks for an adapter, in order, for `requested`: the named adapter
+/// (testing); an explicit API, then the other one; Auto's discrete Vulkan GPU (unless
+/// `low_power`); last, every backend. Each is looked at only when the ones before it gave
+/// nothing that could start.
+fn candidate_steps(requested: BackendOverride, low_power: bool) -> Vec<CandidateStep> {
+    let mut steps = vec![CandidateStep::Named];
+    match (requested.backends(), requested.other().backends()) {
+        (Some(first), Some(second)) => {
+            steps.push(CandidateStep::Only(first));
+            steps.push(CandidateStep::Only(second));
+        }
+        _ if !low_power => steps.push(CandidateStep::DiscreteVulkan),
+        _ => {}
+    }
+    steps.push(CandidateStep::Every);
+    steps
+}
+
+/// The adapters a window's context tries, best first ([`candidate_steps`]); for Auto, a GPU
+/// [`auto_prefers_dx12`] picks DirectX 12 for comes first under DirectX 12, then under the API it
+/// was found on. The usual start opens one API (two for such a GPU), exactly as before the
+/// option existed; the rest are opened only when the ones before them could not start.
+struct WindowCandidates<'w> {
+    window: &'w Arc<winit::window::Window>,
+    requested: BackendOverride,
+    power_preference: wgpu::PowerPreference,
+    steps: std::collections::VecDeque<CandidateStep>,
+    ready: std::collections::VecDeque<WindowAdapter>,
+    /// Why the last place looked at had nothing, for the error when nothing starts.
+    last_error: Option<RenderError>,
+    /// Told the backend about to open, before each one ([`Gpu::for_window_choosing`]).
+    opening: &'w mut dyn FnMut(Option<wgpu::Backend>),
+}
+
+/// The one backend `backends` names, or `None` for several.
+fn single_backend(backends: wgpu::Backends) -> Option<wgpu::Backend> {
+    [
+        wgpu::Backend::Vulkan,
+        wgpu::Backend::Dx12,
+        wgpu::Backend::Metal,
+        wgpu::Backend::Gl,
+    ]
+    .into_iter()
+    .find(|&backend| wgpu::Backends::from(backend) == backends)
+}
+
+/// The backends `step` opens for a context that asked for `requested`, or `None` when it opens
+/// nothing ([`CandidateStep::Named`] without [`GPU_ADAPTER_ENV`], `named`).
+fn step_opens(
+    step: CandidateStep,
+    requested: BackendOverride,
+    named: bool,
+) -> Option<wgpu::Backends> {
+    match step {
+        CandidateStep::Named => {
+            named.then(|| requested.backends().unwrap_or(wgpu::Backends::VULKAN))
+        }
+        CandidateStep::DiscreteVulkan => Some(wgpu::Backends::VULKAN),
+        CandidateStep::Only(backends) => Some(backends),
+        CandidateStep::Every => Some(wgpu::Backends::all()),
+        CandidateStep::FoundAgain(gpu) => Some(gpu.backend.into()),
+    }
+}
+
+impl<'w> WindowCandidates<'w> {
+    fn new(
+        window: &'w Arc<winit::window::Window>,
+        requested: BackendOverride,
+        power_preference: wgpu::PowerPreference,
+        low_power: bool,
+        opening: &'w mut dyn FnMut(Option<wgpu::Backend>),
+    ) -> Self {
+        Self {
+            window,
+            requested,
+            power_preference,
+            steps: candidate_steps(requested, low_power).into(),
+            ready: std::collections::VecDeque::new(),
+            last_error: None,
+            opening,
+        }
+    }
+
+    /// The next adapter to try, or `None` when every place was looked at.
+    fn next_adapter(&mut self) -> Option<WindowAdapter> {
+        loop {
+            if let Some(found) = self.ready.pop_front() {
+                return Some(found);
+            }
+            let step = self.steps.pop_front()?;
+            let named = std::env::var_os(GPU_ADAPTER_ENV).is_some();
+            if let Some(backends) = step_opens(step, self.requested, named) {
+                (self.opening)(single_backend(backends));
+            }
+            let found = match step {
+                CandidateStep::FoundAgain(gpu) => {
+                    // Not through `queue`: DirectX 12 already had its turn with this GPU.
+                    if let Some(again) = same_gpu_on(self.window, gpu.backend.into(), gpu) {
+                        self.ready.push_back(again);
+                    }
+                    continue;
+                }
+                CandidateStep::Named => {
+                    match adapter_named_in_env(self.requested, Some(self.window)) {
+                        Some((instance, Some(surface), adapter)) => {
+                            Some((instance, surface, adapter))
+                        }
+                        _ => None,
+                    }
+                }
+                CandidateStep::DiscreteVulkan => request_window_adapter(
+                    self.window,
+                    wgpu::Backends::VULKAN,
+                    self.power_preference,
+                )
+                .ok()
+                .filter(|(_, _, adapter)| {
+                    adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
+                }),
+                CandidateStep::Only(_) | CandidateStep::Every => {
+                    let backends = match step {
+                        CandidateStep::Only(backends) => backends,
+                        _ => wgpu::Backends::all(),
+                    };
+                    match request_window_adapter(self.window, backends, self.power_preference) {
+                        Ok(found) => Some(found),
+                        Err(error) => {
+                            tracing::warn!(?backends, %error, "no adapter for the window here");
+                            self.last_error = Some(error);
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(found) = found {
+                self.queue(found);
+            }
+        }
+    }
+
+    /// Queue `found`; for Auto, a GPU [`auto_prefers_dx12`] picks DirectX 12 for is queued under
+    /// DirectX 12 instead, with the API it was found on as the next step
+    /// ([`CandidateStep::FoundAgain`]).
+    ///
+    /// The API it was found on is closed before DirectX 12 opens the same window, and opened again
+    /// only if DirectX 12 cannot start the GPU. On a Radeon, closing a Vulkan surface on the window
+    /// after DirectX 12 had started there lost the DirectX 12 device within a second, every time;
+    /// with Vulkan closed first (or never closed, or never opened) it did not.
+    fn queue(&mut self, found: WindowAdapter) {
+        if self.requested == BackendOverride::Auto {
+            let info = found.2.get_info();
+            if auto_prefers_dx12(info.backend, info.vendor, cfg!(windows)) {
+                let gpu = FoundGpu::of(&info);
+                drop(found);
+                (self.opening)(Some(wgpu::Backend::Dx12));
+                match same_gpu_on(self.window, wgpu::Backends::DX12, gpu) {
+                    Some(twin) => {
+                        tracing::info!(
+                            adapter = %info.name,
+                            "auto: DirectX 12 for this GPU (its vendor's recommendation)"
+                        );
+                        self.ready.push_back(twin);
+                    }
+                    None => tracing::warn!(
+                        adapter = %info.name,
+                        backend = ?info.backend,
+                        "auto: DirectX 12 does not reach this GPU; keeping the API it was found on"
+                    ),
+                }
+                self.steps.push_front(CandidateStep::FoundAgain(gpu));
+                return;
+            }
+        }
+        self.ready.push_back(found);
+    }
+}
+
 /// Writes a small buffer only when its contents have changed.
 ///
 /// `Queue::write_buffer` allocates a fresh staging buffer per call, and a frame makes dozens of
@@ -631,6 +1087,9 @@ pub struct Gpu {
     /// Whether [`Gpu::frame_clear`] holds anything: [`Gpu::begin_pass`]'s one
     /// atomic load when nothing is pending, which is always outside the first phases of a frame.
     frame_clear_armed: std::sync::atomic::AtomicBool,
+    /// How the graphics API was chosen ([`Gpu::graphics_api`]); the defaults for a headless
+    /// context.
+    graphics_api: GraphicsApiReport,
 }
 
 /// Whether [`Gpu::write_camera`] stages the camera uniform through the
@@ -684,6 +1143,31 @@ impl Gpu {
         opts: GpuOptions,
         present: PresentPreference,
     ) -> Result<Self, RenderError> {
+        Self::for_window_choosing(window, opts, present, BackendOverride::Auto, &mut |_| {})
+    }
+
+    /// [`Gpu::for_window_with`], plus the Graphics API option (`graphicsApi`), which
+    /// [`GPU_BACKEND_ENV`] overrides. Off Windows the option is ignored (Auto): it names the two
+    /// APIs Windows has.
+    ///
+    /// An API that can't start on this PC (no adapter, device or surface) is not an error while
+    /// another one can: an explicit choice falls back to the other API, then to every backend,
+    /// and [`Gpu::graphics_api`] reports the fallback so the player can be told.
+    ///
+    /// `opening` is told the backend about to open before each one: its instance and adapters,
+    /// then the device on the adapter found (`None`: several backends at once, wgpu choosing).
+    /// A crash inside a graphics driver ends the process without a word; a record kept from these
+    /// calls still names the API it happened in (the client's Graphics API start check).
+    ///
+    /// # Errors
+    /// The same as [`Gpu::for_window`], once nothing at all could start.
+    pub fn for_window_choosing(
+        window: Arc<winit::window::Window>,
+        opts: GpuOptions,
+        present: PresentPreference,
+        setting: BackendOverride,
+        opening: &mut dyn FnMut(Option<wgpu::Backend>),
+    ) -> Result<Self, RenderError> {
         let size = window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
 
@@ -692,76 +1176,108 @@ impl Gpu {
         } else {
             wgpu::PowerPreference::HighPerformance
         };
-        // `MC_GPU_BACKEND` (PRESENT-5): an explicit backend accepts any adapter type it reaches;
-        // `auto` (unset) is exactly the historical Vulkan-for-discrete policy below.
-        let backend = BackendOverride::from_env();
-        // `MC_GPU_ADAPTER` (testing): the named GPU wins over both policies.
-        let named = match adapter_named_in_env(backend, Some(&window)) {
-            Some((instance, Some(surface), adapter)) => Some((instance, surface, adapter)),
-            _ => None,
+        let setting = if cfg!(windows) {
+            setting
+        } else {
+            BackendOverride::Auto
         };
-        let vulkan = match backend.backends() {
-            _ if named.is_some() => named,
-            Some(backends) => {
-                let instance = new_instance(backends);
-                let found = instance
-                    .create_surface(window.clone())
-                    .ok()
-                    .and_then(|surface| {
-                        let adapter = pollster::block_on(instance.request_adapter(
-                            &wgpu::RequestAdapterOptions {
-                                power_preference,
-                                compatible_surface: Some(&surface),
-                                force_fallback_adapter: false,
-                                apply_limit_buckets: false,
-                            },
-                        ))
-                        .ok()?;
-                        Some((surface, adapter))
-                    });
-                if found.is_none() {
-                    tracing::warn!(
-                        ?backend,
-                        "{GPU_BACKEND_ENV} backend found no adapter; falling back to every backend"
-                    );
+        // `MC_GPU_BACKEND` (PRESENT-5) wins over the option. An explicit API accepts any adapter
+        // type it reaches; Auto is the Vulkan-for-discrete policy with the vendor table's
+        // exceptions (`auto_prefers_dx12`). `MC_GPU_ADAPTER` (testing): the
+        // named GPU is tried before either.
+        let env = BackendOverride::env_value();
+        let requested = env.unwrap_or(setting);
+        let mut candidates = WindowCandidates::new(
+            &window,
+            requested,
+            power_preference,
+            opts.low_power,
+            opening,
+        );
+        let mut failure = None;
+        let opened = loop {
+            let Some((instance, surface, adapter)) = candidates.next_adapter() else {
+                break None;
+            };
+            (candidates.opening)(Some(adapter.get_info().backend));
+            match open_window_device(&surface, &adapter, (width, height), opts, present) {
+                Ok((device, queue, config)) => {
+                    break Some((instance, surface, adapter, device, queue, config))
                 }
-                found.map(|(surface, adapter)| (instance, surface, adapter))
-            }
-            None => (!opts.low_power)
-                .then(|| {
-                    let instance = new_instance(wgpu::Backends::VULKAN);
-                    let surface = instance.create_surface(window.clone()).ok()?;
-                    let adapter = discrete_adapter(&instance, power_preference, Some(&surface))?;
-                    Some((instance, surface, adapter))
-                })
-                .flatten(),
-        };
-        let (_instance, surface, adapter) = match vulkan {
-            Some(found) => found,
-            None => {
-                let instance = new_instance(wgpu::Backends::all());
-                let surface = instance
-                    .create_surface(window)
-                    .map_err(RenderError::CreateSurface)?;
-                let adapter =
-                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference,
-                        compatible_surface: Some(&surface),
-                        force_fallback_adapter: false,
-                        apply_limit_buckets: false,
-                    }))
-                    .map_err(|_| RenderError::NoAdapter)?;
-                (instance, surface, adapter)
+                Err(error) => {
+                    let info = adapter.get_info();
+                    tracing::warn!(
+                        adapter = %info.name,
+                        backend = ?info.backend,
+                        %error,
+                        "this GPU could not start here; trying the next choice"
+                    );
+                    failure = Some(error);
+                }
             }
         };
+        let last_error = candidates.last_error.take();
+        drop(candidates);
+        let Some((_instance, surface, adapter, device, queue, config)) = opened else {
+            return Err(failure.or(last_error).unwrap_or(RenderError::NoAdapter));
+        };
+        let active = adapter.get_info().backend;
+        let report = GraphicsApiReport {
+            setting,
+            env,
+            fell_back_from: fallback_from(requested, active),
+        };
+        if let Some(wanted) = report.fell_back_from {
+            tracing::warn!(
+                wanted = wanted.label(),
+                using = backend_label(active),
+                "the chosen graphics API could not start on this PC; using another"
+            );
+        }
+
+        let mut gpu = Self::assemble(
+            adapter,
+            device,
+            queue,
+            Some(surface),
+            config,
+            None,
+            opts.sample_count,
+            present,
+        );
+        gpu.graphics_api = report;
+        Ok(gpu)
+    }
+
+    /// How this context's graphics API was chosen: the option, `MC_GPU_BACKEND`, and the API it
+    /// could not start, if any. The API in use is [`Gpu::adapter_info`]'s `backend`. A headless
+    /// context reports the defaults.
+    #[must_use]
+    pub fn graphics_api(&self) -> GraphicsApiReport {
+        self.graphics_api
+    }
+}
+
+/// The device, queue and swap-chain configuration of one window adapter, or why it can't start:
+/// the device is refused, the surface has no configuration for this adapter, or the swap chain
+/// cannot be made (wgpu reports that as a validation error, caught here instead of reaching the
+/// device's error handler, which would end the process).
+fn open_window_device(
+    surface: &wgpu::Surface<'static>,
+    adapter: &wgpu::Adapter,
+    (width, height): (u32, u32),
+    opts: GpuOptions,
+    present: PresentPreference,
+) -> Result<(wgpu::Device, wgpu::Queue, wgpu::SurfaceConfiguration), RenderError> {
+    {
         let adapter_facts = crate::AdapterFacts::from_info(&adapter.get_info());
 
-        let (device, queue) = Self::request_device(&adapter)
+        let (device, queue) = Gpu::request_device(adapter)
             .map_err(|error| error.with_adapter(adapter_facts.clone()))?;
 
         let mut config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or_else(|| RenderError::NoAdapter.with_adapter(adapter_facts))?;
+            .get_default_config(adapter, width, height)
+            .ok_or_else(|| RenderError::NoAdapter.with_adapter(adapter_facts.clone()))?;
         config.usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
 
         // Diagnostic for the frame-pacing question: `PresentMode::AutoVsync` is
@@ -775,7 +1291,7 @@ impl Gpu {
         //
         // Since T3.2 the same capability list also *drives* the choice rather than only
         // describing it, so this log line is now the record of a decision, not a diagnostic.
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.get_capabilities(adapter);
         // Java 1.8.9 renders stored texture/color bytes into an ordinary RGBA framebuffer
         // (Display PixelFormat without sRGB). An sRGB swap chain would encode those bytes
         // again, brightening even the clear sky. Match the headless byte-domain target.
@@ -811,20 +1327,21 @@ impl Gpu {
             "surface present-mode capabilities",
         );
 
+        let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(&device, &config);
-
-        Ok(Self::assemble(
-            adapter,
-            device,
-            queue,
-            Some(surface),
-            config,
-            None,
-            opts.sample_count,
-            present,
-        ))
+        // Popped innermost first, both always; the futures are ready at once on native wgpu.
+        let invalid = pollster::block_on(validation.pop());
+        let out_of_memory = pollster::block_on(out_of_memory.pop());
+        if let Some(error) = invalid.or(out_of_memory) {
+            tracing::warn!(%error, "the swap chain could not be made");
+            return Err(RenderError::NoAdapter.with_adapter(adapter_facts));
+        }
+        Ok((device, queue, config))
     }
+}
 
+impl Gpu {
     /// Build a context with no window, rendering into an offscreen texture.
     ///
     /// This is the path the automated tests use: it needs no display server, so the phase seam
@@ -837,10 +1354,24 @@ impl Gpu {
     pub fn headless(width: u32, height: u32, opts: GpuOptions) -> Result<Self, RenderError> {
         let (width, height) = (width.max(1), height.max(1));
         // `MC_GPU_ADAPTER` (testing) picks the GPU, with `MC_GPU_BACKEND`'s
-        // backend; unset, the usual discrete-Vulkan-first choice below.
-        let named = adapter_named_in_env(BackendOverride::from_env(), None);
-        let adapter = match named {
-            Some((_, _, adapter)) => adapter,
+        // backend; `MC_GPU_BACKEND` alone picks the backend (to run the GPU tests on DirectX
+        // 12); unset, the usual discrete-Vulkan-first choice below.
+        let backend = BackendOverride::from_env();
+        let named = adapter_named_in_env(backend, None).map(|(_, _, adapter)| adapter);
+        let explicit = || {
+            let backends = backend.backends()?;
+            pollster::block_on(new_instance(backends).request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                },
+            ))
+            .ok()
+        };
+        let adapter = match named.or_else(explicit) {
+            Some(adapter) => adapter,
             None => match discrete_adapter(
                 &new_instance(wgpu::Backends::VULKAN),
                 wgpu::PowerPreference::None,
@@ -922,7 +1453,9 @@ impl Gpu {
         wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::INDIRECT_FIRST_INSTANCE
     }
 
-    fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+    pub(crate) fn request_device(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
         // Requested only when [`GPU_TIMING_ENV`] asks, and only when the adapter has them.
         // Timestamp queries remain opt-in, while native multi-draw is requested whenever the
         // adapter can support the production terrain path. Unsupported adapters keep the direct
@@ -1064,6 +1597,7 @@ impl Gpu {
             offscreen_marks: std::sync::Mutex::new(std::collections::VecDeque::new()),
             frame_clear: std::sync::Mutex::new(FrameClear::default()),
             frame_clear_armed: std::sync::atomic::AtomicBool::new(false),
+            graphics_api: GraphicsApiReport::default(),
         }
     }
 
@@ -2519,6 +3053,263 @@ mod tests {
             "auto keeps the old policy"
         );
         assert_eq!(BackendOverride::Dx12.backends(), Some(wgpu::Backends::DX12));
+    }
+
+    /// `graphicsApi`'s spelling round-trips through `parse`, the labels are the names players
+    /// read, and Vulkan and DirectX 12 are each other's fallback.
+    #[test]
+    fn backend_override_spellings_labels_and_the_other_api() {
+        for api in BackendOverride::ALL {
+            assert_eq!(BackendOverride::parse(api.as_str()), Some(api));
+        }
+        assert_eq!(
+            BackendOverride::ALL.map(BackendOverride::as_str),
+            ["auto", "vulkan", "dx12"]
+        );
+        assert_eq!(
+            BackendOverride::ALL.map(BackendOverride::label),
+            ["Auto", "Vulkan", "DirectX 12"]
+        );
+        assert_eq!(BackendOverride::Vulkan.other(), BackendOverride::Dx12);
+        assert_eq!(BackendOverride::Dx12.other(), BackendOverride::Vulkan);
+        assert_eq!(BackendOverride::Auto.other(), BackendOverride::Auto);
+        for api in [BackendOverride::Vulkan, BackendOverride::Dx12] {
+            assert_eq!(
+                BackendOverride::for_backend(api.backend().unwrap()),
+                Some(api)
+            );
+        }
+        assert_eq!(BackendOverride::for_backend(wgpu::Backend::Gl), None);
+        assert_eq!(backend_label(wgpu::Backend::Dx12), "DirectX 12");
+    }
+
+    /// The vendor table: AMD gets DirectX 12, NVIDIA Vulkan, and nobody gets anything off
+    /// Windows. Intel and the rest have no entry.
+    #[test]
+    fn the_vendor_table_recommends_dx12_for_amd_and_vulkan_for_nvidia_on_windows() {
+        const INTEL: u32 = 0x8086;
+        let amd = recommended_api(AMD_VENDOR_ID, true).expect("AMD has an entry");
+        assert_eq!(amd.api, BackendOverride::Dx12);
+        assert_eq!(amd.gpu_name, "AMD Radeon");
+        let nvidia = recommended_api(NVIDIA_VENDOR_ID, true).expect("NVIDIA has an entry");
+        assert_eq!(nvidia.api, BackendOverride::Vulkan);
+        assert_eq!(recommended_api(INTEL, true), None);
+        assert_eq!(recommended_api(0, true), None);
+        assert_eq!(recommended_api(AMD_VENDOR_ID, false), None, "off Windows");
+        // A vendor id with high bits set still names its PCI vendor.
+        assert_eq!(
+            recommended_api(0x0001_1002, true).map(|entry| entry.api),
+            Some(BackendOverride::Dx12)
+        );
+        assert!(API_RECOMMENDATIONS
+            .iter()
+            .all(|entry| entry.api != BackendOverride::Auto));
+        assert_eq!(auto_api_for(AMD_VENDOR_ID, true), BackendOverride::Dx12);
+        assert_eq!(
+            auto_api_for(NVIDIA_VENDOR_ID, true),
+            BackendOverride::Vulkan
+        );
+        assert_eq!(auto_api_for(INTEL, true), BackendOverride::Vulkan);
+        assert_eq!(auto_api_for(AMD_VENDOR_ID, false), BackendOverride::Vulkan);
+    }
+
+    /// Auto swaps the API it found a GPU on for DirectX 12 on every AMD GPU on Windows,
+    /// integrated ones too, and only there.
+    #[test]
+    fn auto_prefers_dx12_for_every_amd_gpu_on_windows_and_nothing_else() {
+        use wgpu::Backend;
+        const INTEL: u32 = 0x8086;
+        assert!(auto_prefers_dx12(Backend::Vulkan, AMD_VENDOR_ID, true));
+        assert!(
+            auto_prefers_dx12(Backend::Gl, AMD_VENDOR_ID, true),
+            "an AMD GPU found only on OpenGL is tried on DirectX 12 too"
+        );
+        assert!(
+            !auto_prefers_dx12(Backend::Dx12, AMD_VENDOR_ID, true),
+            "already on DirectX 12"
+        );
+        assert!(
+            !auto_prefers_dx12(Backend::Vulkan, AMD_VENDOR_ID, false),
+            "off Windows: Vulkan"
+        );
+        assert!(
+            !auto_prefers_dx12(Backend::Vulkan, NVIDIA_VENDOR_ID, true),
+            "NVIDIA keeps Vulkan"
+        );
+        assert!(
+            !auto_prefers_dx12(Backend::Vulkan, INTEL, true),
+            "Intel has no recommendation: unchanged"
+        );
+    }
+
+    /// Where a window's context looks, in order: an explicit API, then the other one, then
+    /// everything; Auto's discrete Vulkan GPU first unless low power is asked for. The named
+    /// adapter (testing) always comes first.
+    #[test]
+    fn candidate_steps_try_the_choice_then_the_other_api_then_everything() {
+        use CandidateStep as S;
+        let (vulkan, dx12) = (wgpu::Backends::VULKAN, wgpu::Backends::DX12);
+        assert_eq!(
+            candidate_steps(BackendOverride::Dx12, false),
+            [S::Named, S::Only(dx12), S::Only(vulkan), S::Every]
+        );
+        assert_eq!(
+            candidate_steps(BackendOverride::Vulkan, false),
+            [S::Named, S::Only(vulkan), S::Only(dx12), S::Every]
+        );
+        assert_eq!(
+            candidate_steps(BackendOverride::Auto, false),
+            [S::Named, S::DiscreteVulkan, S::Every],
+            "Auto: the earlier policy"
+        );
+        assert_eq!(
+            candidate_steps(BackendOverride::Auto, true),
+            [S::Named, S::Every]
+        );
+        assert_eq!(
+            candidate_steps(BackendOverride::Dx12, true),
+            [S::Named, S::Only(dx12), S::Only(vulkan), S::Every],
+            "an explicit API ignores low power, as before"
+        );
+    }
+
+    /// What the window's context says it is opening before each step: the one API a step opens,
+    /// `None` (wgpu choosing) for every backend at once, and nothing for the named adapter while
+    /// `MC_GPU_ADAPTER` is unset (that step opens nothing then).
+    #[test]
+    fn each_step_names_the_api_it_opens() {
+        use wgpu::{Backend, Backends};
+        use CandidateStep as S;
+        let opens = |step, requested, named| step_opens(step, requested, named).map(single_backend);
+        assert_eq!(
+            opens(S::DiscreteVulkan, BackendOverride::Auto, false),
+            Some(Some(Backend::Vulkan))
+        );
+        assert_eq!(
+            opens(S::Only(Backends::DX12), BackendOverride::Dx12, false),
+            Some(Some(Backend::Dx12))
+        );
+        assert_eq!(
+            opens(S::Only(Backends::VULKAN), BackendOverride::Dx12, false),
+            Some(Some(Backend::Vulkan))
+        );
+        assert_eq!(
+            opens(S::Every, BackendOverride::Auto, false),
+            Some(None),
+            "every backend at once: no single API to name"
+        );
+        let found_on_vulkan = FoundGpu {
+            backend: Backend::Vulkan,
+            vendor: AMD_VENDOR_ID,
+            device: 0x744C,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+        };
+        assert_eq!(
+            opens(S::FoundAgain(found_on_vulkan), BackendOverride::Auto, false),
+            Some(Some(Backend::Vulkan))
+        );
+        assert_eq!(opens(S::Named, BackendOverride::Dx12, false), None);
+        assert_eq!(
+            opens(S::Named, BackendOverride::Dx12, true),
+            Some(Some(Backend::Dx12))
+        );
+        assert_eq!(
+            opens(S::Named, BackendOverride::Auto, true),
+            Some(Some(Backend::Vulkan)),
+            "the named adapter is looked for on Vulkan under Auto"
+        );
+        assert_eq!(single_backend(Backends::VULKAN | Backends::DX12), None);
+        assert_eq!(single_backend(Backends::GL), Some(Backend::Gl));
+    }
+
+    /// Auto's DirectX 12 twin, and the GPU opened again on the API it was found on, is the same
+    /// GPU: by PCI vendor and device id, else by vendor and kind; never another vendor's GPU.
+    #[test]
+    fn the_same_gpu_is_found_again_on_another_api() {
+        use wgpu::{Backend, DeviceType};
+        let gpu = |backend, vendor, device, device_type| FoundGpu {
+            backend,
+            vendor,
+            device,
+            device_type,
+        };
+        let radeon_igpu = gpu(
+            Backend::Vulkan,
+            AMD_VENDOR_ID,
+            0x13c0,
+            DeviceType::IntegratedGpu,
+        );
+        let geforce = gpu(
+            Backend::Dx12,
+            NVIDIA_VENDOR_ID,
+            0x2c05,
+            DeviceType::DiscreteGpu,
+        );
+        let radeon_dx12 = gpu(
+            Backend::Dx12,
+            AMD_VENDOR_ID,
+            0x13c0,
+            DeviceType::IntegratedGpu,
+        );
+        let other_radeon = gpu(
+            Backend::Dx12,
+            AMD_VENDOR_ID,
+            0x744c,
+            DeviceType::DiscreteGpu,
+        );
+        assert_eq!(
+            same_gpu_index(&[geforce, other_radeon, radeon_dx12], radeon_igpu),
+            Some(2),
+            "the device id decides, whatever the order"
+        );
+        let unknown_id = gpu(Backend::Dx12, AMD_VENDOR_ID, 0, DeviceType::IntegratedGpu);
+        assert_eq!(
+            same_gpu_index(&[geforce, other_radeon, unknown_id], radeon_igpu),
+            Some(2),
+            "no device id: the same vendor and kind of GPU"
+        );
+        assert_eq!(same_gpu_index(&[geforce], radeon_igpu), None);
+        assert_eq!(same_gpu_index(&[], radeon_igpu), None);
+    }
+
+    /// A fallback is reported only when an explicit API was asked for and another one runs.
+    #[test]
+    fn a_fallback_is_reported_only_for_an_explicit_api_that_did_not_start() {
+        use wgpu::Backend;
+        assert_eq!(
+            fallback_from(BackendOverride::Dx12, Backend::Vulkan),
+            Some(BackendOverride::Dx12)
+        );
+        assert_eq!(
+            fallback_from(BackendOverride::Vulkan, Backend::Dx12),
+            Some(BackendOverride::Vulkan)
+        );
+        assert_eq!(
+            fallback_from(BackendOverride::Vulkan, Backend::Gl),
+            Some(BackendOverride::Vulkan)
+        );
+        assert_eq!(fallback_from(BackendOverride::Dx12, Backend::Dx12), None);
+        assert_eq!(
+            fallback_from(BackendOverride::Vulkan, Backend::Vulkan),
+            None
+        );
+        for active in [Backend::Vulkan, Backend::Dx12, Backend::Gl] {
+            assert_eq!(fallback_from(BackendOverride::Auto, active), None);
+        }
+        let report = GraphicsApiReport {
+            setting: BackendOverride::Dx12,
+            env: Some(BackendOverride::Vulkan),
+            fell_back_from: None,
+        };
+        assert_eq!(
+            report.requested(),
+            BackendOverride::Vulkan,
+            "the variable wins"
+        );
+        assert_eq!(
+            GraphicsApiReport::default().requested(),
+            BackendOverride::Auto
+        );
     }
 
     /// PRESENT-7: an outdated surface is reconfigured at once (unchanged behaviour), never while

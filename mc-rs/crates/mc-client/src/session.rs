@@ -2326,6 +2326,9 @@ impl Session {
     /// runs `onUpdate()` only for an entity that is `addedToChunk`, and a player spawned into an
     /// unsent column is not until that first skipped world tick has run (the session's
     /// `local_added_to_chunk`).
+    ///
+    /// A capture-driven session adds a gate of its own, which no live connection has: see
+    /// `Session::capture_holds_local_player`.
     #[must_use]
     pub fn player_is_simulated(&self) -> bool {
         self.state.local.death_time < LOCAL_PLAYER_REMOVED_DEATH_TIME
@@ -2334,6 +2337,32 @@ impl Session {
                 .predictor
                 .as_ref()
                 .is_some_and(|predictor| player_position_is_valid(predictor.state.pos))
+            && !self.capture_holds_local_player()
+    }
+
+    /// Whether a capture-driven session (`--replay`) holds its player this tick, because the
+    /// column under it has not been delivered yet.
+    ///
+    /// A capture is released by frames (`crate::net::replay`: one fixed step of captured time
+    /// per poll) while the game ticks by the wall clock, so a slow start (pipeline compiles, a
+    /// shader pack) runs many ticks before the capture reaches a column its server sent one tick
+    /// after the S08. Over a column that has not arrived, vanilla 1.8.9's
+    /// `EntityLivingBase.moveEntityWithHeading` sinks a client player at a fixed
+    /// `motionY = -0.1` per tick, and a player who has sunk into the top block falls through it
+    /// once the column arrives. Live, the server pulls such a player back (vanilla 1.8.9's
+    /// `NetHandlerPlayServer.processPlayer` answers a move into a block with an S08); a capture
+    /// has no server, and its player used to stay one or two blocks inside the ground for the
+    /// whole replay. Held, it stays where the capture's S08 put it.
+    ///
+    /// The column is the one the gravity pin tests ([`mc_physics::player::column_is_loaded`]).
+    /// A capture that keeps up with the ticks (a lockstep run, `--diagnosticSimulation`) is never
+    /// changed by this: its spawn column lands before the player's first simulated tick, and the
+    /// only tick before that is the one `local_added_to_chunk` skips anyway.
+    fn capture_holds_local_player(&self) -> bool {
+        self.handle.replay_source().is_some()
+            && self.predictor.as_ref().is_some_and(|predictor| {
+                !mc_physics::player::column_is_loaded(&self.state.world, predictor.state.pos)
+            })
     }
 
     /// Run one 20 Hz game tick.
@@ -2364,7 +2393,9 @@ impl Session {
     /// the horizontal world-validity check; a player placed by `S08PacketPlayerPosLook` keeps
     /// ticking and sends one movement packet per tick before the spawn column arrives. Block
     /// reads use vanilla's blank `EmptyChunk` behavior, including the separate unloaded-column
-    /// gravity pin implemented by `mc-physics`.
+    /// gravity pin implemented by `mc-physics`. The one exception is a capture-driven session,
+    /// which holds its player until the column under it arrives
+    /// (`Session::capture_holds_local_player`).
     ///
     /// Every *other* entity is ticked by `World.updateEntities` regardless of where the local
     /// player is, so the interpolation step below runs either way.
@@ -7868,6 +7899,352 @@ mod tests {
         tick(&mut session);
         assert_eq!(drain_outbound(&mut to_net), Vec::new());
         assert!(session.player_is_simulated());
+    }
+
+    /// A full-column `S21` for `(chunk_x, chunk_z)` with stone from `bottom` to `top` (inside
+    /// one section) and air everywhere else: ground thick enough to show how far a player sank.
+    fn chunk_with_stone_layers(chunk_x: i32, chunk_z: i32, bottom: i32, top: i32) -> S2CPlay {
+        assert!((0..256).contains(&bottom) && bottom <= top && top < 256);
+        assert_eq!(bottom >> 4, top >> 4, "the layers share one section");
+        let bitmask = 1u16 << (bottom >> 4);
+        let mut data = vec![0u8; mc_world::expected_chunk_data_len(bitmask, true, true)];
+        let stone = mc_data::BlockState::new(
+            mc_data::block_by_name("stone").expect("1.8.9 registers stone"),
+            0,
+        );
+        for y in bottom..=top {
+            let local_y = (y & 15) as usize;
+            for cell in 0..256usize {
+                let at = (local_y * 256 + cell) * 2;
+                data[at] = (stone.id & 0xFF) as u8;
+                data[at + 1] = (stone.id >> 8) as u8;
+            }
+        }
+        S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
+            chunk_x,
+            chunk_z,
+            ground_up_continuous: true,
+            primary_bit_mask: bitmask,
+            data,
+        })
+    }
+
+    /// A capture-driven session (`--replay`) over `packets`, each captured at its microsecond,
+    /// released at the default step of one captured millisecond per poll.
+    fn capture_session(packets: &[(u64, S2CPlay)]) -> Session {
+        use mc_parity::capture::{CaptureMeta, Direction, Recorder};
+        let mut recorder = Recorder::new(CaptureMeta {
+            protocol: 47,
+            address: "test".into(),
+            started_at_unix_millis: 0,
+        });
+        for (micros, packet) in packets {
+            let mut frame = mc_protocol::PacketBuffer::new();
+            frame.write_varint(packet.id());
+            packet.write(&mut frame);
+            recorder.record_at(
+                Direction::Clientbound,
+                mc_protocol::State::Play,
+                *micros,
+                frame.as_slice(),
+            );
+        }
+        let source = crate::net::ReplaySource::from_capture(
+            &recorder.finish(),
+            "test".into(),
+            crate::net::replay::DEFAULT_STEP_MICROS,
+        )
+        .expect("a replay source");
+        Session::new(NetHandle::replay(source), JoinSettings::default())
+    }
+
+    /// The S08 of the spawn tests below: on top of `chunk_with_stone_layers(2, -3, 64, 65)`.
+    fn spawn_on_the_stone() -> S2CPlay {
+        S2CPlay::PlayerPositionLook(s2c::PlayerPositionLook {
+            x: 40.5,
+            y: 66.0,
+            z: -39.5,
+            yaw: 90.0,
+            pitch: 6.0,
+            flags: 0,
+        })
+    }
+
+    /// One game tick, fed the predictor's own look as the live driver does.
+    fn tick_in_place(session: &mut Session) {
+        let state = session.predictor().unwrap().state;
+        session.tick(&MoveInput {
+            yaw: state.yaw,
+            pitch: state.pitch,
+            ..MoveInput::default()
+        });
+    }
+
+    /// A replay that starts with a stall must not sink its player into the ground.
+    ///
+    /// A capture is released by frames (one captured millisecond per poll) while the game ticks
+    /// by the wall clock, so a slow start (pipeline compiles, a shader pack) runs many ticks
+    /// between the S08 and the spawn column the capture holds 50 ms later. Over a column that has
+    /// not arrived, vanilla 1.8.9's `EntityLivingBase.moveEntityWithHeading` sinks a client
+    /// player at `motionY = -0.1` per tick, and once the column arrives a player already inside
+    /// its top block falls through to the next surface. Live, the server pulls such a player back
+    /// (vanilla 1.8.9's `NetHandlerPlayServer.processPlayer` sends an S08 for a move into a
+    /// block); a replay has no server, so the player stayed a block low for the whole run, two
+    /// after a long stall. A capture-driven session therefore holds its player until the column
+    /// is in.
+    ///
+    /// Control: the same packets and ticks on a live connection keep vanilla's sink.
+    #[test]
+    fn a_capture_holds_its_player_until_the_spawn_column_arrives() {
+        let column = mc_math::ChunkPos::new(2, -3);
+        let placed = DVec3::new(40.5, 66.0, -39.5);
+
+        let mut replay = capture_session(&[
+            (0, join_game()),
+            (0, spawn_on_the_stone()),
+            (50_000, chunk_with_stone_layers(2, -3, 64, 65)),
+        ]);
+        // Frame 1 releases everything captured at 0 us: JoinGame and the S08.
+        replay.poll_all();
+        assert_eq!(replay.predictor().unwrap().state.pos, placed);
+        // A long first world frame: the shell's catch-up runs its ten ticks before the next
+        // frame polls again.
+        for _ in 0..10 {
+            tick_in_place(&mut replay);
+        }
+        assert_eq!(
+            replay.predictor().unwrap().state.pos,
+            placed,
+            "nothing to stand on yet: the replayed player waits for its column"
+        );
+        assert_eq!(replay.predictor().unwrap().state.vel, DVec3::ZERO);
+        // Polls 2..=50 cover captured time [1, 50) ms; poll 51 releases the column.
+        for _ in 2..=50 {
+            replay.poll_all();
+        }
+        assert!(!replay.world().is_chunk_loaded(column));
+        replay.poll_all();
+        assert!(replay.world().is_chunk_loaded(column));
+        for _ in 0..20 {
+            tick_in_place(&mut replay);
+        }
+        let state = replay.predictor().unwrap().state;
+        assert_eq!(
+            state.pos, placed,
+            "the replayed player stands where the S08 put it"
+        );
+        assert!(state.on_ground);
+
+        // Control: live, the same order of packets and ticks sinks the player as vanilla does.
+        let (mut live, to_game, _to_net) = rig();
+        to_game.try_send(ToGame::Packet(join_game())).unwrap();
+        to_game
+            .try_send(ToGame::Packet(spawn_on_the_stone()))
+            .unwrap();
+        live.poll_all();
+        for _ in 0..10 {
+            tick_in_place(&mut live);
+        }
+        assert!(
+            live.predictor().unwrap().state.pos.y < 66.0 - 0.5,
+            "vanilla's -0.1 pin moves a live player over the missing column"
+        );
+        to_game
+            .try_send(ToGame::Packet(chunk_with_stone_layers(2, -3, 64, 65)))
+            .unwrap();
+        live.poll_all();
+        for _ in 0..20 {
+            tick_in_place(&mut live);
+        }
+        let live_state = live.predictor().unwrap().state;
+        assert_eq!(
+            live_state.pos.y, 65.0,
+            "live, the player lands a block low until the server corrects it"
+        );
+        assert!(live_state.on_ground);
+    }
+
+    /// A capture that keeps up with the ticks plays exactly as a live connection: the hold above
+    /// changes nothing when the spawn column arrives before the player's first simulated tick,
+    /// which is the timing of a lockstep run (`--replayStep` with one tick per 50 ms of capture)
+    /// and of `--diagnosticSimulation`.
+    #[test]
+    fn a_capture_that_keeps_up_plays_exactly_as_a_live_connection() {
+        let mut replay = capture_session(&[
+            (0, join_game()),
+            (0, spawn_on_the_stone()),
+            (50_000, chunk_with_stone_layers(2, -3, 64, 65)),
+        ]);
+        let (mut live, to_game, _to_net) = rig();
+        let sample = |session: &Session| {
+            let state = session.predictor().unwrap().state;
+            (state.pos, state.vel, state.on_ground)
+        };
+        let mut replayed = Vec::new();
+        let mut lived = Vec::new();
+        for poll in 1..=1_000u32 {
+            replay.poll_all();
+            // The live connection receives each packet on the poll the capture releases it.
+            if poll == 1 {
+                to_game.try_send(ToGame::Packet(join_game())).unwrap();
+                to_game
+                    .try_send(ToGame::Packet(spawn_on_the_stone()))
+                    .unwrap();
+            }
+            if poll == 51 {
+                to_game
+                    .try_send(ToGame::Packet(chunk_with_stone_layers(2, -3, 64, 65)))
+                    .unwrap();
+            }
+            live.poll_all();
+            // Lockstep: one tick per 50 captured milliseconds, on the last poll of each.
+            if poll % 50 == 0 {
+                tick_in_place(&mut replay);
+                tick_in_place(&mut live);
+                replayed.push(sample(&replay));
+                lived.push(sample(&live));
+            }
+        }
+        assert_eq!(replayed, lived);
+        let (pos, _, on_ground) = *replayed.last().expect("ticks ran");
+        assert_eq!(pos, DVec3::new(40.5, 66.0, -39.5));
+        assert!(on_ground);
+    }
+
+    /// [`a_capture_holds_its_player_until_the_spawn_column_arrives`] for a 1.7.10 capture. Its
+    /// session applies the queued packets at the tick's drain (`app/net_v5.rs`), and a 1.7.10
+    /// client sinks over an unsent column as 1.8.9's does (vanilla 1.7.10's
+    /// `EntityLivingBase.moveEntityWithHeading`). Control: a live 1.7.10 connection keeps the sink.
+    #[test]
+    fn a_1_7_10_capture_holds_its_player_until_the_spawn_column_arrives() {
+        use mc_parity::capture::{CaptureMeta, Direction, Recorder};
+        use mc_protocol::v5::{chunk as chunk5, s2c as s2c5, S2CPlay5};
+
+        let join = || {
+            S2CPlay5::JoinGame(s2c5::JoinGame {
+                entity_id: 3,
+                hardcore_mode: false,
+                game_mode: 0,
+                dimension: 0,
+                difficulty: 2,
+                max_players: 20,
+                level_type: "default".into(),
+            })
+        };
+        // A 1.7.10 server sends the eyes: the feet plus 1.62.
+        let spawn = || {
+            S2CPlay5::PlayerPosLook(s2c5::PlayerPosLook {
+                x: 40.5,
+                y: 66.0 + f64::from(1.62f32),
+                z: -39.5,
+                yaw: 90.0,
+                pitch: 6.0,
+                on_ground: false,
+            })
+        };
+        // Section 4 (y 64-79) with stone at y 64 and 65, in the order vanilla 1.7.10's
+        // `Chunk.fillChunk` reads it: block ids, metadata, block light, sky light, biomes.
+        let column = || {
+            let mut raw = vec![0u8; 4096 + 3 * 2048 + 256];
+            raw[..512].fill(1);
+            S2CPlay5::ChunkData(chunk5::ChunkData::from_raw(2, -3, true, 1 << 4, 0, &raw))
+        };
+        // The 1.7.10 tick: drain what the frame polls queued, then the player.
+        let drain_and_tick = |session: &mut Session| {
+            let mut events = Vec::new();
+            while session.apply_next_v5(&mut events) {}
+            tick_in_place(session);
+        };
+        let feet = |session: &Session| session.predictor().unwrap().state.pos;
+
+        let mut recorder = Recorder::new(CaptureMeta {
+            protocol: 5,
+            address: "test".into(),
+            started_at_unix_millis: 0,
+        });
+        for (micros, packet) in [(0, join()), (0, spawn()), (50_000, column())] {
+            let mut frame = mc_protocol::PacketBuffer::new();
+            frame.write_varint(packet.id());
+            packet.write(&mut frame);
+            recorder.record_at(
+                Direction::Clientbound,
+                mc_protocol::State::Play,
+                micros,
+                frame.as_slice(),
+            );
+        }
+        let source = crate::net::ReplaySource::from_capture(
+            &recorder.finish(),
+            "test".into(),
+            crate::net::replay::DEFAULT_STEP_MICROS,
+        )
+        .expect("a replay source");
+        let mut replay = Session::with_version(
+            NetHandle::replay(source),
+            JoinSettings::default(),
+            GameVersion::V1_7_10,
+        );
+        replay.poll_all();
+        drain_and_tick(&mut replay);
+        let placed = feet(&replay);
+        assert!((placed.y - 66.0).abs() < 1e-9, "placed at {placed:?}");
+        for _ in 0..10 {
+            drain_and_tick(&mut replay);
+        }
+        assert_eq!(
+            feet(&replay),
+            placed,
+            "nothing to stand on yet: the replayed player waits for its column"
+        );
+        for _ in 2..=51 {
+            replay.poll_all();
+        }
+        for _ in 0..20 {
+            drain_and_tick(&mut replay);
+        }
+        assert!(replay
+            .world()
+            .is_chunk_loaded(mc_math::ChunkPos::new(2, -3)));
+        let state = replay.predictor().unwrap().state;
+        assert!(
+            (state.pos.y - 66.0).abs() < 1e-9,
+            "the replayed player stands where the S08 put it: {:?}",
+            state.pos
+        );
+        assert!(state.on_ground);
+
+        // Control: live, the same order of packets and ticks sinks the player.
+        let (handle, to_game, _to_net) = NetHandle::new_pair();
+        let mut live = Session::with_version(handle, JoinSettings::default(), GameVersion::V1_7_10);
+        to_game
+            .try_send(ToGame::PacketV5(Box::new(join())))
+            .unwrap();
+        to_game
+            .try_send(ToGame::PacketV5(Box::new(spawn())))
+            .unwrap();
+        live.poll_all();
+        for _ in 0..11 {
+            drain_and_tick(&mut live);
+        }
+        assert!(
+            feet(&live).y < 66.0 - 0.5,
+            "the -0.1 pin moves a live player over the missing column: {:?}",
+            feet(&live)
+        );
+        to_game
+            .try_send(crate::net::chunk_v5::message_v5(column(), true))
+            .unwrap();
+        live.poll_all();
+        for _ in 0..20 {
+            drain_and_tick(&mut live);
+        }
+        let live_state = live.predictor().unwrap().state;
+        assert!(
+            (live_state.pos.y - 65.0).abs() < 1e-9,
+            "live, the player lands a block low until the server corrects it: {:?}",
+            live_state.pos
+        );
+        assert!(live_state.on_ground);
     }
 
     /// java: `Minecraft.loadWorld` (`:2408-2419`) keeps

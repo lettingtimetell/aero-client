@@ -441,6 +441,31 @@ fn unloading_a_column_marks_it_dirty_rather_than_clearing_it() {
     assert_eq!(dirty.len(), 9 * 16);
 }
 
+#[test]
+fn the_sorted_drain_hands_over_what_the_tree_drain_does_in_the_same_order() {
+    // A row of 21 columns unloading in one tick, as a player moving along a SkyWars map gets.
+    let unload_a_row = |w: &mut World| {
+        for x in 0..21 {
+            w.load_empty_chunk(ChunkPos::new(x, 3));
+        }
+        w.drain_dirty_sections();
+        for x in 0..21 {
+            w.unload_chunk(ChunkPos::new(x, 3));
+        }
+    };
+    let (mut tree, mut flat) = (World::new(), World::new());
+    unload_a_row(&mut tree);
+    unload_a_row(&mut flat);
+    let expected: Vec<ChunkSectionPos> = tree.drain_dirty_sections().into_iter().collect();
+    let sorted = flat.drain_dirty_sections_sorted();
+    assert_eq!(sorted.len(), 23 * 3 * 16, "the row's 3x3 boxes");
+    assert_eq!(sorted, expected);
+    assert!(
+        flat.drain_dirty_sections_sorted().is_empty(),
+        "the set is drained"
+    );
+}
+
 // ---- The periodic repair pass ----------------------------------------------------------
 
 #[test]

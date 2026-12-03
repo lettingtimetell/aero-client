@@ -146,6 +146,10 @@ pub struct PlayerPreviewSnapshot {
     /// (`EntityPlayer.isInvisibleToPlayer`). `RendererLivingEntity.renderModel` then draws the
     /// invisible body as the 15% ghost instead of skipping it. Ignored while visible.
     pub sees_own_invisible_body: bool,
+    /// java: `LayerDeadmau5Head`'s name test, `getName().equals("deadmau5")`. The preview adds
+    /// its other two tests itself: a loaded skin (`hasSkin`: a skin texture was supplied) and a
+    /// visible player.
+    pub deadmau5: bool,
 }
 
 impl Default for PlayerPreviewSnapshot {
@@ -160,6 +164,7 @@ impl Default for PlayerPreviewSnapshot {
             cape: None,
             cape_texture: None,
             sees_own_invisible_body: false,
+            deadmau5: false,
         }
     }
 }
@@ -645,6 +650,24 @@ impl PlayerPreviewRenderer {
                 &arrows,
                 false,
             );
+        }
+
+        // java: `LayerDeadmau5Head.doRenderLayer`, after the arrows and before the cape: the
+        // name, a loaded skin and a visible player; the ears are cut from the body's own skin.
+        // The preview sets `rotationYaw` and `renderYawOffset` (partial ticks 1), so the layer's
+        // own yaw is the model's head yaw.
+        if snapshot.deadmau5 && !params.entity.invisible {
+            if let Some(skin) = skin_texture {
+                let mut ears = Vec::new();
+                self.manager.emit_deadmau5_ears(
+                    renderer.model,
+                    &params,
+                    params.net_head_yaw,
+                    base,
+                    &mut ears,
+                );
+                draw_sorted_triangles(d, skin, &ears);
+            }
         }
 
         // java: `LayerCape.doRenderLayer` requires `!entity.isInvisible()` in addition to a
@@ -1177,6 +1200,62 @@ mod tests {
             &UiTexture::gui("textures/atlas/blocks.png"),
         );
         assert_eq!(full.vertices().len(), 432);
+    }
+
+    /// java: `RenderPlayer` adds `LayerDeadmau5Head` for every player it draws, the inventory's
+    /// too: the player named deadmau5, with a loaded skin and not invisible, gets two ear boxes
+    /// cut from the body's skin.
+    #[test]
+    fn the_preview_draws_deadmau5_ears_only_with_the_name_a_loaded_skin_and_visibility() {
+        let skin = UiTexture::gui("skins/deadmau5-test.png");
+        let atlas = UiTexture::gui("textures/atlas/blocks.png");
+        let count = |snapshot: &PlayerPreviewSnapshot, skin: Option<&UiTexture>| {
+            let mut d = DrawList::new();
+            PlayerPreviewRenderer::new().draw_with_snapshot(
+                &mut d,
+                100,
+                100,
+                30,
+                20.0,
+                -10.0,
+                SkinModel::Classic,
+                0.0,
+                skin,
+                snapshot,
+                &atlas,
+            );
+            let on_skin = d
+                .batches()
+                .iter()
+                .filter(|batch| skin.is_some_and(|skin| batch.texture == *skin))
+                .map(|batch| batch.range.len())
+                .sum::<usize>();
+            (d.vertices().len(), on_skin)
+        };
+        let named = PlayerPreviewSnapshot {
+            deadmau5: true,
+            ..PlayerPreviewSnapshot::default()
+        };
+        let (body, body_on_skin) = count(&PlayerPreviewSnapshot::default(), Some(&skin));
+        assert_eq!(
+            count(&named, Some(&skin)),
+            (body + 72, body_on_skin + 72),
+            "two boxes on the body's skin"
+        );
+        assert_eq!(
+            count(&named, None).0,
+            count(&PlayerPreviewSnapshot::default(), None).0,
+            "no loaded skin, no ears"
+        );
+        let mut invisible = named.clone();
+        invisible.params.entity.invisible = true;
+        let mut unnamed_invisible = invisible.clone();
+        unnamed_invisible.deadmau5 = false;
+        assert_eq!(
+            count(&invisible, Some(&skin)),
+            count(&unnamed_invisible, Some(&skin)),
+            "invisible, no ears"
+        );
     }
 
     #[test]

@@ -1093,6 +1093,9 @@ pub struct AudioEngine<B: Backend = DefaultBackend> {
     /// Unit tests: what the output watch sees instead of the backend and the system.
     #[cfg(test)]
     watch_test: WatchTest,
+    /// Unit tests: outputs a sound-system reload had to open (it keeps an open one).
+    #[cfg(test)]
+    outputs_opened: u32,
 }
 
 /// What a unit test makes the output watch see.
@@ -1180,6 +1183,8 @@ where
             backend_pump: None,
             #[cfg(test)]
             watch_test: WatchTest::default(),
+            #[cfg(test)]
+            outputs_opened: 0,
         }
     }
 
@@ -1217,6 +1222,8 @@ where
             backend_pump: None,
             #[cfg(test)]
             watch_test: WatchTest::default(),
+            #[cfg(test)]
+            outputs_opened: 0,
         }
     }
 
@@ -1552,8 +1559,9 @@ where
     // `unloadSoundSystem` -> `stopAllSounds`, followed by registry clear/load.
     pub fn reload_sounds(&mut self, resources: &ResourceManager) -> Result<(), AudioError> {
         // Java unloads the old sound system before clearing/rebuilding its event registry. Tear
-        // down every retained channel and the backend first so active handles, tickable sources,
-        // delayed plays and positive-delay repeats cannot survive long enough to use the new pack.
+        // down every retained channel first so active handles, tickable sources, delayed plays
+        // and positive-delay repeats cannot survive long enough to use the new pack (the output
+        // itself stays open; see `teardown_sound_system`).
         self.teardown_sound_system();
         self.registry = SoundRegistry::load(resources)?;
         Ok(())
@@ -1567,7 +1575,8 @@ where
     /// disagree with the registry the rest of the client adopted. The sound system still needs
     /// the full Java reload boundary, however: `SoundManager.reloadSoundSystem()` unloads the
     /// active backend before it loads a fresh one, and `stopAllSounds()` clears every retained
-    /// channel/index/queue before the new registry is visible.
+    /// channel/index/queue before the new registry is visible. Here every channel and cache goes
+    /// while the output stream stays open (`teardown_sound_system`).
     // java: SoundHandler.onResourceManagerReload -> SoundManager.reloadSoundSystem
     pub fn reload_registry(&mut self, registry: SoundRegistry) {
         self.teardown_sound_system();
@@ -1748,30 +1757,37 @@ where
         B::setup(B::Settings::default(), OUTPUT_PROBE_BUFFER_FRAMES).is_ok()
     }
 
-    /// Stops all retained playback and recreates the backend, matching Java's
+    /// Stops all retained playback and empties the decode cache, matching Java's
     /// `SoundManager.unloadSoundSystem()`/`loadSoundSystem()` pair. Category sliders and the
     /// diagnostic play tail belong to the engine, not the backend, so they intentionally survive.
+    ///
+    /// The output stays open. Vanilla's pair closes the OpenAL device and opens it again, and
+    /// this used to drop kira's manager and open a new output stream on every resource reload (a
+    /// pack switch, a server pack on join and on leave): a new audio client each time, about
+    /// 17 ms of the reload's frame, and a gap in the one stream the volume mixer and capture
+    /// tools (a voice app's screen share, a recorder's application capture) follow. Every sound
+    /// the engine starts is tracked and stopped here, and its streams are waited for, so the
+    /// mixer keeps nothing from the old pack; a device change is followed by the output itself.
+    /// Only when there is no output (none at start, or it was lost) does a reload open one, as
+    /// before; an engine built by `silent` stays silent.
     fn teardown_sound_system(&mut self) {
         self.stop_all_sounds();
         self.decoded_sounds.clear();
-        // Before the mixer goes, it must have stopped every stream, or each stream's decode
-        // thread outlives it (see `finish_streams`).
+        // Before the reload goes on, the mixer must have stopped every stream, or each stream's
+        // decode thread outlives it (see `finish_streams`).
         self.finish_streams();
 
-        // Dropping kira's AudioManager stops its output backend and releases its mixer graph.
-        // Keep this explicit rather than relying on a later Client drop: a live resource-pack
-        // reload must not leave sources or backend state from the old pack alive.
-        drop(self.manager.take());
-        // An engine built by `silent` stays silent: a reload must not open the output device.
-        self.manager = if self.output_disabled {
-            None
-        } else {
-            Self::start_backend(
+        if self.manager.is_none() && !self.output_disabled {
+            self.manager = Self::start_backend(
                 "audio backend unavailable during sound reload; running with sound disabled",
-            )
-        };
+            );
+            #[cfg(test)]
+            {
+                self.outputs_opened += 1;
+            }
+        }
 
-        // `SoundManager.loadSoundSystem` reapplies the persisted master fader to a newly loaded
+        // `SoundManager.loadSoundSystem` reapplies the persisted master fader to the loaded
         // backend. The category values themselves remain owned by `CategoryVolumes`.
         if self.manager.is_some() {
             let master = self.categories.get(SoundCategory::Master);
@@ -1838,7 +1854,13 @@ where
 
     fn start_backend(message: &'static str) -> Option<AudioManager<B>> {
         match AudioManager::<B>::new(AudioManagerSettings::default()) {
-            Ok(manager) => Some(manager),
+            Ok(manager) => {
+                // Each failure says so below; a success says so too, so a log shows when the
+                // game became (or became again) an audio source the system and other programs
+                // can see.
+                tracing::info!("audio output opened on the default device");
+                Some(manager)
+            }
             Err(error) => {
                 tracing::warn!(?error, "{message}");
                 None
@@ -4394,13 +4416,13 @@ mod tests {
         // A cloned handle can retain the last backend-reported state until its old manager's
         // final processing callback, but the reloaded engine no longer recognizes it as live.
         assert!(!engine.is_sound_playing(&old_sound));
-        assert!(engine.manager.is_some(), "reload must reopen the backend");
+        assert!(engine.manager.is_some(), "reload must leave a backend");
         assert!(engine
             .registry
             .category_of(&ResourceLocation::minecraft("old.event"))
             .is_none());
 
-        // The fresh backend and fresh registry must be usable immediately after the boundary.
+        // The backend and the fresh registry must be usable immediately after the boundary.
         let new_sound = insert_mock_channel(
             &mut engine,
             PlayRequest::ambient(ResourceLocation::minecraft("new.event")),
@@ -4417,6 +4439,37 @@ mod tests {
                 .category,
             SoundCategory::Blocks
         );
+    }
+
+    /// A sound-system reload (every resource reload) keeps the open output, so the game stays one
+    /// audio stream for the whole run; every sound still stops and the master fader still holds.
+    /// Only an engine with no output opens one; one built silent never does.
+    #[test]
+    fn a_reload_keeps_the_open_output_and_opens_one_only_when_there_is_none() {
+        let json = r#"{"random.click": {"category": "player", "sounds": ["random/click"]}}"#;
+        let mut engine = AudioEngine::<MockBackend>::new(registry_with(json), 0);
+        assert!(!engine.is_silent());
+        engine.set_master_volume(0.4);
+        let request = PlayRequest::ambient(ResourceLocation::minecraft("random.click"));
+        let old_sound = insert_mock_channel(&mut engine, request, None);
+
+        engine.reload_registry(registry_with(json));
+        assert_eq!(engine.outputs_opened, 0, "the open output was kept");
+        assert!(!engine.is_silent());
+        assert!(!engine.is_sound_playing(&old_sound), "every sound stopped");
+        assert_eq!(engine.active_sound_count(), 0);
+        assert_eq!(engine.categories.get(SoundCategory::Master), 0.4);
+
+        drop(engine.manager.take());
+        assert!(engine.is_silent());
+        engine.reload_registry(registry_with(json));
+        assert_eq!(engine.outputs_opened, 1, "no output: the reload opens one");
+        assert!(!engine.is_silent());
+
+        let mut silent = AudioEngine::<MockBackend>::silent(registry_with(json), 0);
+        silent.reload_registry(registry_with(json));
+        assert!(silent.is_silent());
+        assert_eq!(silent.outputs_opened, 0);
     }
 
     #[test]

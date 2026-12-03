@@ -11,6 +11,7 @@
 //! second copy.
 
 use mc_assets::Language;
+use mc_render::context::BackendOverride;
 use mc_render::settings::{
     native_render_distance_max, GameSettings, FRAMERATE_UNLIMITED, MAX_FRAMERATE_LIMIT,
 };
@@ -175,6 +176,10 @@ pub enum OptionId {
     /// `fullbright` — **not a vanilla option** (see `GameSettings::fullbright`). Not placed on any
     /// vanilla screen; a non-vanilla page lists it.
     Fullbright,
+    /// `graphicsApi` — **not a vanilla option**: Auto, Vulkan or DirectX 12 (see
+    /// `GameSettings::graphics_api`). The client adds it below Video Settings' vanilla rows on
+    /// Windows ([`super::OptionListScreen::with_graphics_api`]).
+    GraphicsApi,
 }
 
 /// How an option is presented: a slider, an on/off toggle, or a cycle through named values.
@@ -292,6 +297,7 @@ impl OptionId {
             // No language file has a key for this non-vanilla option, and `Language::tr` returns
             // the key on a miss, so the key is the English label itself.
             OptionId::Fullbright => "Fullbright",
+            OptionId::GraphicsApi => "Graphics API",
         }
     }
 
@@ -346,6 +352,9 @@ impl OptionId {
             }
             O::Graphics => OptionKind::Cycle { count: 2 },
             O::GuiScale => OptionKind::Cycle { count: 4 },
+            O::GraphicsApi => OptionKind::Cycle {
+                count: BackendOverride::ALL.len() as i32,
+            },
             _ => OptionKind::Boolean,
         }
     }
@@ -448,6 +457,10 @@ impl OptionId {
             O::Particles => s.particles,
             O::ChatVisibility => s.chat_visibility,
             O::Graphics => i32::from(s.fancy_graphics),
+            O::GraphicsApi => BackendOverride::ALL
+                .iter()
+                .position(|api| *api == s.graphics_api)
+                .map_or(0, |index| index as i32),
             _ => 0,
         }
     }
@@ -495,6 +508,12 @@ impl OptionId {
             O::ModelPartRightPantsLeg => toggle_model_part(s, "right_pants_leg"),
             O::ModelPartHat => toggle_model_part(s, "hat"),
             O::Fullbright => s.fullbright = !s.fullbright,
+            // Auto, Vulkan, DirectX 12 and round again.
+            O::GraphicsApi => {
+                let count = BackendOverride::ALL.len() as i32;
+                let next = (self.cycle_value(s) + by).rem_euclid(count);
+                s.graphics_api = BackendOverride::ALL[next as usize];
+            }
             O::ForceUnicodeFont => {
                 s.force_unicode_font = !s.force_unicode_font;
                 return true;
@@ -675,6 +694,9 @@ impl OptionId {
                 };
                 prefix + lang.tr(key)
             }
+            // The plain value; Video Settings adds what Auto picks and the recommendation
+            // (`super::graphics_api::label`).
+            OptionKind::Cycle { .. } if self == O::GraphicsApi => prefix + s.graphics_api.label(),
             OptionKind::Cycle { .. } => {
                 let table: &[&str] = match self {
                     O::GuiScale => &GUI_SCALES,

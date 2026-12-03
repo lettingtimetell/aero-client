@@ -1585,6 +1585,8 @@ impl Client {
                         format!("Last {seconds} s, in Replays › Clips")
                     };
                     self.rec.notice("Clip saved", detail);
+                    // The automatic clip export takes this run's clips only.
+                    self.tw_export_clip_saved(finished.path.clone());
                 }
                 (Ok(finished), false) => {
                     tracing::info!(
@@ -2966,5 +2968,7 @@ mod client_tests {
             )
         );
         assert!(path.is_file());
+        // The automatic clip export knows it as a clip of this run (the only ones it exports).
+        assert_eq!(client.tw_export_pending_clips(), [path]);
     }
 }

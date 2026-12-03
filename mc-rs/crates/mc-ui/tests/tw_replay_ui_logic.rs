@@ -221,6 +221,29 @@ fn in_game_watch_and_export_need_a_second_click_because_they_leave_the_server() 
     );
 }
 
+/// Opened over a replay being watched (the Replay mod's "Replay viewer: Open"), Watch leaves
+/// that replay: it asks for a second click too, as in game.
+#[test]
+fn over_a_replay_watch_asks_before_leaving_it() {
+    let mut env = Env::new();
+    let mut screen = browser(&mut env);
+    screen.set_over_replay();
+    screen.key(key::ENTER, None, NONE, env.at(1100));
+    assert!(
+        screen.drain_events().next().is_none(),
+        "the first Enter only asks"
+    );
+    assert_eq!(
+        screen.message(),
+        Some("This leaves the replay you are watching \u{b7} click again to go ahead")
+    );
+    screen.key(key::ENTER, None, NONE, env.at(1500));
+    assert_eq!(
+        screen.drain_events().collect::<Vec<_>>(),
+        vec![BrowserEvent::Watch(1)]
+    );
+}
+
 #[test]
 fn delete_needs_a_second_click_within_three_seconds() {
     let mut env = Env::new();
@@ -594,7 +617,10 @@ fn the_controls_fade_while_playing_idle_and_h_hides_them() {
         overlay.drain_events().next().is_none(),
         "Esc first shows them again"
     );
+    // Then it asks before leaving; Enter is Yes.
     overlay.key(key::ESCAPE, None, NONE, env.at(5700));
+    assert!(overlay.leaving() && overlay.drain_events().next().is_none());
+    overlay.key(key::ENTER, None, NONE, env.at(5800));
     assert_eq!(
         overlay.drain_events().collect::<Vec<_>>(),
         vec![ViewerEvent::Exit]

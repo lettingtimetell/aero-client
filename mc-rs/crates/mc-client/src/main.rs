@@ -151,6 +151,9 @@ fn main() -> ExitCode {
     if let Some(code) = mc_update::helper::dispatch(std::env::args_os()) {
         return ExitCode::from(code);
     }
+    // How this process was started, before a packaged start changes its environment and working
+    // folder: Video Settings' Restart now starts exactly this again (`mc_client::restart`).
+    let start_command = mc_client::restart::StartCommand::capture();
     // `app\mc-client.exe` started with no arguments beside the packaging
     // marker makes the portable package's start (`mc_client::packaged`): what its PowerShell
     // launcher did around the game, done here. Its output goes to `game\logs` from this point,
@@ -240,6 +243,18 @@ fn main() -> ExitCode {
     if let Some(start) = &packaged_start {
         packaged::report_exit(start, code, &ShellUi);
     }
+    // Video Settings' Restart now: the game quit cleanly and saved everything; start it again
+    // exactly as this process was started.
+    if code == 0 && mc_client::restart::requested() {
+        match &start_command {
+            Some(start) => match start.spawn(packaged_start.is_some()) {
+                Ok(()) => tracing::info!("restarted"),
+                Err(error) => tracing::warn!(%error, "could not start the game again"),
+            },
+            None => tracing::warn!("could not start the game again: its program is unknown"),
+        }
+        mc_core::flush_logs();
+    }
     ExitCode::from(code)
 }
 
@@ -293,7 +308,12 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
         icon: Some(mc_client::window_icon::aero_window_icon()),
         ..ShellConfig::default()
     };
-    let settings = client.settings.clone();
+    // The Graphics API: a start that failed on its API last time switches it, or Auto stops using
+    // it, and the check is armed for this one, before the shell builds the GPU context from
+    // `settings` with the API this start asks for. The shell never saves its copy.
+    client.graphics_api_before_start();
+    let mut settings = client.settings.clone();
+    settings.graphics_api = client.graphics_api_request();
 
     // `Shell::run`'s error is the renderer's rich, inline diagnostic type (mc-render allows this
     // lint for the same reason); the closure only passes it through.
@@ -343,6 +363,8 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
     }
 
     if let Some(error) = load_failure {
+        // The assets, not the graphics API: this start's API is not to blame.
+        client.graphics_api_start_confirmed();
         let mut report = CrashReport::from_error("Unexpected error", &error);
         let _ = mc_core::panic_scope::contain(|| {
             add_run_error_context(
@@ -356,6 +378,11 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
         return Err(Box::new(RunFailure::new(report)));
     }
 
+    // A lost device is the GPU failing (the Graphics API start check keeps it); any other error
+    // of the loop is not this start's API's fault, and the check is removed.
+    if let Err(error) = &summary {
+        client.graphics_api_run_failed(error);
+    }
     let summary = match summary.context("Rendering the game") {
         Ok(summary) => summary,
         Err(error) => {
@@ -374,6 +401,8 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
             return Err(Box::new(RunFailure::new(report)));
         }
     };
+    // A clean exit, even one before the title screen: this start's graphics API is not to blame.
+    client.graphics_api_start_confirmed();
     // java: `Minecraft.run`'s `finally { shutdownMinecraftApplet(); }`. The error branches above
     // do this after enriching their report; the successful path has no report to preserve.
     shutdown_client(&mut client);

@@ -733,6 +733,16 @@ impl Client {
         }
     }
 
+    /// Take no more checkpoints in the open replay, for `why` (the `MC_REPLAY_BENCH` frame-time
+    /// harness: a checkpoint's copy of the world is replay-only work that a measurement of live
+    /// play must not see). Seeks then rebuild from the start.
+    pub(crate) fn replay_checkpoints_off(&mut self, why: &'static str) {
+        if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+            playback.rc = Checkpoints::for_span(playback.rc.span);
+            playback.rc.stats.off = Some(why);
+        }
+    }
+
     /// The determinism test's negative control: from now on a restore keeps the live
     /// client-side fields (chat, HUD, particles, random streams...) instead of the checkpoint's,
     /// which is what a forgotten field list would do. The test must then see a difference.

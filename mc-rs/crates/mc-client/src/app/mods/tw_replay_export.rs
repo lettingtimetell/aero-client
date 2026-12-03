@@ -21,7 +21,8 @@
 //!    ([`Client::tw_export_draw_preview`]); Esc cancels.
 //!
 //! With a maximum file size the bitrate comes from `mc_video::size::plan`; a file that still
-//! comes out too big is rendered again at a lower bitrate (at most `size::MAX_PASSES` passes).
+//! comes out too big is rendered again at a lower bitrate (at most `size::MAX_PASSES` passes, and
+//! none once the encoder cannot make it smaller: `size::another_pass_helps`).
 //! A cancelled or failed export leaves no file (the encoder writes `<name>.partial`).
 //!
 //! # Without the playback
@@ -269,6 +270,8 @@ struct Job {
     pass: u32,
     /// The constant bitrate of a size-limited pass.
     bitrate: Option<u32>,
+    /// The size of the file the pass before made (a size limit's later passes compare with it).
+    last_pass_bytes: Option<u64>,
     aac: Option<AacBitrate>,
     audio: Option<AudioPlan>,
     frames_total: u64,
@@ -876,6 +879,7 @@ impl Client {
             render_started: None,
             pass: 1,
             bitrate,
+            last_pass_bytes: None,
             aac,
             audio,
             frames_total,
@@ -1825,12 +1829,9 @@ impl Client {
             self.tw_export_harness();
             return;
         }
-        // A click stops an automatic clip export (keys go through `tw_export_key`).
-        if self.tw_export.clips.automatic() && (input.button_down(0) || input.button_down(1)) {
-            tracing::info!("automatic clip export stopped by a click");
-            self.export_cancel();
-            return;
-        }
+        // A click stops an automatic clip export as it happens (the shell's
+        // `on_clock_driven_mouse_button`, `clips.rs`): the held buttons are clear on every frame
+        // of an export, so `input` never shows one here. Keys go through `tw_export_key`.
         let Some(job) = self.tw_export.job.as_deref_mut() else {
             return;
         };
@@ -1884,9 +1885,31 @@ impl Client {
                 summary.bytes
             };
             let retry = size::retry(max, measured, bitrate, seconds, job.frames_total, job.aac);
+            // An encoder at the lowest bitrate it can make writes the same file at any lower
+            // one: every pass after would render the whole range again for nothing.
+            let helps = size::another_pass_helps(
+                measured,
+                job.last_pass_bytes,
+                bitrate,
+                job.hardware_encoder,
+                seconds,
+                job.frames_total,
+                job.aac,
+            );
+            job.last_pass_bytes = Some(measured);
+            if retry.is_some() && !helps {
+                tracing::info!(
+                    over = summary.bytes,
+                    max,
+                    bitrate,
+                    pass = job.pass,
+                    "export: over the size limit, but the encoder cannot make this file smaller; \
+                     keeping it"
+                );
+            }
             if let (Some(next), true) = (
                 retry,
-                job.pass < size::MAX_PASSES && job.clock == Clock::Replay,
+                helps && job.pass < size::MAX_PASSES && job.clock == Clock::Replay,
             ) {
                 tracing::info!(
                     over = summary.bytes,
@@ -2161,6 +2184,7 @@ impl Client {
             render_started: None,
             pass: 1,
             bitrate: None,
+            last_pass_bytes: None,
             aac: None,
             audio: None,
             frames_total: 0,

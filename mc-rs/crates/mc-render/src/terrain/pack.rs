@@ -29,7 +29,10 @@
 //! a section-aligned caster origin. The caster list is rebuilt when the origin or the quantised
 //! light direction changes, or (at most every [`RELIST_FRAMES`] frames) when the resident
 //! geometry changes; the map is redrawn only when the list or the matrices changed. On every other
-//! frame the pass records nothing at all.
+//! frame the pass records nothing at all. A map of a new key while the previous map still covers
+//! the eye (the eye moved into a neighbouring cell of the snap grid) is drawn over several frames
+//! into a second map, at most [`SLICE_QUADS`] caster quads a frame, and swapped in when complete
+//! ([`SLICE_QUADS_ENV`]; a map of fewer quads is drawn whole, as before).
 
 use std::rc::Rc;
 
@@ -55,6 +58,27 @@ pub mod material {
 
 /// Frames between caster re-lists while only the resident geometry changes (chunks loading).
 pub const RELIST_FRAMES: u32 = 8;
+
+/// The most caster quads one frame draws into a shadow map of a new key while the previous map
+/// still covers the eye: the rest follows in the next frames, so moving across the map's snap grid
+/// never costs one frame a whole map (about 1 ms per million quads at 4096 x 4096 on an RTX
+/// 5070 Ti; a SkyWars map is about 110 thousand, a dense world a million). A map of fewer quads is
+/// drawn whole, in one frame, as before.
+pub const SLICE_QUADS: usize = 131_072;
+
+/// Environment variable for [`SLICE_QUADS`] (read once): a number of quads, or `0` to draw every
+/// map in one frame, as before.
+pub const SLICE_QUADS_ENV: &str = "MC_SHD_SLICE_QUADS";
+
+fn default_slice_quads() -> usize {
+    static QUADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *QUADS.get_or_init(|| {
+        std::env::var(SLICE_QUADS_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(SLICE_QUADS)
+    })
+}
 
 /// What the mesher writes differently for one block while a pack runs. Computed once per block;
 /// [`PackQuad::VANILLA`] (always, with no pack) changes nothing.
@@ -225,6 +249,54 @@ struct Casters {
     /// Sections and quads drawn by the last shadow render (for tests and the F3 line).
     last_drawn: (usize, usize),
     renders: u64,
+    /// A map being drawn over several frames into the back map.
+    build: Option<Build>,
+    /// Slices drawn into the back map (tests).
+    slices: u64,
+}
+
+impl Casters {
+    /// The listed casters' quads that a render draws.
+    fn quads(&self, cutout: bool) -> usize {
+        let layers = if cutout { 3 } else { 1 };
+        self.items[..layers]
+            .iter()
+            .flatten()
+            .map(|item| item.quads as usize)
+            .sum()
+    }
+}
+
+/// A map being drawn over several frames ([`TerrainRenderer::shadow_slice_quads`] caster quads a
+/// frame) into the back map while the terrain map keeps the previous key's.
+struct Build {
+    /// The key and matrices it is drawn for.
+    frame: crate::shaderpack::shadow::ShadowFrame,
+    /// The geometry and map generation its caster list was made for.
+    geometry: [u64; 3],
+    generation: u64,
+    /// The next caster: layer slot and item.
+    next: (usize, usize),
+    /// Whether the first slice (which clears the map) was drawn.
+    started: bool,
+    /// Sections and quads drawn so far.
+    drawn: (usize, usize),
+}
+
+/// One frame's share of a [`Build`].
+#[derive(Clone, Copy)]
+struct Slice {
+    from: (usize, usize),
+    clear: bool,
+    budget: usize,
+}
+
+/// What one [`TerrainRenderer::draw_casters`] drew.
+struct Drawn {
+    sections: usize,
+    quads: usize,
+    next: (usize, usize),
+    done: bool,
 }
 
 /// The GPU half, built on first use.
@@ -260,6 +332,8 @@ pub(super) struct PackState {
     core: Option<ShaderCore>,
     gpu: Option<PackGpu>,
     casters: Casters,
+    /// [`TerrainRenderer::set_shadow_slice_quads`]: `None` = the default.
+    slice_quads: Option<usize>,
     /// The scene snapshot handed to the translucent phase this frame (shader water).
     scene: Option<wgpu::TextureView>,
 }
@@ -336,6 +410,27 @@ impl TerrainRenderer {
     pub fn invalidate_pack_shadows(&mut self) {
         self.pack.casters.listed = None;
         self.pack.casters.rendered = None;
+        self.pack.casters.build = None;
+    }
+
+    /// The most caster quads one frame draws into a shadow map rebuilt over several frames
+    /// (`0`: every map is drawn in one frame, as before). [`SLICE_QUADS`] unless
+    /// [`SLICE_QUADS_ENV`] or [`TerrainRenderer::set_shadow_slice_quads`] says otherwise.
+    #[must_use]
+    pub fn shadow_slice_quads(&self) -> usize {
+        self.pack.slice_quads.unwrap_or_else(default_slice_quads)
+    }
+
+    /// Set [`TerrainRenderer::shadow_slice_quads`] (`None`: back to the default). For tests and
+    /// A/B runs.
+    pub fn set_shadow_slice_quads(&mut self, quads: Option<usize>) {
+        self.pack.slice_quads = quads;
+    }
+
+    /// Slices drawn into the back map of a shadow map rebuilt over several frames.
+    #[must_use]
+    pub fn shadow_slices(&self) -> u64 {
+        self.pack.casters.slices
     }
 
     /// Whether the translucent layer wants the scene snapshot this frame (shader water).
@@ -524,14 +619,21 @@ impl TerrainRenderer {
         let Some(shadow) = core.shadow() else {
             return;
         };
-        let frame = shadow.frame;
+        // The eye's own key: what a map drawn now is drawn for.
+        let frame = shadow.wanted;
         let geometry = [
             self.layer_generations[layer_index(RenderLayer::Solid)],
             self.layer_generations[layer_index(RenderLayer::CutoutMipped)],
             self.layer_generations[layer_index(RenderLayer::Cutout)],
         ];
+        let map_generation = core.with_shadow(|map| map.generation);
+        let cutout = settings.cutout_casters;
         let casters = &mut self.pack.casters;
         casters.frames_since_list = casters.frames_since_list.saturating_add(1);
+        if self.rebuild_shadows(gpu, enc, core, &frame, geometry, map_generation, cutout) {
+            return;
+        }
+        let casters = &mut self.pack.casters;
         let relist = match casters.listed {
             None => true,
             Some((key, listed_geometry)) => {
@@ -545,32 +647,172 @@ impl TerrainRenderer {
         if relist {
             self.list_casters(gpu, &frame, geometry);
         }
-        let map_generation = core.with_shadow(|map| map.generation);
         let casters = &self.pack.casters;
         let listed_geometry = casters.listed.map_or(geometry, |(_, g)| g);
-        let wanted = (
-            frame.key,
-            listed_geometry,
-            map_generation,
-            settings.cutout_casters,
-        );
+        let wanted = (frame.key, listed_geometry, map_generation, cutout);
         if casters.rendered == Some(wanted) {
             return;
         }
-        let built = self.pack.gpu.as_ref().expect("prepared above");
-        let Some(group2) = built.group2_casters.as_ref() else {
+        let Some(drawn) = self.draw_casters(gpu, enc, &shadow.terrain_view, cutout, None) else {
             return;
         };
-        let Some(offsets) = casters.offsets.as_ref() else {
-            return;
+        let casters = &mut self.pack.casters;
+        casters.rendered = Some(wanted);
+        casters.last_drawn = (drawn.sections, drawn.quads);
+        casters.renders += 1;
+        core.with_shadow(|map| map.commit_front(gpu, frame.key, &frame));
+        tracing::debug!(
+            sections = drawn.sections,
+            quads = drawn.quads,
+            renders = casters.renders,
+            key = ?frame.key,
+            "shader pack shadow map rendered"
+        );
+    }
+
+    /// The map of a new key drawn over several frames into the back map while the terrain map
+    /// keeps the previous one, at most [`TerrainRenderer::shadow_slice_quads`] caster quads a
+    /// frame, then swapped in. Returns whether it took care of this frame; `false` hands the
+    /// frame to the single-frame path above (which draws only when something changed).
+    ///
+    /// It applies only while the terrain map's own map still covers the eye as well as a fresh
+    /// one would ([`crate::shaderpack::ShadowFrame::held`]: receivers then read exactly what a
+    /// fresh map would give them, so the picture does not change), its geometry is current, and
+    /// the new key's casters are more than a frame's share. Everything else (no map yet, a new
+    /// light or size, an eye that moved too far, a block placed or broken once its relist is due,
+    /// a scene that fits in one frame's share) is drawn in one frame, as before.
+    #[allow(clippy::too_many_arguments)] // One frame's inputs.
+    fn rebuild_shadows(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        core: &ShaderCore,
+        wanted: &crate::shaderpack::shadow::ShadowFrame,
+        geometry: [u64; 3],
+        map_generation: u64,
+        cutout: bool,
+    ) -> bool {
+        let budget = self.shadow_slice_quads();
+        let casters = &mut self.pack.casters;
+        let front = casters
+            .rendered
+            .filter(|&(_, _, generation, cut)| generation == map_generation && cut == cutout);
+        let Some((front_key, front_geometry, _, _)) = front.filter(|_| budget > 0) else {
+            casters.build = None;
+            return false;
         };
+        if core.with_shadow(|map| map.held(&front_key)).is_none() {
+            casters.build = None;
+            return false;
+        }
+        if front_geometry != geometry {
+            // A changed scene is drawn whole once its relist is due, as before; until then the
+            // map stays as it is (a rebuild in flight may list sections that are gone).
+            casters.build = None;
+            return casters.frames_since_list < RELIST_FRAMES;
+        }
+        if front_key == wanted.key {
+            casters.build = None;
+            return true;
+        }
+        if casters
+            .build
+            .as_ref()
+            .is_some_and(|b| b.geometry != geometry || b.generation != map_generation)
+        {
+            casters.build = None;
+        }
+        if casters.build.is_none() {
+            // The kept map's caster list tells whether a neighbouring key's casters are more than
+            // one frame's share; when they are not, the single-frame path draws the map exactly as
+            // before (same list, no extra relist).
+            if casters.quads(cutout) <= budget {
+                return false;
+            }
+            self.list_casters(gpu, wanted, geometry);
+            let casters = &mut self.pack.casters;
+            if casters.quads(cutout) <= budget {
+                // One frame's share after all: drawn whole, now.
+                return false;
+            }
+            casters.build = Some(Build {
+                frame: *wanted,
+                geometry,
+                generation: map_generation,
+                next: (0, 0),
+                started: false,
+                drawn: (0, 0),
+            });
+        }
+        let Some(back) = core.with_shadow(|map| map.back_view(gpu)) else {
+            self.pack.casters.build = None;
+            return false;
+        };
+        let build = self.pack.casters.build.as_ref().expect("started above");
+        let (frame, from, started) = (build.frame, build.next, build.started);
+        core.with_shadow(|map| map.set_caster(gpu, &frame));
+        let slice = Slice {
+            from,
+            clear: !started,
+            budget,
+        };
+        let Some(drawn) = self.draw_casters(gpu, enc, &back, cutout, Some(slice)) else {
+            self.pack.casters.build = None;
+            return false;
+        };
+        let casters = &mut self.pack.casters;
+        let build = casters.build.as_mut().expect("started above");
+        build.started = true;
+        build.next = drawn.next;
+        build.drawn = (build.drawn.0 + drawn.sections, build.drawn.1 + drawn.quads);
+        casters.slices += 1;
+        if drawn.done {
+            let build = casters.build.take().expect("started above");
+            core.with_shadow(|map| map.swap_back(gpu));
+            let generation = core.with_shadow(|map| map.generation);
+            casters.rendered = Some((build.frame.key, build.geometry, generation, cutout));
+            casters.last_drawn = build.drawn;
+            casters.renders += 1;
+            core.with_shadow(|map| map.commit_front(gpu, build.frame.key, &build.frame));
+            tracing::debug!(
+                sections = build.drawn.0,
+                quads = build.drawn.1,
+                renders = casters.renders,
+                key = ?build.frame.key,
+                "shader pack shadow map rebuilt over several frames"
+            );
+        }
+        true
+    }
+
+    /// Draw the listed casters into `target`: all of them into a cleared map, or with `slice`
+    /// the next share of them from a cursor. `None` when the pipelines or the offsets are
+    /// missing.
+    fn draw_casters(
+        &self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        cutout: bool,
+        slice: Option<Slice>,
+    ) -> Option<Drawn> {
+        let casters = &self.pack.casters;
+        let built = self.pack.gpu.as_ref()?;
+        let group2 = built.group2_casters.as_ref()?;
+        let offsets = casters.offsets.as_ref()?;
+        let (from, clear, budget) =
+            slice.map_or(((0, 0), true, usize::MAX), |s| (s.from, s.clear, s.budget));
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shaderpack/shadow terrain"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &shadow.terrain_view,
+                view: target,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -585,6 +827,7 @@ impl TerrainRenderer {
         pass.set_vertex_buffer(1, offsets.slice(..));
         let mut sections = 0usize;
         let mut quads = 0usize;
+        let mut next = from;
         for (slot, layer) in [
             RenderLayer::Solid,
             RenderLayer::CutoutMipped,
@@ -593,12 +836,22 @@ impl TerrainRenderer {
         .into_iter()
         .enumerate()
         {
-            if slot > 0 && !settings.cutout_casters {
+            if slot < from.0 || (slot > 0 && !cutout) {
                 continue;
             }
+            let start = if slot == from.0 { from.1 } else { 0 };
             let items = &casters.items[slot];
-            if items.is_empty() {
+            if start >= items.len() {
                 continue;
+            }
+            if quads >= budget {
+                next = (slot, start);
+                return Some(Drawn {
+                    sections,
+                    quads,
+                    next,
+                    done: false,
+                });
             }
             let li = layer_index(layer);
             pass.set_pipeline(if slot == 0 {
@@ -608,7 +861,16 @@ impl TerrainRenderer {
             });
             pass.set_bind_group(1, &self.bind_groups[li], &[]);
             let mut bound: Option<usize> = None;
-            for item in items {
+            for (index, item) in items.iter().enumerate().skip(start) {
+                if quads >= budget {
+                    next = (slot, index);
+                    return Some(Drawn {
+                        sections,
+                        quads,
+                        next,
+                        done: false,
+                    });
+                }
                 let id = Rc::as_ptr(&item.buffer) as usize;
                 if bound != Some(id) {
                     pass.set_vertex_buffer(0, item.buffer.slice(..));
@@ -622,19 +884,14 @@ impl TerrainRenderer {
                 sections += 1;
                 quads += item.quads as usize;
             }
+            next = (slot + 1, 0);
         }
-        drop(pass);
-        let casters = &mut self.pack.casters;
-        casters.rendered = Some(wanted);
-        casters.last_drawn = (sections, quads);
-        casters.renders += 1;
-        tracing::debug!(
+        Some(Drawn {
             sections,
             quads,
-            renders = casters.renders,
-            key = ?frame.key,
-            "shader pack shadow map rendered"
-        );
+            next,
+            done: true,
+        })
     }
 
     /// Rebuild the caster list for `frame`: every resident section with opaque or alpha-tested

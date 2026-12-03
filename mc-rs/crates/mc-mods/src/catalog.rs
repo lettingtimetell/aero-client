@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 67] = [
+pub static ALL: [&ModDescriptor; 68] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -29,6 +29,7 @@ pub static ALL: [&ModDescriptor; 67] = [
     &mods::fullbright::DESCRIPTOR,
     &mods::connected_textures::DESCRIPTOR,
     &mods::time_changer::DESCRIPTOR,
+    &mods::weather_changer::DESCRIPTOR,
     &mods::sky::DESCRIPTOR,
     &mods::custom_sky::DESCRIPTOR,
     &mods::fog::DESCRIPTOR,
@@ -146,8 +147,9 @@ mod tests {
     /// 256-character chat remains on by default as an option inside Chat.
     /// `background_fps` changes nothing while the game has the focus: it only lowers the frame
     /// rate while the window is in the background. `held_item_name` is vanilla's item name above
-    /// the hotbar, named as a switch.
-    const DEFAULT_ON: [&str; 12] = [
+    /// the hotbar, named as a switch. `centered_inventory` keeps the inventory where it is
+    /// without effects; on by default since 1.1.1.
+    const DEFAULT_ON: [&str; 13] = [
         "raw_input",
         "borderless_fullscreen",
         "fog",
@@ -160,6 +162,7 @@ mod tests {
         "modern_keybinds",
         "background_fps",
         "held_item_name",
+        "centered_inventory",
     ];
 
     /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is

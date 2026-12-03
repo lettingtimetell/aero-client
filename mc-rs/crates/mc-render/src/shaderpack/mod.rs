@@ -66,3 +66,5 @@ pub mod grade;
 pub mod ground_fog;
 pub mod caustics;
 pub mod underwater;
+// Realistic rain and snow for Classic and Dreamy.
+pub mod weather;

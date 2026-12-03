@@ -48,9 +48,13 @@ fn cdl(c: vec3<f32>) -> vec3<f32> {
 }
 
 // The spacing of fp16 values at `h` (h >= 0): 2^(exponent - 10), or 2^-24 below fp16's normal
-// range. Read straight from the f32 exponent bits, so it is exact even at powers of two.
+// range. Read straight from the f32 exponent bits, so it is exact even at powers of two. The
+// mask drops the sign bit, so this is the spacing at |h| for any `h`. No `abs()` on the bits:
+// DirectX 12's FXC folds it into an instruction that cannot take it and fails with an internal
+// compiler error ("Abs modifier not allowed"), which ended the game when the blur pipelines
+// were made.
 fn ulp16(h: vec3<f32>) -> vec3<f32> {
-    let exponent = (bitcast<vec3<u32>>(abs(h)) >> vec3<u32>(23u)) & vec3<u32>(0xffu);
+    let exponent = (bitcast<vec3<u32>>(h) >> vec3<u32>(23u)) & vec3<u32>(0xffu);
     let clamped = max(exponent, vec3<u32>(113u)); // 113 = 127 - 14: fp16's smallest normal
     return bitcast<vec3<f32>>((clamped - vec3<u32>(10u)) << vec3<u32>(23u));
 }

@@ -1,6 +1,6 @@
 [package]
 name        = "mc-shell"
-description = "The Windows calls of the packaged start (message boxes, a folder picker, the Settings > Apps entry, the log handles) and Aero Client.exe, the windowless starter of a portable folder."
+description = "The Windows calls of the packaged start (message boxes, a folder picker, the Settings > Apps entry, the log handles), the server address lookup's SRV query, and Aero Client.exe, the windowless starter of a portable folder."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -16,7 +16,7 @@ path = "src/bin/aero-start.rs"
 [target.'cfg(windows)'.dependencies]
 # 0.62.2 is already in the graph (cpal, wgpu-hal, gpu-allocator, mc-media, mc-video, mc-replay),
 # and the client's build already compiles every feature named here (cpal and wgpu-hal need them),
-# so the `windows` build the client shares is not changed. The registry and standard-handle
+# so the `windows` build the client shares is not changed. The registry, standard-handle and DNS
 # calls, whose binding modules would be new features (and rebuild `windows`, wgpu and the
 # renderer for every build of the client), are imported with the crate's own `link!` in
 # `src/sys.rs` instead.
@@ -26,6 +26,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# `dup2` for the packaged start's log files on Linux (`src/unix.rs`). Already in the graph (std's
+# own platform crate's twin, used by tokio, cpal, wgpu and more), so no new crate.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

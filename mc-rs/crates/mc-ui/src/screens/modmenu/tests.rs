@@ -667,6 +667,62 @@ fn choices_cycle_and_keybinds_capture() {
     assert_eq!(h.settings.choice("armor_status", "layout"), 0);
 }
 
+/// Bug report: "back and forth buttons on aero mods menu dont work on selectors". A choice
+/// badge's left arrow steps back and its right arrow forward, wrapping; its text steps forward
+/// and a right click anywhere on it steps back; the mouse's Back and Forward buttons step back
+/// and forward. (FPS's "Show" has three choices, so the two directions differ.)
+#[test]
+fn a_choice_badges_arrows_step_back_and_forward() {
+    let mut h = Harness::new();
+    let fps = h.open("fps", 1000);
+    let show = h.settings.catalog()[fps].option_index("display").unwrap();
+    let value = |h: &Harness| h.settings.choice("fps", "display");
+    assert_eq!(value(&h), 0);
+    let mut ms = 1000;
+    let mut click = |h: &mut Harness, pick: Target, button: u8| {
+        ms += 10;
+        h.build(ms);
+        let rect = h.hit_where(|t| *t == pick).expect("on screen");
+        h.click(rect.center().0, rect.center().1, button, ms);
+    };
+    let back = Target::ChoiceArrow(fps, show, false);
+    let ahead = Target::ChoiceArrow(fps, show, true);
+    let text = Target::Choice(fps, show);
+    click(&mut h, back, 0);
+    assert_eq!(
+        value(&h),
+        2,
+        "the left arrow steps back, from the first to the last"
+    );
+    click(&mut h, back, 0);
+    assert_eq!(value(&h), 1);
+    click(&mut h, ahead, 0);
+    assert_eq!(value(&h), 2, "the right arrow steps forward");
+    click(&mut h, ahead, 0);
+    assert_eq!(value(&h), 0, "and wraps");
+    click(&mut h, text, 0);
+    assert_eq!(value(&h), 1, "the text steps forward, as before");
+    click(&mut h, ahead, 1);
+    assert_eq!(
+        value(&h),
+        0,
+        "a right click steps back, even on the right arrow"
+    );
+    click(&mut h, text, 4);
+    assert_eq!(value(&h), 1, "the mouse's Forward button");
+    click(&mut h, text, 3);
+    assert_eq!(value(&h), 0, "the mouse's Back button");
+
+    // The arrows are at the badge's ends, apart, and its middle is still the badge.
+    h.build(2000);
+    let badge = h.hit_where(|t| *t == text).unwrap();
+    let left = h.hit_where(|t| *t == back).unwrap();
+    let right = h.hit_where(|t| *t == ahead).unwrap();
+    assert_eq!((left.x, right.right()), (badge.x, badge.right()));
+    assert!(left.right() < badge.center().0 && right.x > badge.center().0);
+    assert_eq!(h.screen.hit(badge.center().0, badge.center().1), Some(text));
+}
+
 /// Item 12: "Reset settings" in window 3's header needs a second click within 3 s, resets the
 /// options only, and is greyed out (not clickable) when there is nothing to reset. (FPS's own
 /// "Show" setting: its text style follows the shared HUD style by default.)

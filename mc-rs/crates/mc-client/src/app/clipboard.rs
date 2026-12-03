@@ -15,7 +15,10 @@
 use std::cell::RefCell;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+#[cfg(not(target_os = "linux"))]
 use copypasta::{ClipboardContext, ClipboardProvider};
+#[cfg(target_os = "linux")]
+use linux::{ClipboardContext, ClipboardProvider};
 use mc_ui::widget::Clipboard;
 
 /// Serialises every call into the clipboard back-end.
@@ -146,6 +149,96 @@ impl Clipboard for SystemClipboard {
     }
 }
 
+/// Put the PNG picture `png` on the clipboard (the screenshot `[COPY]` on Linux), for a caller
+/// already holding [`lock`].
+///
+/// # Errors
+///
+/// There is no clipboard (no X server), or `png` doesn't decode.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_image_png_locked(png: &[u8]) -> Result<(), String> {
+    linux::set_image_png(png)
+}
+
+/// The Linux clipboard, through `arboard`: X11, which Wayland desktops also serve to X11 clients
+/// through XWayland. The names are `copypasta`'s, so [`SystemClipboard`] is the same code on
+/// every platform.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::borrow::Cow;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    pub(super) type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+    /// One connection for the whole process, never closed. On X11 the program that set the
+    /// clipboard serves its contents to the others while it stays connected, so a connection per
+    /// [`super::SystemClipboard`] would empty the clipboard whenever one was dropped.
+    static SHARED: OnceLock<Result<Mutex<arboard::Clipboard>, String>> = OnceLock::new();
+
+    fn shared() -> Result<MutexGuard<'static, arboard::Clipboard>, String> {
+        let clipboard = SHARED
+            .get_or_init(|| {
+                arboard::Clipboard::new()
+                    .map(Mutex::new)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// `copypasta::ClipboardProvider`'s two calls.
+    pub(super) trait ClipboardProvider {
+        fn get_contents(&mut self) -> Result<String, Error>;
+        fn set_contents(&mut self, text: String) -> Result<(), Error>;
+    }
+
+    /// A handle on the process's connection.
+    pub(super) struct ClipboardContext(());
+
+    impl ClipboardContext {
+        /// Connects on first use. An error when there is no X server to connect to.
+        pub(super) fn new() -> Result<ClipboardContext, Error> {
+            drop(shared()?);
+            Ok(ClipboardContext(()))
+        }
+    }
+
+    impl ClipboardProvider for ClipboardContext {
+        fn get_contents(&mut self) -> Result<String, Error> {
+            Ok(shared()?.get_text()?)
+        }
+
+        fn set_contents(&mut self, text: String) -> Result<(), Error> {
+            Ok(shared()?.set_text(text)?)
+        }
+    }
+
+    /// `png` decoded and offered as a picture (other programs get it as `image/png`).
+    pub(super) fn set_image_png(png: &[u8]) -> Result<(), String> {
+        let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .map_err(|error| error.to_string())?
+            .to_rgba8();
+        let (width, height) = image.dimensions();
+        shared()?
+            .set_image(arboard::ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: Cow::Owned(image.into_raw()),
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// The picture on the clipboard, as RGBA rows (tests).
+    #[cfg(test)]
+    pub(super) fn get_image() -> Result<(usize, usize, Vec<u8>), String> {
+        let image = shared()?.get_image().map_err(|error| error.to_string())?;
+        Ok((image.width, image.height, image.bytes.into_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +332,38 @@ mod tests {
         for handle in handles {
             handle.join().expect("no thread may panic");
         }
+    }
+
+    /// The screenshot `[COPY]` on Linux: a PNG goes out as a picture and comes back with the
+    /// same pixels. Skipped where there is no X server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_png_round_trips_through_the_linux_clipboard_as_a_picture() {
+        use image::ImageEncoder as _;
+        let _alone = os_clipboard_to_this_test();
+        if !SystemClipboard::new().available() {
+            eprintln!("skip: no system clipboard on this machine");
+            return;
+        }
+        let (width, height) = (5_u32, 3_u32);
+        let pixels: Vec<u8> = (0..width * height * 4)
+            .map(|index| {
+                if index % 4 == 3 {
+                    255
+                } else {
+                    (index * 37 % 251) as u8
+                }
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
+            .expect("encode");
+        let _guard = lock();
+        set_image_png_locked(&png).expect("the picture is offered");
+        let (got_width, got_height, got) = linux::get_image().expect("and read back");
+        assert_eq!((got_width, got_height), (width as usize, height as usize));
+        assert_eq!(got, pixels);
+        assert!(set_image_png_locked(b"not a png").is_err());
     }
 }

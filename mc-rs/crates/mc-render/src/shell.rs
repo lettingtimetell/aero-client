@@ -195,6 +195,11 @@ pub enum DiagnosticClock {
 
 /// What the shell drives. Every method has a default, so a smoke test can implement none of them.
 pub trait ShellApp {
+    /// While the GPU context is being made, before [`Self::init`]: the backend it is about to
+    /// open (its instance and adapters, then the device), again for each one it tries; `None`
+    /// when it opens several at once and wgpu chooses ([`Gpu::for_window_choosing`]). For a
+    /// record that names the API a crash inside a graphics driver happened in.
+    fn graphics_api_opening(&mut self, _backend: Option<wgpu::Backend>) {}
     /// Called once, after the GPU context exists and before the first frame. Register phases here.
     fn init(&mut self, _gpu: &Gpu, _phases: &mut PhaseList) {}
     /// Apply main-thread work that became ready since the previous frame, before any game tick.
@@ -221,6 +226,23 @@ pub trait ShellApp {
     /// this exists to give the app equivalent access to, now that winit's polled `InputState`
     /// has replaced it.
     fn on_key_event(&mut self, _event: &winit::event::KeyEvent, _sequence: u64) {}
+    /// Whether the player's keys and mouse buttons still reach the app while
+    /// [`Self::diagnostic_clock`] steps the simulation.
+    ///
+    /// A stepped clock normally keeps every OS input event from the app: a diagnostic run must
+    /// not depend on what happens at the keyboard. An app whose stepped clock is a job the player
+    /// may stop (a video export: Esc cancels it, any key or click stops an automatic one) returns
+    /// `true` while that job runs. Its key events then still reach [`Self::on_key_event`] and its
+    /// mouse buttons [`Self::on_clock_driven_mouse_button`]; the held keys and buttons stay clear,
+    /// as on every stepped frame. The default keeps every stepped run deaf to the OS.
+    fn input_while_clock_driven(&self) -> bool {
+        false
+    }
+    /// A mouse button edge while [`Self::diagnostic_clock`] steps the simulation and
+    /// [`Self::input_while_clock_driven`] lets input through (`pressed` is `false` for a
+    /// release). Nothing by default.
+    fn on_clock_driven_mouse_button(&mut self, _button: winit::event::MouseButton, _pressed: bool) {
+    }
     /// Called whenever the OS window gains or loses focus, after the shell has reconciled its
     /// own raw input state and released every game key binding on loss.
     ///
@@ -505,9 +527,15 @@ impl Shell {
             reported_scale: None,
             background: BackgroundWait::default(),
             icon_sizes: None,
+            panicked: None,
         };
 
         let loop_result = event_loop.run_app(&mut runner);
+        // A panic `Runner::contain` caught: the loop ended at once; it goes on from here, as
+        // winit's own resume would have.
+        if let Some(payload) = runner.panicked.take() {
+            std::panic::resume_unwind(payload);
+        }
         // Archiving an opt-in trace occurs after the run and is not part of its elapsed time.
         let elapsed = runner.started.elapsed();
         // The measurement aid's summaries, in the bench's line format.
@@ -656,6 +684,20 @@ struct Live {
     /// A focus loss released the game's grab ([`release_grab_on_focus_loss`]):
     /// the next grab centres the pointer first, as LWJGL 2's `updateCursor` does on reactivation.
     regrab_centre: bool,
+    /// The window is in real (exclusive) fullscreen, as `apply_fullscreen` last set it: not the
+    /// borderless fallback, not while suspended.
+    exclusive_active: bool,
+    /// Real fullscreen gave the desktop back when the window lost focus
+    /// ([`suspend_exclusive_fullscreen`]); it comes back when the window has focus again.
+    exclusive_suspended: bool,
+    /// The plan [`guard_clip`] last worked to.
+    clip_plan: ClipPlan,
+    /// The clip [`guard_clip`] last saw in place for the game (or put there).
+    clip_ours: Option<ClipRect>,
+    /// When [`guard_clip`] last read the clip back.
+    clip_checked_at: Option<Instant>,
+    /// How many times [`guard_clip`] has put back a clip something else dropped.
+    clip_repairs: u32,
 }
 
 struct Runner<'a, A: ShellApp> {
@@ -696,7 +738,7 @@ struct Runner<'a, A: ShellApp> {
     /// The last `draw` presented (or, offscreen, completed) a frame: the
     /// next one may be drawn from `about_to_wait` ([`W18_OB_DIRECT_DRAW_ENV`]).
     drew_frame: bool,
-    /// See [`RunSummary::input_to_present`] (and).
+    /// See [`RunSummary::input_to_present`] (and its per-phase samples).
     input_to_present: InputToPresent,
     /// The window's monitor may have changed (start, a move, a DPI change, a resize, a fullscreen
     /// switch): re-read its refresh rate before the next frame. See
@@ -714,6 +756,9 @@ struct Runner<'a, A: ShellApp> {
     /// The pixel sizes ([`WindowIcon::target_sizes`]) the window icon was last set for; `None`
     /// until it has been set (and always without [`ShellConfig::icon`]).
     icon_sizes: Option<(u32, u32)>,
+    /// A panic in a handler winit calls while it waits, held until `run_app` returns (see
+    /// [`Runner::contain`]).
+    panicked: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl<A: ShellApp> Runner<'_, A> {
@@ -739,6 +784,9 @@ impl<A: ShellApp> Runner<'_, A> {
                 self.config.width,
                 self.config.height,
             ));
+        // Linux: the id that ties the window to its `.desktop` entry (name and icon).
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let attrs = crate::window_icon::with_desktop_id(attrs);
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -770,12 +818,15 @@ impl<A: ShellApp> Runner<'_, A> {
             tracing::info!("window.current_monitor() returned None — no monitor info available");
         }
 
-        // `presentMode` is carried separately from `gpu_options()` because `GpuOptions` is a
-        // struct-literal type across five crates' tests; see `Gpu::for_window_with`.
-        let mut gpu = Gpu::for_window_with(
+        // `presentMode` and `graphicsApi` are carried separately from `gpu_options()` because
+        // `GpuOptions` is a struct-literal type across five crates' tests; see
+        // `Gpu::for_window_with`.
+        let mut gpu = Gpu::for_window_choosing(
             Arc::clone(&window),
             self.settings.gpu_options(),
             self.settings.present_mode,
+            self.settings.graphics_api,
+            &mut |backend| self.app.graphics_api_opening(backend),
         )?;
         // `frameLatency` is not a `for_window_with` argument (that signature is shared with
         // tests). With the default latency this is a comparison and no reconfigure, so the
@@ -789,6 +840,7 @@ impl<A: ShellApp> Runner<'_, A> {
         tracing::info!(
             adapter = %self.adapter,
             present_mode = ?gpu.present_mode(),
+            graphics_api = ?gpu.graphics_api(),
             "gpu context ready",
         );
 
@@ -850,6 +902,12 @@ impl<A: ShellApp> Runner<'_, A> {
             applied_os_pointer: false,
             blank_cursor,
             regrab_centre: false,
+            exclusive_active: false,
+            exclusive_suspended: false,
+            clip_plan: ClipPlan::NotOurs,
+            clip_ours: None,
+            clip_checked_at: None,
+            clip_repairs: 0,
         });
         Ok(())
     }
@@ -1134,13 +1192,18 @@ impl<A: ShellApp> Runner<'_, A> {
         }
         // A fullscreen switch can change the display mode.
         let fullscreen_before = (state.applied_fullscreen, state.applied_exclusive);
-        apply_fullscreen(
-            state,
-            self.app.wants_fullscreen(),
+        let exclusive = exclusive_wanted(
             self.app.wants_exclusive_fullscreen(),
+            state.exclusive_suspended,
         );
+        apply_fullscreen(state, self.app.wants_fullscreen(), exclusive);
         if (state.applied_fullscreen, state.applied_exclusive) != fullscreen_before {
             self.monitor_dirty = true;
+        }
+        // After the grab and the fullscreen switch, which move the window and set
+        // the clip, so the check sees this frame's client area.
+        if !self.background_window {
+            guard_clip(state, &mut self.input, self.focused, Instant::now());
         }
         // C1-10: before `acquire`, because `Surface::configure` panics while a surface texture
         // is alive. An unchanged request is one comparison.
@@ -1734,16 +1797,61 @@ fn release_grab_on_focus_loss(
     true
 }
 
-/// The one Win32 call winit 0.30 cannot make for an inactive window.
+/// A screen rectangle in physical pixels, laid out as Win32's `RECT` (`ClipCursor`,
+/// `GetClipCursor`): left and top inside, right and bottom just outside.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ClipRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl ClipRect {
+    /// The one-pixel rectangle at the centre, where winit pins a hidden grabbed pointer
+    /// (`refresh_os_cursor`'s `(left + right) / 2`).
+    fn centre_pixel(self) -> ClipRect {
+        let (x, y) = ((self.left + self.right) / 2, (self.top + self.bottom) / 2);
+        ClipRect {
+            left: x,
+            top: y,
+            right: x + 1,
+            bottom: y + 1,
+        }
+    }
+
+    fn contains_rect(self, other: ClipRect) -> bool {
+        other.left >= self.left
+            && other.top >= self.top
+            && other.right <= self.right
+            && other.bottom <= self.bottom
+    }
+}
+
+/// The Win32 calls winit 0.30 does not make: the clip of an inactive window,
+/// and reading and re-asserting the clip, the foreground test and minimising
+/// without activation.
 #[cfg(windows)]
 mod os_cursor {
     use std::ffi::c_void;
+
+    pub(super) use super::ClipRect as Rect;
 
     #[link(name = "user32")]
     extern "system" {
         /// `BOOL ClipCursor(const RECT *lpRect)`.
         fn ClipCursor(rect: *const c_void) -> i32;
+        /// `BOOL GetClipCursor(LPRECT lpRect)`.
+        fn GetClipCursor(rect: *mut Rect) -> i32;
+        /// `HWND GetForegroundWindow()`.
+        fn GetForegroundWindow() -> *mut c_void;
+        /// `BOOL ShowWindow(HWND hWnd, int nCmdShow)`.
+        fn ShowWindow(window: *mut c_void, command: i32) -> i32;
     }
+
+    /// `SW_SHOWMINNOACTIVE`: minimised, and no other window is activated by it.
+    const SW_SHOWMINNOACTIVE: i32 = 7;
 
     /// `ClipCursor(NULL)`: the pointer may go anywhere on the desktop again.
     pub(super) fn release_clip() {
@@ -1756,44 +1864,258 @@ mod os_cursor {
         }
     }
 
-    /// `RECT`, as `ClipCursor`/`GetClipCursor` take it (the real-window test only).
-    #[cfg(test)]
-    #[repr(C)]
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct Rect {
-        pub(super) left: i32,
-        pub(super) top: i32,
-        pub(super) right: i32,
-        pub(super) bottom: i32,
-    }
-
-    #[cfg(test)]
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetClipCursor(rect: *mut Rect) -> i32;
-    }
-
-    /// Clip the pointer to `rect` (screen pixels). Only the real-window test uses it.
-    #[cfg(test)]
+    /// Clip the pointer to `rect` (screen pixels). Windows moves a pointer outside it inside.
     pub(super) fn set_clip(rect: Rect) -> bool {
         // SAFETY: `rect` is a valid, initialised `RECT` that outlives the call; Windows copies it.
         unsafe { ClipCursor(std::ptr::from_ref(&rect).cast()) != 0 }
     }
 
     /// The current clip rectangle (the whole virtual desktop when nothing is clipped).
-    #[cfg(test)]
     pub(super) fn clip() -> Option<Rect> {
         let mut rect = Rect::default();
         // SAFETY: `rect` is a valid, writable `RECT` for the duration of the call.
         (unsafe { GetClipCursor(&mut rect) } != 0).then_some(rect)
     }
+
+    /// Whether `window` (an `HWND`) is the foreground window.
+    pub(super) fn is_foreground(window: isize) -> bool {
+        // SAFETY: no arguments; the result is only compared.
+        unsafe { GetForegroundWindow() as isize == window }
+    }
+
+    /// Minimise `window` (an `HWND`) without activating it or any other window (LWJGL 2's
+    /// `showWindow(hwnd, SW_SHOWMINNOACTIVE)`).
+    pub(super) fn minimise_without_activating(window: isize) {
+        // SAFETY: a stale handle only makes the call fail; nothing is read or kept.
+        unsafe { ShowWindow(window as *mut c_void, SW_SHOWMINNOACTIVE) };
+    }
 }
 
 /// The focus test that leaves a clip behind is in winit's Windows backend; the other platforms
-/// need nothing beyond `set_cursor_grab(None)`.
+/// need nothing beyond `set_cursor_grab(None)`, and the clip guard has nothing to read there.
 #[cfg(not(windows))]
 mod os_cursor {
+    pub(super) use super::ClipRect as Rect;
+
     pub(super) fn release_clip() {}
+
+    pub(super) fn set_clip(_rect: Rect) -> bool {
+        false
+    }
+
+    pub(super) fn clip() -> Option<Rect> {
+        None
+    }
+
+    pub(super) fn is_foreground(_window: isize) -> bool {
+        true
+    }
+
+    pub(super) fn minimise_without_activating(_window: isize) {}
+}
+
+/// The window's `HWND`, as an integer.
+#[cfg(windows)]
+fn window_hwnd(window: &Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn window_hwnd(_window: &Window) -> Option<isize> {
+    None
+}
+
+/// Whether the window is the foreground one (LWJGL 2's `getForegroundWindow() == getHwnd()`
+/// before it clips). Always true where there is nothing to ask.
+fn window_is_foreground(window: &Window) -> bool {
+    window_hwnd(window).map_or(!cfg!(windows), os_cursor::is_foreground)
+}
+
+/// The client area in screen pixels, `None` while it has no size (minimised).
+fn client_rect(window: &Window) -> Option<ClipRect> {
+    let origin = window.inner_position().ok()?;
+    let size = window.inner_size();
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+    Some(ClipRect {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x.saturating_add(i32::try_from(size.width).ok()?),
+        bottom: origin.y.saturating_add(i32::try_from(size.height).ok()?),
+    })
+}
+
+/// What the pointer's clip should be this frame ([`guard_clip`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipPlan {
+    /// The window is not the active one: the pointer is another application's.
+    NotOurs,
+    /// No clip of the game's: a free pointer in a window or in borderless fullscreen.
+    Free,
+    /// The client rectangle: the OS-pointer look (Raw Mouse Input off) in game, and real
+    /// (exclusive) fullscreen whatever the pointer does.
+    Client,
+    /// One pixel inside the client rectangle: the grab with raw input (`Locked`).
+    Pixel,
+}
+
+/// The clip the game's pointer state needs. `exclusive` is real fullscreen as
+/// applied (not its borderless fallback, not suspended by a focus loss).
+///
+/// java (LWJGL 2.9.4, `WindowsDisplay.updateClipping`): it clips while
+/// `(Display.isFullscreen() || Mouse.isGrabbed()) && !isMinimized && isFocused && foreground`,
+/// to the client rectangle; a grabbed pointer is also re-centred on every poll.
+fn clip_plan(
+    focused: bool,
+    applied: Option<CursorMode>,
+    applied_os_pointer: bool,
+    exclusive: bool,
+) -> ClipPlan {
+    if !focused {
+        ClipPlan::NotOurs
+    } else if applied_os_pointer {
+        ClipPlan::Client
+    } else if applied == Some(CursorMode::Grabbed) {
+        ClipPlan::Pixel
+    } else if exclusive {
+        ClipPlan::Client
+    } else {
+        ClipPlan::Free
+    }
+}
+
+/// What [`guard_clip`] does about the clip it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipFix {
+    /// It is what the plan needs, or not the game's to change.
+    Keep,
+    /// Clip to this rectangle: the clip the plan needs is missing, stale or elsewhere.
+    Set(ClipRect),
+    /// Give back a clip the game set and no longer needs.
+    Release,
+}
+
+/// Compare the clip found (`current`; the whole virtual desktop when there is
+/// none) with what `plan` needs over the client area `client`. `ours` is the clip the guard last
+/// saw in place for the game.
+///
+/// A raw-input grab accepts any one-pixel clip inside the client area, which is what winit's
+/// `Locked` sets wherever the pointer was; anything else (no clip, a stale one, a one-pixel clip
+/// on another monitor) is replaced by the centre pixel. The OS-pointer look and real fullscreen
+/// need exactly the client rectangle: a window that moved or resized (a fullscreen switch) needs
+/// the new one.
+fn clip_fix(
+    plan: ClipPlan,
+    current: ClipRect,
+    client: ClipRect,
+    ours: Option<ClipRect>,
+) -> ClipFix {
+    match plan {
+        ClipPlan::NotOurs => ClipFix::Keep,
+        ClipPlan::Free if ours == Some(current) => ClipFix::Release,
+        ClipPlan::Free => ClipFix::Keep,
+        ClipPlan::Client if current == client => ClipFix::Keep,
+        ClipPlan::Client => ClipFix::Set(client),
+        ClipPlan::Pixel => {
+            let one_pixel = current.right - current.left == 1 && current.bottom - current.top == 1;
+            if one_pixel && client.contains_rect(current) {
+                ClipFix::Keep
+            } else {
+                ClipFix::Set(client.centre_pixel())
+            }
+        }
+    }
+}
+
+/// How often [`guard_clip`] reads the clip back while the game holds one.
+const CLIP_CHECK_INTERVAL: Duration = Duration::from_millis(4);
+
+/// Whether the clip is due a check: the plan changed, it was never checked, or the
+/// last check is [`CLIP_CHECK_INTERVAL`] old.
+fn clip_check_due(last: Option<Instant>, now: Instant, plan_changed: bool) -> bool {
+    plan_changed || last.is_none_or(|at| now.saturating_duration_since(at) >= CLIP_CHECK_INTERVAL)
+}
+
+/// Keep the pointer in the window while the game holds it, in every window mode
+/// and with Raw Mouse Input on or off, and in real fullscreen also while it is free.
+///
+/// winit sets the clip only when the game changes its grab (and on the pointer entering or
+/// leaving the client area), and only while the window is the active one. Nothing puts a clip
+/// back that Windows or another program dropped in between, and the clip of a raw-input grab
+/// (`Locked`) is re-taken at wherever the pointer then is, which may be another monitor; the
+/// OS-pointer look only warps the pointer back after a frame that saw it move inside the window.
+/// So a pointer that got out during a fast flick stayed out, and the next click went to whatever
+/// was under it. This reads the clip back every [`CLIP_CHECK_INTERVAL`] and puts the right one
+/// back (Windows then moves the pointer inside it), as LWJGL 2's `updateClipping` asserted it.
+fn guard_clip(state: &mut Live, input: &mut InputState, focused: bool, now: Instant) {
+    let plan = clip_plan(
+        focused,
+        state.applied_cursor,
+        state.applied_os_pointer,
+        state.exclusive_active,
+    );
+    let changed = plan != state.clip_plan;
+    state.clip_plan = plan;
+    // A free pointer the game never clipped, or an inactive window: one compare per frame.
+    if plan == ClipPlan::NotOurs || (plan == ClipPlan::Free && state.clip_ours.is_none()) {
+        return;
+    }
+    if !clip_check_due(state.clip_checked_at, now, changed) {
+        return;
+    }
+    state.clip_checked_at = Some(now);
+    if state.window.is_minimized() == Some(true) || !window_is_foreground(&state.window) {
+        return;
+    }
+    let (Some(current), Some(client)) = (os_cursor::clip(), client_rect(&state.window)) else {
+        return;
+    };
+    match clip_fix(plan, current, client, state.clip_ours) {
+        ClipFix::Keep => {
+            state.clip_ours = (plan != ClipPlan::Free).then_some(current);
+        }
+        ClipFix::Set(rect) => {
+            if !os_cursor::set_clip(rect) {
+                // Once per plan: a refusal would otherwise be logged 250 times a second.
+                if changed {
+                    tracing::warn!(
+                        error = %std::io::Error::last_os_error(),
+                        "could not clip the cursor to the window"
+                    );
+                }
+                return;
+            }
+            // In place at the last check and gone now: something else dropped it. Logged at the
+            // 1st, 2nd, 4th, 8th... repair, so a program that keeps dropping it cannot flood the log.
+            if !changed && state.clip_ours.is_some() {
+                state.clip_repairs = state.clip_repairs.saturating_add(1);
+                if state.clip_repairs.is_power_of_two() {
+                    tracing::info!(
+                        ?plan,
+                        ?current,
+                        ?rect,
+                        repairs = state.clip_repairs,
+                        "cursor clip was lost; put back"
+                    );
+                }
+            }
+            state.clip_ours = Some(rect);
+            // The look measures motion from the last warp: start again from the centre, not
+            // from wherever the clip put a pointer that had got out.
+            if plan == ClipPlan::Client && state.applied_os_pointer {
+                recentre_pointer(&state.window, input);
+            }
+        }
+        ClipFix::Release => {
+            os_cursor::release_clip();
+            state.clip_ours = None;
+        }
+    }
 }
 
 /// Move the OS pointer to vanilla's release point. `inner_size` is physical pixels, as
@@ -1863,9 +2185,52 @@ fn apply_fullscreen(state: &mut Live, wants: Option<bool>, exclusive: bool) {
             }
         },
     };
+    state.exclusive_active = matches!(fullscreen, Some(Fullscreen::Exclusive(_)));
     state.window.set_fullscreen(fullscreen);
     state.applied_fullscreen = Some(kind != FullscreenKind::Windowed);
     state.applied_exclusive = exclusive;
+}
+
+/// Whether the frame's [`apply_fullscreen`] asks for real fullscreen: what the app asks for,
+/// unless a focus loss suspended it ([`suspend_exclusive_fullscreen`]).
+fn exclusive_wanted(requested: bool, suspended: bool) -> bool {
+    requested && !suspended
+}
+
+/// Real (exclusive) fullscreen gives the desktop back when the window loses focus (Alt+Tab, the
+/// Windows key, a click on another monitor).
+///
+/// java (LWJGL 2.9.4, `WindowsDisplay.appActivate(false)` while `Display.isFullscreen()`):
+/// `showWindow(hwnd, SW_SHOWMINNOACTIVE)` and `resetDisplayMode()`. winit leaves an exclusive
+/// window in its video mode and topmost when it loses focus, so after Alt+Tab the game still
+/// covered the window Alt+Tab had switched to. This switches to borderless (winit restores the
+/// desktop's own display mode and drops the topmost style) and minimises without activating
+/// anything; [`resume_exclusive_fullscreen`] and the next frame's [`apply_fullscreen`] bring it
+/// back. Does nothing outside real fullscreen. Returns whether it suspended.
+fn suspend_exclusive_fullscreen(state: &mut Live, wants: Option<bool>) -> bool {
+    if !state.exclusive_active {
+        return false;
+    }
+    state.exclusive_suspended = true;
+    // The window is in real fullscreen, so the app wants fullscreen unless it says otherwise.
+    apply_fullscreen(state, Some(wants.unwrap_or(true)), false);
+    match window_hwnd(&state.window) {
+        Some(hwnd) => os_cursor::minimise_without_activating(hwnd),
+        None => state.window.set_minimized(true),
+    }
+    true
+}
+
+/// The window has focus again after [`suspend_exclusive_fullscreen`]: let the next frame's
+/// [`apply_fullscreen`] switch back to real fullscreen, from a restored window (LWJGL 2's
+/// `appActivate(true)`: `restoreDisplayMode()`, `showWindow(hwnd, SW_RESTORE)`).
+fn resume_exclusive_fullscreen(state: &mut Live) {
+    if !std::mem::take(&mut state.exclusive_suspended) {
+        return;
+    }
+    if state.window.is_minimized() == Some(true) {
+        state.window.set_minimized(false);
+    }
 }
 
 /// What [`apply_fullscreen`] hands `Window::set_fullscreen`.
@@ -2224,12 +2589,12 @@ enum HandedFrame {
     Submitted,
 }
 
-/// Set to diagnostic phase labels ([`ShellApp::diagnostic_phase`], such as
-/// the SkyWars bench's `sw_join,sw_fight,sw_tail`, comma-separated) to also keep the
-/// input-to-present samples that arrive while a traced run (`MC_FRAME_TRACE`) is in each of those
-/// phases, and print one summary per phase on stderr when the run ends. A measurement aid: the run-wide summary ([`RunSummary::input_to_present`]) mixes in a
-/// bench run's loading frames, which are more than one percent of it and so decide its p99.
-/// Unset: nothing is kept, read or printed.
+/// Set to diagnostic phase labels ([`ShellApp::diagnostic_phase`], such as the SkyWars bench's
+/// `sw_join,sw_fight,sw_tail`, comma-separated) to also keep the input-to-present samples that
+/// arrive while a traced run (`MC_FRAME_TRACE`) is in each of those phases, and print one summary
+/// per phase on stderr when the run ends. A measurement aid: the run-wide summary
+/// ([`RunSummary::input_to_present`]) mixes in a bench run's loading frames, which are more than
+/// one percent of it and so decide its p99. Unset: nothing is kept, read or printed.
 pub const W19_O1_I2P_PHASE_ENV: &str = "MC_W19_O1_I2P_PHASE";
 
 /// The shell's input-to-present samples ([`RunSummary::input_to_present`]), and
@@ -3157,12 +3522,36 @@ fn join_within(join: std::thread::JoinHandle<()>, wait: Duration) -> bool {
     true
 }
 
+impl<A: ShellApp> Runner<'_, A> {
+    /// Run `f`; a panic in it ends the event loop at once and is resumed when `run_app` returns.
+    ///
+    /// For the handlers winit (0.30, Windows) calls while it waits for messages: `resumed` and
+    /// `about_to_wait`, where frames are drawn. winit catches a panic in any handler but resumes
+    /// it only after it next dispatches a window message; after a panic in these, with no
+    /// message to follow (a window in the background, a player who does not touch the mouse),
+    /// its loop polled on with every handler skipped: a frozen window, no crash report, and a
+    /// process that never exits (a fatal wgpu error in a frame did exactly that).
+    fn contain(&mut self, event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        if self.panicked.is_some() {
+            event_loop.exit();
+            return;
+        }
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        if let Err(payload) = caught {
+            self.panicked = Some(payload);
+            event_loop.exit();
+        }
+    }
+}
+
 impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
             return;
         }
-        if let Err(e) = self.start(event_loop) {
+        let mut started = Ok(());
+        self.contain(event_loop, |this| started = this.start(event_loop));
+        if let Err(e) = started {
             tracing::error!(error = %e, "shell startup failed");
             self.failure = Some(e);
             event_loop.exit();
@@ -3223,8 +3612,21 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
                             &mut state.applied_cursor,
                             &mut state.applied_os_pointer,
                         );
+                        // And the clip the guard holds (real fullscreen's), if it
+                        // is still the one in place: the window now in front may have set its own.
+                        if let Some(ours) = state.clip_ours.take() {
+                            if os_cursor::clip() == Some(ours) {
+                                os_cursor::release_clip();
+                            }
+                        }
+                        // Real fullscreen gives the desktop back (LWJGL 2's `appActivate`).
+                        if suspend_exclusive_fullscreen(state, self.app.wants_fullscreen()) {
+                            self.monitor_dirty = true;
+                        }
                     }
                     self.settings.keys.unpress_all();
+                } else if let Some(state) = self.state.as_mut() {
+                    resume_exclusive_fullscreen(state);
                 }
                 // Focus still updates shell-owned cursor/input state, but deterministic diagnostic
                 // mode must not feed OS focus transitions into player/session decisions.
@@ -3253,6 +3655,12 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
                             self.app.game_input_allowed(),
                         );
                     }
+                } else if self.focused && self.app.input_while_clock_driven() {
+                    // A stepped clock the player may stop (a video export: Esc cancels it): the
+                    // app's key hook only. The held state stays clear for the stepped frames.
+                    let sequence = self.next_input_sequence;
+                    self.next_input_sequence = self.next_input_sequence.wrapping_add(1);
+                    self.app.on_key_event(&event, sequence);
                 }
             }
 
@@ -3269,6 +3677,11 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
                         pressed,
                         self.app.game_input_allowed(),
                     );
+                } else if self.focused && self.app.input_while_clock_driven() {
+                    // As for keys: a click on a stepped clock the player may stop (an automatic
+                    // clip export) reaches the app's hook, never the held state.
+                    self.app
+                        .on_clock_driven_mouse_button(button, state.is_pressed());
                 }
             }
 
@@ -3340,7 +3753,10 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
             && direct_draw_requested()
             && !crate::w18_ob_ab::off(crate::w18_ob_ab::DIRECT_DRAW)
         {
-            self.draw();
+            self.contain(event_loop, Self::draw);
+            if self.panicked.is_some() {
+                return;
+            }
             if self.failure.is_some() || self.should_stop() {
                 event_loop.exit();
             }
@@ -3352,7 +3768,10 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.app.shutdown(&self.settings);
+        // After a panic the app is left to the panic's report, as when winit skipped this.
+        if self.panicked.is_none() {
+            self.app.shutdown(&self.settings);
+        }
         // Join the present thread (it shares the surface and queue) before the context drops.
         self.present_thread = None;
         self.state = None;
@@ -3622,6 +4041,56 @@ mod tests {
         assert!(keyboard.contains("self.app.diagnostic_clock().is_none()"));
         assert!(mouse.contains("self.app.diagnostic_clock().is_none()"));
         assert!(motion.contains("self.app.diagnostic_clock().is_none()"));
+    }
+
+    /// A video export steps the clock like a diagnostic run, and the shell used to keep every
+    /// key and click from the app while it ran: the export panel's "Esc to cancel" never
+    /// cancelled, and nothing stopped an automatic clip export. While the app says a stepped
+    /// clock is a job the player may stop, its keys reach `on_key_event` and its buttons
+    /// `on_clock_driven_mouse_button`, and nothing else (the held state stays clear). A run that
+    /// says nothing, every diagnostic run, stays deaf to the OS.
+    #[test]
+    fn a_stepped_clock_the_player_may_stop_still_hears_its_keys_and_clicks() {
+        assert!(
+            !Bare.input_while_clock_driven(),
+            "by default a stepped run hears nothing"
+        );
+        // The click hook does nothing for an app that does not listen.
+        Bare.on_clock_driven_mouse_button(winit::event::MouseButton::Left, true);
+        let source = include_str!("shell.rs");
+        let arm = |start: &str, end: &str| -> String {
+            source
+                .split_once(start)
+                .expect("event arm")
+                .1
+                .split_once(end)
+                .expect("end of the event arm")
+                .0
+                .to_owned()
+        };
+        let keyboard = arm("WindowEvent::KeyboardInput", "WindowEvent::MouseInput");
+        let mouse = arm("WindowEvent::MouseInput", "WindowEvent::MouseWheel");
+        for (name, body, hook) in [
+            (
+                "keyboard",
+                &keyboard,
+                "self.app.on_key_event(&event, sequence);",
+            ),
+            (
+                "mouse",
+                &mouse,
+                ".on_clock_driven_mouse_button(button, state.is_pressed());",
+            ),
+        ] {
+            let (_, stepped) = body
+                .split_once("} else if self.focused && self.app.input_while_clock_driven() {")
+                .unwrap_or_else(|| panic!("the {name} arm has no branch for a stepped clock"));
+            assert!(stepped.contains(hook), "{name}: the app's hook");
+            assert!(
+                !stepped.contains("self.input.") && !stepped.contains("apply_key_edge"),
+                "{name}: the held state stays clear"
+            );
+        }
     }
 
     /// `Minecraft.runGameLoop:1104-1121` drains scheduled work before entering the elapsed-tick
@@ -3927,6 +4396,169 @@ mod tests {
         assert_eq!(fullscreen_change(Some(true), false, None, true), None);
     }
 
+    /// Bug report: "on real fullscreen you should be able to alt+tab". java (LWJGL 2.9.4,
+    /// `WindowsDisplay.appActivate`): losing focus in fullscreen minimises the window and resets
+    /// the display mode; regaining it restores both. Here a focus loss suspends real fullscreen
+    /// (borderless, minimised), the frames that follow keep it suspended whatever the app asks,
+    /// and the first frame after the focus comes back switches to real fullscreen again.
+    #[test]
+    fn real_fullscreen_steps_aside_while_the_window_has_no_focus() {
+        use FullscreenKind::{Borderless, Exclusive};
+        // In real fullscreen; the app keeps asking for it throughout.
+        let applied = Some(true);
+        // Focus lost: the suspension applies the borderless kind at once.
+        let suspend = fullscreen_change(applied, true, Some(true), false);
+        assert_eq!(suspend, Some(Borderless), "the desktop's mode, not topmost");
+        // Unfocused frames: nothing switches back behind the user's back.
+        for _ in 0..3 {
+            let exclusive = exclusive_wanted(true, true);
+            assert_eq!(
+                fullscreen_change(applied, false, Some(true), exclusive),
+                None
+            );
+        }
+        // Focus back: the next frame asks for real fullscreen again, and then stays.
+        let exclusive = exclusive_wanted(true, false);
+        assert_eq!(
+            fullscreen_change(applied, false, Some(true), exclusive),
+            Some(Exclusive)
+        );
+        assert_eq!(
+            fullscreen_change(applied, true, Some(true), exclusive),
+            None,
+            "and stays there"
+        );
+        // Borderless and windowed never suspend: nothing to want.
+        assert!(!exclusive_wanted(false, false));
+        assert!(!exclusive_wanted(false, true));
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> ClipRect {
+        ClipRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// User reports: in borderless fullscreen with Raw Mouse Input off, a fast flick can leave
+    /// the pointer on the next monitor, where the next click takes the focus away; and in real
+    /// fullscreen the pointer must not leave the window, even in menus. java (LWJGL 2.9.4,
+    /// `WindowsDisplay.updateClipping`) clips to the client area while
+    /// `(fullscreen || grabbed) && focused`.
+    #[test]
+    fn the_clip_plan_follows_the_grab_and_real_fullscreen_only_while_focused() {
+        use CursorMode::{Free, Grabbed};
+        // Not focused: never the game's clip, whatever else.
+        for applied in [None, Some(Free), Some(Grabbed)] {
+            for os_pointer in [false, true] {
+                for exclusive in [false, true] {
+                    assert_eq!(
+                        clip_plan(false, applied, os_pointer, exclusive),
+                        ClipPlan::NotOurs
+                    );
+                }
+            }
+        }
+        // Raw Mouse Input off in game: the client area, in every window mode.
+        for exclusive in [false, true] {
+            assert_eq!(
+                clip_plan(true, Some(Grabbed), true, exclusive),
+                ClipPlan::Client
+            );
+        }
+        // Raw Mouse Input on in game: one pixel.
+        for exclusive in [false, true] {
+            assert_eq!(
+                clip_plan(true, Some(Grabbed), false, exclusive),
+                ClipPlan::Pixel
+            );
+        }
+        // A free pointer: the client area in real fullscreen, else none of the game's.
+        assert_eq!(clip_plan(true, Some(Free), false, true), ClipPlan::Client);
+        assert_eq!(clip_plan(true, None, false, true), ClipPlan::Client);
+        assert_eq!(clip_plan(true, Some(Free), false, false), ClipPlan::Free);
+        assert_eq!(clip_plan(true, None, false, false), ClipPlan::Free);
+    }
+
+    /// The guard's decision against what the clip really is. The second monitor is to the right
+    /// of a 2560x1440 one; the desktop (no clip) spans both.
+    #[test]
+    fn a_lost_stale_or_misplaced_clip_is_put_back_and_a_kept_one_is_left_alone() {
+        let client = rect(0, 0, 2560, 1440);
+        let desktop = rect(0, 0, 4480, 1440);
+        let centre = rect(1280, 720, 1281, 721);
+        // The OS-pointer look's clip, dropped by something else: put back.
+        assert_eq!(
+            clip_fix(ClipPlan::Client, desktop, client, Some(client)),
+            ClipFix::Set(client)
+        );
+        assert_eq!(
+            clip_fix(ClipPlan::Client, client, client, Some(client)),
+            ClipFix::Keep
+        );
+        // A window that moved or resized (a fullscreen switch) needs its new client area.
+        let windowed = rect(320, 180, 1174, 660);
+        assert_eq!(
+            clip_fix(ClipPlan::Client, windowed, client, Some(windowed)),
+            ClipFix::Set(client)
+        );
+        // Raw input: any one-pixel clip inside the window is the grab's own.
+        assert_eq!(
+            clip_fix(ClipPlan::Pixel, rect(5, 7, 6, 8), client, None),
+            ClipFix::Keep
+        );
+        // Gone, a one-pixel clip re-taken on the other monitor, or a bigger one: the centre.
+        for found in [desktop, rect(3000, 700, 3001, 701), rect(0, 0, 100, 100)] {
+            assert_eq!(
+                clip_fix(ClipPlan::Pixel, found, client, Some(centre)),
+                ClipFix::Set(centre),
+                "{found:?}"
+            );
+        }
+        // Free again: the game's own clip is given back, anyone else's is not touched.
+        assert_eq!(
+            clip_fix(ClipPlan::Free, client, client, Some(client)),
+            ClipFix::Release
+        );
+        assert_eq!(
+            clip_fix(ClipPlan::Free, desktop, client, Some(client)),
+            ClipFix::Keep
+        );
+        assert_eq!(
+            clip_fix(ClipPlan::Free, rect(10, 10, 20, 20), client, None),
+            ClipFix::Keep
+        );
+        assert_eq!(
+            clip_fix(ClipPlan::NotOurs, desktop, client, Some(client)),
+            ClipFix::Keep
+        );
+        // The centre pixel is winit's own for a hidden grab.
+        assert_eq!(
+            rect(100, 50, 301, 151).centre_pixel(),
+            rect(200, 100, 201, 101)
+        );
+    }
+
+    #[test]
+    fn the_clip_is_read_back_every_few_milliseconds_and_at_once_when_the_plan_changes() {
+        let start = Instant::now();
+        assert!(clip_check_due(None, start, false));
+        assert!(!clip_check_due(Some(start), start, false));
+        assert!(clip_check_due(Some(start), start, true));
+        assert!(!clip_check_due(
+            Some(start),
+            start + CLIP_CHECK_INTERVAL - Duration::from_micros(1),
+            false
+        ));
+        assert!(clip_check_due(
+            Some(start),
+            start + CLIP_CHECK_INTERVAL,
+            false
+        ));
+    }
+
     #[test]
     fn exclusive_fullscreen_keeps_the_monitor_size_and_its_refresh_rate() {
         let size = PhysicalSize::new(1920, 1080);
@@ -4010,11 +4642,11 @@ mod tests {
         assert_eq!(
             startup,
             PresentRequest {
-                vsync: true,
+                vsync: false,
                 preference: PresentPreference::Auto,
                 frame_latency: crate::context::DEFAULT_FRAME_LATENCY,
             },
-            "vanilla defaults: vsync on, auto mode, the latency the window always had"
+            "a new player's settings: VSync off, auto mode, the latency the window always had"
         );
         assert_eq!(present_reconciliation(Some(startup), None), None);
         assert_eq!(
@@ -4022,21 +4654,21 @@ mod tests {
             None,
             "an unchanged request is a comparison, not a reconfigure"
         );
-        let vsync_off = PresentRequest {
-            vsync: false,
+        let vsync_on = PresentRequest {
+            vsync: true,
             ..startup
         };
         assert_eq!(
-            present_reconciliation(Some(startup), Some(vsync_off)),
-            Some(vsync_off),
+            present_reconciliation(Some(startup), Some(vsync_on)),
+            Some(vsync_on),
             "the in-game VSync button must reach the swap chain without a restart"
         );
         let low_latency = PresentRequest {
             frame_latency: 1,
-            ..vsync_off
+            ..vsync_on
         };
         assert_eq!(
-            present_reconciliation(Some(vsync_off), Some(low_latency)),
+            present_reconciliation(Some(vsync_on), Some(low_latency)),
             Some(low_latency)
         );
         assert_eq!(present_reconciliation(None, Some(startup)), Some(startup));

@@ -23,6 +23,22 @@ pub const MIN_VIDEO_BITRATE: u32 = 150_000;
 /// How many passes an export makes at most before giving up on a size limit.
 pub const MAX_PASSES: u32 = 3;
 
+/// How far over its bitrate a hardware encoder's video may come out and another pass still be
+/// worth it. NVIDIA's encoder delivers its constant bitrate within 2% from 0.8 to 12.8 Mbit/s on
+/// real 1080p60 frames (`examples/rate_settings_probe.rs`; 5-11% over on the SkyWars frames of
+/// [`FIRST_PASS_MARGIN`]) down to a lowest bitrate it cannot go under, whatever it is asked
+/// (587 kbit/s for 400 asked there): far over means it is at that floor, and every pass after
+/// makes the same file (a 10 MB clip: 12.96 MB at 407, 287 and 202 kbit/s asked).
+pub const HARDWARE_FOLLOWED: f64 = 1.5;
+
+/// The same for Windows' software encoder, which follows less closely: 1.6 Mbit/s asked gave
+/// 2.6 and still shrank with a lower bitrate; 0.4 and 0.8 asked gave 1.85 and 2.0.
+pub const SOFTWARE_FOLLOWED: f64 = 2.0;
+
+/// A pass that made the file less than this fraction smaller than the pass before has met the
+/// encoder's floor: no pass after it can do better.
+pub const MIN_SHRINK: f64 = 0.05;
+
 /// MP4 index (`moov`) and container overhead for a file, in bytes: a fixed part plus each video
 /// frame's entries (`stsz`, `ctts`, chunk offsets) and each AAC frame's (`stsz`). Deliberately on
 /// the high side; at 2000 fps it is a real part of a small file's budget.
@@ -122,6 +138,36 @@ pub fn retry(
     Some(next.max(f64::from(MIN_VIDEO_BITRATE)) as u32)
 }
 
+/// Whether another pass can make the file smaller, after a pass at `video_bitrate` produced
+/// `actual_bytes` (and the pass before it `previous_bytes`, if there was one). Not when the
+/// encoder's video came out far over its bitrate ([`HARDWARE_FOLLOWED`], [`SOFTWARE_FOLLOWED`]):
+/// it is at the lowest bitrate it can make, and a pass at a lower one makes the same file. Not
+/// when this pass shrank the file by less than [`MIN_SHRINK`] either. Ask [`retry`] first.
+#[must_use]
+pub fn another_pass_helps(
+    actual_bytes: u64,
+    previous_bytes: Option<u64>,
+    video_bitrate: u32,
+    hardware: bool,
+    duration_s: f64,
+    video_frames: u64,
+    audio: Option<AacBitrate>,
+) -> bool {
+    let duration_s = duration_s.max(0.001);
+    let fixed = container_overhead_bytes(video_frames, duration_s, audio.is_some())
+        + audio_bytes(audio, duration_s);
+    let video_bits = actual_bytes.saturating_sub(fixed) as f64 * 8.0 / duration_s;
+    let followed = if hardware {
+        HARDWARE_FOLLOWED
+    } else {
+        SOFTWARE_FOLLOWED
+    };
+    if video_bits > f64::from(video_bitrate) * followed {
+        return false;
+    }
+    previous_bytes.is_none_or(|before| actual_bytes as f64 <= before as f64 * (1.0 - MIN_SHRINK))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +214,66 @@ mod tests {
         // A tiny overshoot still lowers the bitrate by at least 3%.
         let small = retry(10_000_000, 10_000_100, 2_400_000, 30.0, 1800, None).unwrap();
         assert!(small <= 2_400_000 * 97 / 100, "{small}");
+    }
+
+    /// Passes measured in the game (1080p60, a SkyWars recording): an encoder at its floor makes
+    /// the same file at any lower bitrate, so no more passes; one that followed its bitrate gets
+    /// another.
+    #[test]
+    fn another_pass_only_when_the_encoder_can_still_shrink_the_file() {
+        let aac96 = Some(AacBitrate::Kbps96);
+        let aac128 = Some(AacBitrate::Kbps128);
+        // NVIDIA's encoder, a 139 s clip under 10 MB: 406841 bit/s asked, 12,956,876 bytes
+        // (634 kbit/s of video); the two passes after made 12,964,751 and 12,965,433 bytes.
+        let clip = |bytes, bitrate, previous| {
+            another_pass_helps(bytes, previous, bitrate, true, 8365.0 / 60.0, 8365, aac96)
+        };
+        assert!(!clip(12_956_876, 406_841, None));
+        assert!(!clip(12_964_751, 286_903, Some(12_956_876)));
+        // 60 s under 5 MB: NVIDIA's encoder made 10.85 MB at 489 kbit/s (2.7x over), Windows'
+        // software one 19.3 MB (5x over).
+        assert!(!another_pass_helps(
+            10_852_163, None, 489_214, true, 60.0, 3600, aac96
+        ));
+        assert!(!another_pass_helps(
+            19_323_959, None, 489_214, false, 60.0, 3600, aac96
+        ));
+        // 60 s under 40 MB, Windows' software encoder: 40.6 MB at 4.66 Mbit/s (13% over) is worth
+        // a second pass (it made 38.2 MB, under the limit).
+        assert!(another_pass_helps(
+            40_614_920, None, 4_657_214, false, 60.0, 3600, aac128
+        ));
+        // NVIDIA's usual overshoot (11%) is worth another pass; the same video after a pass
+        // that shrank the file by only 2% is not.
+        let bytes = (2_400_000.0 * 1.11 * 30.0 / 8.0) as u64 + 600_000;
+        assert!(another_pass_helps(
+            bytes, None, 2_400_000, true, 30.0, 1800, aac128
+        ));
+        assert!(!another_pass_helps(
+            bytes,
+            Some(bytes + bytes / 50),
+            2_400_000,
+            true,
+            30.0,
+            1800,
+            aac128
+        ));
+        assert!(another_pass_helps(
+            bytes,
+            Some(bytes + bytes / 10),
+            2_400_000,
+            true,
+            30.0,
+            1800,
+            aac128
+        ));
+        // The software encoder's looser following (1.64x at 1.6 Mbit/s) still gets its pass.
+        let soft = (2_632_000.0 * 30.0 / 8.0) as u64 + 600_000;
+        assert!(another_pass_helps(
+            soft, None, 1_600_000, false, 30.0, 1800, aac128
+        ));
+        assert!(!another_pass_helps(
+            soft, None, 1_600_000, true, 30.0, 1800, aac128
+        ));
     }
 }

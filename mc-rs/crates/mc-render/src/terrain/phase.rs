@@ -22,7 +22,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -881,9 +881,9 @@ struct TranslucentResortResult {
 /// Select only resident, visible translucent buffers for one bounded CPU job. Keeping this pure
 /// makes the visible-only and 15-section cap independently testable without a GPU or a thread.
 /// Takes the visible list by iterator so the live caller does not copy it first.
-fn translucent_resort_job<'a>(
+fn translucent_resort_job<'a, S: BuildHasher>(
     visible: impl IntoIterator<Item = &'a VisibleSection>,
-    chunks: &HashMap<ChunkSectionPos, ChunkBuffers>,
+    chunks: &HashMap<ChunkSectionPos, ChunkBuffers, S>,
     resident_version: u64,
     camera: DVec3,
 ) -> Option<TranslucentResortJob> {
@@ -988,7 +988,7 @@ fn submit_translucent_resort(task: TranslucentResortTask) {
 /// The resident section source used by the terrain walk. Keeping this as a real
 /// [`SectionSource`] rather than a visibility-only closure is what carries the camera-cell
 /// `VisGraph` result into `RenderGlobal.setupTerrain`'s special seed branch.
-impl SectionSource for HashMap<ChunkSectionPos, ChunkBuffers> {
+impl<S: BuildHasher> SectionSource for HashMap<ChunkSectionPos, ChunkBuffers, S> {
     fn visibility(&self, pos: ChunkSectionPos) -> Option<SetVisibility> {
         self.get(&pos).map(|chunk| chunk.visibility)
     }
@@ -1025,12 +1025,12 @@ impl SectionSource for HashMap<ChunkSectionPos, ChunkBuffers> {
 /// section in a column the world explicitly says is absent is settled all-air, which lets the
 /// smart walk cross an unloaded corridor without retaining historical renderer tombstones.
 /// Resident buffers always win so cache state cannot override world lifecycle state.
-struct AuthoritativeSectionSource<'a> {
-    chunks: &'a HashMap<ChunkSectionPos, ChunkBuffers>,
+struct AuthoritativeSectionSource<'a, S = mc_core::FastHasher> {
+    chunks: &'a HashMap<ChunkSectionPos, ChunkBuffers, S>,
     world_columns: Option<&'a HashSet<ChunkPos>>,
 }
 
-impl SectionSource for AuthoritativeSectionSource<'_> {
+impl<S: BuildHasher> SectionSource for AuthoritativeSectionSource<'_, S> {
     fn visibility(&self, pos: ChunkSectionPos) -> Option<SetVisibility> {
         // One definition of the rule, shared with the dense walk index that caches it.
         walk_grid::authoritative(
@@ -1081,13 +1081,13 @@ struct CameraReachMemo {
 /// The live walk source: the per-section query from the dense [`WalkGrid`] (#7), everything
 /// else from [`AuthoritativeSectionSource`], whose answers it must reproduce exactly. Debug
 /// builds check each grid answer the walk reads against the hashed maps.
-struct GridSectionSource<'a> {
+struct GridSectionSource<'a, S = mc_core::FastHasher> {
     grid: &'a WalkGrid,
-    inner: AuthoritativeSectionSource<'a>,
+    inner: AuthoritativeSectionSource<'a, S>,
     camera_memo: &'a Cell<Option<CameraReachMemo>>,
 }
 
-impl SectionSource for GridSectionSource<'_> {
+impl<S: BuildHasher> SectionSource for GridSectionSource<'_, S> {
     fn visibility(&self, pos: ChunkSectionPos) -> Option<SetVisibility> {
         self.inner.visibility(pos)
     }
@@ -1160,8 +1160,8 @@ impl SectionSource for GridSectionSource<'_> {
 }
 
 /// Fill one [`WalkGrid`] column from the renderer's maps.
-fn fill_walk_column(
-    chunks: &HashMap<ChunkSectionPos, ChunkBuffers>,
+fn fill_walk_column<S: BuildHasher>(
+    chunks: &HashMap<ChunkSectionPos, ChunkBuffers, S>,
     world_columns: Option<&HashSet<ChunkPos>>,
     col: ChunkPos,
     cells: &mut [u16],
@@ -1276,7 +1276,7 @@ struct ReadyMeshQueue {
     /// Lifecycle revision matching each retained task.  Kept beside the frozen `ChunkMesh`
     /// payload so the pre-revision CPU-only tests and compatibility methods can continue to
     /// inspect the mesh directly.
-    revisions: HashMap<ChunkSectionPos, MeshRevision>,
+    revisions: mc_core::FastMap<ChunkSectionPos, MeshRevision>,
 }
 
 impl ReadyMeshQueue {
@@ -1483,7 +1483,7 @@ pub struct TerrainRenderer {
     /// The per-draw fog of the TRANSLUCENT layer alone, with its
     /// distance metric; see [`TerrainRenderer::set_translucent_fog`].
     translucent_fog: Option<(FogState, FogDistance)>,
-    chunks: HashMap<ChunkSectionPos, ChunkBuffers>,
+    chunks: mc_core::FastMap<ChunkSectionPos, ChunkBuffers>,
     /// Authoritative current-world column membership, when the client supplies it. `None`
     /// preserves the standalone renderer's historical behavior: absent sections are hard stops.
     /// This is lifecycle state, not GPU residency; uploads, removals, and budget eviction never
@@ -1496,8 +1496,8 @@ pub struct TerrainRenderer {
     /// Highest revision accepted for each section, including tombstones left by remove/cancel.
     /// A result only reaches the GPU when it is newer than an invalidation tombstone, so a worker
     /// that races an unload or re-enqueue cannot resurrect old geometry.
-    mesh_revisions: HashMap<ChunkSectionPos, MeshRevision>,
-    invalid_mesh_revisions: HashSet<ChunkSectionPos>,
+    mesh_revisions: mc_core::FastMap<ChunkSectionPos, MeshRevision>,
+    invalid_mesh_revisions: mc_core::FastSet<ChunkSectionPos>,
     /// Version of what the culling walk can observe: bumped when a section is added or removed,
     /// when a replacement changes its visibility matrix or camera-cell opacity, and when the
     /// authoritative world-column set changes. [`SectionWalk`] keys its cached result on this,
@@ -2300,11 +2300,11 @@ impl TerrainRenderer {
             lightmap_source_rgba,
             fog: None,
             translucent_fog: None,
-            chunks: HashMap::new(),
+            chunks: mc_core::FastMap::default(),
             world_columns: None,
             ready_uploads: ReadyMeshQueue::default(),
-            mesh_revisions: HashMap::new(),
-            invalid_mesh_revisions: HashSet::new(),
+            mesh_revisions: mc_core::FastMap::default(),
+            invalid_mesh_revisions: mc_core::FastSet::default(),
             chunk_generation: 0,
             layer_generations: [0; LAYER_COUNT],
             walk: SectionWalk::new(),
@@ -2588,14 +2588,18 @@ impl TerrainRenderer {
         finish_time: Instant,
     ) -> UploadDeadlineResult {
         let mut input_revision_rejections = 0;
-        for result in meshes {
-            let pos = result.pos();
-            if self.accept_mesh_revision(pos, result.revision()) {
-                self.ready_uploads.push_latest_revisioned(result);
-            } else {
-                input_revision_rejections += 1;
+        {
+            mc_core::profile_scope!("terrain.ready_accept");
+            for result in meshes {
+                let pos = result.pos();
+                if self.accept_mesh_revision(pos, result.revision()) {
+                    self.ready_uploads.push_latest_revisioned(result);
+                } else {
+                    input_revision_rejections += 1;
+                }
             }
         }
+        mc_core::profile_scope!("terrain.ready_upload");
 
         let mut deadline = UploadTaskDeadline::timed(finish_time);
         let mut uploaded_positions = Vec::new();
@@ -3378,8 +3382,15 @@ impl TerrainRenderer {
     /// Remove one resident record (unload, cache removal or eviction), invalidating exactly what
     /// it can reach. Returns whether a record was resident.
     fn remove_resident(&mut self, pos: ChunkSectionPos) -> bool {
-        let change =
-            ResidentChange::between(self.chunks.get(&pos).map(ChunkBuffers::resident_key), None);
+        let Some(key) = self.chunks.get(&pos).map(ChunkBuffers::resident_key) else {
+            // Nothing resident: there is no change to apply, and `apply_resident_change` would
+            // only scan the resort job's list, which never names a section that is not resident
+            // (every resident change unlists it). One column unload re-dirties hundreds of such
+            // sections in a tick, and each scan is as long as that list.
+            self.note_walk_section(pos);
+            return false;
+        };
+        let change = ResidentChange::between(Some(key), None);
         self.apply_resident_change(pos, change);
         let removed = self.chunks.remove(&pos).is_some();
         self.note_walk_section(pos);
@@ -4907,7 +4918,7 @@ mod nw_f5_bulk_drop_tests {
         }
         assert_eq!(arena_state(&bulk), arena_state(&one_by_one));
         assert_eq!(arena_state(&bulk), vec![(4 * 1024, vec![(0, 4 * 1024)])]);
-        let keys = |m: &HashMap<ChunkSectionPos, MeshRevision>| {
+        let keys = |m: &mc_core::FastMap<ChunkSectionPos, MeshRevision>| {
             let mut k: Vec<_> = m.keys().map(|p| (p.x, p.y, p.z)).collect();
             k.sort_unstable();
             k

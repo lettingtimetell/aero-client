@@ -64,12 +64,14 @@
 //! | [`session`] | [`session::Session`]: the game-loop-facing state machine |
 //! | [`window_icon`] | The Aero Client logo as the window's icon (title bar, taskbar, Alt+Tab) |
 //! | [`packaged`] | The packaged start: the portable package's launcher, in the game |
+//! | [`restart`] | Starting the game again the way it was started (Video Settings' Restart now) |
 
 pub mod app;
 pub mod error;
 pub mod net;
 pub mod outbound;
 pub mod packaged;
+pub mod restart;
 pub mod session;
 pub mod sync;
 pub mod window_icon;

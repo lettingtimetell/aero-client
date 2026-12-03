@@ -4,7 +4,8 @@
 //! Client.exe`: neither has a console. A console program that one of them starts gets a console
 //! window of its own from Windows, a terminal flashing up over the game, unless the start passes
 //! `CREATE_NO_WINDOW` (or `DETACHED_PROCESS`, no console at all). The server address lookup's
-//! `nslookup` did that on every server-list ping and every join to a server on the default port.
+//! `nslookup` did that on every server-list ping and every join to a server on the default port
+//! (on Windows the lookup now asks the system's DNS client and starts no program).
 //!
 //! This test reads the sources of every crate those programs are built from and fails on a
 //! process start in code that runs on Windows outside tests, unless the program has a window of
@@ -15,9 +16,11 @@
 //! flag. `Command` imported under another name counts too. It reads code, not comments or
 //! strings, and follows `cfg` attributes: test code and code for other systems are left out. A
 //! file that only tests compile counts as shipped unless it begins with `#![cfg(test)]` (the
-//! `#[cfg(test)]` on its `mod` line is in another file). On Windows a second test reads the
-//! programs' own headers: the windowed ones must be windowed, and the lookup's `nslookup` a console
-//! program.
+//! `#[cfg(test)]` on its `mod` line is in another file); a file that only other systems compile,
+//! by the `cfg` on its `mod` line, is named in [`OTHER_SYSTEMS_ONLY`] with that line, which the
+//! test checks is still there. On Windows a second test reads the
+//! programs' own headers: the windowed ones must be windowed, and console programs such as `cmd`
+//! must read as console programs.
 //!
 //! What it does not see, short of a real parser, and errs about toward flagging where it can: a
 //! flag passed through a variable (flagged), a command moved to another binding or handed to
@@ -43,6 +46,17 @@ const WINDOWED_BINDINGS: [(&str, &str, &str, &str); 1] = [(
     "open_folder",
     "explorer",
     "explorer_path()",
+)];
+
+/// Files that only other systems compile: the `cfg` that keeps each out of a Windows build is on
+/// its `mod` line, in its parent's file, where this check does not look. `mc-shell`'s `desktop`
+/// starts Linux's dialog programs (`zenity`, `kdialog`) for the packaged start. As (file, parent
+/// file, the parent's declaration of it with that `cfg`): a declaration that no longer reads so
+/// fails the test rather than let the file's starts pass unchecked.
+const OTHER_SYSTEMS_ONLY: [(&str, &str, &str); 1] = [(
+    "mc-shell/src/desktop.rs",
+    "mc-shell/src/lib.rs",
+    "#[cfg(target_os = \"linux\")]\nmod desktop;",
 )];
 
 /// How the code starts a program.
@@ -94,9 +108,28 @@ fn no_shipped_code_starts_a_console_program_with_a_window() {
         .iter()
         .flat_map(|(_, text)| command_aliases(&code_of(text)))
         .collect();
+    let path_of = |name: &str| name.replace('\\', "/");
+    // The files only other systems compile are still declared that way by their parents.
+    for (file, parent, declaration) in OTHER_SYSTEMS_ONLY {
+        let declared = sources
+            .iter()
+            .find(|(name, _)| path_of(name) == parent)
+            .is_some_and(|(_, text)| text.replace("\r\n", "\n").contains(declaration));
+        assert!(
+            declared,
+            "{parent} no longer declares {file} for other systems only ({declaration:?}): \
+             check the starts in {file} and update OTHER_SYSTEMS_ONLY"
+        );
+    }
     let mut checked = 0;
     let mut problems = Vec::new();
     for (name, text) in &sources {
+        if OTHER_SYSTEMS_ONLY
+            .iter()
+            .any(|&(file, _, _)| path_of(name) == file)
+        {
+            continue;
+        }
         let found = check(name, text, &aliases);
         checked += found.checked;
         problems.extend(found.problems);
@@ -108,19 +141,21 @@ fn no_shipped_code_starts_a_console_program_with_a_window() {
     assert!(
         problems.is_empty(),
         "a process start that may open a console window beside the windowed client: start a \
-         console program with `creation_flags(CREATE_NO_WINDOW)` (as `net::ping` starts \
-         `nslookup`), or list a program with a window of its own in WINDOWED_PROGRAMS\n{}",
+         console program with `creation_flags(CREATE_NO_WINDOW)` (as `mc-update`'s `no_window` \
+         starts the client's self-test), or list a program with a window of its own in \
+         WINDOWED_PROGRAMS\n{}",
         problems.join("\n")
     );
 }
 
-/// The check on small sources: the address lookup as it was is found and passes with the flag,
-/// and windowed programs, tests, other systems' code, comments and strings are told apart from
-/// code that ships.
+/// The check on small sources: the address lookup's old `nslookup` start is found and passes with
+/// the flag, and windowed programs, tests, other systems' code, comments and strings are told
+/// apart from code that ships.
 #[test]
 fn the_check_finds_a_console_start_and_only_that() {
     let cases = [
-        // The address lookup as it was, a console window on every ping and join, and as it is.
+        // The address lookup's old start, a console window on every ping and join, and the same
+        // start with the flag.
         (
             r#"async fn srv(query: String) {
                 let lookup = spawn_blocking(move || {
@@ -329,11 +364,11 @@ fn the_check_finds_a_console_start_and_only_that() {
 
 /// The programs [`WINDOWED_PROGRAMS`] lets the client start as they are have a window of their
 /// own (the Windows GUI subsystem, 2), and so does Explorer, which [`WINDOWED_BINDINGS`] starts by
-/// its full path; the server lookup's `nslookup` is a console program (3), which is why its start
-/// needs `CREATE_NO_WINDOW`. Read from the programs' PE headers.
+/// its full path; console programs such as `cmd`, `reg` and `nslookup` (3) are told apart from
+/// them, which is why a start of one needs `CREATE_NO_WINDOW`. Read from the programs' PE headers.
 #[cfg(windows)]
 #[test]
-fn the_windowed_programs_are_windowed_and_nslookup_is_a_console_program() {
+fn the_windowed_programs_are_windowed_and_console_programs_are_not() {
     const GUI: u16 = 2;
     const CONSOLE: u16 = 3;
     let Some(windows) = std::env::var_os("SystemRoot").map(PathBuf::from) else {

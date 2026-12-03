@@ -101,11 +101,12 @@ pub static CATEGORIES: &[MenuCategory] = &[
     MenuCategory {
         id: "world",
         title: "World",
-        description: "What the world looks like: light, sky, clouds and blocks.",
+        description: "What the world looks like: light, weather, sky, clouds and blocks.",
         sections: &[
             MenuSection {
-                title: "Light & time",
-                mods: &["fullbright", "time_changer"],
+                title: "Light, time & weather",
+                // Weather Changer beside Time Changer.
+                mods: &["fullbright", "time_changer", "weather_changer"],
             },
             MenuSection {
                 title: "Sky & fog",
@@ -478,6 +479,23 @@ pub static MOD_META: &[ModMeta] = &[
         "Pick the time of day you see",
         &[
             "time", "day", "night", "noon", "midnight", "sunset", "clock", "daytime",
+        ],
+    ),
+    meta_row(
+        "weather_changer",
+        "Pick the weather you see",
+        &[
+            "weather",
+            "rain",
+            "raining",
+            "snow",
+            "snowing",
+            "clear",
+            "storm",
+            "thunder",
+            "thunderstorm",
+            "lightning",
+            "sunny",
         ],
     ),
     meta_row(

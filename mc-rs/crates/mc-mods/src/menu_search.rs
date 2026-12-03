@@ -871,6 +871,11 @@ mod tests {
             // The shore is a title-screen scene now.
             ("shore", Setting("aero_title", "menu_scene")),
             ("clip key", Setting("replay", "key_clip")),
+            // The Weather Changer by the words its brief names.
+            ("weather", Mod("weather_changer")),
+            ("rain", Mod("weather_changer")),
+            ("thunderstorm", Mod("weather_changer")),
+            ("storm", Mod("weather_changer")),
         ];
         let index = index();
         let mut results = SearchResults::default();

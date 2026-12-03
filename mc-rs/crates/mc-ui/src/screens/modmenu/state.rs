@@ -109,6 +109,8 @@ pub(super) enum Target {
     Group(usize, u8),
     Toggle(usize, usize),
     Choice(usize, usize),
+    /// One of a selector badge's arrows: `true` is the right one, which steps forward.
+    ChoiceArrow(usize, usize, bool),
     Key(usize, usize),
     Text(usize, usize),
     Button(usize, usize),

@@ -1416,10 +1416,12 @@ pub fn apply(
             // state, so the old block stays (Util.runTask logs it).
             let new_state = registered_block_state(change.block_state_id)
                 .ok_or_else(|| unregistered_block_state(change.block_state_id))?;
+            mc_core::profile_scope!("sync.block_change");
             state.world.set_block(change.position, new_state);
         }
         // java: handleMultiBlockChange (:734)
         S2CPlay::MultiBlockChange(change) => {
+            mc_core::profile_scope!("sync.multi_block_change");
             let chunk = ChunkPos::new(change.chunk_x, change.chunk_z);
             // java: the entries are set in order, so the first null state aborts the rest of
             // the packet with the earlier entries already applied.

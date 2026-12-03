@@ -1714,9 +1714,15 @@ impl Client {
         if playback.applied_ticks == sample.ticks {
             self.tick = sample.ticks;
         }
+        // The `MC_REPLAY_BENCH` harness's scripted flick (one cached load while it is unset).
+        let flick = super::super::replay_bench::flick_offset(playback.time);
         if let Some(predictor) = self.session.as_mut().and_then(Session::predictor_mut) {
             predictor.state.yaw = sample.yaw;
             predictor.state.pitch = sample.pitch;
+            if let Some((yaw, pitch)) = flick {
+                predictor.state.yaw += yaw;
+                predictor.state.pitch = (predictor.state.pitch + pitch).clamp(-90.0, 90.0);
+            }
         }
         self.m3.zoom.divisor = sample.zoom;
         // Enchantment glints draw with the recorded clock (exact on recorded frames), and the
