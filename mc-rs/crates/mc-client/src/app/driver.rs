@@ -17584,7 +17584,8 @@ impl Client {
             // <<NW-MODS:fov-underwater>> (the held item's squeeze, as the world camera's)
             f = self.underwater_fov(f, f * 60.0 / 70.0);
         }
-        f
+        // Zoom: the held item zooms with the world, by the same divisor.
+        self.zoom_fov(f)
     }
 
     /// Record the feet position the next tick will move away from.

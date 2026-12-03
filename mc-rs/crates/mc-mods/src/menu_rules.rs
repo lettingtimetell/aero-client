@@ -645,7 +645,7 @@ pub static GROUPS: &[OptionGroup] = &[
     group(
         "zoom",
         "While zoomed",
-        &["scroll", "smooth_camera", "sensitivity"],
+        &["scroll", "smooth_camera", "sensitivity", "show_hand"],
     ),
     group(
         "skins_3d",

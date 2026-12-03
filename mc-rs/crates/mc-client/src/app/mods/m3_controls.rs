@@ -62,7 +62,7 @@ pub(crate) const ZOOM_SNAP: f32 = 0.002;
 pub(crate) const ZOOM_SCROLL_STEP: f32 = 1.25;
 /// The scroll-adjusted zoom stays within this range.
 pub(crate) const ZOOM_SCROLL_RANGE: (f32, f32) = (1.5, 50.0);
-/// Above this divisor the held item would be magnified off screen, so it is not drawn
+/// With "Show held item" off, the held item is not drawn above this divisor
 /// (research `zoom.md`).
 pub(crate) const ZOOM_HIDES_HAND_ABOVE: f32 = 1.01;
 
@@ -306,6 +306,8 @@ pub(crate) struct Zoom {
     smooth_camera: bool,
     /// The `sensitivity` option as a fraction (`1.0` = unchanged).
     sensitivity: f32,
+    /// "Show held item": the held item stays drawn while zoomed.
+    show_hand: bool,
     /// The key is held, in game, with the mod on.
     pub(crate) active: bool,
     /// The divisor the zoom eases toward while active: `factor`, then wheel-adjusted.
@@ -324,6 +326,7 @@ impl Default for Zoom {
             scroll: true,
             smooth_camera: true,
             sensitivity: 1.0,
+            show_hand: true,
             active: false,
             target: 4.0,
             divisor: 1.0,
@@ -338,6 +341,7 @@ impl Zoom {
         self.factor = settings.f32(ZOOM, "factor").max(1.0);
         self.smooth_zoom = settings.bool(ZOOM, "smooth_zoom");
         self.scroll = settings.bool(ZOOM, "scroll");
+        self.show_hand = settings.bool(ZOOM, mc_mods::mods::zoom::SHOW_HAND);
         self.smooth_camera = settings.bool(ZOOM, "smooth_camera");
         self.sensitivity = settings.f32(ZOOM, "sensitivity") / 100.0;
     }
@@ -410,10 +414,11 @@ impl Zoom {
         self.active && self.smooth_camera
     }
 
-    /// Whether the held item is hidden (it would be magnified off screen).
+    /// Whether the held item is hidden: "Show held item" off, and zoomed. With the option on it
+    /// stays drawn and zooms with the world (`Client::hand_fov` divides by the same divisor).
     #[must_use]
     pub(crate) fn hides_hand(&self) -> bool {
-        self.divisor > ZOOM_HIDES_HAND_ABOVE
+        !self.show_hand && self.divisor > ZOOM_HIDES_HAND_ABOVE
     }
 }
 
@@ -1028,10 +1033,18 @@ mod tests {
         let mut settings = enabled(ZOOM);
         settings.set_bool(ZOOM, "smooth_zoom", false);
         settings.set_f32(ZOOM, "factor", 6.0);
+        settings.set_bool(ZOOM, "show_hand", false);
         let mut state = M3State::new(&settings);
         state.zoom.drive(true, 0.001);
         assert_eq!(state.zoom.divisor, 6.0);
         assert!(state.zoom.hides_hand());
+        // "Show held item" on (the default): fully zoomed, the hand stays.
+        settings.set_bool(ZOOM, "show_hand", true);
+        state.sync(&settings);
+        assert_eq!(state.zoom.divisor, 6.0);
+        assert!(!state.zoom.hides_hand());
+        settings.set_bool(ZOOM, "show_hand", false);
+        state.sync(&settings);
         settings.set_enabled(ZOOM, false);
         state.sync(&settings);
         state.zoom.drive(true, 0.001);
@@ -1218,7 +1231,10 @@ mod tests {
             unzoomed / 4.0
         );
         assert!(client.smooth_camera_on() && !client.settings.smooth_camera);
-        assert!(client.m3.zoom.hides_hand());
+        assert!(
+            !client.m3.zoom.hides_hand(),
+            "Show held item is on by default"
+        );
 
         client.player_hud.selected_slot = 0;
         client.mouse_wheel(1.0);
@@ -1274,6 +1290,7 @@ mod tests {
         client.ui = Ui::InGame;
         client.mods.settings.set_enabled(ZOOM, true);
         client.mods.settings.set_bool(ZOOM, "smooth_zoom", false);
+        client.mods.settings.set_bool(ZOOM, "show_hand", false);
         let bindings = KeyBindings::vanilla();
         let mut input = InputState::new();
         let hand_hidden = |client: &Client| {
@@ -1300,6 +1317,36 @@ mod tests {
             !hand_hidden(&client),
             "released: the next frame draws it again"
         );
+    }
+
+    /// "Show held item": the held item stays drawn and zooms with the world, its FOV divided by
+    /// the same divisor; released, it is back at vanilla's 70.
+    #[test]
+    fn a_shown_held_item_zooms_with_the_world() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        client.mods.settings.set_enabled(ZOOM, true);
+        client.mods.settings.set_bool(ZOOM, "smooth_zoom", false);
+        client.mods.settings.set_bool(ZOOM, "show_hand", true);
+        client.m3.sync(&client.mods.settings);
+        let at = mc_math::DVec3::ZERO;
+        let vanilla = client.hand_fov(at, 0.0);
+        assert_eq!(vanilla, mc_render::frame::HAND_FOV, "not zoomed");
+
+        client.m3.zoom.drive(true, 0.004);
+        let divisor = client.m3.zoom.divisor;
+        assert!(divisor > 1.0, "zoomed");
+        assert!(!client.m3.zoom.hides_hand(), "shown");
+        assert_eq!(client.hand_fov(at, 0.0), vanilla / divisor);
+        assert_eq!(
+            client.zoom_fov(1.0),
+            1.0 / divisor,
+            "the world zooms by the same divisor"
+        );
+
+        client.m3.zoom.drive(false, 0.004);
+        assert_eq!(client.hand_fov(at, 0.0), vanilla, "released");
     }
 
     /// While a replay is watched, Ctrl and Shift steer its free camera
