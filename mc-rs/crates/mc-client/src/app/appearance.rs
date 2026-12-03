@@ -823,12 +823,9 @@ pub struct ProfileTextures {
 /// signature is deliberately kept at that security seam rather than making this parser guess.
 #[must_use]
 pub fn decode_textures_property(value: &str) -> Option<ProfileTextures> {
-    use base64::Engine as _;
-
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value.trim())
-        .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    // java: authlib's lenient base64 and Gson's lenient `fromJson`: plugin-made heads often have
+    // wrapped values or unquoted keys (`{textures:{SKIN:{url:"..."}}}`), and vanilla shows them.
+    let json = mc_ui::textures_property::decode_json(value)?;
     let textures = json.get("textures")?;
     let skin = textures.get("SKIN");
     let decoded = ProfileTextures {
@@ -3153,6 +3150,62 @@ mod tests {
         let decoded = decode_textures_property(&plain).unwrap();
         assert_eq!(decoded.model, mc_render::entity::SkinModel::Classic);
         assert_eq!(decoded.cape_url, None);
+    }
+
+    /// A head with unquoted keys, as head plugins write them: vanilla's lenient reader takes it.
+    #[test]
+    fn a_textures_property_with_unquoted_keys_still_decodes() {
+        // A real server's golden head.
+        let head = "e3RleHR1cmVzOntTS0lOOnt1cmw6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1\
+                    cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIz\
+                    MTVmNDkyOSJ9fX0=";
+        let decoded = decode_textures_property(head).expect("lenient payload");
+        assert_eq!(
+            decoded.skin_url.as_deref(),
+            Some(
+                "http://textures.minecraft.net/texture/\
+                 4e5b308a1eb5caa97e5fb257b2d9e1861fdef15161d50a1f46f22315f4929"
+            )
+        );
+    }
+
+    /// The same head with its value wrapped every 76 characters and unpadded, as plugins write it.
+    #[test]
+    fn a_wrapped_unpadded_textures_value_still_decodes() {
+        let head = "e3RleHR1cmVzOntTS0lOOnt1cmw6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1
+                    cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIz
+                    MTVmNDkyOSJ9fX0";
+        let decoded = decode_textures_property(head).expect("lenient base64");
+        assert!(decoded
+            .skin_url
+            .is_some_and(|url| url
+                .ends_with("/4e5b308a1eb5caa97e5fb257b2d9e1861fdef15161d50a1f46f22315f4929")));
+    }
+
+    #[test]
+    fn lenient_json_becomes_strict_json() {
+        let strict = |text: &str| {
+            serde_json::from_str::<serde_json::Value>(
+                &mc_ui::textures_property::lenient_json_to_strict(text).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            strict("{a:1, b:true, c:null, d:word, e:'its', f=>2; g=x # note\n}"),
+            serde_json::json!({"a":1,"b":true,"c":null,"d":"word","e":"its","f":2,"g":"x"})
+        );
+        assert_eq!(
+            strict(r#"{'k':"v\"q", /* c */ n: -15}"#),
+            serde_json::json!({"k":"v\"q","n":-15})
+        );
+        assert_eq!(
+            mc_ui::textures_property::lenient_json_to_strict(r#"{"open"#),
+            None
+        );
+        assert_eq!(
+            mc_ui::textures_property::lenient_json_to_strict("{a:/* open"),
+            None
+        );
     }
 
     /// A proxy that rewrites the tab list can send anything at all here; none of it may panic.

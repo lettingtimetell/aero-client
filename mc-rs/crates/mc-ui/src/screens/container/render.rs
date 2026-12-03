@@ -315,12 +315,8 @@ fn builtin_tile_item_from_stack_for_model(
 /// Keep the authlib host gate in lockstep with `app::appearance::decode_textures_property`: a
 /// malformed/off-domain property is a fallback skin, never a reason to fetch an arbitrary URL.
 fn decode_profile_textures(value: &str) -> Option<(Option<String>, mc_render::entity::SkinModel)> {
-    use base64::Engine as _;
-
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value.trim())
-        .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    // java: authlib's lenient base64 and Gson's lenient `fromJson`, as the world's heads read it.
+    let json = crate::textures_property::decode_json(value)?;
     let textures = json.get("textures")?;
     let skin_url = textures
         .get("SKIN")

@@ -414,7 +414,19 @@ fn skull_profile_textures(
         Some(value) => SKULL_TEXTURES.with(|memo| {
             memo.borrow_mut().with(
                 value,
-                super::appearance::decode_textures_property,
+                |value| {
+                    let decoded = super::appearance::decode_textures_property(value);
+                    // Once per distinct value (the memo): what a head that falls back to the
+                    // default skin actually carries.
+                    match &decoded {
+                        None => tracing::debug!(value, "player head textures value did not decode"),
+                        Some(textures) => tracing::debug!(
+                            skin = ?textures.skin_url,
+                            "player head textures value decoded"
+                        ),
+                    }
+                    decoded
+                },
                 |textures| {
                     let model = textures
                         .as_ref()
@@ -452,6 +464,15 @@ fn player_skull_owner_from_parts(parts: HeadProfileParts<'_>) -> BuiltinSkullOwn
         // `OfflinePlayer:<name>` before selecting the default Steve/Alex sheet.
         let offline_id = mc_auth::offline::offline_uuid(parts.name);
         let fallback = mc_render::entity::SkinModel::default_for_uuid(offline_id.as_u128());
+        // java: `NBTUtil.readGameProfileFromNBT` reads `Properties` whether or not `Id` is there
+        // (or parses), and `TileEntitySkullRenderer` asks `SkinManager.loadSkinFromCache` for
+        // that profile's textures first; the name-derived UUID only picks the fallback sheet.
+        // Plugin-made heads (a name and a texture, no id) depend on it.
+        let textures = skull_profile_textures(parts.textures, fallback);
+        if let Some((cache_key, url)) = &textures.skin {
+            mc_render::entity::skin::request_shared_skin(cache_key, url, textures.model);
+            return BuiltinSkullOwner::new(cache_key.as_str(), textures.model, fallback);
+        }
         return BuiltinSkullOwner::legacy(parts.name, fallback);
     };
     let fallback = mc_render::entity::SkinModel::default_for_uuid(id.as_u128());
@@ -5003,6 +5024,46 @@ mod tests {
             panic!("valid SkullOwner changed family after cache completion");
         };
         assert_eq!(ready_owner.texture_key(), owner.cache_key);
+    }
+
+    /// A plugin-made head: a name and a texture but no `Id` (here the real golden head value,
+    /// with its unquoted JSON keys). Vanilla still draws its texture; only the fallback sheet
+    /// comes from the name.
+    #[test]
+    fn a_player_skull_without_an_id_still_uses_its_texture() {
+        let value = "e3RleHR1cmVzOntTS0lOOnt1cmw6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1\
+                     cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIz\
+                     MTVmNDkyOSJ9fX0=";
+        let mut property = NbtCompound::new();
+        property.insert("Value", Nbt::String(value.to_owned()));
+        let mut properties = NbtCompound::new();
+        properties.insert("textures", Nbt::list(vec![Nbt::Compound(property)]));
+        let mut owner = NbtCompound::new();
+        owner.insert("Name", Nbt::String("Golden Head".to_owned()));
+        owner.insert("Properties", Nbt::Compound(properties));
+        let mut root = NbtCompound::new();
+        root.insert("SkullOwner", Nbt::Compound(owner));
+        let mut stack = item_stack(SKULL_ITEM_ID, 3);
+        stack.nbt = Some(root);
+
+        let item = builtin_tile_item_from_stack(&stack).expect("player skull route");
+        let BuiltinTileItem::PlayerSkull { owner, .. } = &item else {
+            panic!("a named SkullOwner stays a player skull");
+        };
+        assert_eq!(
+            Some(owner.cache_key.clone()),
+            crate::app::appearance::skin_texture_key_for_url(
+                "http://textures.minecraft.net/texture/\
+                 4e5b308a1eb5caa97e5fb257b2d9e1861fdef15161d50a1f46f22315f4929"
+            ),
+            "the head's own texture, not the name's default"
+        );
+        assert_eq!(owner.legacy_name, None);
+        let offline = mc_auth::offline::offline_uuid("Golden Head");
+        assert_eq!(
+            owner.fallback_model,
+            mc_render::entity::SkinModel::default_for_uuid(offline.as_u128())
+        );
     }
 
     /// <<W18-PA:skull-descriptor>> The client's head path goes through the shared
