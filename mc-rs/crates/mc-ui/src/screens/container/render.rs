@@ -274,7 +274,7 @@ thread_local! {
 /// chest; an ordinary/missing model must remain on the normal model path.  The model-aware helper
 /// keeps that distinction local to the GUI caller.
 #[must_use]
-fn builtin_tile_item_from_stack_for_model(
+pub(super) fn builtin_tile_item_from_stack_for_model(
     stack: &ItemStack,
     model: &BakedModel,
 ) -> Option<BuiltinTileItem> {
@@ -1319,7 +1319,7 @@ fn draw_builtin_tile_item_at_z_level(
     item_render_z_level: f32,
 ) -> bool {
     let props = stack_ext::props(stack);
-    let model = mc_assets::item_model_override_for(props.id, stack.damage).model;
+    let model = stack_ext::item_model(props.id, stack, None);
     let parent = builtin_gui_parent(model);
     let mut entity_vertices = Vec::new();
     let Some(texture_path) = draw.with_builtin_tile_models(|models| {
@@ -1386,6 +1386,69 @@ fn draw_builtin_tile_item_at_z_level(
         );
     });
     true
+}
+
+/// Item Renderer's "Glint on tile entity items": both foil passes over the skull icon
+/// [`draw_builtin_tile_item_at_z_level`] draws, triangle for triangle at the same depths.
+fn draw_builtin_tile_item_glint_at_z_level(
+    draw: &mut DrawList,
+    x: i32,
+    y: i32,
+    stack: &ItemStack,
+    item: &BuiltinTileItem,
+    item_render_z_level: f32,
+) {
+    static GLINT_TEXTURE_KEY: std::sync::LazyLock<UiTexture> =
+        std::sync::LazyLock::new(|| UiTexture::gui(ENCHANTED_ITEM_GLINT_TEXTURE));
+    let props = stack_ext::props(stack);
+    let model = stack_ext::item_model(props.id, stack, None);
+    let parent = builtin_gui_parent(model);
+    let mut entity_vertices = Vec::new();
+    if draw
+        .with_builtin_tile_models(|models| {
+            models.emit_builtin_item(item, parent, &mut entity_vertices)
+        })
+        .is_none()
+    {
+        return;
+    }
+    let system_time_ms = glint_system_time_ms();
+    let texture: &UiTexture = &GLINT_TEXTURE_KEY;
+    // As every item foil: `GL_EQUAL` against the skull's own depth, inside the alpha test.
+    draw.with_alpha_test(|draw| {
+        draw.with_item_depth(
+            gui_item_depth_at_z_level(0.0, item_render_z_level),
+            |draw| {
+                draw.with_render_state(UiDepth::Equal, UiCull::None, |draw| {
+                    for pass in 0..2 {
+                        for triangle in entity_vertices.chunks_exact(3) {
+                            let points = core::array::from_fn(|index| {
+                                let point = Vec3::from(triangle[index].pos);
+                                [x as f32 + 8.0 + point.x, y as f32 + 8.0 + point.y]
+                            });
+                            let depth = core::array::from_fn(|index| {
+                                gui_item_depth_at_z_level(
+                                    Vec3::from(triangle[index].pos).z,
+                                    item_render_z_level,
+                                )
+                            });
+                            let uv = core::array::from_fn(|index| {
+                                item_glint_uv(triangle[index].uv, system_time_ms, pass)
+                            });
+                            draw.triangle_with_blend_depth(
+                                texture,
+                                UiBlend::Glint,
+                                depth,
+                                points,
+                                uv,
+                                [GLINT_COLOR; 3],
+                            );
+                        }
+                    }
+                });
+            },
+        );
+    });
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1805,7 +1868,7 @@ pub fn draw_item_icon_parts_at_z_level(
     draw.with_item_depth(
         gui_item_depth_at_z_level(0.0, item_render_z_level),
         |draw| {
-            let model = mc_assets::item_model_override_for(props.id, stack.damage).model;
+            let model = stack_ext::item_model(props.id, stack, None);
             if let Some(item) = builtin_tile_item_from_stack_for_model(stack, model) {
                 // `RenderItem.renderItem`'s builtin branch does not run `renderEffect`; the tile entity
                 // is the complete icon, so do not send an empty-model foil pass afterwards.
@@ -1817,6 +1880,20 @@ pub fn draw_item_icon_parts_at_z_level(
                         stack,
                         &item,
                         base,
+                        item_render_z_level,
+                    );
+                }
+                // Item Renderer's "Glint on tile entity items" is the one exception.
+                if parts != ItemIconParts::Model
+                    && mc_render::entity::item::tile_item_glint(&item)
+                    && has_gui_effect(stack)
+                {
+                    draw_builtin_tile_item_glint_at_z_level(
+                        draw,
+                        x,
+                        y,
+                        stack,
+                        &item,
                         item_render_z_level,
                     );
                 }
@@ -2104,7 +2181,7 @@ pub fn draw_item_in_slot_with_map_data_at_z_level(
     draw.with_item_depth(
         gui_item_depth_at_z_level(0.0, item_render_z_level),
         |draw| {
-            let model = mc_assets::item_model_override_for(props.id, stack.damage).model;
+            let model = stack_ext::item_model(props.id, stack, None);
             if let Some(item) = builtin_tile_item_from_stack_for_model(stack, model) {
                 // The builtin renderer owns its complete icon (including banners' layered texture), and
                 // vanilla does not run the baked-model glint branch for it.
@@ -2117,6 +2194,17 @@ pub fn draw_item_in_slot_with_map_data_at_z_level(
                     [1.0; 4],
                     item_render_z_level,
                 );
+                // Item Renderer's "Glint on tile entity items", as in the icon path.
+                if mc_render::entity::item::tile_item_glint(&item) && has_gui_effect(stack) {
+                    draw_builtin_tile_item_glint_at_z_level(
+                        draw,
+                        x,
+                        y,
+                        stack,
+                        &item,
+                        item_render_z_level,
+                    );
+                }
             } else {
                 let gui_3d = model_uses_gui_3d(model);
                 // The edge-on side quads of a flat model, when the list culls them
@@ -2569,6 +2657,100 @@ mod tests {
             UiTexture::gui(&owner.cache_key)
         );
         assert_eq!(ready_draw.builtin_tile_items(), &[descriptor]);
+    }
+
+    /// Item Renderer's "Glint on tile entity items": an enchanted skull or chest icon gets both
+    /// foil passes, as an equal-depth glint batch after the item; an unenchanted one, or the
+    /// option off, none.
+    #[test]
+    fn tile_item_glint_draws_an_equal_depth_foil_over_enchanted_tile_items_only() {
+        let mut enchanted = stack("skull", 1);
+        let mut entry = NbtCompound::new();
+        entry.insert("id", Nbt::Short(0));
+        entry.insert("lvl", Nbt::Short(1));
+        let mut root = NbtCompound::new();
+        root.insert("ench", Nbt::list(vec![Nbt::Compound(entry)]));
+        enchanted.nbt = Some(root);
+        let plain = stack("skull", 1);
+        let glint_batches = |skull: &ItemStack| {
+            let mut draw = DrawList::new();
+            draw_item_icon_tinted(
+                &mut draw,
+                &UiTexture::gui("textures/atlas/blocks.png"),
+                0,
+                0,
+                skull,
+                0xFFFF_FFFF,
+            );
+            draw.batches()
+                .iter()
+                .filter(|batch| batch.blend == UiBlend::Glint)
+                .map(|batch| (batch.texture.clone(), batch.depth))
+                .collect::<Vec<_>>()
+        };
+        let mut chest = stack("chest", 1);
+        chest.nbt = enchanted.nbt.clone();
+        mc_render::entity::item::set_tile_item_glint(true);
+        let on = glint_batches(&enchanted);
+        let on_chest = glint_batches(&chest);
+        let on_plain = glint_batches(&plain);
+        mc_render::entity::item::set_tile_item_glint(false);
+        let off = glint_batches(&enchanted);
+        assert_eq!(
+            on,
+            [(UiTexture::gui(ENCHANTED_ITEM_GLINT_TEXTURE), UiDepth::Equal)]
+        );
+        assert_eq!(on_chest, on, "a chest glints like a skull");
+        // A plugin's textured head with its enchantments hidden, as a server menu builds it.
+        let mut head = stack("skull", 1);
+        head.damage = 3;
+        let mut property = NbtCompound::new();
+        property.insert(
+            "Value",
+            Nbt::String(
+                "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1\
+                 cmUvZDI0YjZkOTVjODY3MmM4NjRkNzZkYzQxOTI2MjQ4MTZmYmIxMTg1ZTg3Yjc4ZjhmMmJiNjg4YTI0\
+                 ZTFlIn19fQ=="
+                    .to_owned(),
+            ),
+        );
+        let mut properties = NbtCompound::new();
+        properties.insert("textures", Nbt::list(vec![Nbt::Compound(property)]));
+        let mut owner = NbtCompound::new();
+        owner.insert(
+            "Id",
+            Nbt::String("0f6c4a52-6c3c-4b51-9d0e-3f1c2b7a9e11".to_owned()),
+        );
+        owner.insert("Properties", Nbt::Compound(properties));
+        let mut head_root = enchanted.nbt.clone().unwrap();
+        head_root.insert("SkullOwner", Nbt::Compound(owner));
+        head_root.insert("HideFlags", Nbt::Int(3));
+        head.nbt = Some(head_root);
+        mc_render::entity::item::set_tile_item_glint(true);
+        let on_head = glint_batches(&head);
+        assert_eq!(on_head, on, "a textured player head glints like a skull");
+        // Container slots draw through the full slot renderer, not the icon path.
+        let mut font = crate::widget::test_support::uniform_font();
+        for item in [&chest, &head] {
+            let mut draw = DrawList::new();
+            draw_item_in_slot(
+                &mut draw,
+                &UiTexture::gui("textures/atlas/blocks.png"),
+                &mut font,
+                0,
+                0,
+                item,
+            );
+            let slot = draw
+                .batches()
+                .iter()
+                .filter(|batch| batch.blend == UiBlend::Glint)
+                .map(|batch| (batch.texture.clone(), batch.depth))
+                .collect::<Vec<_>>();
+            assert_eq!(slot, on, "a slot glints like an icon");
+        }
+        assert!(on_plain.is_empty(), "no enchantment, no glint");
+        assert!(off.is_empty(), "vanilla: builtin items never glint");
     }
 
     #[test]

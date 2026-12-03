@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 68] = [
+pub static ALL: [&ModDescriptor; 69] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -25,6 +25,7 @@ pub static ALL: [&ModDescriptor; 68] = [
     &mods::hitboxes::DESCRIPTOR,
     &mods::stuck_arrows::DESCRIPTOR,
     &mods::shiny_pots::DESCRIPTOR,
+    &mods::item_renderer::DESCRIPTOR,
     &mods::particles::DESCRIPTOR,
     &mods::fullbright::DESCRIPTOR,
     &mods::connected_textures::DESCRIPTOR,

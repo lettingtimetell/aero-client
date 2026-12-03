@@ -51,6 +51,7 @@
 
 pub mod atlas;
 pub mod cache;
+pub mod cit;
 // Connected textures.
 pub mod ctm;
 // Resource-pack custom sky layers.

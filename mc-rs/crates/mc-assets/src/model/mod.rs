@@ -9,6 +9,7 @@
 mod bake;
 pub mod blockmodel;
 pub mod blockstate;
+mod cit_bake;
 pub mod facebakery;
 mod item;
 pub mod state_mapper;
@@ -31,8 +32,17 @@ pub use item::{
     item_model_for, item_model_for_damage, item_model_for_variant, item_model_override_for,
     item_model_override_for_variant, ItemModelOverride, ItemModelProperty,
 };
+// Custom item textures.
+pub use bake::{bake_all_with_extras, cit_table, BakeExtras};
+pub use cit_bake::{
+    armor_texture_for_stack, custom_items_table, item_model_for_stack,
+    item_model_override_for_stack, show_custom_items, CitTable,
+};
 // 1.7 Animations' "1.7 item edges".
 pub use item::{bake_generated_layer_17, OLD_ITEM_EMPTY_ALPHA};
+// Item Renderer's "Seal item edges".
+pub use bake::sprite_frames_at_uv;
+pub use item::bake_generated_layer_closed;
 pub use transforms::{ItemCameraTransforms, ItemTransform, TransformType};
 
 use std::sync::atomic::{AtomicU64, Ordering};

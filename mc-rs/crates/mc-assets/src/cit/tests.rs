@@ -1,0 +1,379 @@
+use mc_nbt::{Nbt, NbtCompound};
+
+use super::*;
+
+fn item(name: &str) -> ItemId {
+    mc_data::item_by_name(name).expect("a 1.8.9 item")
+}
+
+fn stack(name: &str, damage: i16, count: i32) -> CitStack<'static> {
+    CitStack {
+        item: item(name),
+        damage,
+        count,
+        nbt: None,
+    }
+}
+
+fn file_of(rules: &CitRules, index: Option<u32>) -> Option<&str> {
+    index.map(|index| rules.rule(index).file.as_str())
+}
+
+fn enchanted(entries: &[(i16, i16)]) -> NbtCompound {
+    let list = entries
+        .iter()
+        .map(|(id, lvl)| {
+            let mut entry = NbtCompound::new();
+            entry.insert("id", Nbt::Short(*id));
+            entry.insert("lvl", Nbt::Short(*lvl));
+            Nbt::Compound(entry)
+        })
+        .collect();
+    let mut root = NbtCompound::new();
+    root.insert("ench", Nbt::list(list));
+    root
+}
+
+#[test]
+fn ranges_lists_open_ends_and_negatives() {
+    assert_eq!(
+        parse_ranges("1 3 5-9 12-", 20),
+        Some(vec![(1, 1), (3, 3), (5, 9), (12, 20)])
+    );
+    assert_eq!(parse_ranges("(-9)-(-5)", 20), Some(vec![(-9, -5)]));
+    assert_eq!(parse_ranges("9-5", 20), Some(vec![(5, 9)]));
+    assert_eq!(parse_ranges("", 20), None);
+    assert_eq!(parse_ranges("x", 20), None);
+}
+
+#[test]
+fn legacy_keys_and_stack_sizes_pick_the_texture_by_count() {
+    // An older pack's spelling: `matchItems` and `tile`, texture beside the rule file.
+    let rules = CitRules::from_texts(&[
+        (
+            "mcpatcher/cit/pearl/pearl_2.properties",
+            "matchItems=ender_pearl\nstackSize=2\ntile=pearl_2\n",
+        ),
+        (
+            "mcpatcher/cit/pearl/pearl_3+.properties",
+            "matchItems=ender_pearl\nstackSize=3-64\ntile=pearl_3+\n",
+        ),
+    ]);
+    assert_eq!(rules.rules().len(), 2);
+    let pick = |count| file_of(&rules, rules.item_rule(&stack("ender_pearl", 0, count)));
+    assert_eq!(pick(1), None);
+    assert_eq!(pick(2), Some("mcpatcher/cit/pearl/pearl_2.properties"));
+    assert_eq!(pick(16), Some("mcpatcher/cit/pearl/pearl_3+.properties"));
+    let rule = rules.rule(rules.item_rule(&stack("ender_pearl", 0, 2)).unwrap());
+    assert_eq!(
+        rule.texture.as_ref().map(|t| t.path.as_str()),
+        Some("mcpatcher/cit/pearl/pearl_2")
+    );
+    // Another item never consults them.
+    assert!(!rules.has_rules_for(CitKind::Item, item("snowball")));
+    assert_eq!(rules.item_rule(&stack("snowball", 0, 2)), None);
+}
+
+#[test]
+fn a_repeated_key_keeps_its_last_value_and_masks_apply() {
+    // `damage` twice: the last wins (16417 = splash Regeneration II), read through the mask.
+    let rules = CitRules::from_texts(&[(
+        "mcpatcher/cit/my potions/regen.properties",
+        "type=item\nitems=potion\ndamage=1-\ntexture.potion_bottle_splash=bottle\n\
+         texture.potion_overlay=overlay\ndamage=16417\ndamageMask=16447\nweight=10\n",
+    )]);
+    let rule_for = |damage| rules.item_rule(&stack("potion", damage, 1));
+    assert!(rule_for(16417).is_some(), "splash Regeneration II");
+    assert!(
+        rule_for(16417 | 8192).is_some(),
+        "an inert bit outside the mask"
+    );
+    assert!(rule_for(16385).is_none(), "splash Regeneration I");
+    assert!(rule_for(8225).is_none(), "drinkable Regeneration II");
+    let rule = rules.rule(rule_for(16417).unwrap());
+    assert_eq!(
+        rule.texture_for("potion_bottle_splash")
+            .map(|t| t.path.as_str()),
+        Some("mcpatcher/cit/my potions/bottle")
+    );
+    assert_eq!(
+        rule.texture_for("potion_overlay").map(|t| t.path.as_str()),
+        Some("mcpatcher/cit/my potions/overlay")
+    );
+    assert_eq!(rule.weight, 10);
+}
+
+#[test]
+fn weight_then_pack_then_file_order_pick_one_rule() {
+    let rules = CitRules::from_texts(&[
+        (
+            "optifine/cit/b.properties",
+            "items=diamond_sword\ntexture=b\n",
+        ),
+        (
+            "optifine/cit/a.properties",
+            "items=diamond_sword\ntexture=a\n",
+        ),
+        (
+            "optifine/cit/heavy.properties",
+            "items=diamond_sword\ntexture=h\nweight=5\nstackSize=2\n",
+        ),
+    ]);
+    let pick = |count| file_of(&rules, rules.item_rule(&stack("diamond_sword", 0, count)));
+    assert_eq!(pick(1), Some("optifine/cit/a.properties"));
+    assert_eq!(pick(2), Some("optifine/cit/heavy.properties"));
+}
+
+#[test]
+fn damage_percent_enchantments_and_names() {
+    let mut named = NbtCompound::new();
+    let mut display = NbtCompound::new();
+    display.insert("Name", Nbt::String("§6Excalibur".into()));
+    named.insert("display", Nbt::Compound(display));
+
+    let rules = CitRules::from_texts(&[
+        (
+            "optifine/cit/worn.properties",
+            "items=iron_sword\ndamage=50-100%\ntexture=worn\n",
+        ),
+        (
+            "optifine/cit/sharp.properties",
+            "items=iron_sword\nenchantments=sharpness\nenchantmentLevels=5-\ntexture=sharp\n",
+        ),
+        (
+            "optifine/cit/excalibur.properties",
+            "items=iron_sword\nnbt.display.Name=ipattern:excal*\n",
+        ),
+    ]);
+    let max = i16::try_from(mc_data::item_props(item("iron_sword")).max_damage).unwrap();
+    let pick = |damage, nbt: Option<&NbtCompound>| {
+        file_of(
+            &rules,
+            rules.item_rule(&CitStack {
+                item: item("iron_sword"),
+                damage,
+                count: 1,
+                nbt,
+            }),
+        )
+        .map(str::to_owned)
+    };
+    assert_eq!(pick(0, None), None);
+    assert_eq!(
+        pick(max / 2 + 1, None).as_deref(),
+        Some("optifine/cit/worn.properties")
+    );
+    let sharp5 = enchanted(&[(16, 5)]);
+    let sharp4 = enchanted(&[(16, 4)]);
+    assert_eq!(
+        pick(0, Some(&sharp5)).as_deref(),
+        Some("optifine/cit/sharp.properties")
+    );
+    assert_eq!(pick(0, Some(&sharp4)), None);
+    assert_eq!(
+        pick(0, Some(&named)).as_deref(),
+        Some("optifine/cit/excalibur.properties")
+    );
+    // The unnamed texture is the file's own name.
+    let excalibur = rules
+        .rules()
+        .iter()
+        .find(|rule| rule.file.ends_with("excalibur.properties"))
+        .unwrap();
+    assert_eq!(
+        excalibur.texture.as_ref().map(|t| t.path.as_str()),
+        Some("optifine/cit/excalibur")
+    );
+}
+
+#[test]
+fn rules_for_items_1_8_9_lacks_or_the_off_hand_never_apply() {
+    let rules = CitRules::from_texts(&[
+        (
+            "optifine/cit/wings.properties",
+            "type=elytra\nitems=elytra\ntexture=w\n",
+        ),
+        (
+            "optifine/cit/shield.properties",
+            "items=shield\ntexture=s\n",
+        ),
+        (
+            "optifine/cit/off.properties",
+            "items=stick\nhand=off\ntexture=o\n",
+        ),
+    ]);
+    assert_eq!(rules.rules().len(), 1, "only the off-hand rule parses");
+    assert_eq!(rules.item_rule(&stack("stick", 0, 1)), None);
+}
+
+#[test]
+fn enchantment_glint_rules_and_pack_settings_are_skipped() {
+    let rules = CitRules::from_texts(&[
+        (
+            "optifine/cit/cit.properties",
+            "method=layered\nuseGlint=false\n",
+        ),
+        (
+            "optifine/cit/sharp.properties",
+            "type=enchantment\nenchantmentIDs=sharpness\ntexture=sharp\n",
+        ),
+        ("optifine/cit/stick.properties", "items=stick\ntexture=s\n"),
+    ]);
+    assert_eq!(rules.rules().len(), 1, "only the item rule loads");
+    assert!(rules.item_rule(&stack("stick", 0, 1)).is_some());
+}
+
+#[test]
+fn potion_shortcut_names_follow_1_8_9_potions() {
+    assert_eq!(potion_shortcut_name(0), "water");
+    assert_eq!(potion_shortcut_name(8193), "regeneration");
+    assert_eq!(potion_shortcut_name(16385), "regeneration");
+    assert_eq!(potion_shortcut_name(8194), "movespeed");
+    assert_eq!(potion_shortcut_name(8195), "fireresistance");
+    assert_eq!(potion_shortcut_name(8229), "heal");
+    assert_eq!(potion_shortcut_name(16), "awkward");
+    assert_eq!(potion_shortcut_name(32), "thick");
+    assert_eq!(potion_shortcut_name(8192), "mundane");
+
+    let listing: Vec<(String, &'static str)> = [
+        "optifine/cit/potion/normal/regeneration.png",
+        "optifine/cit/potion/splash/regeneration.png",
+        "optifine/cit/potion/normal/water.png",
+        "optifine/cit/potion/normal/empty.png",
+        "optifine/cit/potion/normal/other.png",
+    ]
+    .iter()
+    .map(|p| ((*p).to_owned(), "optifine/cit/"))
+    .collect();
+    let mut rules = CitRules {
+        rules: potion_shortcuts(0, &listing),
+        ..CitRules::default()
+    };
+    rules.build_index();
+    let pick = |name: &str, damage| file_of(&rules, rules.item_rule(&stack(name, damage, 1)));
+    assert_eq!(
+        pick("potion", 8193),
+        Some("optifine/cit/potion/normal/regeneration.png")
+    );
+    assert_eq!(
+        pick("potion", 8257),
+        Some("optifine/cit/potion/normal/regeneration.png")
+    );
+    assert_eq!(
+        pick("potion", 16417),
+        Some("optifine/cit/potion/splash/regeneration.png")
+    );
+    assert_eq!(
+        pick("potion", 0),
+        Some("optifine/cit/potion/normal/water.png")
+    );
+    assert_eq!(
+        pick("potion", 8194),
+        Some("optifine/cit/potion/normal/other.png")
+    );
+    assert_eq!(pick("potion", 16386), None, "no splash/other.png");
+    assert_eq!(
+        pick("glass_bottle", 0),
+        Some("optifine/cit/potion/normal/empty.png")
+    );
+
+    // A rule file of the same weight wins over a shortcut.
+    let mut with_file = CitRules::from_texts(&[(
+        "optifine/cit/regen.properties",
+        "items=potion\ndamage=8193\ntexture=r\n",
+    )]);
+    with_file.rules.extend(potion_shortcuts(0, &listing));
+    with_file.build_index();
+    assert_eq!(
+        file_of(&with_file, with_file.item_rule(&stack("potion", 8193, 1))),
+        Some("optifine/cit/regen.properties")
+    );
+}
+
+#[test]
+fn texture_paths_resolve_like_the_format_says() {
+    let present = [
+        "optifine/cit/swords/blade.png",
+        "optifine/cit/shared.png",
+        "optifine/glow.png",
+        "textures/items/custom_sword.png",
+        "models/item/fancy.json",
+        "optifine/cit/swords/local.json",
+    ];
+    let exists = |path: &str| present.contains(&path);
+    let dir = "optifine/cit/swords/";
+    let root = "optifine/cit/";
+    let texture = |value| resolve(value, dir, root, ".png", &exists).map(|l| l.path);
+    let model = |value| resolve(value, dir, root, ".json", &exists).map(|l| l.path);
+    assert_eq!(
+        texture("blade").as_deref(),
+        Some("optifine/cit/swords/blade")
+    );
+    assert_eq!(
+        texture("blade.png").as_deref(),
+        Some("optifine/cit/swords/blade")
+    );
+    assert_eq!(
+        texture("./blade").as_deref(),
+        Some("optifine/cit/swords/blade")
+    );
+    assert_eq!(texture("shared").as_deref(), Some("optifine/cit/shared"));
+    assert_eq!(texture("~/glow").as_deref(), Some("optifine/glow"));
+    assert_eq!(
+        texture("textures/items/custom_sword").as_deref(),
+        Some("textures/items/custom_sword")
+    );
+    assert_eq!(
+        texture("minecraft:optifine/glow").as_deref(),
+        Some("optifine/glow")
+    );
+    assert_eq!(texture("../escape"), None);
+    assert_eq!(texture("missing"), None);
+    assert_eq!(model("item/fancy").as_deref(), Some("models/item/fancy"));
+    assert_eq!(
+        model("./local").as_deref(),
+        Some("optifine/cit/swords/local")
+    );
+}
+
+/// A real pack folder (or several, `;`-separated, highest priority first): every rule file
+/// must parse, and each must name a texture or model that exists.
+/// `MC_CIT_PACKS=<dir>[;<dir>...]`; skipped when unset.
+#[test]
+fn real_packs_load_without_skipped_rules() {
+    let Ok(dirs) = std::env::var("MC_CIT_PACKS") else {
+        eprintln!("skip: MC_CIT_PACKS is not set");
+        return;
+    };
+    let mut rm = ResourceManager::new();
+    for dir in dirs.split(';').rev() {
+        rm.push_pack(Box::new(
+            crate::FolderResourcePack::open(std::path::Path::new(dir)).expect("open the pack"),
+        ));
+    }
+    let rules = CitRules::load(&rm);
+    let files: usize = rm
+        .list_files_by_pack("minecraft", "mcpatcher/cit/")
+        .into_iter()
+        .chain(rm.list_files_by_pack("minecraft", "optifine/cit/"))
+        .flatten()
+        .filter(|path| path.ends_with(".properties") && !path.ends_with("/cit.properties"))
+        .count();
+    for rule in rules.rules() {
+        eprintln!(
+            "{}: {:?} items {:?} weight {} texture {:?} textures {:?}",
+            rule.file,
+            rule.kind,
+            rule.items,
+            rule.weight,
+            rule.texture.as_ref().map(|t| &t.path),
+            rule.textures
+        );
+    }
+    let from_files = rules
+        .rules()
+        .iter()
+        .filter(|rule| !rule.potion_shortcut)
+        .count();
+    assert_eq!(from_files, files, "every rule file parsed");
+}

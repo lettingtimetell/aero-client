@@ -530,31 +530,32 @@ impl PlayerPreviewRenderer {
                 continue;
             }
             let material_name = armor_material_name(material);
+            // Item Renderer's "Custom item textures": a pack's armor rule may swap the sheet.
+            let cit = super::stack_ext::cit_stack(mc_data::ItemId(id), stack);
+            let sheet = |overlay: Option<&str>| {
+                let vanilla = armor_texture(material_name, slot, overlay);
+                match mc_assets::model::armor_texture_for_stack(&cit, &vanilla)
+                    .and_then(|key| mc_assets::ResourceLocation::parse(key).ok())
+                {
+                    Some(custom) => UiTexture::Resource(custom),
+                    None => UiTexture::gui(&vanilla),
+                }
+            };
             if material == mc_data::ArmorMaterial::Leather {
                 let dye = crate::widget::draw::unpack_argb(
                     0xFF00_0000 | super::render::item_quad_color_rgb(stack, Some(0)),
                 );
                 let mut dyed = armour.clone();
                 mc_render::entity::tint(&mut dyed, dye);
+                draw_sorted_triangles_with_blend(d, &sheet(None), UiBlend::Alpha, &dyed);
                 draw_sorted_triangles_with_blend(
                     d,
-                    &UiTexture::gui(&armor_texture(material_name, slot, None)),
-                    UiBlend::Alpha,
-                    &dyed,
-                );
-                draw_sorted_triangles_with_blend(
-                    d,
-                    &UiTexture::gui(&armor_texture(material_name, slot, Some("overlay"))),
+                    &sheet(Some("overlay")),
                     UiBlend::Alpha,
                     &armour,
                 );
             } else {
-                draw_sorted_triangles_with_blend(
-                    d,
-                    &UiTexture::gui(&armor_texture(material_name, slot, None)),
-                    UiBlend::Alpha,
-                    &armour,
-                );
+                draw_sorted_triangles_with_blend(d, &sheet(None), UiBlend::Alpha, &armour);
             }
             if super::tooltip::is_item_enchanted(stack) {
                 let mut glint = Vec::new();
@@ -583,8 +584,20 @@ impl PlayerPreviewRenderer {
                     is_full_block,
                     params.entity.sneaking,
                 ) {
-                    let model = mc_assets::item_model_for_damage(item, stack.damage);
-                    let matrix = matrix
+                    let model = super::stack_ext::item_model(item, stack, None);
+                    // A chest, banner or skull is drawn by the tile-entity item renderer, as in
+                    // the world (`TileEntityItemStackRenderer`), not from its empty baked model.
+                    if let Some(builtin) =
+                        super::render::builtin_tile_item_from_stack_for_model(stack, model)
+                    {
+                        let matrix = matrix
+                            * mc_render::entity::objects::item_renderer_display_transform(
+                                model.gui_3d,
+                                &model.transforms.third_person,
+                            );
+                        draw_builtin_item(d, stack, &builtin, matrix);
+                    } else {
+                        let matrix = matrix
                         // java: `LayerHeldItem` enters `ItemRenderer.renderItem`, which
                         // contributes the context display transform, the GUI-3D/flat branch,
                         // and RenderItem's unconditional common half-scale before the baked
@@ -595,25 +608,26 @@ impl PlayerPreviewRenderer {
                             model.gui_3d,
                             &model.transforms.third_person,
                         );
-                    let mut held = Vec::new();
-                    emit_baked_model_tinted(model, matrix, &mut held, |tint| {
-                        super::render::item_quad_color_rgb(stack, Some(tint))
-                    });
-                    draw_sorted_triangles_with_blend(d, atlas, UiBlend::Alpha, &held);
-                    if super::tooltip::is_item_enchanted(stack) {
-                        let mut glint = Vec::new();
-                        emit_baked_model_glint(
-                            model,
-                            matrix,
-                            item_glint_system_time_ms(),
-                            &mut glint,
-                        );
-                        draw_sorted_triangles_with_blend(
-                            d,
-                            &UiTexture::gui(ENCHANTED_ITEM_GLINT_TEXTURE),
-                            UiBlend::Glint,
-                            &glint,
-                        );
+                        let mut held = Vec::new();
+                        emit_baked_model_tinted(model, matrix, &mut held, |tint| {
+                            super::render::item_quad_color_rgb(stack, Some(tint))
+                        });
+                        draw_sorted_triangles_with_blend(d, atlas, UiBlend::Alpha, &held);
+                        if super::tooltip::is_item_enchanted(stack) {
+                            let mut glint = Vec::new();
+                            emit_baked_model_glint(
+                                model,
+                                matrix,
+                                item_glint_system_time_ms(),
+                                &mut glint,
+                            );
+                            draw_sorted_triangles_with_blend(
+                                d,
+                                &UiTexture::gui(ENCHANTED_ITEM_GLINT_TEXTURE),
+                                UiBlend::Glint,
+                                &glint,
+                            );
+                        }
                     }
                 }
             }
@@ -843,10 +857,17 @@ fn draw_custom_head(
             },
         };
         draw_sorted_triangles_with_blend(d, &texture, UiBlend::Alpha, &skull);
+        // Item Renderer's "Glint on tile entity items".
+        let glint_item = BuiltinTileItem::Skull { skull_type: 0 };
+        if mc_render::entity::item::tile_item_glint(&glint_item)
+            && super::tooltip::is_item_enchanted(stack)
+        {
+            draw_tile_item_glint(d, &skull);
+        }
         return;
     }
 
-    let model = mc_assets::item_model_override_for(item, stack.damage).model;
+    let model = super::stack_ext::item_model(item, stack, None);
     if model.is_empty() {
         // Built-in/entity block models need their tile renderer, which this UI snapshot cannot
         // represent without widening the owned draw contract.
@@ -891,6 +912,44 @@ fn avg_z(tri: &[EntityVertex; 3]) -> f32 {
 /// (`atan(x/40)*20` degrees, well under 90° for any on-screen mouse position) — see
 fn draw_sorted_triangles(d: &mut DrawList, texture: &UiTexture, verts: &[EntityVertex]) {
     draw_sorted_triangles_with_blend(d, texture, UiBlend::Alpha, verts);
+}
+
+/// A held `builtin/entity` item (chest, banner, skull) through the tile-entity item models,
+/// with Item Renderer's "Glint on tile entity items" over an enchanted skull.
+fn draw_builtin_item(d: &mut DrawList, stack: &ItemStack, builtin: &BuiltinTileItem, matrix: Mat4) {
+    let mut verts = Vec::new();
+    let Some(texture) =
+        d.with_builtin_tile_models(|models| models.emit_builtin_item(builtin, matrix, &mut verts))
+    else {
+        return;
+    };
+    if verts.is_empty() {
+        return;
+    }
+    // The UI renderer uploads banner composites and player skins for registered descriptors.
+    d.register_builtin_tile_item(builtin.clone());
+    draw_sorted_triangles_with_blend(d, &UiTexture::gui(&texture), UiBlend::Alpha, &verts);
+    if mc_render::entity::item::tile_item_glint(builtin) && super::tooltip::is_item_enchanted(stack)
+    {
+        draw_tile_item_glint(d, &verts);
+    }
+}
+
+/// Both item foil passes over a skull's own triangles.
+fn draw_tile_item_glint(d: &mut DrawList, skull: &[EntityVertex]) {
+    let mut glint = Vec::with_capacity(skull.len() * 2);
+    mc_render::entity::item::emit_item_glint_from_base(
+        skull,
+        1,
+        item_glint_system_time_ms(),
+        &mut glint,
+    );
+    draw_sorted_triangles_with_blend(
+        d,
+        &UiTexture::gui(ENCHANTED_ITEM_GLINT_TEXTURE),
+        UiBlend::Glint,
+        &glint,
+    );
 }
 
 fn draw_sorted_triangles_with_blend(

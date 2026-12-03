@@ -90,6 +90,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
                     "fire_height",
                     "stuck_arrows",
                     "shiny_pots",
+                    "item_renderer",
                 ],
             },
             MenuSection {
@@ -459,6 +460,17 @@ pub static MOD_META: &[ModMeta] = &[
             "shiny",
             "enchant glint",
             "1.7",
+        ],
+    ),
+    meta_row(
+        "item_renderer",
+        "How items are drawn",
+        &[
+            "held item",
+            "item edges",
+            "see-through",
+            "cracks",
+            "custom item textures",
         ],
     ),
     // ---- World ----
@@ -1043,6 +1055,32 @@ pub fn default_on_note(descriptor: &crate::ModDescriptor) -> Option<&'static str
 /// Extra search words for single settings, where people's word is not in the label or the
 /// description: `(mod id, option id, keywords)`. Lower case; search ignores spaces and spelling.
 pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
+    ("item_renderer", "seal_edges", &["gaps", "seams", "holes"]),
+    (
+        "item_renderer",
+        "tile_item_glint",
+        &[
+            "enchanted head",
+            "golden head",
+            "skull",
+            "head",
+            "chest",
+            "banner",
+            "glint",
+        ],
+    ),
+    (
+        "item_renderer",
+        "custom_textures",
+        &[
+            "cit",
+            "custom items",
+            "item textures",
+            "resource pack",
+            "potion",
+            "armor",
+        ],
+    ),
     ("anti_aliasing", "sharpness", &["sharpen", "sharp"]),
     (
         "hitboxes",

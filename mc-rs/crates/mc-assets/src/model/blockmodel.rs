@@ -793,6 +793,24 @@ impl ResolvedModel {
         rm: &ResourceManager,
         loc: &ResourceLocation,
     ) -> Result<Self, ModelResolveError> {
+        Self::resolve_from(rm, loc, None)
+    }
+
+    /// [`ResolvedModel::resolve`] for a model JSON outside `models/`: `file` is the full
+    /// location of the leaf's `.json` file (e.g. a resource pack's custom item model). Its
+    /// `parent` chain resolves as usual.
+    pub fn resolve_file(
+        rm: &ResourceManager,
+        file: &ResourceLocation,
+    ) -> Result<Self, ModelResolveError> {
+        Self::resolve_from(rm, file, Some(file))
+    }
+
+    fn resolve_from(
+        rm: &ResourceManager,
+        loc: &ResourceLocation,
+        leaf_file: Option<&ResourceLocation>,
+    ) -> Result<Self, ModelResolveError> {
         let mut chain = Vec::with_capacity(4);
         let mut cur = loc.clone();
         let mut seen = std::collections::HashSet::new();
@@ -804,7 +822,10 @@ impl ResolvedModel {
             if chain.len() >= MAX_PARENT_DEPTH {
                 return Err(ModelResolveError::TooDeep(MAX_PARENT_DEPTH, loc.clone()));
             }
-            let model_loc = model_json_location(&cur);
+            let model_loc = match leaf_file {
+                Some(file) if chain.is_empty() => file.clone(),
+                _ => model_json_location(&cur),
+            };
             let raw = load_raw_model(rm, &model_loc)?;
             let parent = raw.parent.clone();
             chain.push(raw);

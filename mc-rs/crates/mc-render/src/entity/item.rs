@@ -243,6 +243,23 @@ pub fn item_glint_wall_clock_ms() -> u64 {
 /// The pinned glint clock (`u64::MAX` = none). See [`pin_item_glint_clock`].
 static GLINT_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Item Renderer's "Glint on tile entity items": whether an enchanted chest, ender chest, banner
+/// or skull item gets the enchantment glint that vanilla's tile-entity item path
+/// (`TileEntityItemStackRenderer`) never draws. Off (vanilla) by default.
+static TILE_ITEM_GLINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn Item Renderer's "Glint on tile entity items" on or off. One relaxed store.
+pub fn set_tile_item_glint(enabled: bool) {
+    TILE_ITEM_GLINT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an enchanted tile-entity item (`item`: a chest, ender chest, banner or skull) gets a
+/// glint. One relaxed load.
+#[must_use]
+pub fn tile_item_glint(_item: &crate::entity::tilepass::BuiltinTileItem) -> bool {
+    TILE_ITEM_GLINT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Pin the enchantment-glint clock to `ms` (`None`
 /// unpins it). While a replay records, the client pins it once per frame, so every glint drawn
 /// in that frame (hand, hotbar, entities, item frames) uses one recorded value; while a replay

@@ -36,7 +36,7 @@ use mc_assets::sprite::UvRect;
 use mc_math::Facing;
 
 /// A texel rectangle in the atlas: `(x, y, width, height)`.
-type TexelRect = (u32, u32, u32, u32);
+pub(super) type TexelRect = (u32, u32, u32, u32);
 
 /// The 1.7-edged copy of a flat held item, or `None` to keep the vanilla model and pipeline
 /// (nothing partly transparent, or not a `builtin/generated` model, or the sprite is not where
@@ -105,7 +105,11 @@ pub fn old_edged_model(
 
 /// The sprite's texel rectangle `(x, y, w, h)` in the atlas and its UV rectangle, from a core
 /// quad's corners.
-fn sprite_rect(core: &BakedQuad, width: u32, height: u32) -> Option<(TexelRect, UvRect)> {
+pub(super) fn sprite_rect(
+    core: &BakedQuad,
+    width: u32,
+    height: u32,
+) -> Option<(TexelRect, UvRect)> {
     let us = core.verts.iter().map(|v| v.uv[0]);
     let vs = core.verts.iter().map(|v| v.uv[1]);
     let uv = UvRect {
@@ -129,7 +133,7 @@ fn sprite_rect(core: &BakedQuad, width: u32, height: u32) -> Option<(TexelRect, 
 }
 
 /// The RGBA8 texels of `rect` out of a `width`-texel-wide atlas.
-fn copy_rect(atlas: &[u8], width: u32, (x, y, w, h): TexelRect) -> Vec<u8> {
+pub(super) fn copy_rect(atlas: &[u8], width: u32, (x, y, w, h): TexelRect) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for row in y..y + h {
         let at = ((row * width + x) * 4) as usize;

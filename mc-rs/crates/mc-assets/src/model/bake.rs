@@ -13,8 +13,7 @@ use super::blockmodel::{RawElement, RawFace, ResolvedModel};
 use super::blockstate::{BlockStateJson, Variant};
 use super::facebakery::{bake_quad, BakeRotation};
 use super::item::{
-    expand_builtin_generated, install_item_models, item_model_key, missing_item_model,
-    registrations_for, texture_location,
+    install_item_models, item_model_key, missing_item_model, registrations_for, texture_location,
 };
 use super::state_mapper;
 use super::{BakedModel, BakedQuad, HotSwap};
@@ -53,9 +52,32 @@ pub struct BakedAssets {
     /// them ([`bake_all_with_ctm`] or [`BakedAssets::attach_ctm`]), even if the pack has no
     /// rules. Never cached; rebuilt from the pack on a cache hit.
     ctm: Option<crate::ctm::CtmTable>,
+    /// Custom item textures: `Some` exactly when the bake was asked for them
+    /// ([`bake_all_with_extras`] or [`BakedAssets::attach_cit`]). Never cached.
+    cit: Option<super::cit_bake::CitTable>,
 }
 
 impl BakedAssets {
+    /// The custom item textures this bake carries, if it was baked with them.
+    #[must_use]
+    pub fn cit(&self) -> Option<&super::cit_bake::CitTable> {
+        self.cit.as_ref()
+    }
+
+    /// Build the custom item textures for a bake restored from the cache.
+    ///
+    /// The cache stores the atlas, including the custom textures a custom-items bake stitched,
+    /// but not the replacement models; parsing the rules and baking the few models they make
+    /// again is cheap. A rule whose texture is not in this atlas is left out.
+    pub fn attach_cit(&mut self, rm: &ResourceManager) {
+        let missing_uv = self
+            .sprites
+            .get(&missing_texture_location())
+            .map_or(UvRect::FULL, |sprite| sprite.uv);
+        let rules = crate::cit::CitRules::load(rm);
+        self.cit = Some(super::cit_bake::build(rm, rules, &self.sprites, missing_uv));
+    }
+
     /// The connected-textures table this bake carries, if it was baked with them.
     #[must_use]
     pub fn ctm(&self) -> Option<&crate::ctm::CtmTable> {
@@ -161,6 +183,7 @@ impl BakedAssets {
                 .collect(),
             item_frame_models: std::array::from_fn(|_| empty_model()),
             ctm: None,
+            cit: None,
         }
     }
 
@@ -556,13 +579,39 @@ pub fn bake_all_with_ctm(
     mipmap_levels: u32,
     connected_textures: bool,
 ) -> Result<(BakedAssets, BakeReport), AssetError> {
-    bake_all_inner(
+    bake_all_with_extras(
         rm,
         max_atlas_dimension,
         mipmap_levels,
-        connected_textures,
-        true,
+        BakeExtras {
+            connected_textures,
+            custom_items: false,
+        },
     )
+}
+
+/// The optional, pack-driven parts of a bake. All `false` is exactly the vanilla bake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BakeExtras {
+    /// Stitch the `mcpatcher/ctm` tiles and build the mesher's table ([`BakedAssets::ctm`]).
+    pub connected_textures: bool,
+    /// Stitch the custom item textures (`mcpatcher/cit`, `optifine/cit`) and bake their
+    /// replacement models ([`BakedAssets::cit`]).
+    pub custom_items: bool,
+}
+
+/// [`bake_all_with_ctm`] with every optional part chosen by `extras`. Extra textures that do not
+/// fit `max_atlas_dimension` are left out (logged); a pack can never break the bake.
+///
+/// # Errors
+/// As [`bake_all`].
+pub fn bake_all_with_extras(
+    rm: &ResourceManager,
+    max_atlas_dimension: u32,
+    mipmap_levels: u32,
+    extras: BakeExtras,
+) -> Result<(BakedAssets, BakeReport), AssetError> {
+    bake_all_inner(rm, max_atlas_dimension, mipmap_levels, extras, true)
 }
 
 /// [`bake_all_with_mipmap_levels`] that publishes **nothing**
@@ -582,7 +631,13 @@ pub fn bake_all_unpublished(
     max_atlas_dimension: u32,
     mipmap_levels: u32,
 ) -> Result<(BakedAssets, BakeReport), AssetError> {
-    bake_all_inner(rm, max_atlas_dimension, mipmap_levels, false, false)
+    bake_all_inner(
+        rm,
+        max_atlas_dimension,
+        mipmap_levels,
+        BakeExtras::default(),
+        false,
+    )
 }
 
 /// The body of every `bake_all*`. `publish_item_models` is `false` only for
@@ -591,7 +646,7 @@ fn bake_all_inner(
     rm: &ResourceManager,
     max_atlas_dimension: u32,
     mipmap_levels: u32,
-    connected_textures: bool,
+    extras: BakeExtras,
     publish_item_models: bool,
 ) -> Result<(BakedAssets, BakeReport), AssetError> {
     mc_core::profile_scope!("assets.bake_all");
@@ -845,17 +900,31 @@ fn bake_all_inner(
     // a multi-sprite atlas).
     texture_set.insert(missing_texture_location());
     // Connected textures read their rules against this texture set.
-    let ctm_rules = connected_textures.then(|| crate::ctm::CtmRules::load(rm, &texture_set));
+    let ctm_rules = extras
+        .connected_textures
+        .then(|| crate::ctm::CtmRules::load(rm, &texture_set));
+    // Custom item textures: their rules, and the textures they draw.
+    let cit_rules = extras.custom_items.then(|| crate::cit::CitRules::load(rm));
     let mut texture_list: Vec<ResourceLocation> = texture_set.into_iter().collect();
     texture_list.sort(); // deterministic atlas layout across runs
 
-    let (atlas, sprites) = match ctm_rules.as_ref().filter(|rules| !rules.is_empty()) {
-        None => {
-            build_atlas_with_mipmap_levels(rm, &texture_list, max_atlas_dimension, mipmap_levels)?
-        }
-        Some(rules) => {
-            stitch_with_ctm_tiles(rm, &texture_list, rules, max_atlas_dimension, mipmap_levels)?
-        }
+    let mut extra: Vec<ResourceLocation> = Vec::new();
+    if let Some(rules) = &ctm_rules {
+        extra.extend(rules.atlas_textures());
+    }
+    if let Some(rules) = &cit_rules {
+        extra.extend(super::cit_bake::atlas_textures(rm, rules));
+    }
+    let (atlas, sprites) = if extra.is_empty() {
+        build_atlas_with_mipmap_levels(rm, &texture_list, max_atlas_dimension, mipmap_levels)?
+    } else {
+        stitch_with_extra_textures(
+            rm,
+            &texture_list,
+            &extra,
+            max_atlas_dimension,
+            mipmap_levels,
+        )?
     };
     // Fallback UV for a texture reference that resolved to nothing (a broken/hostile pack) —
     // not a real atlas region, just enough to bake *some* quad instead of dropping it.
@@ -990,6 +1059,7 @@ fn bake_all_inner(
     let ctm = ctm_rules.map(|rules| {
         crate::ctm::CtmTable::build(&rules, &sprites, &models, &weighted, &actual_models)
     });
+    let cit = cit_rules.map(|rules| super::cit_bake::build(rm, rules, &sprites, missing_uv));
     Ok((
         BakedAssets {
             atlas,
@@ -1001,6 +1071,7 @@ fn bake_all_inner(
             item_models,
             item_frame_models,
             ctm,
+            cit,
         },
         BakeReport {
             failures,
@@ -1023,10 +1094,32 @@ fn bake_item_model(
     sprites: &HashMap<ResourceLocation, Sprite>,
     missing_uv: UvRect,
 ) -> BakedModel {
+    bake_item_model_with(
+        resolved,
+        sprites,
+        missing_uv,
+        &|index, value| (texture_location(value), index as i32),
+        &texture_location,
+    )
+}
+
+/// [`bake_item_model`] with the texture locations chosen by the caller: `layer` for a generated
+/// model's layers (location and tint index), `face` for an element model's faces. Custom item
+/// textures use it; the vanilla bake passes the plain `textures/` mapping.
+pub(super) fn bake_item_model_with(
+    resolved: &ResolvedModel,
+    sprites: &HashMap<ResourceLocation, Sprite>,
+    missing_uv: UvRect,
+    layer: &super::item::LayerLocator<'_>,
+    face: &dyn Fn(&str) -> Option<ResourceLocation>,
+) -> BakedModel {
     let mut baked = match resolved.builtin.as_deref() {
-        Some("generated" | "compass" | "clock") => {
-            expand_builtin_generated(&resolved.textures, sprites, missing_uv)
-        }
+        Some("generated" | "compass" | "clock") => super::item::expand_builtin_generated_with(
+            &resolved.textures,
+            sprites,
+            missing_uv,
+            layer,
+        ),
         Some("entity") => BakedModel {
             // `BuiltInModel.isAmbientOcclusion()` is hard-coded false, rather than inherited
             // from the leaf JSON as a normal `SimpleBakedModel` would be.
@@ -1037,7 +1130,7 @@ fn bake_item_model(
         // Unknown `builtin/*` parents cannot occur in vanilla 1.8.9. Treat a hostile pack's
         // value as an ordinary leaf so its own elements remain usable rather than silently
         // converting arbitrary geometry into a custom-renderer sentinel.
-        _ => bake_resolved_model(resolved, sprites, missing_uv, 0, 0, false),
+        _ => bake_resolved_model_with(resolved, sprites, missing_uv, (0, 0, false), face),
     };
 
     // Both Java paths retain `modelBlockIn.getAllTransforms()`: `SimpleBakedModel.Builder` for
@@ -1068,11 +1161,28 @@ fn bake_resolved_model(
     quarters_y: u8,
     uvlock: bool,
 ) -> BakedModel {
+    bake_resolved_model_with(
+        resolved,
+        sprites,
+        missing_uv,
+        (quarters_x, quarters_y, uvlock),
+        &texture_location,
+    )
+}
+
+/// [`bake_resolved_model`] with each texture value's atlas location chosen by `locate`.
+fn bake_resolved_model_with(
+    resolved: &ResolvedModel,
+    sprites: &HashMap<ResourceLocation, Sprite>,
+    missing_uv: UvRect,
+    (quarters_x, quarters_y, uvlock): (u8, u8, bool),
+    locate: &dyn Fn(&str) -> Option<ResourceLocation>,
+) -> BakedModel {
     let mut model = BakedModel {
         ambient_occlusion: resolved.ambient_occlusion,
         gui_3d: true,
         particle_uv: Some(
-            texture_location(resolved.resolve_texture("#particle"))
+            locate(resolved.resolve_texture("#particle"))
                 .and_then(|location| sprites.get(&location))
                 .map_or(missing_uv, |sprite| sprite.uv),
         ),
@@ -1105,7 +1215,7 @@ fn bake_resolved_model(
 
         for (facing, face) in faces {
             let resolved_tex = resolved.resolve_texture(&face.texture);
-            let uv = texture_location(resolved_tex)
+            let uv = locate(resolved_tex)
                 .and_then(|loc| sprites.get(&loc))
                 .map_or(missing_uv, |s| s.uv);
             let quad: BakedQuad = bake_quad(element, facing, face, uv, rot);
@@ -1126,20 +1236,21 @@ fn bake_resolved_model(
     model
 }
 
-/// Stitch the vanilla texture list plus the connected-texture tiles (M8). When they do not fit
-/// the atlas cap, stitch the vanilla list alone: a CTM pack must never break the bake.
-fn stitch_with_ctm_tiles(
+/// Stitch the vanilla texture list plus the extra textures a pack's connected textures (M8)
+/// and custom item textures draw. When they do not fit the atlas cap, stitch the vanilla list
+/// alone: a pack must never break the bake.
+fn stitch_with_extra_textures(
     rm: &ResourceManager,
     texture_list: &[ResourceLocation],
-    rules: &crate::ctm::CtmRules,
+    extra: &[ResourceLocation],
     max_atlas_dimension: u32,
     mipmap_levels: u32,
 ) -> Result<(Atlas, HashMap<ResourceLocation, Sprite>), AssetError> {
-    let known: HashSet<&ResourceLocation> = texture_list.iter().collect();
-    let tiles: Vec<ResourceLocation> = rules
-        .atlas_textures()
-        .into_iter()
-        .filter(|location| !known.contains(location))
+    let mut known: HashSet<&ResourceLocation> = texture_list.iter().collect();
+    let tiles: Vec<ResourceLocation> = extra
+        .iter()
+        .filter(|location| known.insert(location))
+        .cloned()
         .collect();
     let mut with_tiles: Vec<ResourceLocation> = texture_list.to_vec();
     with_tiles.extend(tiles.iter().cloned());
@@ -1150,7 +1261,7 @@ fn stitch_with_ctm_tiles(
                 tiles = tiles.len(),
                 width = stitched.0.w,
                 height = stitched.0.h,
-                "connected-texture tiles stitched"
+                "pack extra textures stitched"
             );
             Ok(stitched)
         }
@@ -1159,7 +1270,7 @@ fn stitch_with_ctm_tiles(
                 %error,
                 tiles = tiles.len(),
                 max_atlas_dimension,
-                "connected-texture tiles do not fit the atlas; baking without them"
+                "pack extra textures do not fit the atlas; baking without them"
             );
             build_atlas_with_mipmap_levels(rm, texture_list, max_atlas_dimension, mipmap_levels)
         }
@@ -1364,6 +1475,13 @@ pub fn ctm_table() -> Option<&'static crate::ctm::CtmTable> {
     registry().and_then(|assets| assets.ctm.as_ref())
 }
 
+/// The installed bake's custom item textures, or `None` when the bake had them off. One
+/// thread-local compare, like [`ctm_table`].
+#[must_use]
+pub fn cit_table() -> Option<&'static super::cit_bake::CitTable> {
+    registry().and_then(|assets| assets.cit.as_ref())
+}
+
 fn empty_model_static() -> &'static BakedModel {
     static EMPTY: OnceLock<BakedModel> = OnceLock::new();
     EMPTY.get_or_init(empty_model)
@@ -1500,6 +1618,23 @@ pub fn sprite(l: &ResourceLocation) -> &Sprite {
         Some(s) => s,
         None => PLACEHOLDER.get_or_init(missing_sprite_placeholder),
     }
+}
+
+/// The animation frames (RGBA8, `width` x `height` each) of the installed sprite whose atlas
+/// rectangle is `uv`, or `None` when no installed sprite sits there. Scans every sprite: call it
+/// once per model, not per frame.
+#[must_use]
+pub fn sprite_frames_at_uv(uv: &UvRect) -> Option<(Vec<&'static [u8]>, u32, u32)> {
+    const EPS: f32 = 1e-5;
+    let close = |a: f32, b: f32| (a - b).abs() <= EPS;
+    let sprite = registry()?.sprites.values().find(|s| {
+        close(s.uv.min_u, uv.min_u)
+            && close(s.uv.max_u, uv.max_u)
+            && close(s.uv.min_v, uv.min_v)
+            && close(s.uv.max_v, uv.max_v)
+    })?;
+    let frames = sprite.frames.iter().map(|f| f.rgba.as_slice()).collect();
+    Some((frames, sprite.width, sprite.height))
 }
 
 /// Java's `TextureMap.getAtlasSprite` returns its single shared `missingImage` for every

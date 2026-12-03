@@ -11,6 +11,8 @@ repository.workspace = true
 mc-core.workspace    = true
 mc-data.workspace    = true          # BlockState/ItemId, block/item registries
 mc-math.workspace    = true          # Facing for BakedQuad.face
+mc-nbt.workspace     = true          # item stack tags, for custom item texture rules
+regex              = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }  # custom item texture `regex:` tests
 thiserror.workspace  = true
 serde.workspace      = true
 serde_json.workspace = true

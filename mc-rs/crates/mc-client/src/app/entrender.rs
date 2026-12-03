@@ -1671,7 +1671,7 @@ fn emit_pickup_effect(
             let stack = source.stack.as_ref()?;
             let item = mc_data::ItemId(u16::try_from(stack.item_id).ok()?);
             item.try_props()?;
-            let model = mc_assets::item_model_override_for(item, stack.damage).model;
+            let model = mc_ui::screens::container::stack_ext::item_model(item, stack, None);
             let builtin = crate::app::tiles::builtin_tile_item_from_stack_with_players(
                 stack,
                 Some(&state.players),
@@ -1746,7 +1746,7 @@ fn emit_pickup_effect(
         | E::ThrownPotion => {
             let kind = source.kind.entity_type()?;
             let (item, damage) = thrown_item_stack(kind, None)?;
-            let model = mc_assets::item_model_override_for(item, damage).model;
+            let model = thrown_item_model(item, damage);
             emit_thrown_item_tinted(rel, camera.yaw, camera.pitch, model, out, |_| 0xFF_FF_FF);
             if thrown_item_has_effect(kind, None) {
                 // The foil replays the base pass under RenderSnowball's exact item transform.
@@ -2041,7 +2041,7 @@ fn emit_object(
             // list as first-person items; absent rows remain the deterministic Steve fallback.
             let builtin =
                 crate::app::tiles::builtin_tile_item_from_stack_with_players(&stack, players);
-            let model = mc_assets::item_model_override_for(item, stack.damage).model;
+            let model = mc_ui::screens::container::stack_ext::item_model(item, &stack, None);
             let item = dropped::DroppedItem {
                 rel,
                 age: i32::try_from(age).unwrap_or(i32::MAX),
@@ -2054,6 +2054,7 @@ fn emit_object(
                 ground_scale: model.transforms.ground.scale,
             };
             if let Some(builtin) = builtin {
+                let base_start = out.len();
                 let key = emit_dropped_builtin_item(
                     tile_models,
                     &builtin,
@@ -2063,8 +2064,16 @@ fn emit_object(
                     out,
                 )?;
                 // `RenderItem.renderItem` does not enter its ordinary `stack.hasEffect()` branch
-                // for `isBuiltInRenderer()` models, so builtin tile items intentionally do not
-                // append a baked-model glint here.
+                // for `isBuiltInRenderer()` models, so builtin tile items get no baked-model
+                // glint; only Item Renderer's "Glint on tile entity items" adds one, over every copy.
+                if mc_render::entity::item::tile_item_glint(&builtin) && item_has_effect(&stack) {
+                    dropped::emit_item_glint_from_base(
+                        &out[base_start..],
+                        item.render_count() as usize,
+                        glint_time_ms,
+                        glint_out,
+                    );
+                }
                 return Some(ObjectTexture::Builtin { item: builtin, key });
             }
             let base_start = out.len();
@@ -2146,7 +2155,7 @@ fn emit_object(
                 })
                 .flatten();
             let (item, damage) = thrown_item_stack(kind, potion_damage)?;
-            let model = mc_assets::item_model_override_for(item, damage).model;
+            let model = thrown_item_model(item, damage);
             emit_thrown_item_tinted(rel, camera.yaw, camera.pitch, model, out, |tint_index| {
                 thrown_item_quad_tint(kind, potion_damage, tint_index)
             });
@@ -2282,6 +2291,17 @@ fn emit_object(
                         out,
                     ) {
                         let content_end = out.len();
+                        // Item Renderer's "Glint on tile entity items".
+                        if mc_render::entity::item::tile_item_glint(&builtin)
+                            && item_has_effect(&stack)
+                        {
+                            dropped::emit_item_glint_from_base(
+                                &out[content_start..content_end],
+                                1,
+                                glint_time_ms,
+                                glint_out,
+                            );
+                        }
                         return Some(ObjectTexture::ItemFrameBuiltin {
                             item: builtin,
                             key,
@@ -2963,7 +2983,10 @@ fn emit_item_frame_stack(
     let Some(props) = mc_data::try_item_props(item) else {
         return;
     };
-    let selection = mc_assets::item_model_override_for(props.id, stack.damage);
+    let selection = mc_assets::ItemModelOverride {
+        model: mc_ui::screens::container::stack_ext::item_model(props.id, stack, None),
+        property: mc_assets::ItemModelProperty::for_item(props.id),
+    };
     let model = selection.model;
     let rotation = tracked
         .with_watched(world, |watched| watched.frame_rotation())
@@ -3030,7 +3053,7 @@ fn emit_item_frame_builtin_stack(
     // builtin descriptor has already selected the sentinel; this lookup only rejects malformed
     // wire ids before the tile renderer is called.
     let _props = mc_data::try_item_props(item)?;
-    let model = mc_assets::item_model_override_for(item, stack.damage).model;
+    let model = mc_ui::screens::container::stack_ext::item_model(item, stack, None);
     let rotation = tracked
         .with_watched(world, |watched| watched.frame_rotation())
         .unwrap_or(0);
@@ -3172,6 +3195,18 @@ fn interpolate_wither_skull_rotation(
         previous.0 + partial_ticks * yaw_delta,
         previous.1 + (current.1 - previous.1) * partial_ticks,
     )
+}
+
+/// The model a thrown item is drawn with: a one-item stack of `item` with `damage` and no tag,
+/// so Item Renderer's custom item textures can still pick it (a splash potion's effect).
+fn thrown_item_model(item: mc_data::ItemId, damage: i16) -> &'static mc_assets::BakedModel {
+    let stack = mc_assets::cit::CitStack {
+        item,
+        damage,
+        count: 1,
+        nbt: None,
+    };
+    mc_assets::model::item_model_for_stack(&stack, None)
 }
 
 /// The item id and model-selecting damage a thrown-entity renderer draws.

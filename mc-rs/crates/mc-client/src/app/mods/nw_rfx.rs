@@ -35,6 +35,9 @@ pub(crate) struct RfxState {
     /// 1.7 Animations is on with its "1.7 item edges" option (`translucent_held`): pushed into
     /// the first-person phase every frame (`mc_render::pipeline::old_item_edges`).
     pub(crate) old_item_edges: bool,
+    /// Item Renderer is on with its "Seal item edges" option (`seal_edges`): pushed into the
+    /// first-person phase every frame (`mc_render::pipeline::FirstPersonPhase::seal_item_edges`).
+    pub(crate) seal_item_edges: bool,
     /// The phase, shared with the `PhaseList`. `None` until `Client::install`.
     phase: Option<Shared<AsciiPhase>>,
 }
@@ -51,6 +54,18 @@ fn ascii_settings(settings: &mc_mods::ModSettings) -> (bool, AsciiSize, AsciiCol
 /// 1.7 Animations' "1.7 item edges": the mod on and its `translucent_held` option on.
 fn old_item_edges(settings: &mc_mods::ModSettings) -> bool {
     settings.enabled("old_animations") && settings.bool("old_animations", "translucent_held")
+}
+
+/// Item Renderer's "Glint on tile entity items": the mod on and its option on.
+fn tile_item_glint(settings: &mc_mods::ModSettings) -> bool {
+    use mc_mods::mods::item_renderer::{DESCRIPTOR, TILE_ITEM_GLINT};
+    settings.enabled(DESCRIPTOR.id) && settings.bool(DESCRIPTOR.id, TILE_ITEM_GLINT)
+}
+
+/// Item Renderer's "Seal item edges": the mod on and its `seal_edges` option on.
+fn seal_item_edges(settings: &mc_mods::ModSettings) -> bool {
+    use mc_mods::mods::item_renderer::{DESCRIPTOR, SEAL_EDGES};
+    settings.enabled(DESCRIPTOR.id) && settings.bool(DESCRIPTOR.id, SEAL_EDGES)
 }
 
 impl Client {
@@ -72,6 +87,8 @@ impl Client {
             let (on, size, colors) = ascii_settings(&self.mods.settings);
             self.rfx.ascii_on = on;
             self.rfx.old_item_edges = old_item_edges(&self.mods.settings);
+            self.rfx.seal_item_edges = seal_item_edges(&self.mods.settings);
+            mc_render::entity::item::set_tile_item_glint(tile_item_glint(&self.mods.settings));
             if let Some(phase) = &self.rfx.phase {
                 phase.with(|phase| {
                     phase.set_style(size, colors);
@@ -280,5 +297,21 @@ mod tests {
         );
         settings.set_bool("old_animations", "translucent_held", false);
         assert!(!old_item_edges(&settings));
+    }
+
+    #[test]
+    fn sealed_item_edges_need_the_mod_and_follow_the_option() {
+        let mut settings = mc_mods::ModSettings::default();
+        assert!(
+            !seal_item_edges(&settings),
+            "Item Renderer is off by default"
+        );
+        settings.set_enabled("item_renderer", true);
+        assert!(
+            seal_item_edges(&settings),
+            "the option defaults on with the mod"
+        );
+        settings.set_bool("item_renderer", "seal_edges", false);
+        assert!(!seal_item_edges(&settings));
     }
 }

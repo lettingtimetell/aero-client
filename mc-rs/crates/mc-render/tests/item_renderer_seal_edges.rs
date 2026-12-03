@@ -1,0 +1,362 @@
+//! Item Renderer's "Seal item edges" (option id `item_renderer.seal_edges`,
+//! `mc_render::pipeline::FirstPersonPhase::seal_item_edges`) on a real GPU with the real 1.8.9
+//! jar.
+//!
+//! A flat held item's front and back planes get their outline from the alpha test, its side walls
+//! from the rasteriser, and the two disagree by a fraction of a pixel: a dotted see-through
+//! hairline along the item's edges, in vanilla too. With the option on, the held item is drawn as
+//! a closed mesh, one box per solid texel. Real vanilla items are drawn held in first person over
+//! a magenta clear, with the option off (vanilla 1.8.9) and on, plain and enchanted:
+//!
+//! * Inside the item (pixels whose colour matches all four neighbours) nothing changes, foil
+//!   included; only the outline may move by the sub-pixel the alpha test and the geometry
+//!   disagreed by.
+//! * The cracks close: across a sweep of poses, next to no pinhole is left.
+//! * A GUI-3D item (a block) is not sealed and is byte-identical.
+//!
+//! With `MC_RFX_PNG_DIR` set, a zoomed before/after strip per item is written there, the filled
+//! pixels in green. Skips (loudly) without a wgpu adapter or the vanilla jar; set `MC_JARS_DIR`.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use mc_assets::{Atlas, BakedModel, ResourceManager, ZipResourcePack};
+use mc_render::pipeline::FirstPersonPhase;
+use mc_render::{
+    Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError, RenderPhase, SceneTextures,
+};
+
+const W: u32 = 640;
+const H: u32 = 360;
+const MAGENTA: [u8; 3] = [255, 0, 255];
+
+fn gpu() -> Option<Gpu> {
+    match Gpu::headless(
+        W,
+        H,
+        GpuOptions {
+            vsync: false,
+            sample_count: 1,
+            low_power: false,
+        },
+    ) {
+        Ok(gpu) => Some(gpu),
+        Err(RenderError::NoAdapter) => {
+            eprintln!("SKIP: no wgpu adapter available on this machine");
+            None
+        }
+        Err(error) => panic!("headless context creation failed: {error}"),
+    }
+}
+
+fn jars_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MC_JARS_DIR") {
+        let dir = PathBuf::from(dir);
+        return dir.is_dir().then_some(dir);
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3)?;
+    let dir = root.join("MCP-919-main").join("jars");
+    dir.is_dir().then_some(dir)
+}
+
+/// The client's `Shared`: the list owns one handle, the test keeps the other.
+#[derive(Clone)]
+struct Handle(Rc<RefCell<FirstPersonPhase>>);
+
+impl RenderPhase for Handle {
+    fn record(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        cam: &Camera,
+    ) {
+        self.0.borrow_mut().record(gpu, enc, view, cam);
+    }
+
+    fn name(&self) -> &'static str {
+        "first-person"
+    }
+
+    fn enabled(&self) -> bool {
+        self.0.borrow().enabled()
+    }
+
+    fn needs_scene_color(&self) -> bool {
+        self.0.borrow().needs_scene_color()
+    }
+
+    fn record_scene(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        cam: &Camera,
+        scene: &SceneTextures<'_>,
+    ) {
+        self.0.borrow_mut().record_scene(gpu, enc, view, cam, scene);
+    }
+}
+
+/// One held-item draw.
+struct Frame {
+    pixels: Vec<u8>,
+    sealed: bool,
+}
+
+/// Render `model` held in first person, fully raised, over magenta.
+fn render_held(
+    gpu: &mut Gpu,
+    rm: &ResourceManager,
+    atlas: &Atlas,
+    model: BakedModel,
+    glint: bool,
+    seal: bool,
+) -> Frame {
+    let gui_3d = model.gui_3d;
+    let mut phase = FirstPersonPhase::new(gpu);
+    phase.set_atlas(gpu, atlas);
+    phase.load_glint_texture(gpu, rm);
+    phase.set_item_model(Some(model), gui_3d);
+    phase.set_item_glint_enabled(glint);
+    let (eq, swing, fov) = POSE.with(|p| p.get());
+    phase.old_item_edges = OLD_EDGES.with(|old| old.get());
+    phase.render_state.prev_equipped_progress = eq;
+    phase.render_state.equipped_progress = eq;
+    phase.render_state.swing_progress = swing;
+    phase.render_state.prev_swing_progress = swing;
+    phase.seal_item_edges = seal;
+    let handle = Handle(Rc::new(RefCell::new(phase)));
+
+    let mut camera = Camera::default();
+    camera.set_viewport(W, H);
+    // Closer than the game's default, so the item's edges are long runs of screen pixels.
+    camera.hand_fov = fov;
+    let mut phases = PhaseList::new();
+    phases.clear_color = wgpu::Color {
+        r: 1.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    phases.insert(PhaseOrder::FIRST_PERSON, Box::new(handle.clone()));
+    let frame = gpu.acquire().expect("acquire offscreen frame");
+    phases.render(gpu, frame.view(), &camera, 0.0);
+    let pixels = gpu.read_pixels().expect("readback");
+    let phase = handle.0.borrow();
+    Frame {
+        pixels,
+        sealed: phase.item_drawn_with_sealed_edges(),
+    }
+}
+
+thread_local! {
+    /// The held pose `render_held` draws: equipped progress, swing progress and hand FOV. The
+    /// default is the item at rest, close to the camera.
+    static POSE: std::cell::Cell<(f32, f32, f32)> = const { std::cell::Cell::new((1.0, 0.0, 70.0)) };
+    /// 1.7 Animations' "1.7 item edges" on (the 1.7-edged copy, drawn solid).
+    static OLD_EDGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clear pixels with item pixels on all four sides: a see-through pinhole, where the face's
+/// alpha-tested outline and the side wall beyond it missed each other. A texture's real notches
+/// are a texel wide, several pixels on a held item, and a notch in the item's stair-stepped
+/// outline is open on at least one side, so neither counts.
+fn pinholes(px: &[u8]) -> usize {
+    let mut n = 0;
+    for y in 1..H - 1 {
+        for x in 1..W - 1 {
+            if !is_magenta(px, (y * W + x) as usize) {
+                continue;
+            }
+            n += usize::from(neighbours(x, y).all(|j| !is_magenta(px, j)));
+        }
+    }
+    n
+}
+
+/// The four side neighbours of an interior pixel, as indices.
+fn neighbours(x: u32, y: u32) -> impl Iterator<Item = usize> {
+    [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)]
+        .into_iter()
+        .map(move |(dx, dy)| ((y as i32 + dy) as u32 * W + (x as i32 + dx) as u32) as usize)
+}
+
+/// Whether `vanilla`'s pixel `i` has a side neighbour of another colour (or the background).
+fn on_a_colour_boundary(vanilla: &[u8], i: usize) -> bool {
+    let (x, y) = (i as u32 % W, i as u32 / W);
+    if x == 0 || y == 0 || x == W - 1 || y == H - 1 {
+        return true;
+    }
+    let own = &vanilla[i * 4..i * 4 + 3];
+    neighbours(x, y).any(|j| &vanilla[j * 4..j * 4 + 3] != own)
+}
+
+fn is_magenta(pixels: &[u8], index: usize) -> bool {
+    pixels[index * 4..index * 4 + 3] == MAGENTA
+}
+
+/// Write a zoomed before/after strip of the item's bounding box, filled pixels in green.
+fn save_png(dir: &Path, name: &str, vanilla: &[u8], sealed: &[u8]) {
+    std::fs::create_dir_all(dir).expect("png dir");
+    let (mut x0, mut y0, mut x1, mut y1) = (W, H, 0, 0);
+    for y in 0..H {
+        for x in 0..W {
+            if !is_magenta(sealed, (y * W + x) as usize) {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x1 < x0 {
+        return;
+    }
+    let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+    const ZOOM: u32 = 3;
+    const GAP: u32 = 12;
+    let mut strip = image::RgbaImage::from_pixel(
+        cw * ZOOM * 2 + GAP,
+        ch * ZOOM,
+        image::Rgba([40, 40, 40, 255]),
+    );
+    for (panel, pixels) in [vanilla, sealed].into_iter().enumerate() {
+        let left = panel as u32 * (cw * ZOOM + GAP);
+        for y in 0..ch * ZOOM {
+            for x in 0..cw * ZOOM {
+                let index = ((y0 + y / ZOOM) * W + x0 + x / ZOOM) as usize;
+                let filled = panel == 1 && is_magenta(vanilla, index) && !is_magenta(sealed, index);
+                let i = index * 4;
+                let p = if filled {
+                    [0, 255, 0, 255]
+                } else {
+                    [pixels[i], pixels[i + 1], pixels[i + 2], 255]
+                };
+                strip.put_pixel(left + x, y, image::Rgba(p));
+            }
+        }
+    }
+    strip
+        .save(dir.join(format!("seal_edges_{name}.png")))
+        .expect("save");
+}
+
+#[test]
+fn sealed_edges_close_the_cracks_and_keep_the_item_inside() {
+    let Some(mut gpu) = gpu() else {
+        return;
+    };
+    let Some(jar) = jars_dir()
+        .map(|dir| dir.join("versions").join("1.8.9").join("1.8.9.jar"))
+        .filter(|jar| jar.is_file())
+    else {
+        eprintln!("SKIP: no vanilla jar; set MC_JARS_DIR");
+        return;
+    };
+    let mut rm = ResourceManager::new();
+    rm.push_pack(Box::new(ZipResourcePack::open(&jar).expect("open the jar")));
+    let (baked, _report) = mc_assets::bake_all(&rm, 4096).expect("bake the jar");
+    let atlas = baked.atlas.clone();
+    mc_assets::install(baked);
+    let model = |name: &str| {
+        let id = mc_data::item_by_name(name).expect("a real 1.8.9 item");
+        mc_assets::item_model_for(id).clone()
+    };
+    // The foil scrolls with the wall clock: pin it, so the off and on frames show the same foil.
+    mc_render::entity::item::pin_item_glint_clock(Some(1_234));
+    let pixels = (W * H) as usize;
+    let png_dir = std::env::var_os("MC_RFX_PNG_DIR").map(PathBuf::from);
+
+    // Control: a block is drawn as a cube, not planes and walls, and is left alone.
+    let stone = model("stone");
+    assert!(stone.gui_3d, "stone is a GUI-3D model");
+    let off = render_held(&mut gpu, &rm, &atlas, stone.clone(), false, false);
+    let on = render_held(&mut gpu, &rm, &atlas, stone, false, true);
+    assert!(!on.sealed, "a block must keep the vanilla path");
+    assert_eq!(off.pixels, on.pixels, "the option changed a held block");
+
+    for name in ["bow", "diamond_pickaxe", "iron_sword", "stick", "compass"] {
+        let item = model(name);
+        assert!(!item.gui_3d, "{name}: a flat generated model");
+        let off = render_held(&mut gpu, &rm, &atlas, item.clone(), false, false);
+        let on = render_held(&mut gpu, &rm, &atlas, item.clone(), false, true);
+        assert!(!off.sealed, "{name}: off is vanilla");
+        assert!(on.sealed, "{name}: on seals a flat item");
+        let off_glint = render_held(&mut gpu, &rm, &atlas, item.clone(), true, false);
+        let on_glint = render_held(&mut gpu, &rm, &atlas, item.clone(), true, true);
+
+        // Inside the item every pixel is exactly vanilla's.
+        let inside_changed = (0..pixels)
+            .filter(|&i| !is_magenta(&off.pixels, i) && !on_a_colour_boundary(&off.pixels, i))
+            .filter(|&i| off.pixels[i * 4..i * 4 + 3] != on.pixels[i * 4..i * 4 + 3])
+            .count();
+        // The foil covers the sealed item as it covers vanilla's. (On the side walls it differs
+        // slightly: vanilla stretches a wall's UV across its whole run of texels.)
+        let foiled = |plain: &Frame, glint: &Frame| {
+            (0..pixels)
+                .filter(|&i| !is_magenta(&plain.pixels, i))
+                .filter(|&i| plain.pixels[i * 4..i * 4 + 3] != glint.pixels[i * 4..i * 4 + 3])
+                .count()
+        };
+        let (foil_off, foil_on) = (foiled(&off, &off_glint), foiled(&on, &on_glint));
+        let (before, after) = (pinholes(&off.pixels), pinholes(&on.pixels));
+        eprintln!(
+            "{name}: pinholes {before} -> {after}, inside changed {inside_changed}, \
+             foiled pixels {foil_off} -> {foil_on}"
+        );
+        if let Some(dir) = &png_dir {
+            save_png(dir, name, &off.pixels, &on.pixels);
+            save_png(
+                dir,
+                &format!("{name}_glint"),
+                &off_glint.pixels,
+                &on_glint.pixels,
+            );
+        }
+        assert_eq!(inside_changed, 0, "{name}: the item's inside changed");
+        assert!(
+            after <= before,
+            "{name}: sealing opened pinholes: {before} -> {after}"
+        );
+        assert!(
+            foil_on * 100 >= foil_off * 98,
+            "{name}: the foil lost coverage: {foil_off} -> {foil_on}"
+        );
+    }
+
+    // In play the item bobs, swings and sits under other FOVs, so the cracks land on different
+    // pixels every frame: across a sweep of poses they must close. What a tilted item may still
+    // show is real: the item is one texel thick, so at a steep angle the view through a one-texel
+    // pocket inside its outline (the bow's) narrows to a sliver of background. A stick and a
+    // sword have no such pockets, so on them nothing may stay open.
+    for (name, max_left) in [("stick", 0.0), ("iron_sword", 0.02), ("bow", 0.25)] {
+        let item = model(name);
+        for old_edges in [false, true] {
+            OLD_EDGES.with(|old| old.set(old_edges));
+            let (mut open_before, mut open_after) = (0, 0);
+            for equipped in [1.0f32, 0.97, 0.93, 0.9, 0.85] {
+                for swing in [0.0f32, 0.1, 0.3] {
+                    for fov in [70.0f32, 85.0] {
+                        POSE.with(|pose| pose.set((equipped, swing, fov)));
+                        let off = render_held(&mut gpu, &rm, &atlas, item.clone(), false, false);
+                        let on = render_held(&mut gpu, &rm, &atlas, item.clone(), false, true);
+                        open_before += pinholes(&off.pixels);
+                        open_after += pinholes(&on.pixels);
+                    }
+                }
+            }
+            POSE.with(|pose| pose.set((1.0, 0.0, 70.0)));
+            eprintln!(
+                "{name} pose sweep (1.7 edges {old_edges}): pinholes {open_before} -> {open_after}"
+            );
+            assert!(open_before > 0, "{name}: vanilla shows no cracks to close");
+            assert!(
+                open_after as f32 <= open_before as f32 * max_left,
+                "{name}: the cracks must close (1.7 edges {old_edges}):                  {open_before} -> {open_after}"
+            );
+        }
+    }
+    OLD_EDGES.with(|old| old.set(false));
+}

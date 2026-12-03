@@ -345,7 +345,7 @@ pub(super) fn item_model_key(id: ItemId, metadata: u16) -> u32 {
     (u32::from(id.0) << 16) | u32::from(metadata)
 }
 
-fn canonical_metadata(id: ItemId, metadata: u16) -> u16 {
+pub(super) fn canonical_metadata(id: ItemId, metadata: u16) -> u16 {
     let props = mc_data::item_props(id);
     if props.damageable {
         return 0;
@@ -641,6 +641,119 @@ pub fn bake_generated_layer_17(
     )
 }
 
+/// One layer of a `builtin/generated` item as a closed mesh (Item Renderer's "Seal item edges").
+///
+/// Every texel that is solid (alpha above [`OLD_ITEM_EMPTY_ALPHA`]) in any of `frames` becomes
+/// its own little box: a front and a back face, plus a side face toward each neighbour that is not
+/// solid. Neighbouring boxes share their corners exactly (the same float math as the vanilla
+/// edges), so the mesh has no seams and no view ray can slip between the outline the alpha test
+/// cuts and the side faces, which is what opens pinholes along a vanilla item's edges.
+///
+/// Each face samples only the middle of its own texel, so nearest filtering never picks up a
+/// neighbour's colour. `frames` are the sprite's frames (`width` x `height` RGBA8 texels each) and
+/// `uv` its atlas rectangle.
+#[must_use]
+pub fn bake_generated_layer_closed(
+    layer_index: i32,
+    frames: &[&[u8]],
+    width: u32,
+    height: u32,
+    uv: UvRect,
+) -> Vec<BakedQuad> {
+    let (w, h) = (width as i32, height as i32);
+    let mut out = Vec::new();
+    if w < 1 || h < 1 {
+        return out;
+    }
+    let solid_mask: Vec<bool> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            frames
+                .iter()
+                .any(|f| !is_transparent(f, x, y, w, h, OLD_ITEM_EMPTY_ALPHA))
+        })
+        .collect();
+    let solid =
+        |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && solid_mask[(y * w + x) as usize];
+    let (fw, fh) = (width as f32, height as f32);
+    let (sx, sy) = (16.0 / fw, 16.0 / fh);
+    // A 1/32 texel inset keeps every sample inside its own texel, past the sampler's sub-texel
+    // rounding (often 1/256 of a texel).
+    const INSET: f32 = 1.0 / 32.0;
+    let face = |uv: [f32; 4]| RawFace {
+        uv: Some(uv),
+        texture: "layer".to_string(),
+        cullface: None,
+        rotation: 0,
+        tintindex: layer_index,
+    };
+    for y in 0..h {
+        for x in 0..w {
+            if !solid(x, y) {
+                continue;
+            }
+            let (u0, u1) = ((x as f32 + INSET) * sx, ((x + 1) as f32 - INSET) * sx);
+            let (v0, v1) = ((y as f32 + INSET) * sy, ((y + 1) as f32 - INSET) * sy);
+            let texel_uv = [u0, v0, u1, v1];
+            // A side face samples its texel along its length and only the texel's centre across
+            // its thickness, as vanilla's do: a texel's worth of UV squeezed into a sliver of
+            // screen would otherwise pick a blurred mip level and fail the alpha test.
+            let (cu, cv) = ((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
+            // The same expressions `span_element` uses, so shared corners are bit-identical.
+            let from = [x as f32 * sx, 16.0 - (y + 1) as f32 * sy, 7.5];
+            let to = [(x + 1) as f32 * sx, 16.0 - y as f32 * sy, 8.5];
+            let mut faces = HashMap::new();
+            faces.insert("north".to_string(), face([u1, v0, u0, v1]));
+            faces.insert("south".to_string(), face(texel_uv));
+            let core = RawElement {
+                from,
+                to,
+                rotation: None,
+                faces,
+                shade: true,
+            };
+            for (name, facing) in [("north", Facing::North), ("south", Facing::South)] {
+                out.push(bake_quad(
+                    &core,
+                    facing,
+                    &core.faces[name],
+                    uv,
+                    BakeRotation::default(),
+                ));
+            }
+            for dir in SpanFacing::ALL {
+                let (dx, dy) = dir.offset();
+                if solid(x + dx, y + dy) {
+                    continue;
+                }
+                let (fixed, var) = if dir.is_vertical() { (y, x) } else { (x, y) };
+                let span = SpanAcc {
+                    facing: dir,
+                    min: var,
+                    max: var,
+                    fixed,
+                };
+                let (mut element, facing) = span_element(&span, fw, fh, "layer", layer_index);
+                let name = facing_name(facing);
+                let side_uv = if dir.is_vertical() {
+                    [u0, cv, u1, cv]
+                } else {
+                    [cu, v1, cu, v0]
+                };
+                element.faces.insert(name.to_string(), face(side_uv));
+                out.push(bake_quad(
+                    &element,
+                    facing,
+                    &element.faces[name],
+                    uv,
+                    BakeRotation::default(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// [`bake_layer`] over explicit frames, with the edge faces' emptiness threshold.
 fn bake_layer_frames(
     layer_index: i32,
@@ -718,11 +831,29 @@ fn bake_layer_frames(
 
 /// Bakes a `builtin/generated` item model from its already-resolved (`layerN -> texture`)
 /// texture table.
+#[cfg(test)]
 #[must_use]
 pub fn expand_builtin_generated(
     textures: &HashMap<String, String>,
     sprites: &HashMap<ResourceLocation, Sprite>,
     missing_uv: UvRect,
+) -> BakedModel {
+    expand_builtin_generated_with(textures, sprites, missing_uv, &|index, resolved| {
+        (texture_location(resolved), index as i32)
+    })
+}
+
+/// Where a generated item's layer `index` (resolved texture value `resolved`) reads its texture
+/// from, and the tint index it is drawn with.
+pub(super) type LayerLocator<'a> = dyn Fn(usize, &str) -> (Option<ResourceLocation>, i32) + 'a;
+
+/// [`expand_builtin_generated`] with each layer's atlas location and tint index chosen by
+/// `locate` (custom item textures swap single layers for their own sprites).
+pub(super) fn expand_builtin_generated_with(
+    textures: &HashMap<String, String>,
+    sprites: &HashMap<ResourceLocation, Sprite>,
+    missing_uv: UvRect,
+    locate: &LayerLocator<'_>,
 ) -> BakedModel {
     let mut model = BakedModel {
         ambient_occlusion: false,
@@ -738,7 +869,8 @@ pub fn expand_builtin_generated(
             }
             break;
         }
-        let (sprite, uv) = match texture_location(resolved) {
+        let (location, tint) = locate(i, resolved);
+        let (sprite, uv) = match location {
             Some(loc) => match sprites.get(&loc) {
                 Some(s) => (Some(s), s.uv),
                 None => (None, missing_uv),
@@ -750,8 +882,8 @@ pub fn expand_builtin_generated(
             model.particle_uv = Some(uv);
         }
         let quads = match sprite {
-            Some(s) => bake_layer(i as i32, resolved, s, uv),
-            None => bake_layer(i as i32, resolved, &placeholder_sprite(), missing_uv),
+            Some(s) => bake_layer(tint, resolved, s, uv),
+            None => bake_layer(tint, resolved, &placeholder_sprite(), missing_uv),
         };
         model.general_quads.extend(quads);
     }

@@ -1,0 +1,966 @@
+//! Custom item textures: the resource pack's `optifine/cit/**.properties` and
+//! `mcpatcher/cit/**.properties` rules, which give an item stack its own texture, model or
+//! armor texture by item, damage, stack size, enchantments and NBT.
+//!
+//! The behaviour is the documented format's, written from its public documentation and checked
+//! against real packs; no third-party code is used. 1.8.9 has no off hand and no elytra, so
+//! `hand=off` never matches and `type=elytra` rules are skipped. Enchantment glints stay
+//! vanilla's: `type=enchantment` rules and `cit.properties` are skipped too.
+//!
+//! # Pipeline
+//! 1. [`CitRules::load`] lists each pack's rule files (highest-priority pack first, then path
+//!    order), parses them and compiles every test once: item ids, ranges, regexes.
+//! 2. The bake stitches [`CitRules::atlas_textures`] into the atlas and bakes each item rule's
+//!    replacement models (`model::cit`).
+//! 3. At draw time, [`CitRules::item_rule`] and [`CitRules::armor_rule`] pick the rules for
+//!    one stack. Rules are indexed by item id, so a stack
+//!    whose item has no rule costs one slice lookup, and no rule allocates.
+
+mod nbt;
+
+use std::collections::{HashMap, HashSet};
+
+use mc_data::ItemId;
+use mc_nbt::{Nbt, NbtCompound};
+
+use crate::{ResourceLocation, ResourceManager};
+
+pub use nbt::{strip_formatting, NbtRule};
+
+/// Where rule files are looked for, under `assets/minecraft/`.
+pub const RULE_DIRS: [&str; 2] = ["mcpatcher/cit/", "optifine/cit/"];
+
+/// A pack cannot make the bake allocate without bound.
+const MAX_RULES: usize = 4096;
+
+/// The stack a rule is tested against.
+#[derive(Debug, Clone, Copy)]
+pub struct CitStack<'a> {
+    /// The item.
+    pub item: ItemId,
+    /// Damage / metadata.
+    pub damage: i16,
+    /// Stack size.
+    pub count: i32,
+    /// The stack's tag.
+    pub nbt: Option<&'a NbtCompound>,
+}
+
+/// What a rule replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CitKind {
+    /// The item's own texture or model.
+    Item,
+    /// The armor texture drawn on whoever wears it.
+    Armor,
+}
+
+/// One compiled rule file.
+#[derive(Debug, Clone)]
+pub struct CitRule {
+    /// What it replaces.
+    pub kind: CitKind,
+    /// Its file, e.g. `mcpatcher/cit/egg/egg_2.properties`: the tie-break and the log name.
+    pub file: String,
+    /// Its pack, 0 = highest priority.
+    pub pack: usize,
+    /// `weight`: the highest matching weight wins.
+    pub weight: i32,
+    /// The items it applies to; empty applies to every item.
+    pub items: Vec<ItemId>,
+    damage: Option<DamageTest>,
+    damage_mask: i32,
+    /// The potion shortcuts' test that the stack is not a water bottle (damage 0).
+    nonzero_damage: bool,
+    stack_size: Option<Vec<(i64, i64)>>,
+    enchantment_ids: Option<Vec<i16>>,
+    enchantment_levels: Option<Vec<(i64, i64)>>,
+    nbt: Vec<NbtRule>,
+    /// `hand=off`: never true in 1.8.9.
+    off_hand_only: bool,
+    /// `texture` (or the file's own name): the atlas location, without `.png`.
+    pub texture: Option<ResourceLocation>,
+    /// `texture.<name>`: replaces the texture whose file name (no folder, no `.png`) is `name`.
+    pub textures: Vec<(String, ResourceLocation)>,
+    /// `model`: a block-model JSON location, without `.json`.
+    pub model: Option<ResourceLocation>,
+    /// `model.<name>`: replaces the model variant named `name` (e.g. `bow_pulling_0`).
+    pub models: Vec<(String, ResourceLocation)>,
+    /// A rule made from the `potion/` folder shortcut rather than a properties file.
+    pub potion_shortcut: bool,
+}
+
+#[derive(Debug, Clone)]
+enum DamageTest {
+    Values(Vec<(i64, i64)>),
+    /// Percent of the item's maximum damage.
+    Percent(Vec<(i64, i64)>),
+}
+
+impl CitRule {
+    /// The texture to use instead of the one named `name` (a file name without folder or
+    /// `.png`), if the rule replaces it: `texture.<name>`, else `texture`.
+    #[must_use]
+    pub fn texture_for(&self, name: &str) -> Option<&ResourceLocation> {
+        self.textures
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, location)| location)
+            .or(self.texture.as_ref())
+    }
+
+    /// The model to use instead of the variant named `name`: `model.<name>`, else `model`.
+    #[must_use]
+    pub fn model_for(&self, name: &str) -> Option<&ResourceLocation> {
+        self.models
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, location)| location)
+            .or(self.model.as_ref())
+    }
+
+    /// Whether every test passes for `stack`. The item list is checked by the caller's index.
+    #[must_use]
+    pub fn matches(&self, stack: &CitStack<'_>) -> bool {
+        if self.off_hand_only || (self.nonzero_damage && stack.damage == 0) {
+            return false;
+        }
+        if let Some(test) = &self.damage {
+            let ok = match test {
+                DamageTest::Values(ranges) => {
+                    let damage = if self.damage_mask != 0 {
+                        i64::from(i32::from(stack.damage) & self.damage_mask)
+                    } else {
+                        i64::from(stack.damage)
+                    };
+                    in_ranges(ranges, damage)
+                }
+                DamageTest::Percent(ranges) => {
+                    let max = i64::from(mc_data::item_props(stack.item).max_damage);
+                    max > 0 && in_ranges(ranges, i64::from(stack.damage) * 100 / max)
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(ranges) = &self.stack_size {
+            if !in_ranges(ranges, i64::from(stack.count)) {
+                return false;
+            }
+        }
+        if (self.enchantment_ids.is_some() || self.enchantment_levels.is_some())
+            && self.enchantment_level(stack).is_none()
+        {
+            return false;
+        }
+        self.nbt.iter().all(|rule| rule.matches(stack.nbt))
+    }
+
+    /// The level of the strongest enchantment on `stack` that this rule's enchantment tests
+    /// accept, or `None` when none does. With no enchantment tests, the strongest of all.
+    #[must_use]
+    pub fn enchantment_level(&self, stack: &CitStack<'_>) -> Option<i32> {
+        let mut best: Option<i32> = None;
+        for (id, level) in enchantments(stack.nbt) {
+            if self
+                .enchantment_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&id))
+            {
+                continue;
+            }
+            if self
+                .enchantment_levels
+                .as_ref()
+                .is_some_and(|ranges| !in_ranges(ranges, i64::from(level)))
+            {
+                continue;
+            }
+            best = Some(best.map_or(i32::from(level), |b| b.max(i32::from(level))));
+        }
+        best
+    }
+}
+
+/// The `(id, level)` of each enchantment in a stack's `ench` (or an enchanted book's
+/// `StoredEnchantments`) list.
+fn enchantments(nbt: Option<&NbtCompound>) -> impl Iterator<Item = (i16, i16)> + '_ {
+    let list = nbt.and_then(|nbt| {
+        nbt.get("ench")
+            .or_else(|| nbt.get("StoredEnchantments"))
+            .and_then(Nbt::as_list)
+    });
+    list.into_iter().flatten().filter_map(|entry| {
+        let entry = entry.as_compound()?;
+        let id = entry.get("id")?.as_primitive_i16()?;
+        let level = entry.get("lvl")?.as_primitive_i16()?;
+        Some((id, level))
+    })
+}
+
+fn in_ranges(ranges: &[(i64, i64)], value: i64) -> bool {
+    ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&value))
+}
+
+/// A list of values and ranges: `1 3 5-9 12-` (open end = `max`); a negative bound is written in
+/// parentheses, `(-9)-(-5)`. `None` if any token is malformed or the list is empty.
+#[must_use]
+pub fn parse_ranges(text: &str, max: i64) -> Option<Vec<(i64, i64)>> {
+    fn bound(text: &str) -> Option<i64> {
+        let text = text.trim();
+        let text = text
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or(text);
+        text.parse().ok()
+    }
+    let mut out = Vec::new();
+    for token in text.split([' ', ',', '\t']).filter(|t| !t.is_empty()) {
+        // Split at the `-` that separates two bounds, not at a minus inside parentheses.
+        let mut depth = 0i32;
+        let mut split = None;
+        for (index, c) in token.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                '-' if depth == 0 && index > 0 => {
+                    split = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (lo, hi) = match split {
+            Some(index) => {
+                let lo = bound(&token[..index])?;
+                let rest = &token[index + 1..];
+                let hi = if rest.is_empty() { max } else { bound(rest)? };
+                (lo, hi)
+            }
+            None => {
+                let value = bound(token)?;
+                (value, value)
+            }
+        };
+        out.push((lo.min(hi), lo.max(hi)));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// 1.8.9's enchantment registry names, by id.
+const ENCHANTMENT_NAMES: [(&str, i16); 25] = [
+    ("protection", 0),
+    ("fire_protection", 1),
+    ("feather_falling", 2),
+    ("blast_protection", 3),
+    ("projectile_protection", 4),
+    ("respiration", 5),
+    ("aqua_affinity", 6),
+    ("thorns", 7),
+    ("depth_strider", 8),
+    ("sharpness", 16),
+    ("smite", 17),
+    ("bane_of_arthropods", 18),
+    ("knockback", 19),
+    ("fire_aspect", 20),
+    ("looting", 21),
+    ("efficiency", 32),
+    ("silk_touch", 33),
+    ("unbreaking", 34),
+    ("fortune", 35),
+    ("power", 48),
+    ("punch", 49),
+    ("flame", 50),
+    ("infinity", 51),
+    ("luck_of_the_sea", 61),
+    ("lure", 62),
+];
+
+fn enchantment_id(name: &str) -> Option<i16> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if let Ok(id) = name.parse::<i16>() {
+        return Some(id);
+    }
+    ENCHANTMENT_NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, id)| *id)
+}
+
+/// Every rule in the pack stack, compiled and indexed.
+#[derive(Debug, Default)]
+pub struct CitRules {
+    rules: Vec<CitRule>,
+    /// Item rules by item id (rule indices, best first), and those for every item.
+    item_index: Vec<Vec<u32>>,
+    item_any: Vec<u32>,
+    armor_index: Vec<Vec<u32>>,
+    armor_any: Vec<u32>,
+}
+
+/// The rule-file text and location a rule is parsed from, for [`parse_rule`].
+struct Source<'a> {
+    /// e.g. `mcpatcher/cit/egg/egg_2.properties`.
+    path: &'a str,
+    /// The `cit/` root it was found under, e.g. `mcpatcher/cit/`.
+    root: &'a str,
+    pack: usize,
+}
+
+impl CitRules {
+    /// Every rule file in `rm`'s pack stack, parsed. A bad rule is skipped with one warning; a
+    /// rule whose texture is missing is skipped too, never drawn as a missing texture.
+    #[must_use]
+    pub fn load(rm: &ResourceManager) -> CitRules {
+        let mut per_pack: Vec<Vec<(String, &'static str)>> = Vec::new();
+        for dir in RULE_DIRS {
+            for (index, files) in rm
+                .list_files_by_pack("minecraft", dir)
+                .into_iter()
+                .enumerate()
+            {
+                if per_pack.len() <= index {
+                    per_pack.resize_with(index + 1, Vec::new);
+                }
+                per_pack[index].extend(files.into_iter().map(|f| (f, dir)));
+            }
+        }
+        let listed: HashSet<&str> = per_pack
+            .iter()
+            .flatten()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let exists = |path: &str| {
+            listed.contains(path) || rm.contains(&ResourceLocation::minecraft(path.to_owned()))
+        };
+
+        let mut out = CitRules::default();
+        for (pack, listing) in per_pack.iter().enumerate() {
+            let mut files: Vec<&(String, &str)> = listing.iter().collect();
+            files.sort();
+            files.dedup();
+            for (path, root) in files {
+                // `cit.properties` only configures enchantment glints, which stay vanilla's.
+                let is_global = path
+                    .strip_prefix(root)
+                    .is_some_and(|rest| rest == "cit.properties");
+                if !path.ends_with(".properties") || is_global {
+                    continue;
+                }
+                let location = ResourceLocation::minecraft(path.clone());
+                let text = match rm.load_from_pack(pack, &location) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(error) => {
+                        tracing::warn!(rule = %location, %error, "item texture rule unreadable; skipped");
+                        continue;
+                    }
+                };
+                let properties = crate::custom_sky::parse_properties(&text);
+                if out.rules.len() >= MAX_RULES {
+                    tracing::warn!(rule = %location, "too many item texture rules; the rest are skipped");
+                    break;
+                }
+                let source = Source { path, root, pack };
+                match parse_rule(&source, &properties, &exists) {
+                    Ok(Some(rule)) => out.rules.push(rule),
+                    Ok(None) => {}
+                    Err(why) => {
+                        tracing::warn!(rule = %location, reason = %why, "item texture rule skipped");
+                    }
+                }
+            }
+            for rule in potion_shortcuts(pack, listing) {
+                out.rules.push(rule);
+            }
+        }
+        out.build_index();
+        if !out.rules.is_empty() {
+            tracing::info!(rules = out.rules.len(), "custom item texture rules loaded");
+        }
+        out
+    }
+
+    /// Rules built from parsed text, for tests: `(path, text)` pairs in one pack, every texture
+    /// treated as present.
+    #[must_use]
+    pub fn from_texts(files: &[(&str, &str)]) -> CitRules {
+        let mut out = CitRules::default();
+        for (path, text) in files {
+            let root = RULE_DIRS
+                .iter()
+                .find(|root| path.starts_with(*root))
+                .copied()
+                .unwrap_or(RULE_DIRS[1]);
+            let properties = crate::custom_sky::parse_properties(text);
+            if path.strip_prefix(root) == Some("cit.properties") {
+                continue;
+            }
+            let source = Source {
+                path,
+                root,
+                pack: 0,
+            };
+            if let Ok(Some(rule)) = parse_rule(&source, &properties, &|_| true) {
+                out.rules.push(rule);
+            }
+        }
+        out.build_index();
+        out
+    }
+
+    /// Sort each kind's candidates best first: weight, then pack priority, then file order.
+    fn build_index(&mut self) {
+        let rules = &self.rules;
+        let order = |a: &u32, b: &u32| rank(&rules[*a as usize], &rules[*b as usize]);
+        let max_item = rules
+            .iter()
+            .flat_map(|rule| rule.items.iter())
+            .map(|item| usize::from(item.0) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut item_index = vec![Vec::new(); max_item];
+        let mut armor_index = vec![Vec::new(); max_item];
+        let (mut item_any, mut armor_any) = (Vec::new(), Vec::new());
+        for (index, rule) in rules.iter().enumerate() {
+            let index = index as u32;
+            let (by_item, any) = match rule.kind {
+                CitKind::Item => (&mut item_index, &mut item_any),
+                CitKind::Armor => (&mut armor_index, &mut armor_any),
+            };
+            if rule.items.is_empty() {
+                any.push(index);
+            } else {
+                for item in &rule.items {
+                    by_item[usize::from(item.0)].push(index);
+                }
+            }
+        }
+        for list in item_index
+            .iter_mut()
+            .chain(armor_index.iter_mut())
+            .chain([&mut item_any, &mut armor_any])
+        {
+            list.sort_by(order);
+            list.dedup();
+        }
+        self.item_index = item_index;
+        self.item_any = item_any;
+        self.armor_index = armor_index;
+        self.armor_any = armor_any;
+    }
+
+    /// No rules at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Every rule, by index.
+    #[must_use]
+    pub fn rules(&self) -> &[CitRule] {
+        &self.rules
+    }
+
+    /// The rule at `index`.
+    #[must_use]
+    pub fn rule(&self, index: u32) -> &CitRule {
+        &self.rules[index as usize]
+    }
+
+    /// Whether any rule of `kind` could apply to `item`: one slice lookup.
+    #[must_use]
+    pub fn has_rules_for(&self, kind: CitKind, item: ItemId) -> bool {
+        let (by_item, any) = self.index(kind);
+        !any.is_empty()
+            || by_item
+                .get(usize::from(item.0))
+                .is_some_and(|l| !l.is_empty())
+    }
+
+    fn index(&self, kind: CitKind) -> (&[Vec<u32>], &[u32]) {
+        match kind {
+            CitKind::Item => (&self.item_index, &self.item_any),
+            CitKind::Armor => (&self.armor_index, &self.armor_any),
+        }
+    }
+
+    /// The best rule of `kind` for `stack`: the highest weight, then the higher-priority pack,
+    /// then the first file in path order.
+    fn best(&self, kind: CitKind, stack: &CitStack<'_>) -> Option<u32> {
+        let (by_item, any) = self.index(kind);
+        let specific = by_item
+            .get(usize::from(stack.item.0))
+            .map_or(&[][..], Vec::as_slice);
+        if specific.is_empty() && any.is_empty() {
+            return None;
+        }
+        let first = specific
+            .iter()
+            .copied()
+            .find(|&index| self.rules[index as usize].matches(stack));
+        let general = any
+            .iter()
+            .copied()
+            .find(|&index| self.rules[index as usize].matches(stack));
+        match (first, general) {
+            (Some(a), Some(b)) => Some(if self.ranks_before(a, b) { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether rule `a` beats rule `b`: higher weight, then a rule file over a potion shortcut,
+    /// then the higher-priority pack, then the earlier file.
+    fn ranks_before(&self, a: u32, b: u32) -> bool {
+        rank(&self.rules[a as usize], &self.rules[b as usize]).is_le()
+    }
+
+    /// The item rule that retextures `stack`, if any.
+    #[must_use]
+    pub fn item_rule(&self, stack: &CitStack<'_>) -> Option<u32> {
+        self.best(CitKind::Item, stack)
+    }
+
+    /// The armor rule that retextures `stack` (a worn armor piece), if any.
+    #[must_use]
+    pub fn armor_rule(&self, stack: &CitStack<'_>) -> Option<u32> {
+        self.best(CitKind::Armor, stack)
+    }
+
+    /// Every texture an item rule draws from the item atlas, deduplicated. Armor textures
+    /// are drawn from their own textures and are not listed.
+    #[must_use]
+    pub fn atlas_textures(&self) -> Vec<ResourceLocation> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for rule in self.rules.iter().filter(|rule| rule.kind == CitKind::Item) {
+            for location in rule
+                .texture
+                .iter()
+                .chain(rule.textures.iter().map(|(_, location)| location))
+            {
+                if seen.insert(location.clone()) {
+                    out.push(location.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Best first: higher weight, then a rule file over a potion shortcut, then the higher-priority
+/// pack, then the earlier file in path order.
+fn rank(a: &CitRule, b: &CitRule) -> std::cmp::Ordering {
+    b.weight
+        .cmp(&a.weight)
+        .then(a.potion_shortcut.cmp(&b.potion_shortcut))
+        .then(a.pack.cmp(&b.pack))
+        .then(a.file.cmp(&b.file))
+}
+
+/// Parse one rule file. `Ok(None)` for a rule that can never apply in 1.8.9 (elytra) or a
+/// custom enchantment glint (glints stay vanilla's).
+fn parse_rule(
+    source: &Source<'_>,
+    properties: &HashMap<String, String>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<Option<CitRule>, String> {
+    // Older packs' key names.
+    let get = |key: &str| -> Option<&str> {
+        let legacy = match key {
+            "items" => "matchItems",
+            "texture" => "tile",
+            _ => "",
+        };
+        properties
+            .get(key)
+            .or_else(|| {
+                (!legacy.is_empty())
+                    .then(|| properties.get(legacy))
+                    .flatten()
+            })
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let kind = match get("type").unwrap_or("item") {
+        "item" => CitKind::Item,
+        "armor" => CitKind::Armor,
+        "elytra" | "enchantment" => return Ok(None),
+        other => return Err(format!("unknown type {other:?}")),
+    };
+    let mut items = Vec::new();
+    if let Some(list) = get("items") {
+        for name in list.split_whitespace() {
+            // `373:16` (legacy id:damage) names the item; the damage part is a separate test
+            // in this format and is ignored here.
+            let name = name.split_once(':').map_or(name, |(a, b)| {
+                if a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()) {
+                    a
+                } else {
+                    name
+                }
+            });
+            match mc_data::item_by_name(name) {
+                Some(item) => items.push(item),
+                None => tracing::debug!(rule = source.path, item = name, "unknown item ignored"),
+            }
+        }
+        if items.is_empty() {
+            return Err("none of its items exist in 1.8.9".into());
+        }
+    } else {
+        return Err("no items".into());
+    }
+    items.sort_by_key(|item| item.0);
+    items.dedup();
+
+    let damage = match get("damage") {
+        None => None,
+        Some(text) if text.contains('%') => Some(DamageTest::Percent(
+            parse_ranges(&text.replace('%', ""), 100).ok_or("bad damage")?,
+        )),
+        Some(text) => Some(DamageTest::Values(
+            parse_ranges(text, i64::from(u16::MAX)).ok_or("bad damage")?,
+        )),
+    };
+    let damage_mask = match get("damageMask") {
+        None => 0,
+        Some(text) => text.parse::<i32>().map_err(|_| "bad damageMask")?,
+    };
+    let stack_size = get("stackSize")
+        .map(|text| parse_ranges(text, i64::from(u16::MAX)).ok_or("bad stackSize"))
+        .transpose()?;
+    let enchantment_ids = get("enchantmentIDs")
+        .or_else(|| get("enchantments"))
+        .map(|text| {
+            let ids: Vec<i16> = text.split_whitespace().filter_map(enchantment_id).collect();
+            if ids.is_empty() {
+                Err("no known enchantment")
+            } else {
+                Ok(ids)
+            }
+        })
+        .transpose()?;
+    let enchantment_levels = get("enchantmentLevels")
+        .map(|text| parse_ranges(text, 255).ok_or("bad enchantmentLevels"))
+        .transpose()?;
+    let weight = get("weight").and_then(|w| w.parse().ok()).unwrap_or(0);
+    let off_hand_only = get("hand") == Some("off");
+
+    let mut nbt = Vec::new();
+    let mut nbt_keys: Vec<(&String, &String)> = properties
+        .iter()
+        .filter(|(key, _)| key.starts_with("nbt."))
+        .collect();
+    nbt_keys.sort();
+    for (key, value) in nbt_keys {
+        nbt.push(NbtRule::parse(&key["nbt.".len()..], value.trim())?);
+    }
+
+    let dir = source
+        .path
+        .rfind('/')
+        .map_or("", |slash| &source.path[..=slash]);
+    let stem = source.path[dir.len()..]
+        .strip_suffix(".properties")
+        .unwrap_or(&source.path[dir.len()..]);
+    let resolve_texture = |value: &str| resolve(value, dir, source.root, ".png", exists);
+    let resolve_model = |value: &str| resolve(value, dir, source.root, ".json", exists);
+
+    let mut textures = Vec::new();
+    let mut models = Vec::new();
+    let mut keyed: Vec<(&String, &String)> = properties.iter().collect();
+    keyed.sort();
+    for (key, value) in keyed {
+        if let Some(name) = key.strip_prefix("texture.") {
+            let location = resolve_texture(value.trim())
+                .ok_or_else(|| format!("texture {:?} not found", value.trim()))?;
+            textures.push((texture_key(name), location));
+        } else if let Some(name) = key.strip_prefix("model.") {
+            let location = resolve_model(value.trim())
+                .ok_or_else(|| format!("model {:?} not found", value.trim()))?;
+            models.push((texture_key(name), location));
+        }
+    }
+    let model = get("model")
+        .map(|value| resolve_model(value).ok_or_else(|| format!("model {value:?} not found")))
+        .transpose()?;
+    let texture = match get("texture") {
+        Some(value) => {
+            Some(resolve_texture(value).ok_or_else(|| format!("texture {value:?} not found"))?)
+        }
+        // Unnamed: the file's own name, if there is such a texture.
+        None => resolve_texture(stem),
+    };
+    if texture.is_none() && textures.is_empty() && model.is_none() && models.is_empty() {
+        return Err("no texture or model".into());
+    }
+    if kind == CitKind::Armor && textures.is_empty() {
+        return Err("armor rules need texture.<layer> entries".into());
+    }
+
+    Ok(Some(CitRule {
+        kind,
+        file: source.path.to_owned(),
+        pack: source.pack,
+        weight,
+        items,
+        damage,
+        damage_mask,
+        nonzero_damage: false,
+        stack_size,
+        enchantment_ids,
+        enchantment_levels,
+        nbt,
+        off_hand_only,
+        texture,
+        textures,
+        model,
+        models,
+        potion_shortcut: false,
+    }))
+}
+
+/// A `texture.<name>` key's name: a file name without folder or extension.
+fn texture_key(name: &str) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    name.strip_suffix(".png").unwrap_or(name).to_owned()
+}
+
+/// Resolve a texture or model reference from a rule in `dir` (e.g. `mcpatcher/cit/egg/`) to an
+/// existing resource, as a location without `extension`. The first existing candidate wins:
+///
+/// * `namespace:path` names it exactly; `./x` is in the rule's folder; `~/x` under `optifine/`
+///   (or the older `mcpatcher/`);
+/// * a bare name is looked for in the rule's folder, then the `cit/` root, then `optifine/`;
+/// * a path with folders is tried under `assets/minecraft/`, then the rule's folder and root;
+/// * a model may also be named like a vanilla one: `item/x` is `models/item/x`.
+fn resolve(
+    value: &str,
+    dir: &str,
+    root: &str,
+    extension: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<ResourceLocation> {
+    let value = value.trim().replace('\\', "/");
+    if value.is_empty() || value.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let bare = value.strip_suffix(extension).unwrap_or(&value).to_owned();
+    if let Some((namespace, path)) = bare.split_once(':') {
+        if namespace != "minecraft" {
+            // Only the `minecraft` namespace is listed; trust the reference.
+            return Some(ResourceLocation::new(namespace, path.to_owned()));
+        }
+        return exists(&format!("{path}{extension}"))
+            .then(|| ResourceLocation::minecraft(path.to_owned()));
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(rest) = bare.strip_prefix("./") {
+        candidates.push(format!("{dir}{rest}"));
+    } else if let Some(rest) = bare.strip_prefix("~/") {
+        candidates.push(format!("optifine/{rest}"));
+        candidates.push(format!("mcpatcher/{rest}"));
+    } else if bare.contains('/') {
+        candidates.push(bare.clone());
+        if extension == ".json" {
+            candidates.push(format!("models/{bare}"));
+        }
+        candidates.push(format!("{dir}{bare}"));
+        candidates.push(format!("{root}{bare}"));
+    } else {
+        candidates.push(format!("{dir}{bare}"));
+        candidates.push(format!("{root}{bare}"));
+        candidates.push(format!("optifine/{bare}"));
+        if extension == ".png" {
+            candidates.push(format!("textures/items/{bare}"));
+        } else {
+            candidates.push(format!("models/item/{bare}"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|path| exists(&format!("{path}{extension}")))
+        .map(ResourceLocation::minecraft)
+}
+
+/// 1.8.9's names for potions with no effect, by [`potion_prefix_index`].
+const NO_EFFECT_NAMES: [&str; 32] = [
+    "mundane",
+    "uninteresting",
+    "bland",
+    "clear",
+    "milky",
+    "diffuse",
+    "artless",
+    "thin",
+    "awkward",
+    "flat",
+    "bulky",
+    "bungling",
+    "buttered",
+    "smooth",
+    "suave",
+    "debonair",
+    "thick",
+    "elegant",
+    "fancy",
+    "charming",
+    "dashing",
+    "refined",
+    "cordial",
+    "sparkling",
+    "potent",
+    "foul",
+    "odorless",
+    "rank",
+    "harsh",
+    "acrid",
+    "gross",
+    "stinky",
+];
+
+/// Which no-effect name a potion's damage value gets: damage bits 5..1, high to low.
+fn potion_prefix_index(damage: i32) -> usize {
+    [5_u32, 4, 3, 2, 1].into_iter().fold(0, |index, bit| {
+        (index << 1) | usize::from(damage & (1 << bit) != 0)
+    })
+}
+
+/// The `potion/normal/` and `potion/splash/` shortcut file a potion with `damage` uses, without
+/// folder or `.png`: its first effect's name, `water` for a water bottle, or its no-effect name.
+#[must_use]
+pub fn potion_shortcut_name(damage: i16) -> String {
+    let damage = i32::from(damage);
+    if damage == 0 {
+        return "water".into();
+    }
+    match mc_data::potion_effects_from_damage_cached(damage).first() {
+        Some(effect) => mc_data::potion(effect.id).map_or_else(
+            || "other".into(),
+            |info| {
+                info.name
+                    .strip_prefix("potion.")
+                    .unwrap_or(info.name)
+                    .to_ascii_lowercase()
+            },
+        ),
+        None => NO_EFFECT_NAMES[potion_prefix_index(damage)].into(),
+    }
+}
+
+/// The damage bits a potion's shortcut name depends on: the effect bits 0..=6 (which also hold
+/// the no-effect name's bits 1..=5) and the splash bit 14.
+const POTION_NAME_BITS: i32 = 0x407F;
+
+/// The rules the `potion/` shortcut folders make for one pack: `potion/normal/<name>.png` and
+/// `potion/splash/<name>.png`, `<name>` as [`potion_shortcut_name`] gives it, plus
+/// `normal/empty.png` for the glass bottle and `normal/other.png` (or `splash/other.png`) for
+/// every potion no other file covers. They lose to every rule file of the same weight.
+fn potion_shortcuts(pack: usize, listing: &[(String, &'static str)]) -> Vec<CitRule> {
+    let (Some(potion), Some(bottle)) = (
+        mc_data::item_by_name("potion"),
+        mc_data::item_by_name("glass_bottle"),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut paths: Vec<&str> = listing.iter().map(|(path, _)| path.as_str()).collect();
+    paths.sort_unstable();
+    for path in paths {
+        let Some(rest) = RULE_DIRS
+            .iter()
+            .find_map(|root| path.strip_prefix(root)?.strip_prefix("potion/"))
+        else {
+            continue;
+        };
+        let Some((folder, name)) = rest
+            .split_once('/')
+            .and_then(|(folder, file)| Some((folder, file.strip_suffix(".png")?)))
+        else {
+            continue;
+        };
+        let splash = match folder {
+            "normal" => false,
+            "splash" => true,
+            _ => continue,
+        };
+        if name.contains('/') || !seen.insert((splash, name.to_owned())) {
+            continue;
+        }
+        let mut rule = CitRule {
+            kind: CitKind::Item,
+            file: path.to_owned(),
+            pack,
+            weight: 0,
+            items: vec![potion],
+            damage: None,
+            damage_mask: 0,
+            nonzero_damage: false,
+            stack_size: None,
+            enchantment_ids: None,
+            enchantment_levels: None,
+            nbt: Vec::new(),
+            off_hand_only: false,
+            texture: Some(ResourceLocation::minecraft(
+                path.strip_suffix(".png").unwrap_or(path).to_owned(),
+            )),
+            textures: Vec::new(),
+            model: None,
+            models: Vec::new(),
+            potion_shortcut: true,
+        };
+        match (name, splash) {
+            ("empty", false) => rule.items = vec![bottle],
+            ("water", false) => rule.damage = Some(DamageTest::Values(vec![(0, 0)])),
+            ("water" | "empty", true) => continue,
+            ("other", _) => {
+                // Below every named file: any potion of this kind.
+                rule.weight = -1;
+                rule.damage = Some(DamageTest::Values(vec![(
+                    if splash { 16384 } else { 0 },
+                    if splash { 16384 } else { 0 },
+                )]));
+                rule.damage_mask = 16384;
+                rule.nonzero_damage = true;
+            }
+            _ => {
+                let patterns = shortcut_patterns(name, splash);
+                if patterns.is_empty() {
+                    tracing::debug!(
+                        file = path,
+                        "potion shortcut names no 1.8.9 potion; ignored"
+                    );
+                    continue;
+                }
+                rule.damage = Some(DamageTest::Values(patterns));
+                rule.damage_mask = POTION_NAME_BITS;
+                rule.nonzero_damage = true;
+            }
+        }
+        out.push(rule);
+    }
+    out
+}
+
+/// The masked damage values ([`POTION_NAME_BITS`]) whose shortcut name is `name`.
+fn shortcut_patterns(name: &str, splash: bool) -> Vec<(i64, i64)> {
+    (0..=0x7F_i32)
+        .map(|low| low | if splash { 16384 } else { 0 })
+        .filter(|&pattern| {
+            // A pattern of 0 is a non-water potion with no name bits: stand it in by a damage
+            // with only an inert bit set, so it is not taken for a water bottle.
+            let representative = if pattern & 0x7F == 0 {
+                pattern | 8192
+            } else {
+                pattern
+            };
+            potion_shortcut_name(representative as i16) == name
+        })
+        .map(|pattern| (i64::from(pattern), i64::from(pattern)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

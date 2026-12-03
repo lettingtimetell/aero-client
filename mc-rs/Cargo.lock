@@ -1773,6 +1773,8 @@ dependencies = [
  "mc-core",
  "mc-data",
  "mc-math",
+ "mc-nbt",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
