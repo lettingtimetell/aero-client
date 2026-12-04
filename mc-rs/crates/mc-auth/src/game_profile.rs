@@ -110,19 +110,8 @@ pub fn java_uuid_from_string(value: &str) -> Option<Uuid> {
             return Some(u64::from(digit));
         }
 
-        // `Long.decode` ultimately uses Java 8's `Character.digit(char, 16)`. These are the BMP
-        // decimal-zero code points from that exact runtime; supplementary digits are presented
-        // to its `char` loop as surrogate halves and are therefore rejected.
-        const DECIMAL_ZEROES: &[u32] = &[
-            0x0030, 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66,
-            0x0ce6, 0x0d66, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
-            0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xaa50,
-            0xabf0, 0xff10,
-        ];
-        DECIMAL_ZEROES
-            .iter()
-            .find(|&&zero| (zero..zero + 10).contains(&code))
-            .map(|&zero| u64::from(code - zero))
+        // `Long.decode` ultimately uses Java 8's `Character.digit(char, 16)`.
+        java_decimal_digit(code).map(u64::from)
     }
 
     fn component(value: &str) -> Option<u64> {
@@ -152,6 +141,23 @@ pub fn java_uuid_from_string(value: &str) -> Option<Uuid> {
     let most = ((first << 16) | second) << 16 | third;
     let least = (fourth << 48) | fifth;
     Some(Uuid::from_u64_pair(most, least))
+}
+
+/// Java 8's `Character.digit(char, 10)`: the decimal digits of every script, not only ASCII.
+///
+/// These are the BMP decimal-zero code points of the Java 8 runtime 1.8.9 ships with.
+/// Supplementary digits reach Java's `char` loops as surrogate halves, so they are no digits.
+pub(crate) fn java_decimal_digit(code: u32) -> Option<u32> {
+    const DECIMAL_ZEROES: &[u32] = &[
+        0x0030, 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66,
+        0x0ce6, 0x0d66, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
+        0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xaa50,
+        0xabf0, 0xff10,
+    ];
+    DECIMAL_ZEROES
+        .iter()
+        .find(|&&zero| (zero..zero + 10).contains(&code))
+        .map(|&zero| code - zero)
 }
 
 /// Write a [`GameProfile`] in vanilla's `NBTUtil.writeGameProfile` shape.

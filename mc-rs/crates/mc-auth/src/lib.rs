@@ -109,6 +109,7 @@ pub mod offline;
 pub mod seal;
 mod services;
 mod session;
+mod textures;
 mod xbox;
 
 pub use accounts::{
@@ -129,6 +130,7 @@ pub use services::McToken;
 pub use session::{
     unix_now, Authenticated, Cape, Credentials, Profile, Session, Skin, SkinVariant, TokenFacts,
 };
+pub use textures::{decode_textures_payload, ProfileTexture, ProfileTextureMap};
 pub use xbox::{XboxToken, MINECRAFT_RELYING_PARTY};
 
 /// Log in interactively with the device-code flow, using the ambient configuration.

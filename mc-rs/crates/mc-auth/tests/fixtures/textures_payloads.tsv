@@ -1,0 +1,476 @@
+# Profile `textures` property values, and what vanilla 1.8.9 makes of each.
+#
+# The expected column was recorded from authlib 1.5.21's
+# YggdrasilMinecraftSessionService.getTextures(profile, false), with Gson 2.2.4 and
+# commons-codec 1.9, on Java 8:
+#   SKIN <url>          the returned map's SKIN entry, then " slim" if its model is "slim"
+#   CAPE <url>          its CAPE entry (after " + " when there is a SKIN entry too)
+#   NONE                neither entry, an empty map included
+#   CRASH <exception>   getTextures throws
+# In URLs, each UTF-16 code unit outside printable ASCII, and each backslash, is \uXXXX.
+#
+# Columns: id, expected, what the case checks, kind, value.
+# Kind "value": the value is the property value itself. Kind "json": the property value is
+# the standard padded base64 of this JSON text's bytes.
+# Escapes in values: \\ \t \n \r, \uXXXX for a character, \xHH for a raw byte (json only),
+# and \{N*text} for text repeated N times (text ends at the first "}" after its first
+# character). {URL}, {URL2} and {HASH} stand, in both columns, for
+#   http://textures.minecraft.net/texture/4e5b308a1eb5caa97e5fb257b2d9e1861fdef15161d50a1f46f22315f4929
+#   http://textures.minecraft.net/texture/292009a4925b58f02c77dadc3ecef07ea4c7472f64e0fdc32ce5522489362680
+# and the first URL's hash.
+B01	SKIN {URL}	valid strict base64, strict JSON	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B02	SKIN {URL}	unquoted keys, as head plugins write them	value	e3RleHR1cmVzOntTS0lOOnt1cmw6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B03	SKIN {URL}	leading and trailing spaces	value	  eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=  
+B04	SKIN {URL}	wrapped every 76 chars with CRLF	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0\r\nL3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFm\r\nNDZmMjIzMTVmNDkyOSJ9fX0=
+B05	SKIN {URL}	wrapped every 76 chars with LF	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0\nL3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFm\nNDZmMjIzMTVmNDkyOSJ9fX0=
+B06	SKIN {URL}	wrapped with CR only	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5t\raW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3\rYjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B07	SKIN {URL}	spaces and tabs inside	value	eyJ0ZXh \t0dXJlcy \tI6eyJTS \t0lOIjp7 \tInVybCI \t6Imh0dH \tA6Ly90Z \tXh0dXJl \tcy5taW5 \tlY3JhZn \tQubmV0L \t3RleHR1 \tcmUvNGU \t1YjMwOG \tExZWI1Y \t2FhOTdl \tNWZiMjU \t3YjJkOW \tUxODYxZ \tmRlZjE1 \tMTYxZDU \twYTFmND \tZmMjIzM \tTVmNDky \tOSJ9fX0 \t=
+B08	SKIN {URL}	unpadded	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0
+B09	SKIN {URL}	extra padding	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=====
+B10	SKIN {URL}	'=' after the complete payload, then more base64	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=Z2FyYmFnZQ==
+B11	NONE	'=' in the middle (truncates the JSON)	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0=dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B12	SKIN {URL}	URL-safe alphabet (- and _)	value	eyJwcm9maWxlTmFtZSI6Ij8_YX5-IiwidGV4dHVyZXMiOnsiU0tJTiI6eyJ1cmwiOiJodHRwOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlLzRlNWIzMDhhMWViNWNhYTk3ZTVmYjI1N2IyZDllMTg2MWZkZWYxNTE2MWQ1MGExZjQ2ZjIyMzE1ZjQ5MjkifX19
+B13	SKIN {URL}	mixed standard and URL-safe	value	eyJwcm9maWxlTmFtZSI6Ij8/YX5-IiwidGV4dHVyZXMiOnsiU0tJTiI6eyJ1cmwiOiJodHRwOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlLzRlNWIzMDhhMWViNWNhYTk3ZTVmYjI1N2IyZDllMTg2MWZkZWYxNTE2MWQ1MGExZjQ2ZjIyMzE1ZjQ5MjkifX19
+B14	SKIN {URL}	ASCII non-alphabet characters inside	value	e*yJ0ZXh0d!XJlcyI6e*y!JTS0lOIjp!7InVybCI6!Imh0dHA6L!y90ZXh0dX!Jlcy5taW5!lY3JhZnQu!bmV0L3Rle*!HR1cmUvNG!U1YjMwOGE!xZWI1Y2Fh!OTdlNWZiM!jU3YjJkOW!UxODYxZmR!lZjE1MTYx!ZDUwYTFmN!DZmMjIzMT!VmNDkyOSJ!9fX0=
+B15	SKIN {URL}	non-ASCII characters inside (e-acute, euro, NUL)	value	eyJ0ZXh0dX\u00e9JlcyI6eyJTS0lOIjp7In\u20acVybCI6Imh0dHA6Ly90ZX\u0000h0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B16	SKIN {URL}	BOM before the value	value	\ufeffeyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B17	CRASH NullPointerException	empty value	value	
+B18	CRASH NullPointerException	whitespace-only value	value	 \r\n\t 
+B19	CRASH NullPointerException	padding only	value	====
+B20	SKIN {URL}	a lone trailing character (length % 4 == 1)	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0gICAgQ
+B21	SKIN {URL}	nonzero trailing bits before padding	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0gIB==
+B22	SKIN {URL}	nonzero trailing bits, unpadded	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0gIB
+B23	SKIN {URL}	garbage after the padding	value	eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=!!not base64 at all!!
+B24	SKIN {URL}	very long valid value (~200 KB field)	json	{"pad":"\{150000*A}","textures":{"SKIN":{"url":"{URL}"}}}
+B25	CRASH NullPointerException	very long garbage (200 KB of '!')	value	\{200000*!}
+B26	CRASH NullPointerException	very long run of '=' then payload	value	\{50000*=}eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIzMTVmNDkyOSJ9fX0=
+B27	NONE	non-base64 text that happens to decode	value	not base64 !!!
+B28	CRASH NullPointerException	only a lone character	value	Q
+J01	SKIN {URL} slim	Mojang-style pretty payload with slim model	json	{\n  "timestamp" : 1500000000000,\n  "profileId" : "069a79f444e94726a5befca90e38aaf5",\n  "profileName" : "Notch",\n  "signatureRequired" : true,\n  "textures" : {\n    "SKIN" : {\n      "url" : "{URL}",\n      "metadata" : {\n        "model" : "slim"\n      }\n    }\n  }\n}
+J02	SKIN {URL}	unquoted keys	json	{textures:{SKIN:{url:"{URL}"}}}
+J03	SKIN {URL}	unquoted keys, single-quoted url	json	{textures:{SKIN:{url:'{URL}'}}}
+J04	SKIN {URL}	single quotes everywhere	json	{'textures':{'SKIN':{'url':'{URL}'}}}
+J05	SKIN {URL}	block, line and hash comments	json	/* head */ {"textures": // the map\n{"SKIN": # skin\n{"url":"{URL}"}}}
+J06	SKIN {URL}	'#' comment ended by CR only	json	{"a":1 # note\r,"textures":{"SKIN":{"url":"{URL}"}}}
+J07	SKIN {URL}	'//' comment ended by CR only	json	{"a":1 // note\r,"textures":{"SKIN":{"url":"{URL}"}}}
+J08	NONE	trailing comma inside SKIN object	json	{"textures":{"SKIN":{"url":"{URL}",}}}
+J09	NONE	trailing comma at top level	json	{"textures":{"SKIN":{"url":"{URL}"}},}
+J10	SKIN {URL}	trailing comma in an array of another field	json	{"x":[1,],"textures":{"SKIN":{"url":"{URL}"}}}
+J11	SKIN {URL}	leading empty array element	json	{"x":[,1],"textures":{"SKIN":{"url":"{URL}"}}}
+J12	SKIN {URL}	'=' separators	json	{textures={SKIN={url="{URL}"}}}
+J13	SKIN {URL}	'=>' separators	json	{textures=>{SKIN=>{url=>"{URL}"}}}
+J14	SKIN {URL}	';' between members	json	{"a":1;"textures":{"SKIN":{"url":"{URL}"}}}
+J15	SKIN {URL}	';' between array elements	json	{"x":[1;2],"textures":{"SKIN":{"url":"{URL}"}}}
+J16	NONE	lowercase skin key only	json	{"textures":{"skin":{"url":"{URL}"}}}
+J17	NONE	SKIN plus off-domain lowercase skin	json	{"textures":{"SKIN":{"url":"{URL}"},"skin":{"url":"http://evil.example/x.png"}}}
+J18	NONE	SKIN plus two unknown types (skin, ELYTRA)	json	{"textures":{"SKIN":{"url":"{URL}"},"skin":{"url":"{URL}"},"ELYTRA":{"url":"{URL}"}}}
+J19	CRASH NullPointerException	extra unknown fields everywhere	json	{"foo":{"bar":[1,2,{"x":null}]},"textures":{"SKIN":{"url":"{URL}","extra":[true]},"FOO":null},"z":"q"}
+J20	NONE	textures is a string	json	{"textures":"{URL}"}
+J21	SKIN {URL}	textures is an array of [key, value] pairs	json	{"textures":[["SKIN",{"url":"{URL}"}]]}
+J22	NONE	textures is null	json	{"textures":null}
+J23	CRASH NullPointerException	url is null	json	{"textures":{"SKIN":{"url":null}}}
+J24	CRASH NullPointerException	url is a number	json	{"textures":{"SKIN":{"url":5}}}
+J25	CRASH NullPointerException	url is true	json	{"textures":{"SKIN":{"url":true}}}
+J26	NONE	url is an object	json	{"textures":{"SKIN":{"url":{}}}}
+J27	CRASH NullPointerException	SKIN has no url	json	{"textures":{"SKIN":{}}}
+J28	CRASH NullPointerException	SKIN is null	json	{"textures":{"SKIN":null}}
+J29	SKIN {URL}	\u escapes in the url	json	{"textures":{"SKIN":{"url":"\\u0068ttp:\\/\\/textures.minecraft.net\\/texture\\/{HASH}"}}}
+J30	SKIN {URL}	\u escape in a key	json	{"\\u0074extures":{"SKIN":{"url":"{URL}"}}}
+J31	SKIN {URL}	\' escape in a double-quoted string	json	{"profileName":"It\\'s","textures":{"SKIN":{"url":"{URL}"}}}
+J32	SKIN {URL}	unknown escape \q in a double-quoted string	json	{"profileName":"a\\qb","textures":{"SKIN":{"url":"{URL}"}}}
+J33	SKIN {URL}	raw TAB inside a double-quoted string	json	{"profileName":"a\tb","textures":{"SKIN":{"url":"{URL}"}}}
+J34	SKIN {URL}	raw LF inside a double-quoted string	json	{"profileName":"a\nb","textures":{"SKIN":{"url":"{URL}"}}}
+J35	SKIN {URL}	lone surrogate escape in a double-quoted string	json	{"profileName":"\\ud800","textures":{"SKIN":{"url":"{URL}"}}}
+J36	SKIN {URL}	surrogate pair escape in a double-quoted string	json	{"profileName":"\\ud83d\\ude00","textures":{"SKIN":{"url":"{URL}"}}}
+J37	SKIN {URL}	surrogate pair escape in a single-quoted string	json	{profileName:'\\ud83d\\ude00',textures:{SKIN:{url:'{URL}'}}}
+J38	SKIN {URL}	unknown escape in a single-quoted string	json	{profileName:'a\\qb',textures:{SKIN:{url:'{URL}'}}}
+J39	SKIN {URL}	invalid UTF-8 byte inside profileName	json	{"profileName":"a\xffb","textures":{"SKIN":{"url":"{URL}"}}}
+J40	SKIN {URL}	invalid UTF-8 byte inside profileName, unquoted keys	json	{profileName:"a\xffb",textures:{SKIN:{url:"{URL}"}}}
+J41	SKIN {URL}	UTF-8 BOM before the JSON	json	\ufeff{"textures":{"SKIN":{"url":"{URL}"}}}
+J42	NONE	top-level array	json	[{"textures":{"SKIN":{"url":"{URL}"}}}]
+J43	NONE	top-level string	json	"{URL}"
+J44	CRASH NullPointerException	top-level null	json	null
+J45	CRASH NullPointerException	empty JSON text (valid base64 of nothing)	json	 
+J46	NONE	trailing garbage after the object	json	{"textures":{"SKIN":{"url":"{URL}"}}} x
+J47	NONE	trailing comment after the object	json	{"textures":{"SKIN":{"url":"{URL}"}}} // done
+J48	NONE	two objects	json	{"textures":{"SKIN":{"url":"{URL}"}}}{"textures":{"SKIN":{"url":"{URL}"}}}
+J49	SKIN {URL}	non-execute prefix )]}' before the object	json	)]}'\n{"textures":{"SKIN":{"url":"{URL}"}}}
+J50	SKIN {URL}	unquoted value with an apostrophe	json	{textures:{SKIN:{url:"{URL}"}},profileName:it's}
+J51	SKIN {URL}	unquoted value with a double quote	json	{textures:{SKIN:{url:"{URL}"}},profileName:a"b}
+J52	SKIN {URL}	unquoted keyword-like key (true)	json	{true:1,textures:{SKIN:{url:"{URL}"}}}
+J53	SKIN {URL}	unquoted numeric key	json	{1:2,textures:{SKIN:{url:"{URL}"}}}
+J54	SKIN {URL}	uppercase keyword value TRUE (isPublic)	json	{isPublic:TRUE,textures:{SKIN:{url:"{URL}"}}}
+J55	CRASH NullPointerException	CAPE: NULL (uppercase null) beside a good SKIN	json	{textures:{SKIN:{url:"{URL}"},CAPE:NULL}}
+J56	SKIN {URL}	NBSP inside an unquoted value	json	{profileName:a\u00a0b,textures:{SKIN:{url:"{URL}"}}}
+J57	SKIN {URL}	unquoted lenient numbers in unknown fields	json	{x:0x10,y:.5,z:+1,w:NaN,v:-Infinity,textures:{SKIN:{url:"{URL}"}}}
+J58	NONE	unquoted url value (stops at ':')	json	{textures:{SKIN:{url:{URL}}}}
+J59	SKIN {URL}	comment between key and colon	json	{textures /*c*/ : {SKIN /*d*/ :{url:"{URL}"}}}
+J60	NONE	unterminated block comment	json	{textures:{SKIN:{url:"{URL}"}}} /* open
+J61	NONE	hash comment at the very end without newline	json	{"textures":{"SKIN":{"url":"{URL}"}}} # end
+J62	SKIN {URL}	'=>' inside a single-quoted value	json	{a=>'=>',textures=>{SKIN=>{url=>'{URL}'}}}
+J63	NONE	vertical tab between tokens	json	{\u000b"textures":{"SKIN":{"url":"{URL}"}}}
+J64	NONE	form feed between tokens	json	{\u000c"textures":{"SKIN":{"url":"{URL}"}}}
+J65	NONE	em space between tokens	json	{\u2003"textures":{"SKIN":{"url":"{URL}"}}}
+J66	NONE	NUL byte after the object	json	{"textures":{"SKIN":{"url":"{URL}"}}}\u0000
+J67	NONE	empty object	json	{}
+J68	NONE	empty textures map	json	{"textures":{}}
+J69	NONE	SKIN with no value	json	{textures:{SKIN}}
+J70	SKIN {URL}	single-quoted key with an escaped quote	json	{'a\\'b':1,textures:{SKIN:{url:'{URL}'}}}
+T01	NONE	timestamp is a string	json	{"timestamp":"abc","textures":{"SKIN":{"url":"{URL}"}}}
+T02	NONE	timestamp is 1.5	json	{"timestamp":1.5,"textures":{"SKIN":{"url":"{URL}"}}}
+T03	NONE	timestamp is NaN (unquoted)	json	{timestamp:NaN,textures:{SKIN:{url:"{URL}"}}}
+T04	SKIN {URL}	timestamp is a numeric string	json	{"timestamp":"123","textures":{"SKIN":{"url":"{URL}"}}}
+T05	CRASH IllegalArgumentException	profileId is not a UUID	json	{"profileId":"zzz","textures":{"SKIN":{"url":"{URL}"}}}
+T06	NONE	profileId is null	json	{"profileId":null,"textures":{"SKIN":{"url":"{URL}"}}}
+T07	SKIN {URL}	profileId without dashes (Mojang form)	json	{"profileId":"069a79f444e94726a5befca90e38aaf5","textures":{"SKIN":{"url":"{URL}"}}}
+T08	NONE	isPublic is 5	json	{"isPublic":5,"textures":{"SKIN":{"url":"{URL}"}}}
+T09	SKIN {URL}	isPublic is a string	json	{"isPublic":"yes","textures":{"SKIN":{"url":"{URL}"}}}
+T10	NONE	profileName is an object	json	{"profileName":{},"textures":{"SKIN":{"url":"{URL}"}}}
+T11	NONE	metadata is a string	json	{"textures":{"SKIN":{"url":"{URL}","metadata":"slim"}}}
+T12	NONE	metadata has an object value beside model	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":"slim","x":{}}}}}
+T13	SKIN {URL}	metadata model SLIM (uppercase)	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":"SLIM"}}}}
+T14	SKIN {URL} slim	metadata model slim, unquoted	json	{textures:{SKIN:{url:"{URL}",metadata:{model:slim}}}}
+T15	NONE	duplicate SKIN keys	json	{"textures":{"SKIN":{"url":"{URL}"},"SKIN":{"url":"{URL2}"}}}
+T16	SKIN {URL2}	duplicate url keys	json	{"textures":{"SKIN":{"url":"{URL}","url":"{URL2}"}}}
+T17	SKIN {URL2}	duplicate textures keys	json	{"textures":{"SKIN":{"url":"{URL}"}},"textures":{"SKIN":{"url":"{URL2}"}}}
+T18	NONE	duplicate metadata model keys	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":"slim","model":"x"}}}}
+T19	SKIN {URL}	deep nesting (200) in an unknown field	json	{"x":\{200*[}1\{200*]},"textures":{"SKIN":{"url":"{URL}"}}}
+T20	SKIN {URL}	nesting 100 in an unknown field	json	{"x":\{100*[}1\{100*]},"textures":{"SKIN":{"url":"{URL}"}}}
+D01	NONE	off-domain SKIN	json	{"textures":{"SKIN":{"url":"http://evil.example/texture/{HASH}"}}}
+D02	NONE	good SKIN, off-domain CAPE	json	{"textures":{"SKIN":{"url":"{URL}"},"CAPE":{"url":"http://evil.example/c.png"}}}
+D03	SKIN https://textures.minecraft.net/texture/{HASH}	https texture URL	json	{"textures":{"SKIN":{"url":"https://textures.minecraft.net/texture/{HASH}"}}}
+D04	SKIN http://foo.minecraft.net/texture/{HASH}	other minecraft.net subdomain	json	{"textures":{"SKIN":{"url":"http://foo.minecraft.net/texture/{HASH}"}}}
+D05	NONE	suffix trick host	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net.evil.example/texture/{HASH}"}}}
+D06	SKIN http://user@textures.minecraft.net/texture/{HASH}	userinfo before the texture host	json	{"textures":{"SKIN":{"url":"http://user@textures.minecraft.net/texture/{HASH}"}}}
+D07	CRASH NullPointerException	url without a host	json	{"textures":{"SKIN":{"url":"texture/{HASH}"}}}
+D08	CRASH IllegalArgumentException	url with a space (URISyntaxException)	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a b"}}}
+D09	NONE	single-quoted off-domain url	json	{textures:{SKIN:{url:'http://evil.example/texture/{HASH}'}}}
+D10	NONE	unquoted keys, off-domain CAPE	json	{textures:{SKIN:{url:"{URL}"},CAPE:{url:"http://evil.example/c.png"}}}
+U01	SKIN http://textures.minecraft.net/texture/\u00e9	2-byte UTF-8 character in the url	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/\u00e9"}}}
+U02	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffdb	overlong 2-byte form C0 AF	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xc0\xafb"}}}
+U03	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffd\ufffdb	overlong 3-byte form E0 80 80	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xe0\x80\x80b"}}}
+U04	SKIN http://textures.minecraft.net/texture/a\ufffdb	UTF-8-encoded surrogate ED A0 80	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xed\xa0\x80b"}}}
+U05	SKIN http://textures.minecraft.net/texture/a\ufffdb	4-byte sequence cut short by ASCII	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf0\x90\x80b"}}}
+U06	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffd\ufffd\ufffdb	code point past U+10FFFF (F4 90 80 80)	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf4\x90\x80\x80b"}}}
+U07	SKIN http://textures.minecraft.net/texture/a\ud83d\ude00b	valid 4-byte character	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf0\x9f\x98\x80b"}}}
+U08	SKIN http://textures.minecraft.net/texture/a\ufffdb	3-byte sequence cut short by ASCII	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xe2\x82b"}}}
+U09	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffdb	bytes F8 and FF	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf8\xffb"}}}
+U10	SKIN http://textures.minecraft.net/texture/a\ufffdAb	2-byte lead before ASCII	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xc2Ab"}}}
+U11	SKIN http://textures.minecraft.net/texture/a\ufffd	E0 A0 before the closing quote	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xe0\xa0"}}}
+U12	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffd\ufffd\ufffdb	overlong 4-byte form F0 80 80 80	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf0\x80\x80\x80b"}}}
+U13	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffdb	lone continuation bytes	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\x80\xbfb"}}}
+U14	SKIN http://textures.minecraft.net/texture/a\ufffdAb	F0 90 then a non-continuation byte	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf0\x90Ab"}}}
+U15	SKIN http://textures.minecraft.net/texture/a\ufffdAAb	E1 then two non-continuation bytes	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xe1AAb"}}}
+U16	SKIN http://textures.minecraft.net/texture/a\udbff\udfffb	F4 8F BF BF, the last code point	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xf4\x8f\xbf\xbfb"}}}
+U17	SKIN http://textures.minecraft.net/texture/a\ufffd\ufffdb	C1 BF, an overlong lead	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/a\xc1\xbfb"}}}
+U18	NONE	truncated 4-byte sequence at the very end	json	{"textures":{"SKIN":{"url":"{URL}"}}}\xf0\x90
+U19	NONE	truncated 3-byte sequence at the very end	json	{"textures":{"SKIN":{"url":"{URL}"}}}\xe2
+U20	NONE	a lone F0 after whitespace only	json	   \xf0
+E01	CRASH NumberFormatException	bad \u escape in the url	json	{"textures":{"SKIN":{"url":"\\u00zz"}}}
+E02	CRASH NumberFormatException	bad \u escape in a skipped field	json	{"x":"\\uzzzz","textures":{"SKIN":{"url":"{URL}"}}}
+E03	CRASH NumberFormatException	bad \u escape in a field name	json	{"\\uzzzz":1,"textures":{"SKIN":{"url":"{URL}"}}}
+E04	NONE	bad \u escape in the timestamp	json	{"timestamp":"\\uzzzz","textures":{"SKIN":{"url":"{URL}"}}}
+E05	CRASH NumberFormatException	bad \u escape in a textures key	json	{"textures":{"\\uzzzz":{"url":"{URL}"}}}
+E06	CRASH NumberFormatException	bad \u escape in profileName	json	{"profileName":"\\u12g4","textures":{"SKIN":{"url":"{URL}"}}}
+E07	CRASH NumberFormatException	bad \u escape in isPublic	json	{"isPublic":"\\uzzzz","textures":{"SKIN":{"url":"{URL}"}}}
+E08	NONE	\u escape cut short by the end of the text	json	{"textures":{"SKIN":{"url":"\\u12
+E09	CRASH NumberFormatException	\u escape running into the closing quote	json	{"textures":{"SKIN":{"url":"\\u12"}}}
+E10	NONE	backslash at the very end	json	{"textures":{"SKIN":{"url":"abc\\
+E11	NONE	unterminated string	json	{"textures":{"SKIN":{"url":"abc
+E12	CRASH IllegalArgumentException	escaped quote inside the url	json	{"textures":{"SKIN":{"url":"{URL}\\"x"}}}
+E13	SKIN {URL}	\b \f \n \r \t escapes in profileName	json	{"profileName":"\\b\\f\\n\\r\\t","textures":{"SKIN":{"url":"{URL}"}}}
+E14	SKIN {URL}\ud83d\ude00	escaped surrogate pair in the url	json	{"textures":{"SKIN":{"url":"{URL}\\ud83d\\ude00"}}}
+E15	SKIN {URL}\udc00	escaped lone low surrogate in the url	json	{"textures":{"SKIN":{"url":"{URL}\\udc00"}}}
+E16	CRASH IllegalArgumentException	escaped NBSP in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\u00a0"}}}
+E17	CRASH IllegalArgumentException	escaped U+0085 in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\u0085"}}}
+E18	CRASH IllegalArgumentException	escaped U+0080 in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\u0080"}}}
+E19	SKIN {URL}\u00a1	escaped U+00A1 in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\u00a1"}}}
+E20	CRASH IllegalArgumentException	escaped U+2028 in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\u2028"}}}
+E21	CRASH IllegalArgumentException	escaped U+180E in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\u180e"}}}
+E22	SKIN {URL}\ufeff	escaped U+FEFF in the url path	json	{"textures":{"SKIN":{"url":"{URL}\\ufeff"}}}
+E23	SKIN hTTP://textures.minecraft.net/texture/{HASH}	uppercase hex digits in a \u escape	json	{"textures":{"SKIN":{"url":"\\u0068TTP://textures.minecraft.net/texture/{HASH}"}}}
+M01	SKIN {URL}	SKIN null, then SKIN again	json	{"textures":{"SKIN":null,"SKIN":{"url":"{URL}"}}}
+M02	NONE	SKIN, then SKIN null (duplicate)	json	{"textures":{"SKIN":{"url":"{URL}"},"SKIN":null}}
+M03	NONE	two unknown types (both null keys)	json	{"textures":{"A":{"url":"{URL}"},"B":{"url":"{URL}"},"SKIN":{"url":"{URL}"}}}
+M04	SKIN {URL}	unknown type with a null value, then another	json	{"textures":{"A":null,"B":{"url":"{URL}"},"SKIN":{"url":"{URL}"}}}
+M05	SKIN {URL}	array form with a null key	json	{"textures":[[null,{"url":"{URL}"}],["SKIN",{"url":"{URL}"}]]}
+M06	NONE	array form entry with three elements	json	{"textures":[["SKIN",{"url":"{URL}"},1]]}
+M07	NONE	array form with a boolean key	json	{"textures":[[true,{"url":"{URL}"}]]}
+M08	SKIN {URL}	array form with a number key	json	{"textures":[[1,{"url":"{URL}"}],["SKIN",{"url":"{URL}"}]]}
+M09	NONE	array form entry with only a key	json	{"textures":[["SKIN"]]}
+M10	SKIN {URL} slim	metadata as an array of pairs	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[["model","slim"]]}}}
+M11	CRASH NullPointerException	metadata with a null key	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[[null,"slim"]]}}}
+M12	NONE	metadata null key with an object value	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[[null,{}]]}}}
+M13	SKIN {URL} slim	metadata model null, then slim	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":null,"model":"slim"}}}}
+M14	SKIN {URL}	metadata model true	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":true}}}}
+M15	SKIN {URL}	metadata model a number	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":1}}}}
+M16	SKIN {URL}	metadata null	json	{"textures":{"SKIN":{"url":"{URL}","metadata":null}}}
+M17	SKIN {URL} slim	metadata boolean key in array form	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[[true,"x"],["model","slim"]]}}}
+M18	SKIN {URL}	metadata given twice, the second without model	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":"slim"},"metadata":{}}}}
+M19	NONE	textures, then textures null	json	{"textures":{"SKIN":{"url":"{URL}"}},"textures":null}
+M20	CAPE {URL2}	CAPE only	json	{"textures":{"CAPE":{"url":"{URL2}"}}}
+M21	SKIN {URL} slim + CAPE {URL2}	SKIN and CAPE	json	{"textures":{"CAPE":{"url":"{URL2}"},"SKIN":{"url":"{URL}","metadata":{"model":"slim"}}}}
+M22	CRASH NullPointerException	unknown type whose url has no host, after SKIN	json	{"textures":{"SKIN":{"url":"{URL}"},"X":{"url":"x"}}}
+M23	NONE	off-domain CAPE before a SKIN without url	json	{"textures":{"CAPE":{"url":"http://evil.example/c.png"},"SKIN":{}}}
+M24	CRASH NullPointerException	SKIN without url before an off-domain CAPE	json	{"textures":{"SKIN":{},"CAPE":{"url":"http://evil.example/c.png"}}}
+M25	CRASH NullPointerException	url given twice, the second null	json	{"textures":{"SKIN":{"url":"{URL}","url":null}}}
+M26	NONE	textures is a number	json	{"textures":5}
+M27	NONE	textures is true	json	{"textures":true}
+M28	NONE	SKIN value is an array	json	{"textures":{"SKIN":[]}}
+M29	SKIN {URL}	textures key spelled with an escape	json	{"textures":{"\\u0053KIN":{"url":"{URL}"}}}
+M30	SKIN {URL}	unquoted null as a textures key	json	{textures:{null:{url:"{URL}"},SKIN:{url:"{URL}"}}}
+M31	NONE	empty array form	json	{"textures":[]}
+M32	NONE	unknown type with an off-domain url before SKIN	json	{"textures":{"ELYTRA":{"url":"http://evil.example/c.png"},"SKIN":{"url":"{URL}"}}}
+M33	SKIN {URL}	unknown type with a mojang.com url	json	{"textures":{"ELYTRA":{"url":"https://x.mojang.com/e"},"SKIN":{"url":"{URL}"}}}
+M34	CRASH NullPointerException	url is false	json	{"textures":{"SKIN":{"url":false}}}
+M35	CRASH NullPointerException	metadata key NuLl (a keyword in any case)	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[[NuLl,"slim"]]}}}
+M36	SKIN {URL}	metadata key nulls (not a keyword)	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[[nulls,"slim"]]}}}
+M37	SKIN {URL} slim	unquoted slim model	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":slim}}}}
+M38	SKIN {URL}	model Slim in another case	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":"Slim"}}}}
+M39	NONE	textures key in lower case	json	{"textures":{"skin":{"url":"{URL}"}}}
+M40	SKIN {URL} slim	metadata as an object with a null value	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"model":"slim","x":null}}}}
+M41	SKIN {URL} slim	metadata duplicate key with a null first	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"x":null,"x":"y","model":"slim"}}}}
+M42	NONE	metadata duplicate key	json	{"textures":{"SKIN":{"url":"{URL}","metadata":{"x":"a","x":"b","model":"slim"}}}}
+M43	NONE	textures duplicate CAPE	json	{"textures":{"CAPE":{"url":"{URL2}"},"CAPE":{"url":"{URL2}"},"SKIN":{"url":"{URL}"}}}
+M44	CRASH NullPointerException	SKIN after a null-keyed entry that replaced another	json	{"textures":{"A":null,"B":null,"SKIN":{"url":"{URL}"}}}
+M45	NONE	array form with an empty entry	json	{"textures":[[]]}
+M46	NONE	array form entry that is not an array	json	{"textures":[{"SKIN":{"url":"{URL}"}}]}
+M47	NONE	metadata array form with an object key	json	{"textures":{"SKIN":{"url":"{URL}","metadata":[[{},"slim"]]}}}
+M48	NONE	textures map with a trailing comma	json	{"textures":{"SKIN":{"url":"{URL}"},}}
+M49	NONE	textures array form with a trailing comma	json	{"textures":[["SKIN",{"url":"{URL}"}],]}
+M50	NONE	textures array form with a null entry	json	{"textures":[null]}
+P01	SKIN {URL}	profileId in dashed form	json	{"profileId":"069a79f4-44e9-4726-a5be-fca90e38aaf5","textures":{"SKIN":{"url":"{URL}"}}}
+P02	SKIN {URL}	profileId with short parts	json	{"profileId":"1-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P03	CRASH NumberFormatException	profileId with a non-hex part	json	{"profileId":"x-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P04	CRASH IllegalArgumentException	profileId with six parts	json	{"profileId":"1-2-3-4-5-6","textures":{"SKIN":{"url":"{URL}"}}}
+P05	SKIN {URL}	profileId with a trailing dash	json	{"profileId":"1-2-3-4-5-","textures":{"SKIN":{"url":"{URL}"}}}
+P06	CRASH NumberFormatException	profileId with a leading dash	json	{"profileId":"-1-2-3-4","textures":{"SKIN":{"url":"{URL}"}}}
+P07	CRASH IllegalArgumentException	profileId empty	json	{"profileId":"","textures":{"SKIN":{"url":"{URL}"}}}
+P08	SKIN {URL}	profileId of 33 hex digits	json	{"profileId":"\{33*1}","textures":{"SKIN":{"url":"{URL}"}}}
+P09	CRASH NumberFormatException	profileId of 40 hex digits	json	{"profileId":"\{40*1}","textures":{"SKIN":{"url":"{URL}"}}}
+P10	CRASH NumberFormatException	profileId of 32 underscores	json	{"profileId":"\{32*_}","textures":{"SKIN":{"url":"{URL}"}}}
+P11	CRASH IllegalArgumentException	profileId a number	json	{"profileId":123,"textures":{"SKIN":{"url":"{URL}"}}}
+P12	NONE	profileId true	json	{"profileId":true,"textures":{"SKIN":{"url":"{URL}"}}}
+P13	SKIN {URL}	profileId with a fullwidth digit	json	{"profileId":"\uff11-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P14	CRASH NumberFormatException	profileId with a plus sign	json	{"profileId":"+1-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P15	CRASH NumberFormatException	profileId part of 2^64	json	{"profileId":"10000000000000000-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P16	SKIN {URL}	profileId part at Long.MAX_VALUE	json	{"profileId":"7fffffffffffffff-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P17	CRASH NumberFormatException	profileId part just past Long.MAX_VALUE	json	{"profileId":"8000000000000000-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P18	CRASH NumberFormatException	profileId with 32 word characters inside	json	{"profileId":"xx\{32*a}xx","textures":{"SKIN":{"url":"{URL}"}}}
+P19	SKIN {URL}	profileId unquoted	json	{profileId:069a79f444e94726a5befca90e38aaf5,textures:{SKIN:{url:"{URL}"}}}
+P20	CRASH NumberFormatException	profileId with an empty part	json	{"profileId":"1--3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+P21	CRASH IllegalArgumentException	profileId of dashes only	json	{"profileId":"----","textures":{"SKIN":{"url":"{URL}"}}}
+P22	SKIN {URL}	profileId with an Arabic-Indic digit	json	{"profileId":"\u0661-2-3-4-5","textures":{"SKIN":{"url":"{URL}"}}}
+S01	SKIN {URL}	quoted hex float timestamp	json	{"timestamp":"0x1p3","textures":{"SKIN":{"url":"{URL}"}}}
+S02	NONE	quoted hex float with a fraction	json	{"timestamp":"0x1p-1","textures":{"SKIN":{"url":"{URL}"}}}
+S03	SKIN {URL}	quoted timestamp with spaces around	json	{"timestamp":" 5 ","textures":{"SKIN":{"url":"{URL}"}}}
+S04	SKIN {URL}	quoted timestamp with a d suffix	json	{"timestamp":"5d","textures":{"SKIN":{"url":"{URL}"}}}
+S05	NONE	quoted timestamp with an x suffix	json	{"timestamp":"5x","textures":{"SKIN":{"url":"{URL}"}}}
+S06	SKIN {URL}	quoted exponent timestamp	json	{"timestamp":"1e3","textures":{"SKIN":{"url":"{URL}"}}}
+S07	NONE	quoted overflowing exponent	json	{"timestamp":"1e400","textures":{"SKIN":{"url":"{URL}"}}}
+S08	SKIN {URL}	quoted underflowing exponent	json	{"timestamp":"1e-400","textures":{"SKIN":{"url":"{URL}"}}}
+S09	SKIN {URL}	quoted -0	json	{"timestamp":"-0","textures":{"SKIN":{"url":"{URL}"}}}
+S10	SKIN {URL}	quoted 2^63	json	{"timestamp":"9223372036854775808","textures":{"SKIN":{"url":"{URL}"}}}
+S11	SKIN {URL}	quoted 2^63 + 1	json	{"timestamp":"9223372036854775809","textures":{"SKIN":{"url":"{URL}"}}}
+S12	SKIN {URL}	quoted -2^63 - 1	json	{"timestamp":"-9223372036854775809","textures":{"SKIN":{"url":"{URL}"}}}
+S13	NONE	quoted 1e19	json	{"timestamp":"1e19","textures":{"SKIN":{"url":"{URL}"}}}
+S14	NONE	quoted NaN	json	{"timestamp":"NaN","textures":{"SKIN":{"url":"{URL}"}}}
+S15	NONE	quoted Infinity	json	{"timestamp":"Infinity","textures":{"SKIN":{"url":"{URL}"}}}
+S16	SKIN {URL}	quoted Arabic-Indic digits	json	{"timestamp":"\u0661\u0662","textures":{"SKIN":{"url":"{URL}"}}}
+S17	SKIN {URL}	quoted +5	json	{"timestamp":"+5","textures":{"SKIN":{"url":"{URL}"}}}
+S18	NONE	quoted empty string	json	{"timestamp":"","textures":{"SKIN":{"url":"{URL}"}}}
+S19	SKIN {URL}	unquoted 2^63	json	{"timestamp":9223372036854775808,"textures":{"SKIN":{"url":"{URL}"}}}
+S20	SKIN {URL}	unquoted -2^63	json	{"timestamp":-9223372036854775808,"textures":{"SKIN":{"url":"{URL}"}}}
+S21	SKIN {URL}	unquoted 1.0	json	{"timestamp":1.0,"textures":{"SKIN":{"url":"{URL}"}}}
+S22	SKIN {URL}	unquoted 1e2	json	{"timestamp":1e2,"textures":{"SKIN":{"url":"{URL}"}}}
+S23	NONE	unquoted leading zero	json	{"timestamp":01,"textures":{"SKIN":{"url":"{URL}"}}}
+S24	SKIN {URL}	unquoted -0	json	{"timestamp":-0,"textures":{"SKIN":{"url":"{URL}"}}}
+S25	NONE	timestamp true	json	{"timestamp":true,"textures":{"SKIN":{"url":"{URL}"}}}
+S26	SKIN {URL}	timestamp null	json	{"timestamp":null,"textures":{"SKIN":{"url":"{URL}"}}}
+S27	SKIN {URL}	a 1023-char number	json	{"timestamp":0.\{1021*0},"textures":{"SKIN":{"url":"{URL}"}}}
+S28	NONE	a 1024-char number	json	{"timestamp":0.\{1022*0},"textures":{"SKIN":{"url":"{URL}"}}}
+S29	SKIN {URL}	quoted hex 2^63	json	{"timestamp":"0x1p63","textures":{"SKIN":{"url":"{URL}"}}}
+S30	NONE	quoted hex 2^64	json	{"timestamp":"0x1p64","textures":{"SKIN":{"url":"{URL}"}}}
+S31	SKIN {URL}	quoted hex that rounds down to 1	json	{"timestamp":"0x1.00000000000000001p0","textures":{"SKIN":{"url":"{URL}"}}}
+S32	SKIN {URL}	quoted hex that rounds up to 1	json	{"timestamp":"0x0.fffffffffffffffp0","textures":{"SKIN":{"url":"{URL}"}}}
+S33	SKIN {URL}	quoted hex half of the smallest double	json	{"timestamp":"0x1p-1075","textures":{"SKIN":{"url":"{URL}"}}}
+S34	NONE	quoted hex just over half of the smallest double	json	{"timestamp":"0x1.0000001p-1075","textures":{"SKIN":{"url":"{URL}"}}}
+S35	NONE	quoted hex without digits	json	{"timestamp":"0x.p1","textures":{"SKIN":{"url":"{URL}"}}}
+S36	SKIN {URL}	quoted hex with a point and no fraction	json	{"timestamp":"0x1.p1","textures":{"SKIN":{"url":"{URL}"}}}
+S37	SKIN {URL}	quoted hex in capitals with an F suffix	json	{"timestamp":"0X1P1F","textures":{"SKIN":{"url":"{URL}"}}}
+S38	SKIN {URL}	quoted decimal with a leading point	json	{"timestamp":".5e1","textures":{"SKIN":{"url":"{URL}"}}}
+S39	SKIN {URL}	quoted decimal with a trailing point	json	{"timestamp":"5.","textures":{"SKIN":{"url":"{URL}"}}}
+S40	NONE	quoted with two suffixes	json	{"timestamp":"5dd","textures":{"SKIN":{"url":"{URL}"}}}
+S41	NONE	quoted with an exponent and no digits	json	{"timestamp":"5e","textures":{"SKIN":{"url":"{URL}"}}}
+S42	NONE	quoted with an exponent sign and no digits	json	{"timestamp":"5e+","textures":{"SKIN":{"url":"{URL}"}}}
+S43	SKIN {URL}	quoted Long.MIN_VALUE	json	{"timestamp":"-9223372036854775808","textures":{"SKIN":{"url":"{URL}"}}}
+S44	NONE	unquoted 2^64 * 10 (wraps to zero)	json	{"timestamp":184467440737095516160,"textures":{"SKIN":{"url":"{URL}"}}}
+S45	SKIN {URL}	quoted with a control character before	json	{"timestamp":"\u0001 2.0","textures":{"SKIN":{"url":"{URL}"}}}
+S46	SKIN {URL}	single-quoted timestamp	json	{"timestamp":'12',"textures":{"SKIN":{"url":"{URL}"}}}
+S47	NONE	quoted -Infinity	json	{"timestamp":"-Infinity","textures":{"SKIN":{"url":"{URL}"}}}
+S48	NONE	quoted hex smallest double	json	{"timestamp":"0x1p-1074","textures":{"SKIN":{"url":"{URL}"}}}
+S49	NONE	quoted 4.9e-324	json	{"timestamp":"4.9e-324","textures":{"SKIN":{"url":"{URL}"}}}
+S50	SKIN {URL}	quoted 1.00000000000000001	json	{"timestamp":"1.00000000000000001","textures":{"SKIN":{"url":"{URL}"}}}
+S51	SKIN {URL}	quoted 9007199254740993.0	json	{"timestamp":"9007199254740993.0","textures":{"SKIN":{"url":"{URL}"}}}
+S52	NONE	quoted 0.5	json	{"timestamp":"0.5","textures":{"SKIN":{"url":"{URL}"}}}
+S53	NONE	quoted 4503599627370495.5	json	{"timestamp":"4503599627370495.5","textures":{"SKIN":{"url":"{URL}"}}}
+S54	SKIN {URL}	quoted 4503599627370496.5	json	{"timestamp":"4503599627370496.5","textures":{"SKIN":{"url":"{URL}"}}}
+S55	SKIN {URL}	quoted 1e-99999999999	json	{"timestamp":"1e-99999999999","textures":{"SKIN":{"url":"{URL}"}}}
+S56	NONE	quoted hex with a huge exponent	json	{"timestamp":"0x1p99999999999","textures":{"SKIN":{"url":"{URL}"}}}
+S57	SKIN {URL}	quoted hex zero with a huge exponent	json	{"timestamp":"0x0p99999999999","textures":{"SKIN":{"url":"{URL}"}}}
+S58	NONE	quoted +NaN	json	{"timestamp":"+NaN","textures":{"SKIN":{"url":"{URL}"}}}
+S59	NONE	quoted .	json	{"timestamp":".","textures":{"SKIN":{"url":"{URL}"}}}
+S60	NONE	quoted two points	json	{"timestamp":"1.2.3","textures":{"SKIN":{"url":"{URL}"}}}
+L01	SKIN {URL}	empty array elements in a skipped field	json	{"x":[1,,2],"textures":{"SKIN":{"url":"{URL}"}}}
+L02	SKIN {URL}	array of only a comma	json	{"x":[,],"textures":{"SKIN":{"url":"{URL}"}}}
+L03	NONE	missing value	json	{"x":,"textures":{"SKIN":{"url":"{URL}"}}}
+L04	NONE	two members without a comma	json	{"x":1 "textures":{"SKIN":{"url":"{URL}"}}}
+L05	CRASH NullPointerException	a document of only a block comment	json	/* nothing */
+L06	NONE	a document of only an unterminated comment	json	/* nothing
+L07	CRASH NullPointerException	a document of only a line comment	json	// nothing
+L08	CRASH NullPointerException	a document of only a hash comment	json	# nothing
+L09	NONE	'/*/' does not close itself	json	/*/ {"textures":{"SKIN":{"url":"{URL}"}}}
+L10	NONE	a lone slash after the object	json	{"textures":{"SKIN":{"url":"{URL}"}}}/
+L11	NONE	two BOMs	json	\ufeff\ufeff{"textures":{"SKIN":{"url":"{URL}"}}}
+L12	CRASH NullPointerException	BOM, then whitespace only	json	\ufeff   
+L13	NONE	BOM before a value	json	{"textures":\ufeff{"SKIN":{"url":"{URL}"}}}
+L14	CRASH NullPointerException	non-execute prefix only	json	)]}'\n
+L15	NONE	non-execute prefix ended by CRLF	json	)]}'\r\n{"textures":{"SKIN":{"url":"{URL}"}}}
+L16	SKIN {URL}	non-execute prefix after a comment	json	/*x*/)]}'\n{"textures":{"SKIN":{"url":"{URL}"}}}
+L17	CRASH NullPointerException	uppercase NULL document	json	NULL
+L18	CRASH NullPointerException	null document with trailing garbage	json	null x
+L19	NONE	'nul' document	json	nul
+L20	SKIN {URL}	mixed-case keyword	json	{isPublic:tRuE,textures:{SKIN:{url:"{URL}"}}}
+L21	SKIN {URL}	keyword running into a literal	json	{isPublic:truex,textures:{SKIN:{url:"{URL}"}}}
+L22	NONE	backslash in an unquoted name	json	{tex\\tures:{SKIN:{url:"{URL}"}}}
+L23	NONE	colon, then '='	json	{"x":=1,"textures":{"SKIN":{"url":"{URL}"}}}
+L24	SKIN {URL}	hash comment inside an unquoted value	json	{profileName:a#b\n,textures:{SKIN:{url:"{URL}"}}}
+L25	NONE	semicolon after the last member	json	{"textures":{"SKIN":{"url":"{URL}"}};}
+L26	SKIN {URL}	array nesting 5000 deep in a skipped field	json	{"x":\{5000*[}\{5000*]},"textures":{"SKIN":{"url":"{URL}"}}}
+L27	SKIN {URL}	object nesting 2000 deep in a skipped field	json	{"x\{2000*":{"a}":1\{2000*}},"textures":{"SKIN":{"url":"{URL}"}}}
+L28	NONE	unclosed nesting in a skipped field	json	{"x":\{300*[}
+L29	SKIN {URL}	vertical tab inside an unquoted value	json	{profileName:a\u000bb,textures:{SKIN:{url:"{URL}"}}}
+L30	NONE	'=>' then '='	json	{a=>=1,textures:{SKIN:{url:"{URL}"}}}
+L31	SKIN {URL}	single-quoted string with a double quote	json	{profileName:'a"b',textures:{SKIN:{url:'{URL}'}}}
+L32	NONE	top-level number	json	1
+L33	NONE	top-level true	json	true
+L34	NONE	object with only a comma	json	{,}
+L35	SKIN {URL}	empty name	json	{"":1,"textures":{"SKIN":{"url":"{URL}"}}}
+L36	SKIN {URL}	number running into letters	json	{"x":12ab,"textures":{"SKIN":{"url":"{URL}"}}}
+L37	SKIN {URL}	number with two points	json	{"x":1.2.3,"textures":{"SKIN":{"url":"{URL}"}}}
+L38	NONE	array where a name belongs	json	{"x":1,[1],"textures":{"SKIN":{"url":"{URL}"}}}
+L39	SKIN {URL}	single-quoted name with a \u escape	json	{'\\u0074extures':{SKIN:{url:'{URL}'}}}
+L40	SKIN {URL}	comment between a value and its comma	json	{"x":1/*c*/,"textures":{"SKIN":{"url":"{URL}"}}}
+L41	SKIN {URL}	hash comment ended by CRLF	json	{"x":1 # c\r\n,"textures":{"SKIN":{"url":"{URL}"}}}
+L42	NONE	form feed inside an unquoted value	json	{profileName:a\u000cb,textures:{SKIN:{url:"{URL}"}}}
+L43	NONE	a lone ']' document	json	]
+L44	SKIN {URL}	trailing CR, LF and TAB after the object	json	{"textures":{"SKIN":{"url":"{URL}"}}} \r\n\t
+L45	NONE	trailing form feed after the object	json	{"textures":{"SKIN":{"url":"{URL}"}}}\u000c
+L46	SKIN {URL}	a 1100-digit number in a skipped field	json	{"x":\{1100*1},"textures":{"SKIN":{"url":"{URL}"}}}
+L47	NONE	isPublic as a number	json	{"isPublic":1,"textures":{"SKIN":{"url":"{URL}"}}}
+L48	SKIN {URL}	profileName as a number and a boolean	json	{"profileName":-0,"profileName":true,"textures":{"SKIN":{"url":"{URL}"}}}
+L49	CRASH NullPointerException	url as -0	json	{"textures":{"SKIN":{"url":-0}}}
+L50	NONE	the payload object inside an array of one	json	[{"textures":{"SKIN":{"url":"{URL}"}}}]
+L51	NONE	isPublic as a 1023-digit number	json	{"isPublic":\{1023*1},"textures":{"SKIN":{"url":"{URL}"}}}
+L52	SKIN {URL}	isPublic as a 1024-digit number	json	{"isPublic":\{1024*1},"textures":{"SKIN":{"url":"{URL}"}}}
+L53	SKIN {URL}	isPublic as a number that wraps to zero	json	{"isPublic":184467440737095516160,"textures":{"SKIN":{"url":"{URL}"}}}
+L54	SKIN {URL}	isPublic with a leading zero	json	{"isPublic":01,"textures":{"SKIN":{"url":"{URL}"}}}
+L55	SKIN {URL}	isPublic as a lone minus sign	json	{"isPublic":-,"textures":{"SKIN":{"url":"{URL}"}}}
+L56	SKIN {URL}	isPublic as a number with an empty exponent	json	{"isPublic":1e,"textures":{"SKIN":{"url":"{URL}"}}}
+L57	NONE	isPublic as -0	json	{"isPublic":-0,"textures":{"SKIN":{"url":"{URL}"}}}
+L58	SKIN {URL}	isPublic as -00	json	{"isPublic":-00,"textures":{"SKIN":{"url":"{URL}"}}}
+L59	NONE	isPublic as Long.MIN_VALUE	json	{"isPublic":-9223372036854775808,"textures":{"SKIN":{"url":"{URL}"}}}
+L60	NONE	isPublic as 2^63	json	{"isPublic":9223372036854775808,"textures":{"SKIN":{"url":"{URL}"}}}
+L61	SKIN {URL}	isPublic quoted yes	json	{"isPublic":"yes","textures":{"SKIN":{"url":"{URL}"}}}
+L62	SKIN {URL}	isPublic as an unquoted literal	json	{"isPublic":yes,"textures":{"SKIN":{"url":"{URL}"}}}
+L63	NONE	isPublic as an object	json	{"isPublic":{},"textures":{"SKIN":{"url":"{URL}"}}}
+L64	NONE	isPublic as 1.5	json	{"isPublic":1.5,"textures":{"SKIN":{"url":"{URL}"}}}
+L65	SKIN {URL}	isPublic as 1.5x	json	{"isPublic":1.5x,"textures":{"SKIN":{"url":"{URL}"}}}
+L66	SKIN {URL}	isPublic as .5	json	{"isPublic":.5,"textures":{"SKIN":{"url":"{URL}"}}}
+L67	SKIN {URL}	isPublic as 1.	json	{"isPublic":1.,"textures":{"SKIN":{"url":"{URL}"}}}
+L68	NONE	isPublic as 1e+5	json	{"isPublic":1e+5,"textures":{"SKIN":{"url":"{URL}"}}}
+L69	SKIN {URL}	isPublic as 1E-5x	json	{"isPublic":1E-5x,"textures":{"SKIN":{"url":"{URL}"}}}
+L70	SKIN {URL}	isPublic as --1	json	{"isPublic":--1,"textures":{"SKIN":{"url":"{URL}"}}}
+L71	SKIN {URL}	isPublic as 1-1	json	{"isPublic":1-1,"textures":{"SKIN":{"url":"{URL}"}}}
+L72	NONE	isPublic as a number followed by a slash	json	{"isPublic":1/,"textures":{"SKIN":{"url":"{URL}"}}}
+L73	SKIN {URL}	isPublic as truex	json	{"isPublic":truex,"textures":{"SKIN":{"url":"{URL}"}}}
+L74	NONE	isPublic as TRUE followed by a slash	json	{"isPublic":TRUE/,"textures":{"SKIN":{"url":"{URL}"}}}
+L75	NONE	isPublic as a number at the end of the text	json	{"isPublic":1
+L76	SKIN {URL}	an unquoted name with a colon inside quotes after it	json	{isPublic :true,"textures":{"SKIN":{"url":"{URL}"}}}
+L77	SKIN {URL}	profileName as a long unquoted literal	json	{"profileName":\{3000*a},"textures":{"SKIN":{"url":"{URL}"}}}
+L78	SKIN {URL}	a long quoted skipped string	json	{"x":"\{3000*a}","textures":{"SKIN":{"url":"{URL}"}}}
+L79	SKIN {URL}	a long block comment	json	/*\{3000*a}*/{"textures":{"SKIN":{"url":"{URL}"}}}
+L80	SKIN {URL}	a long line comment	json	//\{3000*a}\n{"textures":{"SKIN":{"url":"{URL}"}}}
+H01	SKIN //textures.minecraft.net/texture/{HASH}	protocol-relative url	json	{"textures":{"SKIN":{"url":"//textures.minecraft.net/texture/{HASH}"}}}
+H02	SKIN http://textures.minecraft.net:80/texture/{HASH}	explicit port 80	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net:80/texture/{HASH}"}}}
+H03	CRASH NullPointerException	port too large for an int	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net:99999999999/texture/{HASH}"}}}
+H04	NONE	uppercase host	json	{"textures":{"SKIN":{"url":"http://TEXTURES.MINECRAFT.NET/texture/{HASH}"}}}
+H05	NONE	host with a trailing dot	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net./texture/{HASH}"}}}
+H06	CRASH NullPointerException	underscore in the host	json	{"textures":{"SKIN":{"url":"http://a_b.minecraft.net/texture/{HASH}"}}}
+H07	NONE	IPv6 host	json	{"textures":{"SKIN":{"url":"http://[::1]/texture/{HASH}"}}}
+H08	CRASH NumberFormatException	IPv6 host with an IPv4 part too long for an int	json	{"textures":{"SKIN":{"url":"http://[::99999999999.1.1.1]/x"}}}
+H09	NONE	IPv6 host with an IPv4 tail	json	{"textures":{"SKIN":{"url":"http://[::192.0.2.4]/x"}}}
+H10	CRASH IllegalArgumentException	IPv6 host with nine groups	json	{"textures":{"SKIN":{"url":"http://[1:2:3:4:5:6:7:8:9]/x"}}}
+H11	CRASH IllegalArgumentException	bad escape in the host	json	{"textures":{"SKIN":{"url":"http://x%zz.minecraft.net/x"}}}
+H12	CRASH NullPointerException	valid escape in the host	json	{"textures":{"SKIN":{"url":"http://x%41.minecraft.net/x"}}}
+H13	CRASH IllegalArgumentException	bad escape in the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/%zz"}}}
+H14	SKIN http://textures.minecraft.net/texture/%41	valid escape in the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/%41"}}}
+H15	CRASH NullPointerException	opaque mailto url	json	{"textures":{"SKIN":{"url":"mailto:user@textures.minecraft.net"}}}
+H16	CRASH IllegalArgumentException	scheme with nothing after it	json	{"textures":{"SKIN":{"url":"http:"}}}
+H17	CRASH IllegalArgumentException	scheme and an empty authority only	json	{"textures":{"SKIN":{"url":"http://"}}}
+H18	CRASH NullPointerException	empty authority before a path	json	{"textures":{"SKIN":{"url":"http:///texture/x"}}}
+H19	CRASH IllegalArgumentException	colon first	json	{"textures":{"SKIN":{"url":":x"}}}
+H20	CRASH IllegalArgumentException	scheme starting with a digit	json	{"textures":{"SKIN":{"url":"1http://x.minecraft.net/"}}}
+H21	CRASH NullPointerException	empty url	json	{"textures":{"SKIN":{"url":""}}}
+H22	SKIN http://x.minecraft.net/a?b=c#d	query and fragment	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net/a?b=c#d"}}}
+H23	CRASH IllegalArgumentException	space in the userinfo	json	{"textures":{"SKIN":{"url":"http://user @x.minecraft.net/"}}}
+H24	SKIN http://x.minecraft.net:/	empty port	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net:/"}}}
+H25	NONE	IPv4 host	json	{"textures":{"SKIN":{"url":"http://192.0.2.4/x"}}}
+H26	SKIN http://192.0.2.4.minecraft.net/x	IPv4-like labels before minecraft.net	json	{"textures":{"SKIN":{"url":"http://192.0.2.4.minecraft.net/x"}}}
+H27	SKIN http://123.minecraft.net/x	numeric first label	json	{"textures":{"SKIN":{"url":"http://123.minecraft.net/x"}}}
+H28	CRASH NullPointerException	label ending with a dash	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net-/x"}}}
+H29	CRASH NullPointerException	label starting with a dash	json	{"textures":{"SKIN":{"url":"http://-x.minecraft.net/x"}}}
+H30	SKIN https://sessionserver.mojang.com/x	mojang.com host	json	{"textures":{"SKIN":{"url":"https://sessionserver.mojang.com/x"}}}
+H31	NONE	minecraft.net without a subdomain	json	{"textures":{"SKIN":{"url":"http://minecraft.net/x"}}}
+H32	NONE	IPv6 host with a scope id	json	{"textures":{"SKIN":{"url":"http://[fe80::1%25eth0]/x"}}}
+H33	CRASH IllegalArgumentException	IPv6 host with an empty scope id	json	{"textures":{"SKIN":{"url":"http://[fe80::1%]/x"}}}
+H34	CRASH IllegalArgumentException	unclosed IPv6 bracket	json	{"textures":{"SKIN":{"url":"http://[::1/x"}}}
+H35	CRASH NullPointerException	two at signs	json	{"textures":{"SKIN":{"url":"http://a@user@textures.minecraft.net/"}}}
+H36	CRASH NullPointerException	non-ASCII host	json	{"textures":{"SKIN":{"url":"http://\u00e9.minecraft.net/x"}}}
+H37	CRASH IllegalArgumentException	backslash before the at sign	json	{"textures":{"SKIN":{"url":"http://evil.example\\\\@textures.minecraft.net/texture/{HASH}"}}}
+H38	CRASH IllegalArgumentException	tab in the url	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net/a\\tb"}}}
+H39	CRASH NullPointerException	port with a letter	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net:8a/"}}}
+H40	SKIN HTTP://x.mojang.com/	uppercase scheme	json	{"textures":{"SKIN":{"url":"HTTP://x.mojang.com/"}}}
+H41	SKIN a+b.c://x.minecraft.net/	scheme with plus and dot	json	{"textures":{"SKIN":{"url":"a+b.c://x.minecraft.net/"}}}
+H42	CRASH IllegalArgumentException	scheme with an underscore	json	{"textures":{"SKIN":{"url":"a_b://x.minecraft.net/"}}}
+H43	SKIN http://x.minecraft.net?q	query right after the authority	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net?q"}}}
+H44	CRASH IllegalArgumentException	bad escape in the fragment	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net/#%zz"}}}
+H45	CRASH NullPointerException	IPv4 part over 255	json	{"textures":{"SKIN":{"url":"http://256.1.1.1/x"}}}
+H46	NONE	IPv4 host with a port	json	{"textures":{"SKIN":{"url":"http://192.0.2.4:80/x"}}}
+H47	NONE	IPv6 host with eight groups	json	{"textures":{"SKIN":{"url":"http://[1:2:3:4:5:6:7:8]/x"}}}
+H48	CRASH IllegalArgumentException	IPv6 host with :: and eight groups	json	{"textures":{"SKIN":{"url":"http://[1:2:3:4::5:6:7:8]/x"}}}
+H49	CRASH IllegalArgumentException	IPv6 group of five digits	json	{"textures":{"SKIN":{"url":"http://[12345::]/x"}}}
+H50	NONE	userinfo naming the texture host	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net@evil.example/texture/{HASH}"}}}
+H51	CRASH IllegalArgumentException	square bracket in the path	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net/[x]"}}}
+H52	CRASH IllegalArgumentException	percent at the end of the path	json	{"textures":{"SKIN":{"url":"http://x.minecraft.net/x%"}}}
+H53	CRASH NullPointerException	relative path with a colon later	json	{"textures":{"SKIN":{"url":"texture/a:b"}}}
+H54	CRASH IllegalArgumentException	authority with a closing bracket first	json	{"textures":{"SKIN":{"url":"http://]x.minecraft.net/"}}}
+H55	SKIN https://textures.minecraft.net:443/texture/{HASH}	https texture URL with port 443	json	{"textures":{"SKIN":{"url":"https://textures.minecraft.net:443/texture/{HASH}"}}}
+H56	SKIN {URL}?v=2&w=3	query string	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/{HASH}?v=2&w=3"}}}
+H57	SKIN {URL}#skin	fragment after the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/{HASH}#skin"}}}
+H58	SKIN http://textures.minecraft.net/texture/%7Bx%7d?a=%20	escapes in the path and query, upper and lower case	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/%7Bx%7d?a=%20"}}}
+H59	SKIN https://user:pass;@sessionserver.mojang.com/x	user and password before a mojang.com host	json	{"textures":{"SKIN":{"url":"https://user:pass;@sessionserver.mojang.com/x"}}}
+H60	SKIN http://textures.minecraft.net:2147483647/x	largest port that fits in an int	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net:2147483647/x"}}}
+H61	CRASH NullPointerException	port one past the largest int	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net:2147483648/x"}}}
+H62	NONE	IPv4 part with a fourth digit, a leading zero	json	{"textures":{"SKIN":{"url":"http://0255.1.1.1/x"}}}
+H63	SKIN http://99999999999.minecraft.net/x	first label a number too long for an int	json	{"textures":{"SKIN":{"url":"http://99999999999.minecraft.net/x"}}}
+H64	CRASH IllegalArgumentException	no-break space in the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/a\u00a0b"}}}
+H65	CRASH IllegalArgumentException	U+180E, a space in Java 8's Unicode, in the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/a\u180eb"}}}
+H66	CRASH IllegalArgumentException	C1 control in the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/a\u0085b"}}}
+H67	SKIN http://textures.minecraft.net/a\u00adb	soft hyphen in the path	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/a\u00adb"}}}
+H68	SKIN http://\u00e9;@textures.minecraft.net/x	non-ASCII user info	json	{"textures":{"SKIN":{"url":"http://\u00e9;@textures.minecraft.net/x"}}}
+H69	SKIN http://textures.minecraft.net/x?a[0]=1	square brackets in the query	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/x?a[0]=1"}}}
+H70	CRASH IllegalArgumentException	second '#' in the fragment	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/x#a#b"}}}
+H71	CRASH NullPointerException	empty authority before a fragment	json	{"textures":{"SKIN":{"url":"http://#x"}}}
+H72	SKIN http://textures.minecraft.net/a-_.!~*'()$&+,;=:@/b	every punctuation character a path allows	json	{"textures":{"SKIN":{"url":"http://textures.minecraft.net/a-_.!~*'()$&+,;=:@/b"}}}
+H73	CRASH NullPointerException	opaque URL with a query	json	{"textures":{"SKIN":{"url":"mailto:a?b"}}}

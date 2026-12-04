@@ -203,9 +203,11 @@ General Public License for more details.
 - The Inter typeface in `mc-rs/crates/mc-ui/assets/fonts/inter/`, embedded in the client for the
   title screen: SIL Open Font License 1.1 (`OFL.txt` and `LICENSE-Inter-4.1.txt` in that folder).
 - Code that follows published code whose licence asks for its notice keeps that notice next to
-  it: the logarithm in `mc-rs/crates/mc-math/src/math_helper.rs`, and the ambient occlusion
+  it: the logarithm in `mc-rs/crates/mc-math/src/math_helper.rs`, the ambient occlusion
   shader's horizon search (`NOTICE-ambient-occlusion.txt` beside
-  `mc-rs/crates/mc-render/src/post/ao.wgsl`, MIT).
+  `mc-rs/crates/mc-render/src/post/ao.wgsl`, MIT), and the JSON reader and type adapters that
+  read profile textures (`json.rs` and `adapters.rs` in `mc-rs/crates/mc-auth/src/textures/`,
+  translated from Gson 2.2.4, Apache-2.0).
 - wgpu-hal 30.0.0 in `mc-rs/vendor/wgpu-hal/`: MIT OR Apache-2.0 (`LICENSE.MIT` and
   `LICENSE.APACHE` in that folder). It is the crates.io release with one file changed,
   `src/dx12/mod.rs`, where each change is marked `Aero Client patch`; `AERO-PATCH.md` in that
