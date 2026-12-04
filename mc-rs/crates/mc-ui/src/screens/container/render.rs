@@ -1388,8 +1388,9 @@ fn draw_builtin_tile_item_at_z_level(
     true
 }
 
-/// Item Renderer's "Glint on tile entity items": both foil passes over the skull icon
-/// [`draw_builtin_tile_item_at_z_level`] draws, triangle for triangle at the same depths.
+/// Item Renderer's "Glint on tile entity items": both foil passes over the tile-entity item icon
+/// (a chest, banner or head) [`draw_builtin_tile_item_at_z_level`] draws, triangle for triangle
+/// at the same depths.
 fn draw_builtin_tile_item_glint_at_z_level(
     draw: &mut DrawList,
     x: i32,
@@ -1414,7 +1415,7 @@ fn draw_builtin_tile_item_glint_at_z_level(
     }
     let system_time_ms = glint_system_time_ms();
     let texture: &UiTexture = &GLINT_TEXTURE_KEY;
-    // As every item foil: `GL_EQUAL` against the skull's own depth, inside the alpha test.
+    // As every item foil: `GL_EQUAL` against the item's own depth, inside the alpha test.
     draw.with_alpha_test(|draw| {
         draw.with_item_depth(
             gui_item_depth_at_z_level(0.0, item_render_z_level),
@@ -1885,7 +1886,7 @@ pub fn draw_item_icon_parts_at_z_level(
                 }
                 // Item Renderer's "Glint on tile entity items" is the one exception.
                 if parts != ItemIconParts::Model
-                    && mc_render::entity::item::tile_item_glint(&item)
+                    && mc_render::entity::item::tile_item_glint()
                     && has_gui_effect(stack)
                 {
                     draw_builtin_tile_item_glint_at_z_level(
@@ -2195,7 +2196,7 @@ pub fn draw_item_in_slot_with_map_data_at_z_level(
                     item_render_z_level,
                 );
                 // Item Renderer's "Glint on tile entity items", as in the icon path.
-                if mc_render::entity::item::tile_item_glint(&item) && has_gui_effect(stack) {
+                if mc_render::entity::item::tile_item_glint() && has_gui_effect(stack) {
                     draw_builtin_tile_item_glint_at_z_level(
                         draw,
                         x,
@@ -2664,6 +2665,15 @@ mod tests {
     /// option off, none.
     #[test]
     fn tile_item_glint_draws_an_equal_depth_foil_over_enchanted_tile_items_only() {
+        // The option is a process-wide switch: turn it back off when the test ends, passed or
+        // failed, so no other test sees it on.
+        struct GlintOffAtEnd;
+        impl Drop for GlintOffAtEnd {
+            fn drop(&mut self) {
+                mc_render::entity::item::set_tile_item_glint(false);
+            }
+        }
+        let glint_off_at_end = GlintOffAtEnd;
         let mut enchanted = stack("skull", 1);
         let mut entry = NbtCompound::new();
         entry.insert("id", Nbt::Short(0));
@@ -2672,14 +2682,14 @@ mod tests {
         root.insert("ench", Nbt::list(vec![Nbt::Compound(entry)]));
         enchanted.nbt = Some(root);
         let plain = stack("skull", 1);
-        let glint_batches = |skull: &ItemStack| {
+        let glint_batches = |item: &ItemStack| {
             let mut draw = DrawList::new();
             draw_item_icon_tinted(
                 &mut draw,
                 &UiTexture::gui("textures/atlas/blocks.png"),
                 0,
                 0,
-                skull,
+                item,
                 0xFFFF_FFFF,
             );
             draw.batches()
@@ -2751,6 +2761,8 @@ mod tests {
         }
         assert!(on_plain.is_empty(), "no enchantment, no glint");
         assert!(off.is_empty(), "vanilla: builtin items never glint");
+        drop(glint_off_at_end);
+        assert!(!mc_render::entity::item::tile_item_glint(), "left off");
     }
 
     #[test]

@@ -25867,8 +25867,8 @@ fn emit_builtin_held_stack_layer(
     true
 }
 
-/// Item Renderer's "Glint on tile entity items": the foil over a skull item's triangles, which the caller
-/// just submitted from `scratch`.
+/// Item Renderer's "Glint on tile entity items": the foil over a tile-entity item's triangles (a
+/// chest's, banner's or head's), which the caller just submitted from `scratch`.
 #[allow(clippy::type_complexity)]
 fn push_builtin_tile_item_glint(
     stack: &mc_protocol::ItemStack,
@@ -25881,7 +25881,7 @@ fn push_builtin_tile_item_glint(
         &[mc_render::entity::EntityVertex],
     ),
 ) {
-    if !mc_render::entity::item::tile_item_glint(builtin) || !first_person_item_has_effect(stack) {
+    if !mc_render::entity::item::tile_item_glint() || !first_person_item_has_effect(stack) {
         return;
     }
     let base_len = scratch.len();
@@ -26494,9 +26494,7 @@ fn emit_entity_layer_with_equipment(
                     });
                     push(&texture, layer.blend(), scratch);
                     // Item Renderer's "Glint on tile entity items".
-                    let skull_item =
-                        mc_render::entity::tilepass::BuiltinTileItem::Skull { skull_type: 0 };
-                    if mc_render::entity::item::tile_item_glint(&skull_item) {
+                    if mc_render::entity::item::tile_item_glint() {
                         let base_len = scratch.len();
                         emit_equipped_item_glint(
                             stack,

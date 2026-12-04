@@ -858,10 +858,7 @@ fn draw_custom_head(
         };
         draw_sorted_triangles_with_blend(d, &texture, UiBlend::Alpha, &skull);
         // Item Renderer's "Glint on tile entity items".
-        let glint_item = BuiltinTileItem::Skull { skull_type: 0 };
-        if mc_render::entity::item::tile_item_glint(&glint_item)
-            && super::tooltip::is_item_enchanted(stack)
-        {
+        if mc_render::entity::item::tile_item_glint() && super::tooltip::is_item_enchanted(stack) {
             draw_tile_item_glint(d, &skull);
         }
         return;
@@ -915,7 +912,7 @@ fn draw_sorted_triangles(d: &mut DrawList, texture: &UiTexture, verts: &[EntityV
 }
 
 /// A held `builtin/entity` item (chest, banner, skull) through the tile-entity item models,
-/// with Item Renderer's "Glint on tile entity items" over an enchanted skull.
+/// with Item Renderer's "Glint on tile entity items" over it when it is enchanted.
 fn draw_builtin_item(d: &mut DrawList, stack: &ItemStack, builtin: &BuiltinTileItem, matrix: Mat4) {
     let mut verts = Vec::new();
     let Some(texture) =
@@ -929,17 +926,17 @@ fn draw_builtin_item(d: &mut DrawList, stack: &ItemStack, builtin: &BuiltinTileI
     // The UI renderer uploads banner composites and player skins for registered descriptors.
     d.register_builtin_tile_item(builtin.clone());
     draw_sorted_triangles_with_blend(d, &UiTexture::gui(&texture), UiBlend::Alpha, &verts);
-    if mc_render::entity::item::tile_item_glint(builtin) && super::tooltip::is_item_enchanted(stack)
-    {
+    if mc_render::entity::item::tile_item_glint() && super::tooltip::is_item_enchanted(stack) {
         draw_tile_item_glint(d, &verts);
     }
 }
 
-/// Both item foil passes over a skull's own triangles.
-fn draw_tile_item_glint(d: &mut DrawList, skull: &[EntityVertex]) {
-    let mut glint = Vec::with_capacity(skull.len() * 2);
+/// Both item foil passes over a tile-entity item's own triangles (a chest's, banner's or
+/// head's).
+fn draw_tile_item_glint(d: &mut DrawList, item: &[EntityVertex]) {
+    let mut glint = Vec::with_capacity(item.len() * 2);
     mc_render::entity::item::emit_item_glint_from_base(
-        skull,
+        item,
         1,
         item_glint_system_time_ms(),
         &mut glint,

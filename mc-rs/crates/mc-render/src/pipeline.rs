@@ -3097,8 +3097,9 @@ impl FirstPersonPhase {
                 model_transform,
                 &mut self.item_vertices,
             );
-            // Item Renderer's "Glint on tile entity items": the foil over the skull's own triangles.
-            if self.item_glint_enabled && crate::entity::item::tile_item_glint(item) {
+            // Item Renderer's "Glint on tile entity items": the foil over the item's own
+            // triangles (a chest's, banner's or head's).
+            if self.item_glint_enabled && crate::entity::item::tile_item_glint() {
                 crate::entity::item::emit_item_glint_from_base(
                     &self.item_vertices[start..],
                     1,

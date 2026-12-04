@@ -253,10 +253,10 @@ pub fn set_tile_item_glint(enabled: bool) {
     TILE_ITEM_GLINT.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether an enchanted tile-entity item (`item`: a chest, ender chest, banner or skull) gets a
-/// glint. One relaxed load.
+/// Whether an enchanted tile-entity item (a chest, ender chest, banner or skull) gets a glint.
+/// The same for every kind of tile-entity item. One relaxed load.
 #[must_use]
-pub fn tile_item_glint(_item: &crate::entity::tilepass::BuiltinTileItem) -> bool {
+pub fn tile_item_glint() -> bool {
     TILE_ITEM_GLINT.load(std::sync::atomic::Ordering::Relaxed)
 }
 

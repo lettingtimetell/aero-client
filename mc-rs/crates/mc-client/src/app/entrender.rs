@@ -2066,7 +2066,7 @@ fn emit_object(
                 // `RenderItem.renderItem` does not enter its ordinary `stack.hasEffect()` branch
                 // for `isBuiltInRenderer()` models, so builtin tile items get no baked-model
                 // glint; only Item Renderer's "Glint on tile entity items" adds one, over every copy.
-                if mc_render::entity::item::tile_item_glint(&builtin) && item_has_effect(&stack) {
+                if mc_render::entity::item::tile_item_glint() && item_has_effect(&stack) {
                     dropped::emit_item_glint_from_base(
                         &out[base_start..],
                         item.render_count() as usize,
@@ -2292,9 +2292,7 @@ fn emit_object(
                     ) {
                         let content_end = out.len();
                         // Item Renderer's "Glint on tile entity items".
-                        if mc_render::entity::item::tile_item_glint(&builtin)
-                            && item_has_effect(&stack)
-                        {
+                        if mc_render::entity::item::tile_item_glint() && item_has_effect(&stack) {
                             dropped::emit_item_glint_from_base(
                                 &out[content_start..content_end],
                                 1,
