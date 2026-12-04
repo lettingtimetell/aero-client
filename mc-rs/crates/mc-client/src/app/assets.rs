@@ -233,8 +233,8 @@ pub struct GameAssets {
 const CTM_BAKE_KEY: &[u8] = b"connected-textures v1";
 
 /// The bake-cache key tag of a custom-item-textures bake: its atlas holds the packs' custom item
-/// textures.
-const CIT_BAKE_KEY: &[u8] = b"custom-item-textures v1";
+/// textures. Its version goes up whenever the same packs would bake differently.
+const CIT_BAKE_KEY: &[u8] = b"custom-item-textures v2";
 
 impl std::fmt::Debug for GameAssets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
