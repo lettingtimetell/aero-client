@@ -263,27 +263,17 @@ fn model_texture_values(resolved: &ResolvedModel) -> Vec<&str> {
 /// The vanilla item model variants a rule can replace: `(item, metadata, variant name)`.
 fn variants_for(rule: &CitRule) -> Vec<(mc_data::ItemId, u16, String)> {
     let mut out = Vec::new();
-    let mut push = |props: &mc_data::ItemProps| {
+    for props in rule
+        .items
+        .iter()
+        .filter_map(|&item| mc_data::try_item_props(item))
+    {
         if !props.registered {
-            return;
+            continue;
         }
         let short = props.name.strip_prefix("minecraft:").unwrap_or(props.name);
         for registration in registrations_for(short) {
             out.push((props.id, registration.metadata, registration.model));
-        }
-    };
-    if rule.items.is_empty() {
-        // A rule for every item can only swap named textures; a whole-icon `texture` or a
-        // `model` for every item is not something a pack means.
-        if rule.textures.is_empty() {
-            return out;
-        }
-        mc_data::items().iter().for_each(&mut push);
-    } else {
-        for &item in &rule.items {
-            if let Some(props) = mc_data::try_item_props(item) {
-                push(props);
-            }
         }
     }
     out

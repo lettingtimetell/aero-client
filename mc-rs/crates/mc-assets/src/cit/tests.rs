@@ -655,8 +655,7 @@ fn memo_rules() -> CitRules {
 
 /// What [`CitRules::item_rule`] answers without its memo.
 fn searched(rules: &CitRules, stack: &CitStack<'_>) -> Option<u32> {
-    let (by_item, any) = rules.index(CitKind::Item);
-    rules.search(&by_item[usize::from(stack.item.0)], any, stack)
+    rules.search(rules.candidates(CitKind::Item, stack.item), stack)
 }
 
 #[test]
@@ -857,13 +856,11 @@ fn a_rule_without_texture_uses_the_png_named_like_it_beside_it() {
 
 /// A real pack folder (or several, `;`-separated, highest priority first): every rule file
 /// must parse, and each must name a texture or model that exists.
-/// `MC_CIT_PACKS=<dir>[;<dir>...]`; skipped when unset.
+/// Run with `--ignored` and `MC_CIT_PACKS=<dir>[;<dir>...]`.
 #[test]
+#[ignore = "needs real packs: MC_CIT_PACKS=<dir>[;<dir>...]"]
 fn real_packs_load_without_skipped_rules() {
-    let Ok(dirs) = std::env::var("MC_CIT_PACKS") else {
-        eprintln!("skip: MC_CIT_PACKS is not set");
-        return;
-    };
+    let dirs = std::env::var("MC_CIT_PACKS").expect("MC_CIT_PACKS=<dir>[;<dir>...]");
     let mut rm = ResourceManager::new();
     for dir in dirs.split(';').rev() {
         rm.push_pack(Box::new(

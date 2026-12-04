@@ -75,7 +75,7 @@ pub struct CitRule {
     pub pack: usize,
     /// `weight`: the highest matching weight wins.
     pub weight: i32,
-    /// The items it applies to; empty applies to every item.
+    /// The items it applies to; never empty.
     pub items: Vec<ItemId>,
     damage: Option<DamageTest>,
     damage_mask: i32,
@@ -302,11 +302,10 @@ fn enchantment_id(name: &str) -> Option<i16> {
 #[derive(Debug, Default)]
 pub struct CitRules {
     rules: Vec<CitRule>,
-    /// Item rules by item id (rule indices, best first), and those for every item.
+    /// Item rules by item id: rule indices, best first. Every rule names its items.
     item_index: Vec<Vec<u32>>,
-    item_any: Vec<u32>,
+    /// Armor rules, likewise.
     armor_index: Vec<Vec<u32>>,
-    armor_any: Vec<u32>,
     /// The rule each recently looked-up stack got.
     memo: Memo,
 }
@@ -504,8 +503,9 @@ impl CitRules {
 
     /// Rules built from parsed text, for tests: `(path, text)` pairs in one pack, every texture
     /// treated as present.
+    #[cfg(test)]
     #[must_use]
-    pub fn from_texts(files: &[(&str, &str)]) -> CitRules {
+    pub(crate) fn from_texts(files: &[(&str, &str)]) -> CitRules {
         let mut out = CitRules::default();
         let mut budget = CompileBudget::default();
         for (path, text) in files {
@@ -543,33 +543,21 @@ impl CitRules {
             .unwrap_or(0);
         let mut item_index = vec![Vec::new(); max_item];
         let mut armor_index = vec![Vec::new(); max_item];
-        let (mut item_any, mut armor_any) = (Vec::new(), Vec::new());
         for (index, rule) in rules.iter().enumerate() {
-            let index = index as u32;
-            let (by_item, any) = match rule.kind {
-                CitKind::Item => (&mut item_index, &mut item_any),
-                CitKind::Armor => (&mut armor_index, &mut armor_any),
+            let by_item = match rule.kind {
+                CitKind::Item => &mut item_index,
+                CitKind::Armor => &mut armor_index,
             };
-            if rule.items.is_empty() {
-                any.push(index);
-            } else {
-                for item in &rule.items {
-                    by_item[usize::from(item.0)].push(index);
-                }
+            for item in &rule.items {
+                by_item[usize::from(item.0)].push(index as u32);
             }
         }
-        for list in item_index
-            .iter_mut()
-            .chain(armor_index.iter_mut())
-            .chain([&mut item_any, &mut armor_any])
-        {
+        for list in item_index.iter_mut().chain(armor_index.iter_mut()) {
             list.sort_by(order);
             list.dedup();
         }
         self.item_index = item_index;
-        self.item_any = item_any;
         self.armor_index = armor_index;
-        self.armor_any = armor_any;
     }
 
     /// No rules at all.
@@ -593,59 +581,40 @@ impl CitRules {
     /// Whether any rule of `kind` could apply to `item`: one slice lookup.
     #[must_use]
     pub fn has_rules_for(&self, kind: CitKind, item: ItemId) -> bool {
-        let (by_item, any) = self.index(kind);
-        !any.is_empty()
-            || by_item
-                .get(usize::from(item.0))
-                .is_some_and(|l| !l.is_empty())
+        !self.candidates(kind, item).is_empty()
     }
 
-    fn index(&self, kind: CitKind) -> (&[Vec<u32>], &[u32]) {
-        match kind {
-            CitKind::Item => (&self.item_index, &self.item_any),
-            CitKind::Armor => (&self.armor_index, &self.armor_any),
-        }
+    /// The rules of `kind` that name `item`, best first ([`rank`]).
+    fn candidates(&self, kind: CitKind, item: ItemId) -> &[u32] {
+        let by_item = match kind {
+            CitKind::Item => &self.item_index,
+            CitKind::Armor => &self.armor_index,
+        };
+        by_item.get(usize::from(item.0)).map_or(&[], Vec::as_slice)
     }
 
     /// The best rule of `kind` for `stack`, as [`rank`] orders them. Remembered per stack
     /// ([`Memo`]).
     fn best(&self, kind: CitKind, stack: &CitStack<'_>) -> Option<u32> {
-        let (by_item, any) = self.index(kind);
-        let specific = by_item
-            .get(usize::from(stack.item.0))
-            .map_or(&[][..], Vec::as_slice);
-        if specific.is_empty() && any.is_empty() {
+        let candidates = self.candidates(kind, stack.item);
+        if candidates.is_empty() {
             return None;
         }
         let key = self.memo.key(kind, stack);
         if let Some(answer) = self.memo.get(&key) {
             return answer;
         }
-        let answer = self.search(specific, any, stack);
+        let answer = self.search(candidates, stack);
         self.memo.put(key, answer);
         answer
     }
 
-    /// [`CitRules::best`] without the memo: the first rule of each list that `stack` passes,
-    /// and the better of the two.
-    fn search(&self, specific: &[u32], any: &[u32], stack: &CitStack<'_>) -> Option<u32> {
-        let first = specific
+    /// [`CitRules::best`] without the memo: the first of `candidates` that `stack` passes.
+    fn search(&self, candidates: &[u32], stack: &CitStack<'_>) -> Option<u32> {
+        candidates
             .iter()
             .copied()
-            .find(|&index| self.rules[index as usize].matches(stack));
-        let general = any
-            .iter()
-            .copied()
-            .find(|&index| self.rules[index as usize].matches(stack));
-        match (first, general) {
-            (Some(a), Some(b)) => Some(if self.ranks_before(a, b) { a } else { b }),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// Whether rule `a` beats rule `b` ([`rank`]).
-    fn ranks_before(&self, a: u32, b: u32) -> bool {
-        rank(&self.rules[a as usize], &self.rules[b as usize]).is_le()
+            .find(|&index| self.rules[index as usize].matches(stack))
     }
 
     /// The item rule that retextures `stack`, if any.

@@ -273,13 +273,11 @@ fn rules_bake_replacement_models_and_the_lookup_picks_them() {
 }
 
 /// `MC_CIT_PACKS=<dir>;<dir>` (highest priority first): bake the real packs over the jar and
-/// check every item rule from a properties file made at least one model.
+/// check every item rule from a properties file made at least one model. Run with `--ignored`.
 #[test]
+#[ignore = "needs real packs: MC_CIT_PACKS=<dir>[;<dir>...]"]
 fn real_packs_bake_a_model_for_every_item_rule() {
-    let Ok(dirs) = std::env::var("MC_CIT_PACKS") else {
-        eprintln!("skip: MC_CIT_PACKS is not set");
-        return;
-    };
+    let dirs = std::env::var("MC_CIT_PACKS").expect("MC_CIT_PACKS=<dir>[;<dir>...]");
     let jar = common::vanilla_jar("custom_item_textures (jars/versions/1.8.9/1.8.9.jar)");
     let mut rm = ResourceManager::new();
     rm.push_pack(Box::new(
