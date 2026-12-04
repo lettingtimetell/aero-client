@@ -857,8 +857,9 @@ fn a_negated_test_that_runs_out_of_work_does_not_pass() {
 
 /// A heavy pack like those made for servers' custom items: 300 regex rules on one item, against
 /// a 200-character name and ten 300-character lore lines with colour codes. No rule matches, so
-/// the lookup tests every one. Most of what it uses is lowercasing the text for `iregex:`, once
-/// per test: about 2,100 units per lore line, and 800 for its search.
+/// the lookup tests every one. Most of what it uses is the DFAs reading the lore lines, about 800
+/// units per line for each rule; `iregex:` lowercases each line once for the whole lookup (about
+/// 1,600 units).
 #[test]
 fn a_heavy_real_pack_uses_a_small_part_of_a_lookup() {
     let mut files = Vec::new();
@@ -911,7 +912,8 @@ fn a_heavy_real_pack_uses_a_small_part_of_a_lookup() {
     let candidates = rules.candidates(CitKind::Item, stack.item);
     assert_eq!(rules.search_within(candidates, &stack, &mut work), None);
     let used = work::LOOKUP - work.left();
-    assert!(used < work::LOOKUP / 4, "{used} units of {}", work::LOOKUP);
+    eprintln!("a heavy pack's lookup: {used} units of {}", work::LOOKUP);
+    assert!(used < work::LOOKUP / 8, "{used} units of {}", work::LOOKUP);
 }
 
 /// A folder pack in a temporary directory holding `files` under `assets/minecraft/`.

@@ -194,7 +194,7 @@ impl CitRule {
     }
 
     /// [`CitRule::matches`], charging `work`. A rule whose tests do not fit in it does not match.
-    fn matches_within(&self, stack: &CitStack<'_>, work: &mut Work) -> bool {
+    fn matches_within<'s>(&self, stack: &CitStack<'s>, work: &mut Work<'s>) -> bool {
         let ranges = |test: Option<&Vec<(i64, i64)>>| test.map_or(0, Vec::len) as u64;
         let damage_ranges = match &self.damage {
             Some(DamageTest::Values(ranges) | DamageTest::Percent(ranges)) => Some(ranges),
@@ -825,11 +825,11 @@ impl CitRules {
     }
 
     /// The first of `candidates` that `stack` passes, charging `work`; none once it runs out.
-    fn search_within(
+    fn search_within<'s>(
         &self,
         candidates: &[u32],
-        stack: &CitStack<'_>,
-        work: &mut Work,
+        stack: &CitStack<'s>,
+        work: &mut Work<'s>,
     ) -> Option<u32> {
         for &index in candidates {
             if self.rules[index as usize].matches_within(stack, work) {

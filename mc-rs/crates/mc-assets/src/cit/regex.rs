@@ -1,11 +1,11 @@
 //! `regex:` and `iregex:` values, anchored to the whole text.
 //!
 //! `iregex:` works as the format's own matcher does: the pattern is lowercased once, when it
-//! compiles, and the text before each search, and then they are matched case-sensitively. Each is
-//! lowercased as a whole string the way Java's `String.toLowerCase` does in the root locale, which
-//! Rust's `str::to_lowercase` follows, as for `ipattern:`. The pattern's escapes are lowercased
-//! with the rest, as that matcher lowercases them, so `\W`, `\D`, `\S` and `\B` become `\w`,
-//! `\d`, `\s` and `\b`.
+//! compiles, and the text before it is searched (by the caller, once per lookup for a string of
+//! the stack's), and then they are matched case-sensitively. Each is lowercased as a whole string
+//! the way Java's `String.toLowerCase` does in the root locale, which Rust's `str::to_lowercase`
+//! follows, as for `ipattern:`. The pattern's escapes are lowercased with the rest, as that
+//! matcher lowercases them, so `\W`, `\D`, `\S` and `\B` become `\w`, `\d`, `\s` and `\b`.
 //!
 //! Each pattern compiles to a Thompson NFA, which the `regex` crate's NFA engine (the PikeVM)
 //! searches in time linear in the text times the NFA's size, whatever the pattern. A small NFA
@@ -176,20 +176,14 @@ impl Regex {
         })
     }
 
-    /// Whether the whole of `text` matches. What that costs is charged to `work` before it runs:
-    /// for `iregex:`, lowercasing the text, then each search of what that gives. `false` when it
-    /// does not fit.
-    pub(crate) fn is_match(&self, text: &str, work: &mut Work) -> bool {
-        let lowered;
-        let text = if self.lower {
-            if !work.charge(work::lowercase(text)) {
-                return false;
-            }
-            lowered = text.to_lowercase();
-            lowered.as_str()
-        } else {
-            text
-        };
+    /// `iregex:`: the text must be lowercased before [`Regex::is_match`] reads it.
+    pub(crate) fn lowers(&self) -> bool {
+        self.lower
+    }
+
+    /// Whether the whole of `text`, already lowercased for `iregex:` ([`Regex::lowers`]),
+    /// matches. Each search is charged to `work` before it runs; `false` when one does not fit.
+    pub(crate) fn is_match(&self, text: &str, work: &mut Work<'_>) -> bool {
         // Every search also reads the end of the text.
         let bytes = text.len() as u64 + 1;
         let input = Input::new(text).anchored(Anchored::Yes);
@@ -332,7 +326,15 @@ mod tests {
     const RARITIES: &str = ".*(?:Common|Uncommon|Rare|Epic|Legendary|Mythic|Divine|Special|\
                             Very Special|Supreme).*";
 
+    /// Whether `text` matches, lowercased first for `iregex:`, within a whole lookup's work.
     fn matches(regex: &Regex, text: &str) -> bool {
+        let lowered;
+        let text = if regex.lowers() {
+            lowered = text.to_lowercase();
+            lowered.as_str()
+        } else {
+            text
+        };
         regex.is_match(text, &mut Work::lookup())
     }
 
@@ -433,16 +435,6 @@ mod tests {
         assert!(regex.nfa_byte > 5_000);
         let text = format!("{}9", "a".repeat(800));
         let cost = work::TEXT + (text.len() as u64 + 1) * regex.nfa_byte;
-        assert!(!regex.is_match(&text, &mut Work::new(cost - 1)));
-        assert!(regex.is_match(&text, &mut Work::new(cost)));
-
-        // `iregex:` lowercases the text first, and each `İ` lowercases to three bytes: the
-        // search is charged for what lowercasing gives.
-        let regex = compiled(".*sword", true);
-        let text = format!("{} SWORD", "\u{130}".repeat(10));
-        let lowered = text.to_lowercase().len() as u64;
-        assert_eq!(lowered, text.len() as u64 + 10);
-        let cost = work::lowercase(&text) + work::TEXT + (lowered + 1) * work::DFA_BYTE;
         assert!(!regex.is_match(&text, &mut Work::new(cost - 1)));
         assert!(regex.is_match(&text, &mut Work::new(cost)));
     }

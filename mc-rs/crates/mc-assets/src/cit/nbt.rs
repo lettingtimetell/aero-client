@@ -12,9 +12,11 @@
 //! a [`CompileBudget`] per load.
 //!
 //! Each step along a test's path and each text test is charged to the lookup's [`Work`]. A test
-//! cut short by it fails, negated or not.
+//! cut short by it fails, negated or not. `ipattern:` and `iregex:` read each of the stack's
+//! strings lowercased once per lookup, however many tests read it.
 
-use std::borrow::Cow;
+use std::ops::Deref;
+use std::rc::Rc;
 
 use mc_nbt::{Nbt, NbtCompound};
 
@@ -129,7 +131,11 @@ impl NbtRule {
     }
 
     /// [`NbtRule::matches`], charging `work`. A test cut short by it fails, negated or not.
-    pub(crate) fn matches_within(&self, root: Option<&NbtCompound>, work: &mut Work) -> bool {
+    pub(crate) fn matches_within<'s>(
+        &self,
+        root: Option<&'s NbtCompound>,
+        work: &mut Work<'s>,
+    ) -> bool {
         let found = match &self.test {
             ValueTest::Exists(want) => {
                 let exists = root.is_some_and(|root| {
@@ -138,9 +144,12 @@ impl NbtRule {
                 exists == *want
             }
             _ => root.is_some_and(|root| {
-                any_at(&self.path, Node::Compound(root), work, &mut |tag, work| {
-                    self.test.check(tag, self.raw, work)
-                })
+                any_at(
+                    &self.path,
+                    Node::Compound(root),
+                    work,
+                    &mut |found, work| self.test.check(found, self.raw, work),
+                )
             }),
         };
         !work.over() && found != self.negate
@@ -154,21 +163,29 @@ enum Node<'a> {
     Tag(&'a Nbt),
 }
 
+/// What a test's path reaches: one of the stack's tags, or a number read from one (a list's
+/// size, an element of an int array).
+#[derive(Clone, Copy)]
+enum Found<'s> {
+    Tag(&'s Nbt),
+    Int(i32),
+}
+
 /// Whether any tag reached by `path` from `node` passes `test`. `*` branches; a list's `count`
 /// step yields its size as an int. Each tag reached and each key or index read is charged to
 /// `work`.
-fn any_at(
+fn any_at<'s>(
     path: &[String],
-    node: Node<'_>,
-    work: &mut Work,
-    test: &mut dyn FnMut(&Nbt, &mut Work) -> bool,
+    node: Node<'s>,
+    work: &mut Work<'s>,
+    test: &mut dyn FnMut(Found<'s>, &mut Work<'s>) -> bool,
 ) -> bool {
     if !work.charge(work::STEP) {
         return false;
     }
     let Some((step, rest)) = path.split_first() else {
         return match node {
-            Node::Tag(tag) => test(tag, work),
+            Node::Tag(tag) => test(Found::Tag(tag), work),
             Node::Compound(_) => false,
         };
     };
@@ -199,7 +216,7 @@ fn any_at(
         }
         if step == "count" && rest.is_empty() {
             return test(
-                &Nbt::Int(i32::try_from(list.len()).unwrap_or(i32::MAX)),
+                Found::Int(i32::try_from(list.len()).unwrap_or(i32::MAX)),
                 work,
             );
         }
@@ -215,8 +232,9 @@ fn any_at(
             return false;
         }
         let index = step.parse::<usize>().ok();
-        let mut one =
-            |value: i32, work: &mut Work| work.charge(work::STEP) && test(&Nbt::Int(value), work);
+        let mut one = |value: i32, work: &mut Work<'s>| {
+            work.charge(work::STEP) && test(Found::Int(value), work)
+        };
         return match (step.as_str(), index) {
             ("count", _) if rest.is_empty() => {
                 one(i32::try_from(values.len()).unwrap_or(i32::MAX), work)
@@ -230,10 +248,18 @@ fn any_at(
 }
 
 impl ValueTest {
-    /// Whether `tag` passes. With `raw`, the text tests (plain, wildcard, regex) see the tag's
+    /// Whether `found` passes. With `raw`, the text tests (plain, wildcard, regex) see the tag's
     /// text form; `range:` and `exists:` test the value either way. The text tests charge
     /// `work` for what they read.
-    fn check(&self, tag: &Nbt, raw: bool, work: &mut Work) -> bool {
+    fn check<'s>(&self, found: Found<'s>, raw: bool, work: &mut Work<'s>) -> bool {
+        let number;
+        let tag = match found {
+            Found::Tag(tag) => tag,
+            Found::Int(value) => {
+                number = Nbt::Int(value);
+                &number
+            }
+        };
         match self {
             ValueTest::Exact(want) if raw => raw_text(tag, work).is_some_and(|text| text == *want),
             ValueTest::Exact(want) => match tag {
@@ -247,12 +273,10 @@ impl ValueTest {
                     work.charge(want.len() as u64 * work::COMPARE_BYTE) && exact_number(want, value)
                 }),
             },
-            ValueTest::Wildcard(glob) => {
-                text_of(tag, raw, work).is_some_and(|text| glob.is_match(&text, work))
-            }
-            ValueTest::Regex(regex) => {
-                text_of(tag, raw, work).is_some_and(|text| regex.is_match(&text, work))
-            }
+            ValueTest::Wildcard(glob) => text_of(found, raw, glob.folds(), work)
+                .is_some_and(|text| glob.is_match(&text, work)),
+            ValueTest::Regex(regex) => text_of(found, raw, regex.lowers(), work)
+                .is_some_and(|text| regex.is_match(&text, work)),
             ValueTest::Range(ranges) => integer(tag).is_some_and(|value| {
                 work.charge(ranges.len() as u64 * work::RANGE)
                     && ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&value))
@@ -262,21 +286,65 @@ impl ValueTest {
     }
 }
 
-/// The text a wildcard or regex sees: with `raw`, the tag's text form; otherwise a string as
-/// written, or a number as Java prints it (no type suffix).
-fn text_of<'a>(tag: &'a Nbt, raw: bool, work: &mut Work) -> Option<Cow<'a, str>> {
+/// A text a wildcard or regex reads.
+enum Text<'s> {
+    /// One of the stack's strings, as written.
+    Stack(&'s str),
+    /// One of the stack's strings, lowercased once for the whole lookup.
+    Lowered(Rc<str>),
+    /// Printed for this test: a number, or a tag's text form.
+    Printed(String),
+}
+
+impl Deref for Text<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Text::Stack(text) => text,
+            Text::Lowered(text) => text,
+            Text::Printed(text) => text,
+        }
+    }
+}
+
+/// The text a wildcard or regex sees, lowercased with `lower` (for `ipattern:` and `iregex:`):
+/// with `raw`, the tag's text form; otherwise a string as written, or a number as Java prints it
+/// (no type suffix). A string of the stack's is lowercased once per lookup ([`Work::lowered`]); a
+/// printed text is printed and lowercased for each test. `None` when the work does not fit.
+fn text_of<'s>(found: Found<'s>, raw: bool, lower: bool, work: &mut Work<'s>) -> Option<Text<'s>> {
+    let printed = match found {
+        Found::Tag(Nbt::String(text)) if !raw => {
+            return if lower {
+                work.lowered(text).map(Text::Lowered)
+            } else {
+                Some(Text::Stack(text))
+            };
+        }
+        Found::Tag(tag) => printed(tag, raw, work)?,
+        Found::Int(value) => printed(&Nbt::Int(value), raw, work)?,
+    };
+    if !lower {
+        return Some(Text::Printed(printed));
+    }
+    work.charge(work::lowercase(&printed))
+        .then(|| Text::Printed(printed.to_lowercase()))
+}
+
+/// A tag's text printed: with `raw`, its text form; otherwise a number as Java prints it. `None`
+/// for any other tag, or when the work does not fit.
+fn printed(tag: &Nbt, raw: bool, work: &mut Work<'_>) -> Option<String> {
     if raw {
-        return raw_text(tag, work).map(Cow::Owned);
+        return raw_text(tag, work);
     }
     match tag {
-        Nbt::String(text) => Some(Cow::Borrowed(text)),
         // The text form is Java's `Float.toString`/`Double.toString` and a type letter.
         Nbt::Float(_) | Nbt::Double(_) => work.charge(work::FLOAT).then(|| {
             let mut text = tag.to_string();
             text.pop();
-            Cow::Owned(text)
+            text
         }),
-        _ => integer(tag).map(|value| Cow::Owned(value.to_string())),
+        _ => integer(tag).map(|value| value.to_string()),
     }
 }
 
@@ -578,6 +646,32 @@ mod tests {
         let lore = rule("display.Lore.*", "regex:.*second.*");
         assert!(lore.matches_within(Some(&stack), &mut work));
         assert!(work::LOOKUP - work.left() < work::LOOKUP / 1000);
+    }
+
+    #[test]
+    fn a_lookup_lowercases_each_string_of_the_stack_once() {
+        let name = "\u{a7}6\u{a7}lHEROIC \u{130}STANBUL SWORD";
+        let stack = named(name);
+        let first = rule("display.Name", "iregex:.*sword");
+        let second = rule("display.Name", "ipattern:*i\u{307}stanbul*");
+        // Within one lookup, the second test reads the name as the first lowercased it.
+        let mut work = Work::lookup();
+        assert!(first.matches_within(Some(&stack), &mut work));
+        let after_first = work.left();
+        assert!(second.matches_within(Some(&stack), &mut work));
+        let second_cost = after_first - work.left();
+        // In a lookup of its own, the second pays for lowercasing the name too.
+        let mut alone = Work::lookup();
+        assert!(second.matches_within(Some(&stack), &mut alone));
+        assert_eq!(
+            work::LOOKUP - alone.left(),
+            second_cost + work::lowercase(name)
+        );
+        // A number is printed for each test, and lowercased with it.
+        let numbers = tag(vec![("Speed", Nbt::Float(1e10))]);
+        let speed = rule("Speed", "ipattern:1.0e10");
+        assert!(speed.matches(Some(&numbers)));
+        assert!(!rule("Speed", "pattern:1.0e10").matches(Some(&numbers)));
     }
 
     #[test]

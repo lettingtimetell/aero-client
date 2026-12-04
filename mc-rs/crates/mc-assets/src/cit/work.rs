@@ -13,6 +13,14 @@
 //! and the stack alone, and it is remembered like any other answer, so a stack pays at most once.
 //!
 //! The costs are upper bounds: real packs use a small part of the budget (see the tests).
+//!
+//! A lookup also keeps the stack's strings that `ipattern:` and `iregex:` tests have lowercased,
+//! so many rules testing one name or lore line lowercase it once. It keeps them for that lookup
+//! only.
+
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::rc::Rc;
 
 /// What one lookup may cost: at most about 16 ms, and every cost below is an upper bound.
 pub(crate) const LOOKUP: u64 = 16_000_000;
@@ -81,25 +89,53 @@ pub(crate) fn lowercase(text: &str) -> u64 {
     text.len() as u64 * LOWER_BYTE + non_ascii * LOWER_NON_ASCII_BYTE
 }
 
-/// What the current lookup may still cost.
+/// What the current lookup may still cost, and the stack's strings it has lowercased.
+///
+/// `'s` is how long the stack lives, which is longer than the lookup: a string of the stack's is
+/// known by its address while the lookup lasts.
 #[derive(Debug)]
-pub(crate) struct Work {
+pub(crate) struct Work<'s> {
     left: u64,
     over: bool,
+    /// The stack's strings lowercased so far, by address and length.
+    lowered: HashMap<(usize, usize), Rc<str>>,
+    stack: PhantomData<&'s str>,
 }
 
-impl Work {
+impl<'s> Work<'s> {
     /// A whole lookup's budget.
-    pub(crate) fn lookup() -> Work {
+    pub(crate) fn lookup() -> Work<'s> {
         Work::new(LOOKUP)
     }
 
     /// A budget of `units`.
-    pub(crate) fn new(units: u64) -> Work {
+    pub(crate) fn new(units: u64) -> Work<'s> {
         Work {
             left: units,
             over: false,
+            lowered: HashMap::new(),
+            stack: PhantomData,
         }
+    }
+
+    /// `text`, a string of the stack's, lowercased for `ipattern:` and `iregex:`. The first time
+    /// a lookup asks for a string, lowercasing it is charged and the result kept; after that it
+    /// costs nothing. `None` once a charge has not fitted.
+    pub(crate) fn lowered(&mut self, text: &'s str) -> Option<Rc<str>> {
+        if self.over {
+            return None;
+        }
+        // The stack outlives the lookup, so no other string can have this address meanwhile.
+        let key = (text.as_ptr() as usize, text.len());
+        if let Some(lowered) = self.lowered.get(&key) {
+            return Some(Rc::clone(lowered));
+        }
+        if !self.charge(lowercase(text)) {
+            return None;
+        }
+        let lowered: Rc<str> = text.to_lowercase().into();
+        self.lowered.insert(key, Rc::clone(&lowered));
+        Some(lowered)
     }
 
     /// Take `units`, if that much is left. Once a charge does not fit, every later one fails too.
@@ -122,5 +158,29 @@ impl Work {
     #[cfg(test)]
     pub(crate) fn left(&self) -> u64 {
         self.left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_string_is_lowercased_once_per_lookup() {
+        let stack = String::from("SWORD OF THE END");
+        let mut work = Work::new(lowercase(&stack));
+        let lowered = work.lowered(&stack).expect("fits");
+        assert_eq!(&*lowered, "sword of the end");
+        assert_eq!(work.left(), 0);
+        // Asked again, it costs nothing.
+        assert!(work.lowered(&stack).is_some());
+        assert!(!work.over());
+        // The same text elsewhere is another string, lowercased and charged on its own.
+        let copy = stack.clone();
+        assert!(work.lowered(&copy).is_none());
+        assert!(work.over());
+        // A new lookup starts with none.
+        let mut work = Work::new(lowercase(&stack) - 1);
+        assert!(work.lowered(&stack).is_none());
     }
 }
