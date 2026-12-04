@@ -16,6 +16,7 @@
 //!    one stack. Rules are indexed by item id, so a stack
 //!    whose item has no rule costs one slice lookup, and no rule allocates.
 
+mod glob;
 mod nbt;
 
 use std::collections::{HashMap, HashSet};

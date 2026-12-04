@@ -1,0 +1,375 @@
+//! `pattern:` and `ipattern:` values: `*` matches any run of characters (or none), `?` exactly
+//! one character, and `\` makes the next character literal.
+//!
+//! `ipattern:` lowercases the pattern and the text, each as a whole string the way Java's
+//! `String.toLowerCase` does (so `Σ` at the end of a word becomes `ς`, and `İ` becomes two
+//! characters), then matches them as `pattern:` does.
+//!
+//! Matching takes time linear in the text. The pattern is split at its `*`s into pieces. The piece
+//! before the first `*` must start the text, the piece after the last `*` must end it, and each
+//! piece between is searched for after the one before. Taking the leftmost place for each piece
+//! never loses a match, so nothing is retried. A piece without `?` is searched for with the
+//! standard library's substring search; one with `?` with a bit-parallel scan (shift-and) that
+//! follows every position of the piece at once.
+
+/// The longest pattern accepted, in characters. Real patterns are a few dozen; this keeps the
+/// scan for a piece with `?` to at most four machine words per character of text.
+pub(crate) const MAX_PATTERN_CHARS: usize = 256;
+
+const WORDS: usize = MAX_PATTERN_CHARS / 64;
+
+/// A compiled `pattern:` or `ipattern:` value.
+#[derive(Debug, Clone)]
+pub(crate) struct Glob {
+    /// `ipattern:`: the text is lowercased before matching (the pattern already is).
+    fold: bool,
+    /// Whether the pattern has a `*`. Without one, `head` is the whole pattern.
+    star: bool,
+    /// The piece before the first `*`, which must start the text.
+    head: Option<Piece>,
+    /// The piece after the last `*`, which must end the text.
+    tail: Option<Piece>,
+    /// The pieces between, found in order.
+    middle: Vec<Piece>,
+}
+
+/// A run of literal characters and `?`s.
+#[derive(Debug, Clone, Default)]
+struct Piece {
+    /// The characters, with a `?` in each wildcard's place.
+    text: String,
+    /// Which character positions are wildcards (a `?` written without `\`).
+    wild: [u64; WORDS],
+    /// How many characters.
+    len: usize,
+}
+
+impl Glob {
+    /// Compile `pattern` (the value after `pattern:`, or after `ipattern:` with `fold`).
+    pub(crate) fn new(pattern: &str, fold: bool) -> Result<Glob, String> {
+        let lowered;
+        let pattern = if fold {
+            lowered = pattern.to_lowercase();
+            lowered.as_str()
+        } else {
+            pattern
+        };
+        let count = pattern.chars().count();
+        if count > MAX_PATTERN_CHARS {
+            return Err(format!(
+                "pattern of {count} characters; at most {MAX_PATTERN_CHARS} are supported"
+            ));
+        }
+        let mut pieces = vec![Piece::default()];
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            if c == '*' {
+                pieces.push(Piece::default());
+                continue;
+            }
+            let piece = pieces.last_mut().expect("there is always a piece");
+            match c {
+                '?' => piece.push('?', true),
+                '\\' => piece.push(chars.next().unwrap_or('\\'), false),
+                c => piece.push(c, false),
+            }
+        }
+        if pieces.len() == 1 {
+            return Ok(Glob {
+                fold,
+                star: false,
+                head: pieces.pop(),
+                tail: None,
+                middle: Vec::new(),
+            });
+        }
+        let tail = pieces.pop().filter(|piece| piece.len > 0);
+        let mut pieces = pieces.into_iter();
+        let head = pieces.next().filter(|piece| piece.len > 0);
+        let middle = pieces.filter(|piece| piece.len > 0).collect();
+        Ok(Glob {
+            fold,
+            star: true,
+            head,
+            tail,
+            middle,
+        })
+    }
+
+    /// Whether the whole of `text` matches.
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        let lowered;
+        let text = if self.fold {
+            lowered = text.to_lowercase();
+            lowered.as_str()
+        } else {
+            text
+        };
+        if !self.star {
+            return self
+                .head
+                .as_ref()
+                .is_some_and(|piece| piece.prefix(text) == Some(text.len()));
+        }
+        let mut from = 0;
+        if let Some(head) = &self.head {
+            let Some(end) = head.prefix(text) else {
+                return false;
+            };
+            from = end;
+        }
+        let mut to = text.len();
+        if let Some(tail) = &self.tail {
+            let Some(start) = tail.suffix(&text[from..]) else {
+                return false;
+            };
+            to = from + start;
+        }
+        for piece in &self.middle {
+            let Some(end) = piece.find(&text[from..to]) else {
+                return false;
+            };
+            from += end;
+        }
+        true
+    }
+}
+
+impl Piece {
+    fn push(&mut self, c: char, wild: bool) {
+        if wild {
+            self.wild[self.len / 64] |= 1 << (self.len % 64);
+        }
+        self.text.push(c);
+        self.len += 1;
+    }
+
+    fn is_wild(&self, index: usize) -> bool {
+        (self.wild[index / 64] >> (index % 64)) & 1 != 0
+    }
+
+    /// If `text` starts with this piece, the byte length of that start.
+    fn prefix(&self, text: &str) -> Option<usize> {
+        let mut rest = text.char_indices();
+        for (index, want) in self.text.chars().enumerate() {
+            let (_, got) = rest.next()?;
+            if got != want && !self.is_wild(index) {
+                return None;
+            }
+        }
+        Some(rest.next().map_or(text.len(), |(at, _)| at))
+    }
+
+    /// If `text` ends with this piece, the byte offset where that end starts.
+    fn suffix(&self, text: &str) -> Option<usize> {
+        let mut rest = text.char_indices().rev();
+        let mut start = text.len();
+        for (back, want) in self.text.chars().rev().enumerate() {
+            let (at, got) = rest.next()?;
+            if got != want && !self.is_wild(self.len - 1 - back) {
+                return None;
+            }
+            start = at;
+        }
+        Some(start)
+    }
+
+    /// The leftmost place this piece occurs in `text`: the byte offset just after it.
+    fn find(&self, text: &str) -> Option<usize> {
+        if self.wild == [0; WORDS] {
+            return text.find(&self.text).map(|at| at + self.text.len());
+        }
+        // For each literal character of the piece, the positions it may stand at: its own and
+        // every wildcard's. Any other character may stand only at the wildcards.
+        let mut masks: Vec<(char, [u64; WORDS])> = Vec::new();
+        for (index, c) in self.text.chars().enumerate() {
+            if self.is_wild(index) {
+                continue;
+            }
+            let at = match masks.binary_search_by_key(&c, |(key, _)| *key) {
+                Ok(at) => at,
+                Err(at) => {
+                    masks.insert(at, (c, self.wild));
+                    at
+                }
+            };
+            masks[at].1[index / 64] |= 1 << (index % 64);
+        }
+        // Bit i of `state` is set while the text read so far ends with the piece's first i + 1
+        // characters.
+        let words = self.len.div_ceil(64);
+        let last = self.len - 1;
+        let mut state = [0u64; WORDS];
+        for (at, c) in text.char_indices() {
+            let mask = masks
+                .binary_search_by_key(&c, |(key, _)| *key)
+                .map_or(&self.wild, |found| &masks[found].1);
+            let mut carry = 1;
+            for (word, mask) in state.iter_mut().zip(mask).take(words) {
+                let next = *word >> 63;
+                *word = ((*word << 1) | carry) & mask;
+                carry = next;
+            }
+            if (state[last / 64] >> (last % 64)) & 1 != 0 {
+                return Some(at + c.len_utf8());
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn glob(pattern: &str) -> Glob {
+        Glob::new(pattern, false).expect("compiles")
+    }
+
+    fn iglob(pattern: &str) -> Glob {
+        Glob::new(pattern, true).expect("compiles")
+    }
+
+    #[test]
+    fn stars_wildcards_and_escapes() {
+        assert!(glob("Letter to *").matches("Letter to Herobrine"));
+        assert!(glob("Letter to *").matches("Letter to "));
+        assert!(!glob("Letter to *").matches("letter to Herobrine"));
+        assert!(glob("*").matches(""));
+        assert!(glob("**").matches("anything"));
+        assert!(glob("").matches(""));
+        assert!(!glob("").matches("a"));
+        assert!(glob("a?c").matches("abc"));
+        assert!(!glob("a?c").matches("ac"));
+        assert!(glob("*b*d*").matches("abcde"));
+        assert!(!glob("*b*d*").matches("adcbe"));
+        assert!(glob("ab*bc").matches("abbc"));
+        assert!(
+            !glob("ab*bc").matches("abc"),
+            "head and tail may not overlap"
+        );
+        assert!(glob("a\\*b").matches("a*b"));
+        assert!(!glob("a\\*b").matches("axb"));
+        assert!(glob("a\\?").matches("a?"));
+        assert!(!glob("a\\?").matches("ab"));
+        assert!(
+            glob("a\\").matches("a\\"),
+            "a trailing backslash is literal"
+        );
+        assert!(
+            glob("?é?").matches("aéb"),
+            "? is one character, not one byte"
+        );
+    }
+
+    #[test]
+    fn ipattern_lowercases_both_sides_like_java() {
+        assert!(iglob("Letter to *").matches("letter TO Herobrine"));
+        assert!(iglob("LETTER ?O*").matches("Letter to Herobrine"));
+        // Java lowercases a whole string: a final capital sigma becomes a final small sigma.
+        assert!(iglob("ΟΔΟΣ").matches("οδος"));
+        assert!(iglob("ΟΔΟΣ").matches("ΟΔΟΣ"));
+        // `İ` lowercases to `i` and a combining dot, on both sides.
+        assert!(iglob("İ*").matches("İstanbul"));
+        assert!(!iglob("İ*").matches("Istanbul"));
+    }
+
+    #[test]
+    fn longer_patterns_are_refused() {
+        assert!(Glob::new(&"a".repeat(MAX_PATTERN_CHARS), false).is_ok());
+        assert!(Glob::new(&"a".repeat(MAX_PATTERN_CHARS + 1), false).is_err());
+    }
+
+    /// Plain backtracking, to check the linear matcher against.
+    fn reference(pattern: &[Option<char>], star: &[bool], text: &[char]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some(_) if star[0] => {
+                (0..=text.len()).any(|skip| reference(&pattern[1..], &star[1..], &text[skip..]))
+            }
+            Some((want, rest)) => {
+                !text.is_empty()
+                    && want.is_none_or(|want| want == text[0])
+                    && reference(rest, &star[1..], &text[1..])
+            }
+        }
+    }
+
+    /// The pattern as tokens: `None` for `?`, with `star` marking the `*`s.
+    fn tokens(pattern: &str) -> (Vec<Option<char>>, Vec<bool>) {
+        let (mut out, mut star) = (Vec::new(), Vec::new());
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => {
+                    out.push(None);
+                    star.push(true);
+                }
+                '?' => {
+                    out.push(None);
+                    star.push(false);
+                }
+                '\\' => {
+                    out.push(Some(chars.next().unwrap_or('\\')));
+                    star.push(false);
+                }
+                c => {
+                    out.push(Some(c));
+                    star.push(false);
+                }
+            }
+        }
+        (out, star)
+    }
+
+    #[test]
+    fn agrees_with_backtracking_on_random_inputs() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let alphabet = ['a', 'b', '?', '*', '\\'];
+        for _ in 0..100_000 {
+            let pattern: String = (0..next(9)).map(|_| alphabet[next(5)]).collect();
+            let text: String = (0..next(11)).map(|_| alphabet[next(5)]).collect();
+            let (want, star) = tokens(&pattern);
+            let chars: Vec<char> = text.chars().collect();
+            assert_eq!(
+                glob(&pattern).matches(&text),
+                reference(&want, &star, &chars),
+                "pattern {pattern:?} against {text:?}"
+            );
+        }
+    }
+
+    /// The longest pattern against the longest string an item tag can hold, in shapes that made
+    /// a backtracking matcher do one step per pattern character per text character.
+    #[test]
+    fn the_longest_pattern_against_the_longest_text_is_linear() {
+        let text = "a".repeat(65_535);
+        let cases = [
+            format!("*{}b", "a".repeat(254)),
+            format!("*{}b*", "a".repeat(253)),
+            format!("*{}b*", "a?".repeat(126)),
+            format!("{}*b", "?".repeat(254)),
+            format!("*{}*b*", "a*".repeat(126)),
+        ];
+        let started = Instant::now();
+        for pattern in &cases {
+            assert!(pattern.chars().count() <= MAX_PATTERN_CHARS);
+            assert!(!glob(pattern).matches(&text), "{pattern}");
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        eprintln!(
+            "{} worst-case patterns: {:.1} ms",
+            cases.len(),
+            seconds * 1e3
+        );
+        assert!(seconds < 1.0, "{seconds} s");
+    }
+}

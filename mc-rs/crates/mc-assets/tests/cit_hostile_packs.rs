@@ -227,6 +227,56 @@ fn near_limit_regexes_stay_within_the_load_budget() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wildcards: linear-time matching, and a length limit on the pattern.
+
+/// The longest strings an item tag holds against the longest patterns, each test passing only
+/// at the end of its text: a backtracking matcher took one step per pattern character per text
+/// character, for every test of the rule.
+#[test]
+fn wildcard_tests_on_the_longest_strings_stay_linear() {
+    let pattern = format!("*{}b*", "a?".repeat(126));
+    let mut text = String::from("items=diamond_sword\ntexture=t\n");
+    for test in 0..32 {
+        text.push_str(&format!("nbt.k{test}=pattern:{pattern}\n"));
+    }
+    text.push_str(&format!("nbt.long=pattern:*{}*\n", "a".repeat(300)));
+    let pack = MemPack::default()
+        .with("optifine/cit/long.properties", text.as_bytes())
+        .with(
+            "optifine/cit/ok.properties",
+            text.lines()
+                .filter(|line| !line.starts_with("nbt.long"))
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .with("optifine/cit/t.png", png());
+    let (rules, _, _) = load(pack);
+    assert_eq!(
+        rules.rules().len(),
+        1,
+        "the rule with a 302-character pattern is skipped"
+    );
+
+    let long = format!("{}b", "a".repeat(65_534));
+    let mut tag = NbtCompound::new();
+    for test in 0..32 {
+        tag.insert(format!("k{test}"), Nbt::String(long.clone()));
+    }
+    let started = Instant::now();
+    let chosen = rules.item_rule(&sword(Some(&tag)));
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "32 wildcard tests on 65,535-character strings: {:.1} ms",
+        seconds * 1e3
+    );
+    assert_eq!(
+        chosen.map(|index| rules.rule(index).file.as_str()),
+        Some("optifine/cit/ok.properties")
+    );
+    assert!(seconds < 2.0, "{seconds} s");
+}
+
 /// 500 files whose four regexes all fail (too big), each costing a compile before the file was
 /// rejected: 3.8 s of loading before the limits. Rejected files are charged too.
 #[test]

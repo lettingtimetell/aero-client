@@ -14,6 +14,8 @@
 use mc_nbt::{Nbt, NbtCompound};
 use regex_automata::meta::Regex;
 
+use super::glob::Glob;
+
 /// The most heap one compiled regex may use. A single `\w` (Unicode) costs about 18 KiB, so this
 /// still fits three of them.
 pub(crate) const REGEX_SIZE_LIMIT: usize = 64 * 1024;
@@ -82,7 +84,7 @@ enum ValueTest {
     /// A plain value: strings by text, numbers by value.
     Exact(String),
     /// `pattern:`/`ipattern:`: `*` any run, `?` one character, `\` escapes.
-    Wildcard { pattern: Vec<WildToken>, fold: bool },
+    Wildcard(Glob),
     /// `regex:`/`iregex:`, anchored to the whole string.
     Regex(Regex),
     /// `range:`: integer values and ranges.
@@ -91,13 +93,6 @@ enum ValueTest {
     Exists(bool),
     /// `raw:`: the tag's SNBT form, exactly.
     Raw(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum WildToken {
-    Char(char),
-    One,
-    Any,
 }
 
 impl NbtRule {
@@ -124,15 +119,9 @@ impl NbtRule {
             None => (false, value),
         };
         let test = if let Some(rest) = value.strip_prefix("pattern:") {
-            ValueTest::Wildcard {
-                pattern: wildcard(rest, false),
-                fold: false,
-            }
+            ValueTest::Wildcard(Glob::new(rest, false)?)
         } else if let Some(rest) = value.strip_prefix("ipattern:") {
-            ValueTest::Wildcard {
-                pattern: wildcard(rest, true),
-                fold: true,
-            }
+            ValueTest::Wildcard(Glob::new(rest, true)?)
         } else if let Some(rest) = value.strip_prefix("regex:") {
             ValueTest::Regex(compile_regex(rest, false, budget)?)
         } else if let Some(rest) = value.strip_prefix("iregex:") {
@@ -245,9 +234,9 @@ impl ValueTest {
                 Nbt::String(text) => text_either(text, |text| text == want),
                 _ => numeric(tag).is_some_and(|value| exact_number(want, value)),
             },
-            ValueTest::Wildcard { pattern, fold } => string_or_number(tag, |text| {
-                text_either(text, |text| wild_match(pattern, text, *fold))
-            }),
+            ValueTest::Wildcard(glob) => {
+                string_or_number(tag, |text| text_either(text, |text| glob.matches(text)))
+            }
             ValueTest::Regex(regex) => {
                 string_or_number(tag, |text| text_either(text, |text| regex.is_match(text)))
             }
@@ -388,63 +377,6 @@ fn snbt(tag: &Nbt) -> String {
             format!("{{{}}}", items.join(","))
         }
     }
-}
-
-fn wildcard(pattern: &str, fold: bool) -> Vec<WildToken> {
-    let mut out = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        out.push(match c {
-            '\\' => WildToken::Char(chars.next().unwrap_or('\\')),
-            '*' => WildToken::Any,
-            '?' => WildToken::One,
-            c => WildToken::Char(c),
-        });
-    }
-    if fold {
-        for token in &mut out {
-            if let WildToken::Char(c) = token {
-                *c = c.to_lowercase().next().unwrap_or(*c);
-            }
-        }
-    }
-    out
-}
-
-/// Glob match with backtracking over the last `*` only: linear in practice, never exponential.
-fn wild_match(pattern: &[WildToken], text: &str, fold: bool) -> bool {
-    let text: Vec<char> = if fold {
-        text.chars().flat_map(char::to_lowercase).collect()
-    } else {
-        text.chars().collect()
-    };
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        match pattern.get(p) {
-            Some(WildToken::Any) => {
-                star = Some((p, t));
-                p += 1;
-            }
-            Some(WildToken::One) => {
-                p += 1;
-                t += 1;
-            }
-            Some(WildToken::Char(c)) if *c == text[t] => {
-                p += 1;
-                t += 1;
-            }
-            _ => match star {
-                Some((sp, st)) => {
-                    p = sp + 1;
-                    t = st + 1;
-                    star = Some((sp, st + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[p..].iter().all(|token| *token == WildToken::Any)
 }
 
 /// Compile a `regex:` (or, with `fold`, `iregex:`) value, anchored to the whole string, and
@@ -589,8 +521,12 @@ mod tests {
 
     #[test]
     fn wildcard_matching_never_backtracks_badly() {
-        let pattern = wildcard(&"*a".repeat(30), false);
-        let text = "a".repeat(29);
-        assert!(!wild_match(&pattern, &text, false));
+        let pattern = format!("pattern:{}", "*a".repeat(30));
+        assert!(!rule("display.Name", &pattern).matches(Some(&named(&"a".repeat(29)))));
+        let too_long = format!(
+            "pattern:{}",
+            "a".repeat(super::super::glob::MAX_PATTERN_CHARS + 1)
+        );
+        assert!(NbtRule::parse("display.Name", &too_long).is_err());
     }
 }
