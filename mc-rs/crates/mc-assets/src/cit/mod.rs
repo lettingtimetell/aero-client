@@ -838,11 +838,9 @@ fn parse_rule(
             exists(&format!("{path}.png")).then(|| ResourceLocation::minecraft(path))
         }
     };
+    // An armor rule's `texture` alone is every sheet its items wear.
     if texture.is_none() && textures.is_empty() && model.is_none() && models.is_empty() {
         return Err("no texture or model".into());
-    }
-    if kind == CitKind::Armor && textures.is_empty() {
-        return Err("armor rules need texture.<layer> entries".into());
     }
 
     let mut nbt_keys: Vec<(&String, &String)> = properties

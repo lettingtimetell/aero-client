@@ -15,8 +15,8 @@
 //! * `model.<variant>` or `model`: the whole model, a JSON file in the pack. Its texture values
 //!   may be relative to the file (`./name`) or name any texture in the pack.
 //! * `texture.<name>`: the layer (or face) whose vanilla texture file is called `name`. The
-//!   other layers stay vanilla and keep their tint, so a potion's coloured overlay can be
-//!   swapped on its own.
+//!   other layers take the rule's `texture` if it has one, else stay vanilla; every layer keeps
+//!   its tint, so a potion's coloured overlay can be swapped on its own.
 //! * `texture` alone: the whole flat icon becomes that one texture, drawn untinted (the
 //!   potion shortcut folders rely on this: their images are already coloured).
 
@@ -576,17 +576,27 @@ fn bake_custom(
     (!baked.is_empty()).then_some(baked)
 }
 
-/// The textures of `resolved` that `rule` swaps (`texture.<name>`): each texture value and its
-/// replacement, sorted.
+/// The textures of `resolved` that `rule` swaps: each texture value and its replacement, sorted.
+/// Empty unless one of them has a `texture.<name>`; then the others take the rule's generic
+/// `texture`, when it has one, and stay vanilla otherwise.
 fn swaps(rule: &CitRule, resolved: &ResolvedModel) -> Vec<(String, ResourceLocation)> {
-    let mut out: Vec<(String, ResourceLocation)> = model_texture_values(resolved)
+    let values = model_texture_values(resolved);
+    let named = |value: &str| {
+        let name = basename(value);
+        rule.textures
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, location)| location)
+    };
+    if !values.iter().any(|value| named(value).is_some()) {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, ResourceLocation)> = values
         .into_iter()
         .filter_map(|value| {
-            let name = basename(value);
-            rule.textures
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, location)| (value.to_owned(), location.clone()))
+            named(value)
+                .or(rule.texture.as_ref())
+                .map(|location| (value.to_owned(), location.clone()))
         })
         .collect();
     out.sort();
@@ -693,6 +703,78 @@ mod tests {
         assert_eq!(basename("items/potion_overlay"), "potion_overlay");
         assert_eq!(basename("minecraft:items/bow_pulling_0"), "bow_pulling_0");
         assert_eq!(basename("egg"), "egg");
+    }
+
+    fn one_rule(text: &str) -> CitRule {
+        let rules = CitRules::from_texts(&[("optifine/cit/a.properties", text)]);
+        assert_eq!(rules.rules().len(), 1, "{text}");
+        rules.rules()[0].clone()
+    }
+
+    fn cit(path: &str) -> ResourceLocation {
+        ResourceLocation::minecraft(format!("optifine/cit/{path}"))
+    }
+
+    #[test]
+    fn layers_without_a_named_texture_take_the_generic_one() {
+        let potion = ResolvedModel {
+            builtin: Some("generated".to_owned()),
+            textures: HashMap::from([
+                ("layer0".to_owned(), "items/potion_overlay".to_owned()),
+                (
+                    "layer1".to_owned(),
+                    "items/potion_bottle_drinkable".to_owned(),
+                ),
+            ]),
+            ..ResolvedModel::default()
+        };
+        let swapped = |text: &str| swaps(&one_rule(text), &potion);
+        assert_eq!(
+            swapped("items=potion\ntexture.potion_overlay=over\ntexture=all\n"),
+            vec![
+                ("items/potion_bottle_drinkable".to_owned(), cit("all")),
+                ("items/potion_overlay".to_owned(), cit("over")),
+            ]
+        );
+        // No generic texture (here every file exists, so take away the one named like the
+        // rule file): the other layers stay vanilla.
+        let mut rule = one_rule("items=potion\ntexture.potion_overlay=over\n");
+        assert_eq!(rule.texture, Some(cit("a")));
+        rule.texture = None;
+        assert_eq!(
+            swaps(&rule, &potion),
+            vec![("items/potion_overlay".to_owned(), cit("over"))]
+        );
+        // No layer named: the whole icon becomes the generic texture instead.
+        assert_eq!(swapped("items=potion\ntexture=all\n"), Vec::new());
+        assert_eq!(
+            swapped("items=potion\ntexture.bow_pulling_0=pull\ntexture=all\n"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn an_armor_rule_may_have_only_a_generic_texture() {
+        let rule = one_rule("type=armor\nitems=diamond_chestplate\ntexture=all\n");
+        let textures = ArmorTextures::new(&rule);
+        for sheet in ["diamond_layer_1", "diamond_layer_2"] {
+            assert_eq!(
+                textures.for_sheet(sheet),
+                Some("minecraft:optifine/cit/all.png")
+            );
+        }
+        let rule = one_rule(
+            "type=armor\nitems=diamond_chestplate\ntexture=all\ntexture.diamond_layer_2=inner\n",
+        );
+        let textures = ArmorTextures::new(&rule);
+        assert_eq!(
+            textures.for_sheet("diamond_layer_1"),
+            Some("minecraft:optifine/cit/all.png")
+        );
+        assert_eq!(
+            textures.for_sheet("diamond_layer_2"),
+            Some("minecraft:optifine/cit/inner.png")
+        );
     }
 
     #[test]
