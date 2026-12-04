@@ -19,7 +19,10 @@
 mod glob;
 mod nbt;
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::Mutex;
 
 use mc_data::ItemId;
 use mc_nbt::{Nbt, NbtCompound};
@@ -53,7 +56,7 @@ pub struct CitStack<'a> {
 }
 
 /// What a rule replaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CitKind {
     /// The item's own texture or model.
     Item,
@@ -303,6 +306,104 @@ pub struct CitRules {
     item_any: Vec<u32>,
     armor_index: Vec<Vec<u32>>,
     armor_any: Vec<u32>,
+    /// The rule each recently looked-up stack got.
+    memo: Memo,
+}
+
+/// The most stacks [`Memo`] holds an answer for. When it is full it forgets them all.
+const MEMO_CAPACITY: usize = 4096;
+
+/// The rule chosen for recently looked-up stacks, so a stack drawn every frame is matched
+/// against the rules once. Rules are loaded anew for every bake, which starts an empty memo.
+///
+/// A stack is remembered by its item, damage, count and a hash of its whole tag: everything a
+/// rule tests. The hash is the standard library's, with a random key per load, so a pack or
+/// server cannot pick tags that collide. Lookups never wait: when another thread holds the
+/// memo, the stack is matched without it.
+#[derive(Debug, Default)]
+struct Memo {
+    hasher: RandomState,
+    answers: Mutex<HashMap<MemoKey, Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MemoKey {
+    kind: CitKind,
+    item: u16,
+    damage: i16,
+    count: i32,
+    tag: Option<u64>,
+}
+
+impl Memo {
+    fn key(&self, kind: CitKind, stack: &CitStack<'_>) -> MemoKey {
+        MemoKey {
+            kind,
+            item: stack.item.0,
+            damage: stack.damage,
+            count: stack.count,
+            tag: stack.nbt.map(|tag| self.digest(tag)),
+        }
+    }
+
+    fn get(&self, key: &MemoKey) -> Option<Option<u32>> {
+        self.answers.try_lock().ok()?.get(key).copied()
+    }
+
+    fn put(&self, key: MemoKey, answer: Option<u32>) {
+        if let Ok(mut answers) = self.answers.try_lock() {
+            if answers.len() >= MEMO_CAPACITY {
+                answers.clear();
+            }
+            answers.insert(key, answer);
+        }
+    }
+
+    /// A keyed hash of `root` and everything in it, in order. Walks the tag with its own stack,
+    /// so a tag nested hundreds deep cannot overflow the thread's.
+    fn digest(&self, root: &NbtCompound) -> u64 {
+        enum Step<'a> {
+            Compound(&'a NbtCompound),
+            Key(&'a str),
+            Tag(&'a Nbt),
+        }
+        let mut state = self.hasher.build_hasher();
+        let mut pending = vec![Step::Compound(root)];
+        while let Some(step) = pending.pop() {
+            match step {
+                Step::Compound(compound) => {
+                    state.write_usize(compound.len());
+                    for (key, value) in compound.as_slice().iter().rev() {
+                        pending.push(Step::Tag(value));
+                        pending.push(Step::Key(key));
+                    }
+                }
+                Step::Key(key) => key.hash(&mut state),
+                Step::Tag(tag) => {
+                    state.write_u8(tag.tag_type() as u8);
+                    match tag {
+                        Nbt::End => {}
+                        Nbt::Byte(value) => state.write_i8(*value),
+                        Nbt::Short(value) => state.write_i16(*value),
+                        Nbt::Int(value) => state.write_i32(*value),
+                        Nbt::Long(value) => state.write_i64(*value),
+                        Nbt::Float(value) => state.write_u32(value.to_bits()),
+                        Nbt::Double(value) => state.write_u64(value.to_bits()),
+                        Nbt::ByteArray(bytes) => bytes.hash(&mut state),
+                        Nbt::String(text) => text.hash(&mut state),
+                        Nbt::IntArray(values) => values.hash(&mut state),
+                        Nbt::Compound(compound) => pending.push(Step::Compound(compound)),
+                        Nbt::List(_) => {
+                            let items = tag.as_list().unwrap_or(&[]);
+                            state.write_usize(items.len());
+                            pending.extend(items.iter().rev().map(Step::Tag));
+                        }
+                    }
+                }
+            }
+        }
+        state.finish()
+    }
 }
 
 /// The rule-file text and location a rule is parsed from, for [`parse_rule`].
@@ -505,7 +606,7 @@ impl CitRules {
     }
 
     /// The best rule of `kind` for `stack`: the highest weight, then the higher-priority pack,
-    /// then the first file in path order.
+    /// then the first file in path order. Remembered per stack ([`Memo`]).
     fn best(&self, kind: CitKind, stack: &CitStack<'_>) -> Option<u32> {
         let (by_item, any) = self.index(kind);
         let specific = by_item
@@ -514,6 +615,18 @@ impl CitRules {
         if specific.is_empty() && any.is_empty() {
             return None;
         }
+        let key = self.memo.key(kind, stack);
+        if let Some(answer) = self.memo.get(&key) {
+            return answer;
+        }
+        let answer = self.search(specific, any, stack);
+        self.memo.put(key, answer);
+        answer
+    }
+
+    /// [`CitRules::best`] without the memo: the first rule of each list that `stack` passes,
+    /// and the better of the two.
+    fn search(&self, specific: &[u32], any: &[u32], stack: &CitStack<'_>) -> Option<u32> {
         let first = specific
             .iter()
             .copied()

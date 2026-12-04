@@ -433,6 +433,151 @@ fn regexes_are_charged_their_heap_until_the_budget_is_spent() {
     assert!((100..1000).contains(&compiled), "{compiled}");
 }
 
+fn named(name: &str) -> NbtCompound {
+    let mut display = NbtCompound::new();
+    display.insert("Name", Nbt::String(name.to_owned()));
+    let mut root = NbtCompound::new();
+    root.insert("display", Nbt::Compound(display));
+    root
+}
+
+fn memo_rules() -> CitRules {
+    CitRules::from_texts(&[
+        (
+            "optifine/cit/a.properties",
+            "items=diamond_sword\nnbt.display.Name=ipattern:*sword*\ntexture=a\n",
+        ),
+        (
+            "optifine/cit/b.properties",
+            "items=diamond_sword\nstackSize=2-\ntexture=b\n",
+        ),
+        (
+            "optifine/cit/c.properties",
+            "items=diamond_sword\ndamage=5\nweight=1\ntexture=c\n",
+        ),
+    ])
+}
+
+/// What [`CitRules::item_rule`] answers without its memo.
+fn searched(rules: &CitRules, stack: &CitStack<'_>) -> Option<u32> {
+    let (by_item, any) = rules.index(CitKind::Item);
+    rules.search(&by_item[usize::from(stack.item.0)], any, stack)
+}
+
+#[test]
+fn the_memo_answers_what_a_full_search_does() {
+    let rules = memo_rules();
+    let sword = item("diamond_sword");
+    let tags = [
+        named("Sword"),
+        named("Axe"),
+        named("§6SWORD of x"),
+        NbtCompound::new(),
+    ];
+    // The second round is answered from the memo.
+    for _ in 0..2 {
+        for tag in tags.iter().map(Some).chain([None]) {
+            for (damage, count) in [(0, 1), (0, 2), (5, 1), (5, 3)] {
+                let stack = CitStack {
+                    item: sword,
+                    damage,
+                    count,
+                    nbt: tag,
+                };
+                assert_eq!(rules.item_rule(&stack), searched(&rules, &stack));
+            }
+        }
+    }
+    let answers = rules.memo.answers.lock().unwrap().len();
+    assert_eq!(answers, 20, "one answer per distinct stack");
+    // The same name in a new tag is the same stack; another name is not.
+    fn sword_with(tag: &NbtCompound) -> CitStack<'_> {
+        CitStack {
+            item: item("diamond_sword"),
+            damage: 0,
+            count: 1,
+            nbt: Some(tag),
+        }
+    }
+    let (again, other) = (named("Sword"), named("Bow"));
+    assert_eq!(
+        file_of(&rules, rules.item_rule(&sword_with(&again))),
+        Some("optifine/cit/a.properties")
+    );
+    assert_eq!(rules.item_rule(&sword_with(&other)), None);
+}
+
+#[test]
+fn the_memo_stays_bounded() {
+    let rules = memo_rules();
+    for i in 0..2 * MEMO_CAPACITY + 7 {
+        let tag = named(&format!("sword {i}"));
+        let stack = CitStack {
+            item: item("diamond_sword"),
+            damage: 0,
+            count: 1,
+            nbt: Some(&tag),
+        };
+        assert!(rules.item_rule(&stack).is_some());
+        assert!(rules.memo.answers.lock().unwrap().len() <= MEMO_CAPACITY);
+    }
+}
+
+#[test]
+fn tag_digests_tell_tags_apart_without_recursing() {
+    let memo = Memo::default();
+    assert_eq!(memo.digest(&named("a")), memo.digest(&named("a")));
+    assert_ne!(memo.digest(&named("a")), memo.digest(&named("b")));
+    let lore = |lines: &[&str]| {
+        let mut root = NbtCompound::new();
+        let lines = lines.iter().map(|line| Nbt::String((*line).to_owned()));
+        root.insert("Lore", Nbt::list(lines.collect()));
+        root
+    };
+    assert_ne!(memo.digest(&lore(&["ab"])), memo.digest(&lore(&["a", "b"])));
+    assert_ne!(memo.digest(&lore(&["a"])), memo.digest(&named("a")));
+    // A tag nested 600 deep, on a thread with a small stack.
+    let digested = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut tag = NbtCompound::new();
+            for _ in 0..600 {
+                let mut outer = NbtCompound::new();
+                outer.insert("a", Nbt::Compound(tag));
+                tag = outer;
+            }
+            let digest = Memo::default().digest(&tag);
+            // Dropping it would recurse.
+            std::mem::forget(tag);
+            digest
+        })
+        .expect("spawn")
+        .join();
+    assert!(digested.is_ok());
+}
+
+#[test]
+fn lookups_from_many_threads_agree_with_a_full_search() {
+    let rules = memo_rules();
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let rules = &rules;
+            scope.spawn(move || {
+                for i in 0..500 {
+                    let tag = named(&format!("Sword {}", (i + thread) % 40));
+                    let stack = CitStack {
+                        item: item("diamond_sword"),
+                        damage: (i % 7) as i16,
+                        count: 1 + (i % 3),
+                        nbt: Some(&tag),
+                    };
+                    assert_eq!(rules.item_rule(&stack), searched(rules, &stack));
+                }
+            });
+        }
+    });
+}
+
 /// A real pack folder (or several, `;`-separated, highest priority first): every rule file
 /// must parse, and each must name a texture or model that exists.
 /// `MC_CIT_PACKS=<dir>[;<dir>...]`; skipped when unset.

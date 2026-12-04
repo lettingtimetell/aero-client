@@ -420,3 +420,45 @@ fn a_model_rule_for_every_item_bakes_its_model_once() {
     let stone = table.model(0, key("stone")).expect("drawn");
     assert!(std::ptr::eq(sword, stone));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Lookups: a stack drawn every frame is matched once.
+
+/// 300 regex rules for one item, none matching the stack: each frame drew every stack through
+/// all 300 regexes.
+#[test]
+fn a_stack_drawn_every_frame_is_matched_against_the_rules_once() {
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for i in 0..300 {
+        pack = pack.with(
+            &format!("optifine/cit/r{i:03}.properties"),
+            format!("items=diamond_sword\nnbt.display.Name=regex:.*Sword {i}.*\ntexture=t\n"),
+        );
+    }
+    let (rules, _, _) = load(pack);
+    assert_eq!(rules.rules().len(), 300);
+    let mut display = NbtCompound::new();
+    display.insert(
+        "Name",
+        Nbt::String("§6Aspect of the Void §d(+8)".to_owned()),
+    );
+    let mut tag = NbtCompound::new();
+    tag.insert("display", Nbt::Compound(display));
+    let stack = sword(Some(&tag));
+
+    let started = Instant::now();
+    assert_eq!(rules.item_rule(&stack), None);
+    let first = started.elapsed().as_secs_f64();
+    let frames = 1000;
+    let started = Instant::now();
+    for _ in 0..frames {
+        assert_eq!(rules.item_rule(&stack), None);
+    }
+    let again = started.elapsed().as_secs_f64() / f64::from(frames);
+    eprintln!(
+        "300 regex rules: first lookup {:.1} us, then {:.2} us per lookup",
+        first * 1e6,
+        again * 1e6
+    );
+    assert!(again * 20.0 < first, "{again} s per remembered lookup");
+}
