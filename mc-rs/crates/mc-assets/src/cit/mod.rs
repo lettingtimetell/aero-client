@@ -459,7 +459,7 @@ impl CitRules {
                 }
                 let location = ResourceLocation::minecraft(path.clone());
                 let text = match rm.load_from_pack(pack, &location) {
-                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Ok(bytes) => decode_rule_file(&bytes),
                     Err(error) => {
                         tracing::warn!(rule = %location, %error, "item texture rule unreadable; skipped");
                         continue;
@@ -815,8 +815,11 @@ fn parse_rule(
         Some(value) => {
             Some(resolve_texture(value).ok_or_else(|| format!("texture {value:?} not found"))?)
         }
-        // Unnamed: the file's own name, if there is such a texture.
-        None => resolve_texture(stem),
+        // Unnamed: the texture named like the file, beside it.
+        None => {
+            let path = format!("{dir}{stem}");
+            exists(&format!("{path}.png")).then(|| ResourceLocation::minecraft(path))
+        }
     };
     if texture.is_none() && textures.is_empty() && model.is_none() && models.is_empty() {
         return Err("no texture or model".into());
@@ -865,6 +868,15 @@ fn parse_rule(
         models,
         potion_shortcut: false,
     }))
+}
+
+/// A rule file's text: UTF-8 when the bytes are valid UTF-8, else ISO-8859-1, the encoding
+/// Java's `Properties.load` reads (an editor saving a raw `§` in Latin-1 writes the byte `A7`).
+fn decode_rule_file(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().copied().map(char::from).collect(),
+    }
 }
 
 /// A `texture.<name>` key's name: a file name without folder or extension.

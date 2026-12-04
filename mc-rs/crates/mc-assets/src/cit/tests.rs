@@ -578,6 +578,88 @@ fn lookups_from_many_threads_agree_with_a_full_search() {
     });
 }
 
+/// A folder pack in a temporary directory holding `files` under `assets/minecraft/`.
+fn folder_pack(files: &[(&str, &[u8])]) -> (tempfile::TempDir, ResourceManager) {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let write = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create folders");
+        std::fs::write(path, bytes).expect("write");
+    };
+    write(
+        &dir.path().join("pack.mcmeta"),
+        br#"{"pack":{"pack_format":1,"description":"test"}}"#,
+    );
+    for (path, bytes) in files {
+        write(&dir.path().join("assets/minecraft").join(path), bytes);
+    }
+    let mut rm = ResourceManager::new();
+    rm.push_pack(Box::new(
+        crate::FolderResourcePack::open(dir.path()).expect("open the pack"),
+    ));
+    (dir, rm)
+}
+
+#[test]
+fn rule_files_are_utf_8_or_else_latin_1() {
+    assert_eq!(decode_rule_file("name=§6Sword".as_bytes()), "name=§6Sword");
+    assert_eq!(decode_rule_file(b"name=\xa76Sword"), "name=§6Sword");
+    assert_eq!(decode_rule_file(b"caf\xe9"), "café");
+
+    // A raw `§` saved in Latin-1, as Java reads it.
+    let (_dir, rm) = folder_pack(&[
+        (
+            "optifine/cit/excalibur.properties",
+            b"items=diamond_sword\nnbt.display.Name=\xa76Excalibur\n",
+        ),
+        ("optifine/cit/excalibur.png", b"not read when loading rules"),
+    ]);
+    let rules = CitRules::load(&rm);
+    let tag = named("§6Excalibur");
+    let sword = CitStack {
+        item: item("diamond_sword"),
+        damage: 0,
+        count: 1,
+        nbt: Some(&tag),
+    };
+    assert_eq!(
+        file_of(&rules, rules.item_rule(&sword)),
+        Some("optifine/cit/excalibur.properties")
+    );
+}
+
+#[test]
+fn a_rule_without_texture_uses_the_png_named_like_it_beside_it() {
+    let source = Source {
+        path: "optifine/cit/items/leather_helmet.properties",
+        root: RULE_DIRS[1],
+        pack: 0,
+    };
+    let properties = crate::custom_sky::parse_properties("items=leather_helmet\n");
+    let parse = |present: &[&str]| {
+        parse_rule(
+            &source,
+            &properties,
+            &|path| present.contains(&path),
+            &mut CompileBudget::default(),
+        )
+    };
+    let rule = parse(&["optifine/cit/items/leather_helmet.png"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rule.texture.map(|texture| texture.path).as_deref(),
+        Some("optifine/cit/items/leather_helmet")
+    );
+    // Never a texture of that name elsewhere, such as the vanilla icon.
+    for elsewhere in [
+        "textures/items/leather_helmet.png",
+        "optifine/cit/leather_helmet.png",
+        "optifine/leather_helmet.png",
+    ] {
+        assert!(parse(&[elsewhere]).is_err(), "{elsewhere}");
+    }
+}
+
 /// A real pack folder (or several, `;`-separated, highest priority first): every rule file
 /// must parse, and each must name a texture or model that exists.
 /// `MC_CIT_PACKS=<dir>[;<dir>...]`; skipped when unset.
