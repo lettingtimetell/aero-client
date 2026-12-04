@@ -644,10 +644,14 @@ pub fn bake_generated_layer_17(
 /// One layer of a `builtin/generated` item as a closed mesh (the sealed held item).
 ///
 /// Every texel that is solid (alpha above [`OLD_ITEM_EMPTY_ALPHA`]) in any of `frames` becomes
-/// its own little box: a front and a back face, plus a side face toward each neighbour that is not
-/// solid. Neighbouring boxes share their corners exactly (the same float math as the vanilla
-/// edges), so the mesh has no seams and no view ray can slip between the outline the alpha test
-/// cuts and the side faces, which is what opens pinholes along a vanilla item's edges.
+/// its own little box: a front and a back face, plus a side face wherever one of the frames has
+/// the texel solid and that neighbour empty. So an animated sprite whose outline changes gets a
+/// wall along each frame's own outline, not only along the outline of all frames together: in
+/// the frame on screen, the texels it leaves empty are cut away by the alpha test, and the wall
+/// beside them is what closes the item. Neighbouring boxes share their corners exactly (the same
+/// float math as the vanilla edges), so the mesh has no seams: no view ray slips between the
+/// outline the alpha test cuts and the side faces, which is what opens pinholes along a vanilla
+/// item's edges.
 ///
 /// Each face samples only the middle of its own texel, so nearest filtering never picks up a
 /// neighbour's colour. `frames` are the sprite's frames (`width` x `height` RGBA8 texels each) and
@@ -675,6 +679,14 @@ pub fn bake_generated_layer_closed(
         .collect();
     let solid =
         |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && solid_mask[(y * w + x) as usize];
+    // Whether the side toward `(x + dx, y + dy)` needs a wall: some frame has the texel solid and
+    // that neighbour empty.
+    let wall = |x: i32, y: i32, dx: i32, dy: i32| {
+        frames.iter().any(|f| {
+            !is_transparent(f, x, y, w, h, OLD_ITEM_EMPTY_ALPHA)
+                && is_transparent(f, x + dx, y + dy, w, h, OLD_ITEM_EMPTY_ALPHA)
+        })
+    };
     let (fw, fh) = (width as f32, height as f32);
     let (sx, sy) = (16.0 / fw, 16.0 / fh);
     // A 1/32 texel inset keeps every sample inside its own texel, past the sampler's sub-texel
@@ -723,7 +735,7 @@ pub fn bake_generated_layer_closed(
             }
             for dir in SpanFacing::ALL {
                 let (dx, dy) = dir.offset();
-                if solid(x + dx, y + dy) {
+                if !wall(x, y, dx, dy) {
                     continue;
                 }
                 let (fixed, var) = if dir.is_vertical() { (y, x) } else { (x, y) };
@@ -1226,6 +1238,49 @@ mod tests {
         assert_eq!(count, 1);
         assert!((height - 0.5).abs() < 1e-6, "1.7: both rows, {height}");
         assert_eq!(sides_at(&old, 1.0).0, 0, "a faint texel is empty in 1.7");
+    }
+
+    /// RGBA8 texels of a `w` x `h` sprite with the listed texels opaque.
+    fn sprite_with(w: usize, h: usize, solid: &[(usize, usize)]) -> Vec<u8> {
+        let mut rgba = vec![0u8; w * h * 4];
+        for &(x, y) in solid {
+            rgba[(y * w + x) * 4..][..4].copy_from_slice(&[180, 120, 60, 255]);
+        }
+        rgba
+    }
+
+    /// The side faces of a closed layer that lie in the plane x = `x` (block units).
+    fn closed_sides_at(quads: &[BakedQuad], x: f32) -> usize {
+        quads
+            .iter()
+            .filter(|q| matches!(q.face, Some(Facing::East | Facing::West)))
+            .filter(|q| q.verts.iter().all(|v| (v.pos[0] - x).abs() < 1e-6))
+            .count()
+    }
+
+    /// An animated sprite whose outline changes between frames: every frame's own outline is
+    /// walled, not only the outline of all frames together.
+    #[test]
+    fn a_closed_animated_layer_walls_the_outline_of_every_frame() {
+        // Frame A: texels (1,1) and (2,1). Frame B: (1,1) only, so in B the right side of (1,1),
+        // at x = 2/4, is the item's outline although (2,1) is solid in A.
+        let a = sprite_with(4, 4, &[(1, 1), (2, 1)]);
+        let b = sprite_with(4, 4, &[(1, 1)]);
+        let closed = bake_generated_layer_closed(0, &[&a, &b], 4, 4, UvRect::FULL);
+        assert_eq!(closed_sides_at(&closed, 0.5), 1, "the wall frame B needs");
+        // Two boxes: (1,1) has walls up, down, left and right; (2,1) up, down and right.
+        assert_eq!(closed.len(), 2 * 2 + 4 + 3);
+        // A texel that moves: (1,1) in A, (2,1) in B. Each frame's outline is walled on both
+        // sides of x = 2/4, one wall facing each way.
+        let a = sprite_with(4, 4, &[(1, 1)]);
+        let b = sprite_with(4, 4, &[(2, 1)]);
+        let closed = bake_generated_layer_closed(0, &[&a, &b], 4, 4, UvRect::FULL);
+        assert_eq!(closed_sides_at(&closed, 0.5), 2);
+        assert_eq!(closed.len(), 2 * 2 + 4 + 4);
+        // Still frames (the same texels twice) add nothing to one frame's mesh.
+        let one = bake_generated_layer_closed(0, &[&a], 4, 4, UvRect::FULL);
+        let twice = bake_generated_layer_closed(0, &[&a, &a], 4, 4, UvRect::FULL);
+        assert_eq!(one, twice);
     }
 
     #[test]
