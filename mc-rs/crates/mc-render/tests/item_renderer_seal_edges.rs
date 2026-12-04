@@ -416,7 +416,7 @@ fn write_pack(dir: &Path, items: &[(&str, &image::RgbaImage, Option<&str>)]) {
 
 /// A vanilla item texture.
 fn vanilla_texture(rm: &ResourceManager, name: &str) -> image::RgbaImage {
-    let location = mc_assets::ResourceLocation::minecraft(&format!("textures/items/{name}.png"));
+    let location = mc_assets::ResourceLocation::minecraft(format!("textures/items/{name}.png"));
     let (rgba, width, height, _) = rm.load_png_rgba(&location).expect("a vanilla texture");
     image::RgbaImage::from_raw(width, height, rgba).expect("RGBA8")
 }
