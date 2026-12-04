@@ -3027,7 +3027,10 @@ mod tests {
         );
         let item_renderer = s.index_of("item_renderer").expect("in the catalog");
         assert!(s.pinned_at(item_renderer));
-        assert!(!s.bool("item_renderer", "shiny_potions"), "Shiny Pots was off");
+        assert!(
+            !s.bool("item_renderer", "shiny_potions"),
+            "Shiny Pots was off"
+        );
         assert_eq!(report.migrated.len(), 1, "{:?}", report.migrated);
 
         // The player unpins it; the next start keeps it unpinned.

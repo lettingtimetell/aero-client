@@ -387,7 +387,9 @@ fn jar_resources(jar: &Path) -> ResourceManager {
 fn install_with_pack(jar: &Path, pack: Option<&Path>) -> (ResourceManager, Atlas) {
     let mut rm = jar_resources(jar);
     if let Some(pack) = pack {
-        rm.push_pack(Box::new(FolderResourcePack::open(pack).expect("open the pack")));
+        rm.push_pack(Box::new(
+            FolderResourcePack::open(pack).expect("open the pack"),
+        ));
     }
     let (baked, _report) = mc_assets::bake_all(&rm, 4096).expect("bake");
     let atlas = baked.atlas.clone();
@@ -642,7 +644,10 @@ fn holding_an_item_again_reuses_its_sealed_mesh() {
         .iter()
         .map(|stage| hold(&mut gpu, &handle, stage))
         .collect();
-    assert!(drawn == redrawn, "a second draw of the bow reuses its stages");
+    assert!(
+        drawn == redrawn,
+        "a second draw of the bow reuses its stages"
+    );
     assert_eq!(kept(&handle), 2 + stages.len());
 
     handle.0.borrow_mut().seal_item_edges = false;

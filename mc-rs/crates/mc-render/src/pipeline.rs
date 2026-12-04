@@ -5698,7 +5698,11 @@ mod tests {
         assert_eq!(first_person_vertex_capacity(1, 300), Some(300));
         assert_eq!(first_person_vertex_capacity(300, 36), None, "small: kept");
         assert_eq!(first_person_vertex_capacity(4096, 0), None);
-        assert_eq!(first_person_vertex_capacity(12_288, 3_073), None, "over a quarter");
+        assert_eq!(
+            first_person_vertex_capacity(12_288, 3_073),
+            None,
+            "over a quarter"
+        );
         assert_eq!(first_person_vertex_capacity(12_288, 300), Some(4096));
         assert_eq!(first_person_vertex_capacity(12_288, 0), Some(4096));
         assert_eq!(first_person_vertex_capacity(100_000, 5_000), Some(5_000));

@@ -286,10 +286,16 @@ mod tests {
             );
             assert!(quads <= MAX_SEALED_QUADS, "{size}x{size}: {quads} quads");
             assert!(base.len() <= MAX_SEALED_QUADS * 6, "{size}x{size}");
-            assert!(base.len() + glint.len() <= MAX_SEALED_QUADS * 18, "{size}x{size}");
+            assert!(
+                base.len() + glint.len() <= MAX_SEALED_QUADS * 18,
+                "{size}x{size}"
+            );
             if !sealed_expected {
                 // Vanilla's model: its spans do not multiply with the upscale.
-                assert!(quads < 100, "{size}x{size}: vanilla's model has {quads} quads");
+                assert!(
+                    quads < 100,
+                    "{size}x{size}: vanilla's model has {quads} quads"
+                );
             }
         }
     }

@@ -680,9 +680,8 @@ pub fn bake_generated_layer_closed(
     if w < 1 || h < 1 {
         return Some(Vec::new());
     }
-    let solid_in = |frame: &[u8], x: i32, y: i32| {
-        !is_transparent(frame, x, y, w, h, OLD_ITEM_EMPTY_ALPHA)
-    };
+    let solid_in =
+        |frame: &[u8], x: i32, y: i32| !is_transparent(frame, x, y, w, h, OLD_ITEM_EMPTY_ALPHA);
     // Every frame's solid texels are in the mesh, so the first frame alone can rule out an
     // oversized layer before anything is allocated.
     if let Some(&first) = frames.first() {
@@ -1353,8 +1352,7 @@ mod tests {
                         max: var,
                         fixed,
                     };
-                    let (mut element, facing) =
-                        span_element(&span, w as f32, h as f32, "layer", 0);
+                    let (mut element, facing) = span_element(&span, w as f32, h as f32, "layer", 0);
                     let name = facing_name(facing);
                     let side_uv = if dir.is_vertical() {
                         [u0, cv, u1, cv]
@@ -1425,7 +1423,9 @@ mod tests {
         let exact = 64 * 2 + 32;
         let full = bake_generated_layer_closed(0, &[&square], 8, 8, UvRect::FULL, exact);
         assert_eq!(full.map(|quads| quads.len()), Some(exact));
-        assert!(bake_generated_layer_closed(0, &[&square], 8, 8, UvRect::FULL, exact - 1).is_none());
+        assert!(
+            bake_generated_layer_closed(0, &[&square], 8, 8, UvRect::FULL, exact - 1).is_none()
+        );
         // A second frame's extra walls count too.
         let mut notched = square.clone();
         notched[(3 * 8 + 3) * 4 + 3] = 0;

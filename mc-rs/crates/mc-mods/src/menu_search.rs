@@ -879,7 +879,10 @@ mod tests {
             // Item Renderer's held-item edges, by name and by what they fix.
             ("sealed edges", Setting("item_renderer", "sealed_edges")),
             ("item cracks", Setting("item_renderer", "sealed_edges")),
-            ("see-through edges", Setting("item_renderer", "sealed_edges")),
+            (
+                "see-through edges",
+                Setting("item_renderer", "sealed_edges"),
+            ),
         ];
         let index = index();
         let mut results = SearchResults::default();

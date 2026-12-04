@@ -320,7 +320,10 @@ mod tests {
         settings.set_bool(DESCRIPTOR.id, TILE_ITEM_GLINT, true);
         settings.set_bool(DESCRIPTOR.id, SHINY_POTIONS, true);
         settings.set_bool(DESCRIPTOR.id, SEALED_EDGES, false);
-        assert!(!seal_item_edges(&settings), "option off: vanilla's held item");
+        assert!(
+            !seal_item_edges(&settings),
+            "option off: vanilla's held item"
+        );
         assert!(tile_item_glint(&settings), "the glint option still applies");
         assert!(settings.enabled(DESCRIPTOR.id));
         assert!(settings.bool(DESCRIPTOR.id, CUSTOM_TEXTURES));
