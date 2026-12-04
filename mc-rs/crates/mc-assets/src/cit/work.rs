@@ -57,8 +57,11 @@ pub(crate) const GLOB_WILD_STEP: u64 = 2;
 /// Per character of a wildcard piece with `?`, for setting up its scan.
 pub(crate) const GLOB_SETUP_CHAR: u64 = 16;
 
-/// Per byte `ipattern:` lowercases, and on top of that per non-ASCII byte (9.6 ns measured).
-pub(crate) const LOWER_BYTE: u64 = 2;
+/// Per byte `ipattern:` and `iregex:` lowercase, and on top of that per non-ASCII byte. Once
+/// lowercasing meets a non-ASCII character it goes one character at a time: up to 1.9 ns per
+/// ASCII byte after one, and up to 14 ns per non-ASCII byte (for a run of capital sigmas, which
+/// each look at their neighbours) were measured.
+pub(crate) const LOWER_BYTE: u64 = 3;
 pub(crate) const LOWER_NON_ASCII_BYTE: u64 = 16;
 
 /// Per tag a `raw:` test prints, and per byte of string or key in it.
@@ -71,6 +74,12 @@ pub(crate) const FLOAT: u64 = 2_000;
 /// Per enchantment read from the stack's list: the entry and its two keys, each entry a tag of
 /// its own (up to 300 ns measured in a long list).
 pub(crate) const ENCHANTMENT: u64 = 512;
+
+/// What lowercasing `text` costs.
+pub(crate) fn lowercase(text: &str) -> u64 {
+    let non_ascii = text.bytes().filter(|byte| !byte.is_ascii()).count() as u64;
+    text.len() as u64 * LOWER_BYTE + non_ascii * LOWER_NON_ASCII_BYTE
+}
 
 /// What the current lookup may still cost.
 #[derive(Debug)]

@@ -1,9 +1,12 @@
 //! `pattern:` and `ipattern:` values: `*` matches any run of characters (or none), `?` exactly
 //! one character, and `\` makes the next character literal.
 //!
-//! `ipattern:` lowercases the pattern and the text, each as a whole string the way Java's
-//! `String.toLowerCase` does (so `Σ` at the end of a word becomes `ς`, and `İ` becomes two
-//! characters), then matches them as `pattern:` does.
+//! `ipattern:` lowercases the pattern once and the text before each match, then matches them as
+//! `pattern:` does, as the format's own matcher does. Each is lowercased as a whole string the way
+//! Java's `String.toLowerCase` does in the root locale, which Rust's `str::to_lowercase` follows:
+//! `Σ` at the end of a word becomes `ς`, and `İ` becomes `i` and a combining dot. (The format's
+//! matcher uses the player's default locale: this is what it does in English, not in Turkish,
+//! where `I` lowercases to a dotless `ı`.)
 //!
 //! Matching takes time linear in the text. The pattern is split at its `*`s into pieces. The piece
 //! before the first `*` must start the text, the piece after the last `*` must end it, and each
@@ -12,7 +15,8 @@
 //! standard library's substring search; one with `?` with a bit-parallel scan (shift-and) that
 //! follows every position of the piece at once.
 
-use super::{held, work};
+use super::held;
+use super::work::{self, Work};
 
 /// The longest pattern accepted, in characters. Real patterns are a few dozen; this keeps the
 /// scan for a piece with `?` to at most four machine words per character of text.
@@ -90,6 +94,7 @@ impl Glob {
     pub(crate) fn new(pattern: &str, fold: bool) -> Result<Glob, String> {
         let lowered;
         let pattern = if fold {
+            // As Java's `String.toLowerCase` in the root locale; see the module's documentation.
             lowered = pattern.to_lowercase();
             lowered.as_str()
         } else {
@@ -168,27 +173,32 @@ impl Glob {
         })
     }
 
-    /// What matching `text` may cost, in lookup work units.
-    pub(crate) fn cost(&self, text: &str) -> u64 {
-        let bytes = text.len() as u64;
-        let lower = if self.fold {
-            let non_ascii = text.bytes().filter(|byte| !byte.is_ascii()).count() as u64;
-            bytes * work::LOWER_BYTE + non_ascii * work::LOWER_NON_ASCII_BYTE
-        } else {
-            0
-        };
-        work::TEXT + self.setup + bytes * self.per_byte + lower
-    }
-
-    /// Whether the whole of `text` matches.
-    pub(crate) fn matches(&self, text: &str) -> bool {
+    /// Whether the whole of `text` matches. What that costs is charged to `work` before it runs:
+    /// for `ipattern:`, lowercasing the text, then the scan of what that gives. `false` when it
+    /// does not fit.
+    pub(crate) fn is_match(&self, text: &str, work: &mut Work) -> bool {
         let lowered;
         let text = if self.fold {
+            if !work.charge(work::lowercase(text)) {
+                return false;
+            }
             lowered = text.to_lowercase();
             lowered.as_str()
         } else {
             text
         };
+        work.charge(work::TEXT + self.setup + text.len() as u64 * self.per_byte)
+            && self.matches_lowered(text)
+    }
+
+    /// [`Glob::is_match`] within a whole lookup's work.
+    #[cfg(test)]
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        self.is_match(text, &mut Work::lookup())
+    }
+
+    /// Whether the whole of `text`, already lowercased for `ipattern:`, matches.
+    fn matches_lowered(&self, text: &str) -> bool {
         if !self.star {
             return self
                 .head
@@ -416,6 +426,27 @@ mod tests {
         // `İ` lowercases to `i` and a combining dot, on both sides.
         assert!(iglob("İ*").matches("İstanbul"));
         assert!(!iglob("İ*").matches("Istanbul"));
+        // Lowercased, not case-folded: the long s is already lowercase, the Kelvin sign is not.
+        assert!(!iglob("s").matches("\u{17f}"));
+        assert!(iglob("k").matches("\u{212a}"));
+    }
+
+    #[test]
+    fn a_match_is_charged_before_it_runs() {
+        // `ipattern:` lowercases the text first, and each `İ` lowercases to three bytes: the
+        // scan is charged for what lowercasing gives.
+        let text = "\u{130}".repeat(10);
+        let glob = iglob("*i\u{307}");
+        let cost = work::lowercase(&text) + work::TEXT + glob.setup + 30 * glob.per_byte;
+        let mut work = Work::new(cost);
+        assert!(glob.is_match(&text, &mut work));
+        assert_eq!(work.left(), 0);
+        assert!(!glob.is_match(&text, &mut Work::new(cost - 1)));
+        // `pattern:` reads the text as it is.
+        let glob = Glob::new("*\u{130}", false).expect("compiles");
+        let cost = work::TEXT + glob.setup + 20 * glob.per_byte;
+        assert!(glob.is_match(&text, &mut Work::new(cost)));
+        assert!(!glob.is_match(&text, &mut Work::new(cost - 1)));
     }
 
     #[test]

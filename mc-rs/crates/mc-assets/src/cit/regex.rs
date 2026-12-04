@@ -1,16 +1,23 @@
 //! `regex:` and `iregex:` values, anchored to the whole text.
 //!
+//! `iregex:` works as the format's own matcher does: the pattern is lowercased once, when it
+//! compiles, and the text before each search, and then they are matched case-sensitively. Each is
+//! lowercased as a whole string the way Java's `String.toLowerCase` does in the root locale, which
+//! Rust's `str::to_lowercase` follows, as for `ipattern:`. The pattern's escapes are lowercased
+//! with the rest, as that matcher lowercases them, so `\W`, `\D`, `\S` and `\B` become `\w`,
+//! `\d`, `\s` and `\b`.
+//!
 //! Each pattern compiles to a Thompson NFA, which the `regex` crate's NFA engine (the PikeVM)
 //! searches in time linear in the text times the NFA's size, whatever the pattern. A small NFA
 //! also gets a DFA, built when the pack loads, which searches in time linear in the text alone:
-//! most real patterns get one, though a case-insensitive alternation of many words may be too
-//! big. A DFA cannot place a Unicode word boundary (`\b`) next to a non-ASCII character, so for a
-//! pattern with one it stops at the first non-ASCII byte and the NFA engine reads the text
-//! instead.
+//! most real patterns get one. A DFA cannot place a Unicode word boundary (`\b`) next to a
+//! non-ASCII character, so for a pattern with one it stops at the first non-ASCII byte and the
+//! NFA engine reads the text instead.
 //!
 //! The format's regexes are Java's (`java.util.regex`), and its `\d`, `\s` and `\w` are ASCII
 //! only, where the `regex` crate's are Unicode: each pattern's are made ASCII before it compiles
-//! ([`java_classes`]). `.`, `\b` and everything else keep the `regex` crate's meaning.
+//! ([`java_classes`]), after `iregex:` has lowercased it. `.`, `\b` and everything else keep the
+//! `regex` crate's meaning.
 //!
 //! Regexes come from resource packs, which servers can push. One regex may use at most
 //! [`REGEX_SIZE_LIMIT`] of heap for its NFA and [`DFA_SIZE_LIMIT`] for its DFA; all the regexes
@@ -21,7 +28,6 @@ use std::sync::Arc;
 
 use regex_automata::dfa::{dense, Automaton, StartKind};
 use regex_automata::nfa::thompson::{self, pikevm::PikeVM, WhichCaptures, NFA};
-use regex_automata::util::syntax;
 use regex_automata::{Anchored, Input};
 use regex_syntax::ast::{
     self, Ast, ClassAscii, ClassAsciiKind, ClassBracketed, ClassPerl, ClassPerlKind, ClassSet,
@@ -105,21 +111,32 @@ pub(crate) struct Regex {
     /// What the NFA engine is charged per byte of text: the NFA's size over
     /// [`work::NFA_BYTES_PER_UNIT`].
     nfa_byte: u64,
+    /// `iregex:`: the text is lowercased before it is searched (the pattern already is).
+    lower: bool,
 }
 
 impl Regex {
-    /// Compile `source` (with `fold`, case-insensitively), anchored to the whole text, and
-    /// charge it to `budget`.
+    /// Compile `source` (for `iregex:`, with `lower`), anchored to the whole text, and charge it
+    /// to `budget`.
     pub(crate) fn compile(
         source: &str,
-        fold: bool,
+        lower: bool,
         budget: &mut CompileBudget,
     ) -> Result<Regex, String> {
         if budget.left < REGEX_SIZE_LIMIT {
             budget.refused += 1;
             return Err("the pack's regex budget is spent".into());
         }
-        let java = match java_classes(source) {
+        let lowered;
+        let pattern = if lower {
+            // As Java's `String.toLowerCase` in the root locale, escapes and all; see the
+            // module's documentation.
+            lowered = source.to_lowercase();
+            lowered.as_str()
+        } else {
+            source
+        };
+        let java = match java_classes(pattern) {
             Ok(java) => java,
             Err(error) => {
                 budget.charge(source.len() + REGEX_OVERHEAD);
@@ -127,7 +144,6 @@ impl Regex {
             }
         };
         let built = thompson::Compiler::new()
-            .syntax(syntax::Config::new().case_insensitive(fold))
             .configure(
                 NFA::config()
                     .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
@@ -152,12 +168,28 @@ impl Regex {
         let nfa_byte = (nfa.memory_usage() as u64 / work::NFA_BYTES_PER_UNIT).max(1);
         let nfa = PikeVM::new_from_nfa(nfa)
             .map_err(|error| format!("regex {source:?} not supported: {error}"))?;
-        Ok(Regex { nfa, dfa, nfa_byte })
+        Ok(Regex {
+            nfa,
+            dfa,
+            nfa_byte,
+            lower,
+        })
     }
 
-    /// Whether the whole of `text` matches. Each search is charged to `work` before it runs;
-    /// `false` when it does not fit.
+    /// Whether the whole of `text` matches. What that costs is charged to `work` before it runs:
+    /// for `iregex:`, lowercasing the text, then each search of what that gives. `false` when it
+    /// does not fit.
     pub(crate) fn is_match(&self, text: &str, work: &mut Work) -> bool {
+        let lowered;
+        let text = if self.lower {
+            if !work.charge(work::lowercase(text)) {
+                return false;
+            }
+            lowered = text.to_lowercase();
+            lowered.as_str()
+        } else {
+            text
+        };
         // Every search also reads the end of the text.
         let bytes = text.len() as u64 + 1;
         let input = Input::new(text).anchored(Anchored::Yes);
@@ -208,8 +240,8 @@ fn build_dfa(nfa: &NFA, budget: &mut CompileBudget) -> Option<Arc<dense::DFA<Vec
 /// `source` with Java's meaning of `\d`, `\s` and `\w`: ASCII only, `[0-9]`, `[ \t\n\x0B\f\r]`
 /// and `[a-zA-Z_0-9]`. Each of these and of `\D`, `\S` and `\W`, inside brackets too, is
 /// replaced by the matching ASCII class in brackets of its own: `\d` by `[[:digit:]]`, `\D` by
-/// `[^[:digit:]]`. A negated bracket is case-folded before it is negated, so a
-/// case-insensitive `\W` still matches no ASCII letter.
+/// `[^[:digit:]]`. A negated bracket is case-folded before it is negated, so `\W` under the `i`
+/// flag still matches no ASCII letter.
 ///
 /// The pattern is parsed alone, so one that would close the group it is wrapped in is an error.
 fn java_classes(source: &str) -> Result<String, String> {
@@ -292,9 +324,13 @@ fn ascii_class(perl: &ClassPerl) -> ClassBracketed {
 mod tests {
     use super::*;
 
-    fn compiled(source: &str, fold: bool) -> Regex {
-        Regex::compile(source, fold, &mut CompileBudget::default()).expect("compiles")
+    fn compiled(source: &str, lower: bool) -> Regex {
+        Regex::compile(source, lower, &mut CompileBudget::default()).expect("compiles")
     }
+
+    /// Ten rarity words, as a pack might test a lore line for any of them.
+    const RARITIES: &str = ".*(?:Common|Uncommon|Rare|Epic|Legendary|Mythic|Divine|Special|\
+                            Very Special|Supreme).*";
 
     fn matches(regex: &Regex, text: &str) -> bool {
         regex.is_match(text, &mut Work::lookup())
@@ -313,18 +349,19 @@ mod tests {
             "\u{a7}7a SWORD of",
             "x\ny",
         ];
-        for (source, fold) in [
+        for (source, lower) in [
             (".*Sword.*", false),
             (".*sword.*", true),
             ("(?:\u{a7}[0-9a-fk-or])*Hyperion(?: .*)?", false),
             (".*(Rare|Epic|Legendary) [0-9]+", false),
+            (RARITIES, true),
             (".*\\bsword\\b.*", true),
             (".*\\Bword.*", false),
             ("x.y", false),
             ("(?s)x.y", false),
             ("", false),
         ] {
-            let regex = compiled(source, fold);
+            let regex = compiled(source, lower);
             assert!(regex.dfa.is_some(), "{source:?} gets a DFA");
             let nfa_only = Regex {
                 dfa: None,
@@ -398,11 +435,21 @@ mod tests {
         let cost = work::TEXT + (text.len() as u64 + 1) * regex.nfa_byte;
         assert!(!regex.is_match(&text, &mut Work::new(cost - 1)));
         assert!(regex.is_match(&text, &mut Work::new(cost)));
+
+        // `iregex:` lowercases the text first, and each `İ` lowercases to three bytes: the
+        // search is charged for what lowercasing gives.
+        let regex = compiled(".*sword", true);
+        let text = format!("{} SWORD", "\u{130}".repeat(10));
+        let lowered = text.to_lowercase().len() as u64;
+        assert_eq!(lowered, text.len() as u64 + 10);
+        let cost = work::lowercase(&text) + work::TEXT + (lowered + 1) * work::DFA_BYTE;
+        assert!(!regex.is_match(&text, &mut Work::new(cost - 1)));
+        assert!(regex.is_match(&text, &mut Work::new(cost)));
     }
 
-    /// `source` (with `fold`) matches each of `yes` and none of `no`.
-    fn check(source: &str, fold: bool, yes: &[&str], no: &[&str]) {
-        let regex = compiled(source, fold);
+    /// `source` (with `lower`, for `iregex:`) matches each of `yes` and none of `no`.
+    fn check(source: &str, lower: bool, yes: &[&str], no: &[&str]) {
+        let regex = compiled(source, lower);
         for text in yes {
             assert!(matches(&regex, text), "{source:?} on {text:?}");
         }
@@ -450,10 +497,16 @@ mod tests {
         check(r"[\w&&[^\d]]", false, &["a"], &["5", e_acute]);
         check(r"[[\s]x]", false, &["\t", "x"], &[nbsp]);
         check(r"[\s\S]", false, &[nbsp, " ", "a"], &[]);
-        // Case-insensitively, a negated class is folded before it is negated.
+        // Under the `i` flag, a negated class is folded before it is negated.
+        check(r"(?i)\w+", false, &["aZ"], &[e_acute]);
+        check(r"(?i)\W", false, &[e_acute, "-"], &["k", "K", "s", "S"]);
+        check(r"(?i)[^\w]", false, &["-"], &["k", "S"]);
+        // `iregex:` makes them ASCII after lowercasing the pattern, which turns `\W` into `\w`
+        // and `\D` into `\d`, as the format's matcher does.
         check(r"\w+", true, &["aZ"], &[e_acute]);
-        check(r"\W", true, &[e_acute, "-"], &["k", "K", "s", "S"]);
-        check(r"[^\w]", true, &["-"], &["k", "S"]);
+        check(r"\W", true, &["k", "K", "s", "S"], &[e_acute, "-"]);
+        check(r"\D", true, &["5"], &["a", arabic_three]);
+        check(r"[^\W]", true, &[e_acute, "-"], &["k", "S"]);
         // `.`, `\b` and escapes keep their meaning; `\b` is Unicode, as Java's is.
         check(".", false, &[e_acute], &["\n"]);
         let word = "\\b\u{e9}p\u{e9}e\\b";
@@ -465,6 +518,40 @@ mod tests {
         );
         check(r"\\w", false, &["\\w"], &["a", "\\"]);
         check(r"\x41B\t", false, &["AB\t"], &["AB "]);
+    }
+
+    #[test]
+    fn iregex_lowercases_the_pattern_and_the_text_as_the_format_does() {
+        // The format's own example.
+        check(
+            "Letter (to|from) .*",
+            true,
+            &["letter to Herobrine", "LETTER FROM Steve"],
+            &["Letter by Herobrine"],
+        );
+        check(
+            "Letter (to|from) .*",
+            false,
+            &["Letter to Herobrine"],
+            &["letter to Herobrine"],
+        );
+        // A class of capitals is lowercased with the rest of the pattern.
+        check("[A-Z]+", true, &["abc", "ABC"], &["123"]);
+        check("[A-Z]+", false, &["ABC"], &["abc"]);
+        // Lowercased, not case-folded: the long s is already lowercase, the Kelvin sign is not.
+        check("s", true, &["S"], &["\u{17f}"]);
+        check("k", true, &["K", "\u{212a}"], &[]);
+        // Whole strings, as Java lowercases them: `İ` becomes `i` and a combining dot.
+        check("\u{130}.*", true, &["\u{130}STANBUL"], &["ISTANBUL"]);
+        check("i\u{307}stanbul", true, &["\u{130}STANBUL"], &["istanbul"]);
+        // A case-insensitive alternation of many words is as small as a case-sensitive one.
+        assert!(compiled(RARITIES, true).dfa.is_some());
+        check(
+            RARITIES,
+            true,
+            &["\u{a7}6\u{a7}lLEGENDARY SWORD", "\u{a7}9RARE"],
+            &["\u{a7}9UNUSUAL"],
+        );
     }
 
     #[test]

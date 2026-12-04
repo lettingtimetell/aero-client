@@ -247,8 +247,9 @@ impl ValueTest {
                     work.charge(want.len() as u64 * work::COMPARE_BYTE) && exact_number(want, value)
                 }),
             },
-            ValueTest::Wildcard(glob) => text_of(tag, raw, work)
-                .is_some_and(|text| work.charge(glob.cost(&text)) && glob.matches(&text)),
+            ValueTest::Wildcard(glob) => {
+                text_of(tag, raw, work).is_some_and(|text| glob.is_match(&text, work))
+            }
             ValueTest::Regex(regex) => {
                 text_of(tag, raw, work).is_some_and(|text| regex.is_match(&text, work))
             }
