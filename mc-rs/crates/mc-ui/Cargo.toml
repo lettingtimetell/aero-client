@@ -46,6 +46,9 @@ base64.workspace     = true
 # (`reqwest` is already in this crate's graph via mc-render's skin fetcher, so this costs
 # nothing new to build.)
 mc-auth.workspace    = true
+# A player head's owner id (`textures_property::player_head_owner`), the type `mc_auth`'s game
+# profiles carry. Already built for mc-auth, so nothing new.
+uuid.workspace       = true
 # `ServerAddress.getIP()` applies IDN.toASCII after optional SRV replacement. Keep the converter
 # beside the shared saved-server parser so ping and login cannot acquire different semantics.
 idna.workspace       = true

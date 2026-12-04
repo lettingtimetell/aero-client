@@ -2,8 +2,13 @@
 //! of player heads in the world and in inventories.
 //!
 //! The value is decoded exactly as vanilla decodes it, by [`mc_auth::decode_textures_payload`].
-//! This module adds the client's own rule for which textures it downloads.
+//! This module adds the client's own rule for which textures it downloads, and the one path from
+//! a head's owner profile to its skin that the world's heads and the inventory's share.
 
+use std::cell::RefCell;
+
+use mc_render::entity::skin::{PlayerHeadTextures, TexturesPropertyMemo};
+use mc_render::entity::tilepass::BuiltinSkullOwner;
 use mc_render::entity::SkinModel;
 
 /// The decoded `textures` profile property.
@@ -63,6 +68,106 @@ pub fn decode_textures_property(value: &str) -> Option<ProfileTextures> {
         .chain(decoded.cape_url.iter())
         .all(|url| mc_render::entity::skin::is_mojang_texture_url(url))
         .then_some(decoded)
+}
+
+/// The owner a player head is drawn with, placed in the world or as an item in an inventory.
+///
+/// java: `TileEntitySkullRenderer.renderSkull` asks `SkinManager.loadSkinFromCache` for the
+/// profile's textures and binds the SKIN once it is loaded; until then, or without one, the
+/// default skin of the profile's UUID. `NBTUtil.readGameProfileFromNBT` keeps `Properties`
+/// whether or not there is an `Id`, so a head with a name and a texture but no id (as head
+/// plugins make them) still shows its texture; only its default skin comes from the name.
+///
+/// `textures` is the value of the profile's first `textures` property. The skin request goes
+/// to [`mc_render::entity::skin::request_shared_skin`]; nothing here does I/O.
+#[must_use]
+pub fn player_head_owner(
+    id: Option<uuid::Uuid>,
+    name: &str,
+    textures: Option<&str>,
+) -> BuiltinSkullOwner {
+    let Some(id) = id else {
+        // Java's client-side legacy promotion starts with GameProfile(null, name). The renderer
+        // then calls EntityPlayer.getUUID, which derives UUID.nameUUIDFromBytes from
+        // `OfflinePlayer:<name>` before selecting the default Steve/Alex sheet.
+        let offline_id = mc_auth::offline::offline_uuid(name);
+        let fallback = SkinModel::default_for_uuid(offline_id.as_u128());
+        let textures = head_textures(textures, fallback);
+        if let Some((cache_key, url)) = &textures.skin {
+            mc_render::entity::skin::request_shared_skin(cache_key, url, textures.model);
+            return BuiltinSkullOwner::new(cache_key.as_str(), textures.model, fallback);
+        }
+        return BuiltinSkullOwner::legacy(name, fallback);
+    };
+    let fallback = SkinModel::default_for_uuid(id.as_u128());
+    // java: `SkinManager.skinCacheLoader` keeps a profile's textures for 15 s after their last
+    // use, keyed by id and name; the skins themselves are named by their texture hash.
+    mc_render::entity::skin::player_head_textures(
+        id.as_u128(),
+        name,
+        || head_textures(textures, fallback),
+        |textures| match &textures.skin {
+            Some((cache_key, url)) => {
+                mc_render::entity::skin::request_shared_skin(cache_key, url, textures.model);
+                BuiltinSkullOwner::new(cache_key.as_str(), textures.model, fallback)
+            }
+            // java: no SKIN in the textures map: `DefaultPlayerSkin.getDefaultSkin(uuid)`.
+            None => BuiltinSkullOwner::new(
+                format!("mc-render/entity/skin/{id}"),
+                textures.model,
+                fallback,
+            ),
+        },
+    )
+}
+
+thread_local! {
+    /// Every visible player head resolves its owner's textures every frame, in the world and in
+    /// inventories alike. The decode is pure, so it runs once per distinct property value.
+    static HEAD_TEXTURES: RefCell<TexturesPropertyMemo<Option<ProfileTextures>>> =
+        RefCell::new(TexturesPropertyMemo::new());
+}
+
+/// java: `MinecraftSessionService.getTextures(profile, false)` for a head, as `skinCacheLoader`
+/// caches it: the SKIN's hash-named key and URL, and the arm model. `textures` is the value of
+/// the profile's first `textures` property.
+fn head_textures(textures: Option<&str>, fallback: SkinModel) -> PlayerHeadTextures {
+    let Some(value) = textures else {
+        return PlayerHeadTextures {
+            skin: None,
+            model: fallback,
+        };
+    };
+    HEAD_TEXTURES.with(|memo| {
+        memo.borrow_mut()
+            .with(value, decode_head_textures, |textures| {
+                let model = textures
+                    .as_ref()
+                    .map_or(fallback, |textures| textures.model);
+                let skin = textures
+                    .as_ref()
+                    .and_then(|textures| textures.skin_url.as_deref())
+                    .and_then(|url| {
+                        mc_render::entity::skin::skin_key_for_texture_url(url)
+                            .map(|key| (key, url.to_owned()))
+                    });
+                PlayerHeadTextures { skin, model }
+            })
+    })
+}
+
+/// [`decode_textures_property`] for a head, logging what a head that falls back to the default
+/// skin actually carries. Once per distinct value (the memo).
+fn decode_head_textures(value: &str) -> Option<ProfileTextures> {
+    let decoded = decode_textures_property(value);
+    match &decoded {
+        None => mc_core::tracing::debug!(value, "player head textures value did not decode"),
+        Some(textures) => mc_core::tracing::debug!(
+            skin = ?textures.skin_url,
+            "player head textures value decoded"
+        ),
+    }
+    decoded
 }
 
 #[cfg(test)]

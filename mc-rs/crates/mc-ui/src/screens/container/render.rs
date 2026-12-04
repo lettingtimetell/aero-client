@@ -172,9 +172,10 @@ fn builtin_tile_item_from_stack(stack: &ItemStack) -> Option<BuiltinTileItem> {
 
 /// Resolve an item-stack `SkullOwner` profile for the GUI's builtin/entity path.
 ///
-/// `mc-ui` intentionally cannot depend on `mc-client`, so this mirrors the small profile-property
-/// decode in `app::appearance` while handing the actual request to the render crate's shared skin
-/// queue.  No HTTP or file I/O happens here; `AppearanceState::skins.poll` owns that boundary.
+/// `mc-ui` intentionally cannot depend on `mc-client`, so the profile goes to the head path both
+/// crates share ([`crate::textures_property::player_head_owner`]), which hands the actual request
+/// to the render crate's shared skin queue.  No HTTP or file I/O happens here;
+/// `AppearanceState::skins.poll` owns that boundary.
 fn player_skull_owner(stack: &ItemStack) -> Option<BuiltinSkullOwner> {
     // Match TileEntityItemStackRenderer's type-10/type-8 split.
     // The UI cannot query MinecraftServer's profile cache, therefore a name-only owner is kept
@@ -193,78 +194,16 @@ fn player_skull_owner(stack: &ItemStack) -> Option<BuiltinSkullOwner> {
             mc_auth::normalize_legacy_skull_owner(root, None)?
         }
     };
-    let Some(id) = profile.id else {
-        // TileEntitySkullRenderer calls EntityPlayer.getUUID on this incomplete profile; Java
-        // derives the offline UUID from the name and uses it for the default Steve/Alex choice.
-        let offline_id = mc_auth::offline::offline_uuid(&profile.name);
-        let fallback = mc_render::entity::SkinModel::default_for_uuid(offline_id.as_u128());
-        return Some(BuiltinSkullOwner::legacy(&profile.name, fallback));
-    };
-    let fallback = mc_render::entity::SkinModel::default_for_uuid(id.as_u128());
-    // java: inventory icons reach `TileEntitySkullRenderer` too, so
-    // they share the world heads' descriptor cache (`SkinManager.skinCacheLoader`: id + name,
-    // 15 s expire-after-access) and their hash-named skins; the request still runs per draw.
-    Some(mc_render::entity::skin::player_head_textures(
-        id.as_u128(),
-        &profile.name,
-        || gui_profile_textures(&profile, fallback),
-        |textures| match &textures.skin {
-            Some((key, url)) => {
-                mc_render::entity::skin::request_shared_skin(key, url, textures.model);
-                BuiltinSkullOwner::new(key.as_str(), textures.model, fallback)
-            }
-            // java: no SKIN in the textures map: `DefaultPlayerSkin.getDefaultSkin(uuid)`.
-            None => BuiltinSkullOwner::new(
-                format!("mc-render/entity/skin/{id}"),
-                textures.model,
-                fallback,
-            ),
-        },
-    ))
-}
-
-/// java: `MinecraftSessionService.getTextures(profile, false)` for a GUI head icon: the first
-/// `textures` property, decoded once per distinct value (SKIN-4), as the shared descriptor
-/// cache stores it.
-fn gui_profile_textures(
-    profile: &mc_auth::GameProfile,
-    fallback: mc_render::entity::SkinModel,
-) -> mc_render::entity::skin::PlayerHeadTextures {
-    let Some(property) = profile
+    let textures = profile
         .properties
         .iter()
         .find(|property| property.name == "textures")
-    else {
-        return mc_render::entity::skin::PlayerHeadTextures {
-            skin: None,
-            model: fallback,
-        };
-    };
-    GUI_SKULL_TEXTURES.with(|memo| {
-        memo.borrow_mut()
-            .with(&property.value, decode_profile_textures, |textures| {
-                let model = textures.as_ref().map_or(fallback, |(_, model)| *model);
-                let skin = textures
-                    .as_ref()
-                    .and_then(|(url, _)| url.as_deref())
-                    .and_then(|url| {
-                        mc_render::entity::skin::skin_key_for_texture_url(url)
-                            .map(|key| (key, url.to_owned()))
-                    });
-                mc_render::entity::skin::PlayerHeadTextures { skin, model }
-            })
-    })
-}
-
-/// A decoded `textures` property: the skin URL, if any, and the declared arm model.
-type GuiSkullTextures = Option<(Option<String>, mc_render::entity::SkinModel)>;
-
-thread_local! {
-    /// Player-head icons are drawn every frame; their profile decode is pure, so it runs once
-    /// per distinct `textures` value (SKIN-4).
-    static GUI_SKULL_TEXTURES: std::cell::RefCell<
-        mc_render::entity::skin::TexturesPropertyMemo<GuiSkullTextures>,
-    > = std::cell::RefCell::new(mc_render::entity::skin::TexturesPropertyMemo::new());
+        .map(|property| property.value.as_str());
+    Some(crate::textures_property::player_head_owner(
+        profile.id,
+        &profile.name,
+        textures,
+    ))
 }
 
 /// Resolve a stack against a model that has already selected Java's custom item renderer.
@@ -308,13 +247,6 @@ fn builtin_tile_item_from_stack_for_model(
             Some(BuiltinTileItem::Skull { skull_type })
         }
     }
-}
-
-/// The part of `SkinManager.loadProfileTextures` needed by a player skull: the skin URL, if
-/// any, and the declared arm model, from the decoder every skin and head shares.
-fn decode_profile_textures(value: &str) -> Option<(Option<String>, mc_render::entity::SkinModel)> {
-    let textures = crate::textures_property::decode_textures_property(value)?;
-    Some((textures.skin_url, textures.model))
 }
 
 /// `TileEntityBanner.setItemValues`'s item-state extraction.
@@ -2568,6 +2500,81 @@ mod tests {
                 "malformed/missing owner must retain the ordinary player-skull family"
             );
         }
+    }
+
+    /// A head made by a plugin: a name and a texture, but no `Id`. Vanilla reads its
+    /// `Properties` all the same, so its inventory icon shows that texture once it is loaded, as
+    /// the head placed in the world does; only the default skin until then comes from the name.
+    #[test]
+    fn an_inventory_head_without_an_id_shows_its_texture() {
+        use base64::Engine as _;
+
+        let url = "http://textures.minecraft.net/texture/inventory-head-without-an-id";
+        // Unquoted keys, as head plugins write them.
+        let value = base64::engine::general_purpose::STANDARD
+            .encode(format!(r#"{{textures:{{SKIN:{{url:"{url}"}}}}}}"#));
+        let mut property = NbtCompound::new();
+        property.insert("Value", Nbt::String(value));
+        let mut properties = NbtCompound::new();
+        properties.insert("textures", Nbt::list(vec![Nbt::Compound(property)]));
+        let mut owner = NbtCompound::new();
+        owner.insert("Name", Nbt::String("Golden Head".to_owned()));
+        owner.insert("Properties", Nbt::Compound(properties));
+        let mut root = NbtCompound::new();
+        root.insert("SkullOwner", Nbt::Compound(owner));
+        let mut skull = stack("skull", 1);
+        skull.damage = 3;
+        skull.nbt = Some(root);
+
+        let key = mc_render::entity::skin::skin_key_for_texture_url(url).expect("a texture hash");
+        let fallback = mc_render::entity::SkinModel::default_for_uuid(
+            mc_auth::offline::offline_uuid("Golden Head").as_u128(),
+        );
+        let descriptor = builtin_tile_item_from_stack(&skull).expect("player skull descriptor");
+        assert_eq!(
+            descriptor,
+            BuiltinTileItem::PlayerSkull {
+                skull_type: 3,
+                owner: BuiltinSkullOwner::new(
+                    key.as_str(),
+                    mc_render::entity::SkinModel::Classic,
+                    fallback
+                ),
+            },
+            "the head's own texture, not a name-only owner"
+        );
+
+        let icon = || {
+            let mut draw = DrawList::new();
+            draw_item_icon_tinted(
+                &mut draw,
+                &UiTexture::gui("textures/atlas/blocks.png"),
+                0,
+                0,
+                &skull,
+                0xFFFF_FFFF,
+            );
+            draw
+        };
+        let loading = icon();
+        assert_eq!(
+            loading.batches()[0].texture,
+            UiTexture::gui(fallback.default_texture())
+        );
+        assert_eq!(
+            loading.builtin_tile_items(),
+            std::slice::from_ref(&descriptor)
+        );
+
+        mc_render::entity::skin::publish_shared_skin(
+            &key,
+            &mc_render::entity::SkinTexture {
+                rgba: vec![255; 64 * 64 * 4].into(),
+                layout: mc_render::entity::SkinLayout::Modern64x64,
+                model: mc_render::entity::SkinModel::Classic,
+            },
+        );
+        assert_eq!(icon().batches()[0].texture, UiTexture::gui(&key));
     }
 
     #[test]

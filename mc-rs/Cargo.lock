@@ -2081,6 +2081,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing-subscriber",
+ "uuid",
  "wgpu",
  "winit",
 ]
