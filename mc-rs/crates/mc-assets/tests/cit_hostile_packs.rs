@@ -403,6 +403,130 @@ fn failing_regex_files_are_charged_to_the_same_budget() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Rules: what the rules of a load keep, besides their regexes, has a budget.
+
+/// The memory budget of a load's rules, besides their regexes.
+const RULE_MEMORY: i64 = 64 * MIB;
+
+/// Load `files` rule files of at most 64 KiB, each `rule(number)`, which together would keep
+/// more than the budget: the rules kept stay within it, and use much of it.
+fn rules_stay_within_their_budget(label: &str, files: usize, rule: impl Fn(usize) -> String) {
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for file in 0..files {
+        let text = rule(file);
+        assert!(text.len() <= 64 * 1024, "{} bytes", text.len());
+        pack = pack.with(&format!("optifine/cit/f{file:04}.properties"), text);
+    }
+    let (rules, retained, seconds) = load(pack);
+    eprintln!(
+        "{label}: {} of {files} rules kept, {:.1} MiB retained, {seconds:.2} s",
+        rules.rules().len(),
+        retained as f64 / MIB as f64
+    );
+    assert!(rules.rules().len() < files, "the budget skips some rules");
+    assert!(
+        retained < RULE_MEMORY + 4 * MIB,
+        "{retained} bytes retained"
+    );
+    assert!(retained > RULE_MEMORY / 4, "{retained} bytes retained");
+}
+
+/// A rule up to 64 KiB long: `head`, then `line(i)` for i = 0, 1, ... while it fits.
+fn padded_rule(head: &str, line: impl Fn(usize) -> String, tail: &str) -> String {
+    let mut text = format!("items=diamond_sword\ntexture=t\n{head}");
+    for i in 0.. {
+        let next = line(i);
+        if text.len() + next.len() + tail.len() > 64 * 1024 {
+            break;
+        }
+        text.push_str(&next);
+    }
+    text.push_str(tail);
+    text
+}
+
+/// One nbt path of 32,000 steps per file, about 820 KiB kept per rule: 128 such files kept
+/// 100 MiB, and 4,096 of them 3 GiB.
+#[test]
+fn rules_with_long_nbt_paths_stay_within_the_budget() {
+    let rule = padded_rule("nbt.a", |_| ".a".to_owned(), "=x\n");
+    rules_stay_within_their_budget("32,000-step nbt paths", 128, |_| rule.clone());
+}
+
+/// 32,000 damage values per file, 512 KiB kept per rule: 2 GiB for 4,096 rules.
+#[test]
+fn rules_with_many_ranges_stay_within_the_budget() {
+    let rule = padded_rule("damage=1", |_| " 1".to_owned(), "\n");
+    rules_stay_within_their_budget("32,000 damage values", 192, |_| rule.clone());
+}
+
+/// 4,000 `texture.<name>` entries per file, about 740 KiB kept per rule: 3 GiB for 4,096 rules.
+#[test]
+fn rules_with_many_texture_entries_stay_within_the_budget() {
+    let rule = padded_rule("", |i| format!("texture.a{i}=t\n"), "");
+    rules_stay_within_their_budget("4,000 texture entries", 128, |_| rule.clone());
+}
+
+/// 32 wildcard tests of the most pieces a pattern may have, about 45 KiB kept per rule: 180 MiB
+/// for 4,096 rules.
+#[test]
+fn rules_with_many_wildcards_stay_within_the_budget() {
+    let pattern = "*a".repeat(126);
+    rules_stay_within_their_budget("32 wildcards of 127 pieces", 2_000, |file| {
+        let mut text = String::from("items=diamond_sword\ntexture=t\n");
+        for test in 0..32 {
+            text.push_str(&format!("nbt.k{test}=pattern:{pattern}{file}\n"));
+        }
+        text
+    });
+}
+
+/// 2,000 rule files like a big server pack's, about 1 KB each with their comments: every rule
+/// loads, and they keep a small part of the budget.
+#[test]
+fn a_big_real_pack_loads_with_room_to_spare() {
+    let mut pack = MemPack::default().with("optifine/cit/items/t.png", png());
+    let mut text_bytes = 0;
+    for i in 0..2_000 {
+        let mut text = format!(
+            "# The texture of custom item {i}, for the server's own items: the id below is the\n\
+             # one the server gives the item.\n"
+        );
+        while text.len() < 700 {
+            text.push_str("# Made for the pack; see its readme for the credits and the licence.\n");
+        }
+        text.push_str(
+            "type=item\nitems=minecraft:diamond_sword minecraft:iron_sword \
+             minecraft:golden_sword minecraft:stone_sword minecraft:wooden_sword\n",
+        );
+        text.push_str(&format!("texture=./t\nweight={}\n", i % 3));
+        text.push_str(&format!("nbt.ExtraAttributes.id=CUSTOM_ITEM_{i}\n"));
+        // One in ten tests the name with a regex, one in ten the lore with a wildcard.
+        match i % 10 {
+            0 => text.push_str(&format!(
+                "nbt.display.Name=iregex:(?:\u{a7}[0-9a-fk-or])*(?:heroic |fabled )?item {i}(?: .*)?\n"
+            )),
+            1 => text.push_str(&format!(
+                "nbt.display.Lore.*=ipattern:*ability: item {i} *\n"
+            )),
+            _ => {}
+        }
+        text_bytes += text.len();
+        pack = pack.with(&format!("optifine/cit/items/i{i:04}.properties"), text);
+    }
+    let (rules, retained, seconds) = load(pack);
+    eprintln!(
+        "2,000 real-sized rule files ({:.2} MiB): {} rules, {:.2} MiB retained with their \
+         regexes, {seconds:.2} s",
+        text_bytes as f64 / MIB as f64,
+        rules.rules().len(),
+        retained as f64 / MIB as f64
+    );
+    assert_eq!(rules.rules().len(), 2_000);
+    assert!(retained < RULE_MEMORY / 4, "{retained} bytes retained");
+}
+
+// ---------------------------------------------------------------------------------------------
 // Baked models: equal replacements are baked once and shared.
 
 /// Every registered 1.8.9 item, as an `items=` list.

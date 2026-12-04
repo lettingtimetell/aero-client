@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use mc_nbt::{Nbt, NbtCompound};
 
 use super::glob::Glob;
+use super::held;
 use super::regex::{CompileBudget, Regex};
 use super::work::{self, Work};
 
@@ -113,6 +114,18 @@ impl NbtRule {
     #[must_use]
     pub fn matches(&self, root: Option<&NbtCompound>) -> bool {
         self.matches_within(root, &mut Work::lookup())
+    }
+
+    /// What this test keeps besides its own size, for its rule's memory estimate: its path and
+    /// its value. A regex is charged to the regex budget instead, as it compiles.
+    pub(crate) fn held(&self) -> usize {
+        let value = match &self.test {
+            ValueTest::Exact(text) => held::string(text),
+            ValueTest::Wildcard(glob) => glob.held(),
+            ValueTest::Range(ranges) => held::list(ranges),
+            ValueTest::Regex(_) | ValueTest::Exists(_) => 0,
+        };
+        held::list(&self.path) + self.path.iter().map(held::string).sum::<usize>() + value
     }
 
     /// [`NbtRule::matches`], charging `work`. A test cut short by it fails, negated or not.

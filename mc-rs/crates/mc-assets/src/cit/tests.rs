@@ -987,6 +987,63 @@ fn rule_files_over_64_kib_are_skipped() {
 }
 
 #[test]
+fn rules_are_kept_until_their_memory_budget_is_spent() {
+    // Three small rules, a big one, a small one, and a potion shortcut, in load order.
+    let rule = |values: usize| {
+        format!(
+            "items=diamond_sword\ndamage={}\ntexture=t\n",
+            "1 ".repeat(values)
+        )
+    };
+    let texts = [rule(10), rule(10), rule(10), rule(5_000), rule(10)];
+    let mut files: Vec<(String, &[u8])> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (format!("optifine/cit/r{i}.properties"), text.as_bytes()))
+        .collect();
+    files.push(("optifine/cit/t.png".into(), b"png"));
+    files.push(("optifine/cit/potion/normal/regeneration.png".into(), b"png"));
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), *bytes))
+        .collect();
+    let (_dir, rm) = folder_pack(&files);
+    let loaded = |rules: &CitRules| -> Vec<String> {
+        rules.rules().iter().map(|rule| rule.file.clone()).collect()
+    };
+    let all = CitRules::load(&rm);
+    assert_eq!(
+        loaded(&all),
+        [
+            "optifine/cit/r0.properties",
+            "optifine/cit/r1.properties",
+            "optifine/cit/r2.properties",
+            "optifine/cit/r3.properties",
+            "optifine/cit/r4.properties",
+            "optifine/cit/potion/normal/regeneration.png",
+        ]
+    );
+    let held: Vec<usize> = all.rules().iter().map(CitRule::held).collect();
+    // The big rule keeps the most, and its values are counted.
+    assert!(held[3] > held[0] + 5_000 * std::mem::size_of::<(i64, i64)>());
+
+    // Room for every rule but the big one: it does not fit, and the rules after it are skipped
+    // too, though they would.
+    let room = held.iter().sum::<usize>() - held[3];
+    assert_eq!(
+        loaded(&CitRules::load_within(&rm, room)),
+        [
+            "optifine/cit/r0.properties",
+            "optifine/cit/r1.properties",
+            "optifine/cit/r2.properties",
+        ]
+    );
+    let total = held.iter().sum::<usize>();
+    assert_eq!(CitRules::load_within(&rm, total).rules().len(), 6);
+    assert_eq!(CitRules::load_within(&rm, total - 1).rules().len(), 5);
+}
+
+#[test]
 fn a_rule_without_texture_uses_the_png_named_like_it_beside_it() {
     let source = Source {
         path: "optifine/cit/items/leather_helmet.properties",

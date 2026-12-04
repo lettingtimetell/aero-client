@@ -12,7 +12,7 @@
 //! standard library's substring search; one with `?` with a bit-parallel scan (shift-and) that
 //! follows every position of the piece at once.
 
-use super::work;
+use super::{held, work};
 
 /// The longest pattern accepted, in characters. Real patterns are a few dozen; this keeps the
 /// scan for a piece with `?` to at most four machine words per character of text.
@@ -215,6 +215,11 @@ impl Glob {
             from += end;
         }
         true
+    }
+
+    /// What this pattern keeps besides its own size, for its rule's memory estimate.
+    pub(crate) fn held(&self) -> usize {
+        held::block(self.chars.len()) + held::block(std::mem::size_of_val(&*self.middle))
     }
 
     fn piece(&self, span: Span) -> Piece<'_> {

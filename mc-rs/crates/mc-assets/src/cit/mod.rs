@@ -17,6 +17,7 @@
 //!    whose item has no rule costs one slice lookup, and no rule allocates.
 
 mod glob;
+mod held;
 mod nbt;
 mod regex;
 mod work;
@@ -45,6 +46,15 @@ const MAX_RULES: usize = 4096;
 /// The largest rule file read, in bytes. Real ones are a few KiB at most; a larger file is
 /// skipped unread past this, so parsing one rule handles a bounded amount of text.
 const MAX_RULE_FILE: u64 = 64 * 1024;
+
+/// What the rules of one load may keep together, as [`CitRule::held`] estimates it: their lists,
+/// paths, names and locations. Real rules keep one to a few KiB each. Their regexes are charged
+/// to a budget of their own.
+const RULE_MEMORY: usize = 64 * 1024 * 1024;
+
+/// What a rule's entry in the item index keeps, per item: the entry, and room for the index's
+/// lists to grow.
+const INDEX_ENTRY: usize = 2 * std::mem::size_of::<u32>();
 
 /// The most `nbt.*` tests one rule may have. Real rules have one to a few; a file with more is
 /// skipped before any of them is compiled.
@@ -135,6 +145,38 @@ impl CitRule {
             .find(|(key, _)| key == name)
             .map(|(_, location)| location)
             .or(self.model.as_ref())
+    }
+
+    /// What this rule keeps in memory, estimated from what it holds ([`held`]): itself, its
+    /// entries in the item index, and every list, path, string and location it has. Its regexes
+    /// are charged to their own budget as they compile.
+    fn held(&self) -> usize {
+        let ranges = |ranges: Option<&Vec<(i64, i64)>>| ranges.map_or(0, held::list);
+        let damage = match &self.damage {
+            Some(DamageTest::Values(ranges) | DamageTest::Percent(ranges)) => Some(ranges),
+            None => None,
+        };
+        let named = |entries: &Vec<(String, ResourceLocation)>| {
+            held::list(entries)
+                + entries
+                    .iter()
+                    .map(|(name, location)| held::string(name) + held::location(location))
+                    .sum::<usize>()
+        };
+        std::mem::size_of::<CitRule>()
+            + held::string(&self.file)
+            + held::list(&self.items)
+            + self.items.len() * INDEX_ENTRY
+            + ranges(damage)
+            + ranges(self.stack_size.as_ref())
+            + ranges(self.enchantment_ids.as_ref())
+            + ranges(self.enchantment_levels.as_ref())
+            + held::list(&self.nbt)
+            + self.nbt.iter().map(NbtRule::held).sum::<usize>()
+            + self.texture.as_ref().map_or(0, held::location)
+            + self.model.as_ref().map_or(0, held::location)
+            + named(&self.textures)
+            + named(&self.models)
     }
 
     /// Whether every test passes for `stack`, within a whole lookup's work. The item list is
@@ -454,6 +496,26 @@ impl Memo {
     }
 }
 
+/// What the rules of one load may still keep ([`RULE_MEMORY`] in all). The first rule that does
+/// not fit spends it: that rule and every one after it are skipped, their files unread.
+struct RuleMemory {
+    left: usize,
+    spent: bool,
+}
+
+impl RuleMemory {
+    /// Keep `rule` in `rules` if what it holds fits in what is left.
+    fn keep(&mut self, rule: CitRule, rules: &mut Vec<CitRule>) {
+        let held = rule.held();
+        if self.spent || held > self.left {
+            self.spent = true;
+            return;
+        }
+        self.left -= held;
+        rules.push(rule);
+    }
+}
+
 /// The rule-file text and location a rule is parsed from, for [`parse_rule`].
 struct Source<'a> {
     /// e.g. `mcpatcher/cit/egg/egg_2.properties`.
@@ -468,6 +530,11 @@ impl CitRules {
     /// rule whose texture is missing is skipped too, never drawn as a missing texture.
     #[must_use]
     pub fn load(rm: &ResourceManager) -> CitRules {
+        CitRules::load_within(rm, RULE_MEMORY)
+    }
+
+    /// [`CitRules::load`], keeping rules that hold at most `bytes` together.
+    fn load_within(rm: &ResourceManager, bytes: usize) -> CitRules {
         let mut per_pack: Vec<Vec<(String, &'static str)>> = Vec::new();
         for dir in RULE_DIRS {
             for (index, files) in rm
@@ -497,11 +564,18 @@ impl CitRules {
         // Rule files over the size cap: how many, and the first, for one warning.
         let mut oversized = 0_usize;
         let mut first_oversized = None;
+        let mut memory = RuleMemory {
+            left: bytes,
+            spent: false,
+        };
         for (pack, listing) in per_pack.iter().enumerate() {
             let mut files: Vec<&(String, &str)> = listing.iter().collect();
             files.sort();
             files.dedup();
             for (path, root) in files {
+                if memory.spent {
+                    break;
+                }
                 // `cit.properties` only configures enchantment glints, which stay vanilla's.
                 let is_global = path
                     .strip_prefix(root)
@@ -531,7 +605,7 @@ impl CitRules {
                 let source = Source { path, root, pack };
                 let refused = budget.refused();
                 match parse_rule(&source, &properties, &exists, &mut budget) {
-                    Ok(Some(rule)) => out.rules.push(rule),
+                    Ok(Some(rule)) => memory.keep(rule, &mut out.rules),
                     Ok(None) => {}
                     // Logged once for the whole load, below.
                     Err(_) if budget.refused() > refused => {}
@@ -540,8 +614,11 @@ impl CitRules {
                     }
                 }
             }
+            if memory.spent {
+                break;
+            }
             for rule in potion_shortcuts(pack, listing) {
-                out.rules.push(rule);
+                memory.keep(rule, &mut out.rules);
             }
         }
         if let Some(first) = first_oversized {
@@ -558,6 +635,14 @@ impl CitRules {
                  with the refused regex tests are skipped"
             );
         }
+        if memory.spent {
+            tracing::warn!(
+                kept = out.rules.len(),
+                "custom item textures: the packs' rules used up their memory budget; the rest \
+                 are skipped"
+            );
+        }
+        out.rules.shrink_to_fit();
         out.build_index();
         if !out.rules.is_empty() {
             tracing::info!(rules = out.rules.len(), "custom item texture rules loaded");
