@@ -96,9 +96,10 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "item_renderer",
     name: "Item Renderer",
     category: Category::Pvp,
-    description: "Changes how items are drawn: no see-through cracks along held items' \
-                  edges, resource packs' custom item textures, the enchantment glint on heads, \
-                  chests and banners, and 1.7's shiny potions. Visual only.",
+    description: "Changes how items are drawn: closes the hairline cracks on your held item \
+                  (its edges may shift by a pixel), uses your resource packs' custom item \
+                  textures, and can add the enchantment glint to heads, chests and banners and \
+                  1.7's shiny potions. Visual only.",
     default_enabled: true,
     options: OPTIONS,
     hud_elements: &[],
@@ -166,6 +167,22 @@ mod tests {
             default(SHINY_POTIONS_AREA),
             OptionValue::Choice(AREA_ITEM_BOX)
         );
+    }
+
+    /// Sealing closes the hairline cracks but moves the outline by up to a pixel, and both
+    /// texts say so rather than promising no see-through pixel at all.
+    #[test]
+    fn the_texts_say_what_sealed_edges_change() {
+        let option = DESCRIPTOR
+            .options
+            .iter()
+            .find(|option| option.id == SEALED_EDGES)
+            .unwrap();
+        for text in [DESCRIPTOR.description, option.description] {
+            assert!(text.contains("hairline cracks"), "{text}");
+            assert!(text.contains("may shift by a pixel"), "{text}");
+            assert!(!text.contains("no see-through"), "{text}");
+        }
     }
 
     #[test]

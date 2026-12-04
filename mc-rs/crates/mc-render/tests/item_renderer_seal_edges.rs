@@ -11,7 +11,8 @@
 //! * Inside the item (pixels whose colour matches all four neighbours) nothing changes, foil
 //!   included; only the outline may move by the sub-pixel the alpha test and the geometry
 //!   disagreed by.
-//! * The cracks close: across a sweep of poses, next to no pinhole is left.
+//! * The cracks close: across a sweep of poses, next to no pinhole is left on a stick or a
+//!   sword. The bow's one-texel pockets can still show slivers of background at steep angles.
 //! * A GUI-3D item (a block) is not sealed and is byte-identical.
 //! * An animated item whose outline changes between frames keeps walls along the outline of the
 //!   frame on screen (a resource pack's glowing sword).

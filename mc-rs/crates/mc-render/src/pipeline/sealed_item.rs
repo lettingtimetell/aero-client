@@ -1,5 +1,5 @@
-//! Item Renderer's "Sealed edges" (on by default with the mod): the held item drawn as a closed
-//! mesh, so no hairline cracks show along its edges.
+//! Item Renderer's "Sealed edges": the item in your hand drawn as a closed mesh, which closes the
+//! hairline cracks along its edges.
 //!
 //! # Where the cracks come from
 //!
@@ -14,10 +14,19 @@
 //!
 //! With the option on, the flat held item is re-baked as one small box per solid texel (front,
 //! back, and a side wherever a frame of its sprite leaves the neighbour empty; see
-//! [`mc_assets::model::bake_generated_layer_closed`]). Every outline is then geometry, and
-//! neighbouring boxes share their corners exactly, so there is nothing to see through. It is drawn
-//! with the same pipeline, texture and foil as vanilla's model; only the vertex list differs. Items
-//! on the ground, in frames and in the GUI keep vanilla's model.
+//! [`mc_assets::model::bake_generated_layer_closed`]). The outline is then geometry, and
+//! neighbouring boxes share their corners exactly, so the rays that slipped between the
+//! alpha-tested planes and the walls now hit a face. It is drawn with the same pipeline, texture
+//! and foil as vanilla's model; only the vertex list differs.
+//!
+//! What it does not change, or changes on purpose:
+//! * The outline is where the geometry is rather than where the alpha test cut it, so it may gain
+//!   or lose a pixel at the steps of a diagonal edge, and a boundary between two colours may move
+//!   by a pixel.
+//! * The item is one texel thick: at a steep angle, a one-texel pocket inside its outline (the
+//!   bow has some) can still show a sliver of what is behind it.
+//! * Only the item in your own hand is sealed. Items on the ground, in frames, held by other
+//!   players and in the GUI keep vanilla's model.
 //!
 //! # Cost
 //!
