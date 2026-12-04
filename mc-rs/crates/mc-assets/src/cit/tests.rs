@@ -240,7 +240,7 @@ fn damage_percent_enchantments_and_names() {
         ),
         (
             "optifine/cit/excalibur.properties",
-            "items=iron_sword\nnbt.display.Name=ipattern:excal*\n",
+            "items=iron_sword\nnbt.display.Name=ipattern:*excal*\n",
         ),
     ]);
     let max = i16::try_from(mc_data::item_props(item("iron_sword")).max_damage).unwrap();

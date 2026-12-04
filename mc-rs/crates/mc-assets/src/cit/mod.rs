@@ -30,7 +30,7 @@ use mc_nbt::{Nbt, NbtCompound};
 use crate::{ResourceLocation, ResourceManager};
 
 use nbt::CompileBudget;
-pub use nbt::{strip_formatting, NbtRule};
+pub use nbt::NbtRule;
 
 /// Where rule files are looked for, under `assets/minecraft/`.
 pub const RULE_DIRS: [&str; 2] = ["mcpatcher/cit/", "optifine/cit/"];

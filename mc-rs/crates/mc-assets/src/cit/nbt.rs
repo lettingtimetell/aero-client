@@ -4,9 +4,9 @@
 //! for any list element or compound entry, and `count` for a list's size. The value is a
 //! [`ValueTest`], optionally negated by one leading `!`.
 //!
-//! Strings are compared as written and, failing that, with their `§` formatting codes removed, so
-//! a rule matches whether or not the pack wrote the colour codes of a coloured name. `raw:`
-//! compares the tag's SNBT form exactly instead.
+//! Strings are compared as written, `§` formatting codes included. `raw:`, alone or in front of
+//! another prefix (`raw:pattern:`), tests the tag's text form instead: vanilla's
+//! `NBTBase.toString()`, so a whole compound or list can be matched at once.
 //!
 //! Regexes come from resource packs, which servers can push. Each one may use at most
 //! [`REGEX_SIZE_LIMIT`] of heap, and all the regexes of one load share a [`CompileBudget`].
@@ -27,6 +27,10 @@ pub(crate) const REGEX_BUDGET: usize = 32 * 1024 * 1024;
 
 /// Charged on top of a regex's own heap: its shared parts and an empty search cache.
 const REGEX_OVERHEAD: usize = 2 * 1024;
+
+/// How many levels of nesting a `raw:` test prints. Printing recurses once per level, so a tag
+/// nested deeper (vanilla reads up to 512) matches no `raw:` test rather than using up the stack.
+const MAX_RAW_DEPTH: usize = 64;
 
 /// What compiling the `regex:`/`iregex:` tests of one load may still cost.
 ///
@@ -75,6 +79,8 @@ impl CompileBudget {
 pub struct NbtRule {
     path: Vec<String>,
     test: ValueTest,
+    /// `raw:`: the text tests see the tag's text form rather than its value.
+    raw: bool,
     negate: bool,
 }
 
@@ -91,8 +97,6 @@ enum ValueTest {
     Range(Vec<(i64, i64)>),
     /// `exists:true`/`exists:false`.
     Exists(bool),
-    /// `raw:`: the tag's SNBT form, exactly.
-    Raw(String),
 }
 
 impl NbtRule {
@@ -118,6 +122,10 @@ impl NbtRule {
             Some(rest) => (true, rest),
             None => (false, value),
         };
+        let (raw, value) = match value.strip_prefix("raw:") {
+            Some(rest) => (true, rest),
+            None => (false, value),
+        };
         let test = if let Some(rest) = value.strip_prefix("pattern:") {
             ValueTest::Wildcard(Glob::new(rest, false)?)
         } else if let Some(rest) = value.strip_prefix("ipattern:") {
@@ -137,12 +145,15 @@ impl NbtRule {
                 "false" => ValueTest::Exists(false),
                 other => return Err(format!("exists: wants true or false, not {other:?}")),
             }
-        } else if let Some(rest) = value.strip_prefix("raw:") {
-            ValueTest::Raw(rest.to_owned())
         } else {
             ValueTest::Exact(value.to_owned())
         };
-        Ok(NbtRule { path, test, negate })
+        Ok(NbtRule {
+            path,
+            test,
+            raw,
+            negate,
+        })
     }
 
     /// Whether `root` (the stack's tag, `None` for a stack without one) passes.
@@ -156,7 +167,7 @@ impl NbtRule {
             }
             _ => root.is_some_and(|root| {
                 any_at(&self.path, Node::Compound(root), &mut |tag| {
-                    self.test.check(tag)
+                    self.test.check(tag, self.raw)
                 })
             }),
         };
@@ -228,61 +239,67 @@ fn any_at(path: &[String], node: Node<'_>, test: &mut dyn FnMut(&Nbt) -> bool) -
 }
 
 impl ValueTest {
-    fn check(&self, tag: &Nbt) -> bool {
+    /// Whether `tag` passes. With `raw`, the text tests (plain, wildcard, regex) see the tag's
+    /// text form; `range:` and `exists:` test the value either way.
+    fn check(&self, tag: &Nbt, raw: bool) -> bool {
         match self {
+            ValueTest::Exact(want) if raw => raw_text(tag).is_some_and(|text| text == *want),
             ValueTest::Exact(want) => match tag {
-                Nbt::String(text) => text_either(text, |text| text == want),
+                Nbt::String(text) => text == want,
                 _ => numeric(tag).is_some_and(|value| exact_number(want, value)),
             },
-            ValueTest::Wildcard(glob) => {
-                string_or_number(tag, |text| text_either(text, |text| glob.matches(text)))
-            }
-            ValueTest::Regex(regex) => {
-                string_or_number(tag, |text| text_either(text, |text| regex.is_match(text)))
-            }
+            ValueTest::Wildcard(glob) => text_of(tag, raw, |text| glob.matches(text)),
+            ValueTest::Regex(regex) => text_of(tag, raw, |text| regex.is_match(text)),
             ValueTest::Range(ranges) => integer(tag)
                 .is_some_and(|value| ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&value))),
             ValueTest::Exists(_) => true,
-            ValueTest::Raw(want) => snbt(tag) == *want,
         }
     }
 }
 
-/// `test` on the text as written, then on it without `§` formatting codes.
-fn text_either(text: &str, test: impl Fn(&str) -> bool) -> bool {
-    if test(text) {
-        return true;
+/// `test` on the text a wildcard or regex sees: with `raw`, the tag's text form; otherwise a
+/// string as written, or a number as Java prints it (no type suffix).
+fn text_of(tag: &Nbt, raw: bool, test: impl Fn(&str) -> bool) -> bool {
+    if raw {
+        return raw_text(tag).is_some_and(|text| test(&text));
     }
-    if text.contains('§') {
-        return test(&strip_formatting(text));
-    }
-    false
-}
-
-/// The text without `§x` pairs.
-#[must_use]
-pub fn strip_formatting(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '§' {
-            chars.next();
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn string_or_number(tag: &Nbt, test: impl Fn(&str) -> bool) -> bool {
     match tag {
         Nbt::String(text) => test(text),
-        _ => match numeric(tag) {
-            Some(Number::Int(value)) => test(&value.to_string()),
-            Some(Number::Float(value)) => test(&value.to_string()),
-            None => false,
-        },
+        // The text form is Java's `Float.toString`/`Double.toString` and a type letter.
+        Nbt::Float(_) | Nbt::Double(_) => {
+            let text = tag.to_string();
+            test(&text[..text.len() - 1])
+        }
+        _ => integer(tag).is_some_and(|value| test(&value.to_string())),
     }
+}
+
+/// The tag's text form, as vanilla's `NBTBase.toString()` prints it; `None` for a tag nested
+/// more than [`MAX_RAW_DEPTH`] levels deep.
+fn raw_text(tag: &Nbt) -> Option<String> {
+    (!nested_deeper_than(tag, MAX_RAW_DEPTH)).then(|| tag.to_string())
+}
+
+/// Whether `tag` nests more than `limit` levels deep (a tag that holds no others is one
+/// level), found without recursion.
+fn nested_deeper_than(tag: &Nbt, limit: usize) -> bool {
+    let mut pending = vec![(tag, 1)];
+    while let Some((tag, depth)) = pending.pop() {
+        if depth > limit {
+            return true;
+        }
+        if let Some(items) = tag.as_list() {
+            pending.extend(items.iter().map(|item| (item, depth + 1)));
+        } else if let Some(compound) = tag.as_compound() {
+            pending.extend(
+                compound
+                    .as_slice()
+                    .iter()
+                    .map(|(_, value)| (value, depth + 1)),
+            );
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,52 +347,6 @@ fn exact_number(want: &str, value: Number) -> bool {
             .trim_end_matches(['f', 'F', 'd', 'D'])
             .parse::<f64>()
             .is_ok_and(|w| (w - value).abs() <= f64::EPSILON * w.abs().max(1.0)),
-    }
-}
-
-/// The tag's compact SNBT form: no spaces, type suffixes on numbers, quoted strings.
-fn snbt(tag: &Nbt) -> String {
-    fn quote(text: &str) -> String {
-        let mut out = String::with_capacity(text.len() + 2);
-        out.push('"');
-        for c in text.chars() {
-            if c == '"' || c == '\\' {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        out.push('"');
-        out
-    }
-    match tag {
-        Nbt::End => String::new(),
-        Nbt::Byte(v) => format!("{v}b"),
-        Nbt::Short(v) => format!("{v}s"),
-        Nbt::Int(v) => v.to_string(),
-        Nbt::Long(v) => format!("{v}L"),
-        Nbt::Float(v) => format!("{v}f"),
-        Nbt::Double(v) => format!("{v}d"),
-        Nbt::ByteArray(bytes) => {
-            let items: Vec<String> = bytes.iter().map(|b| format!("{}b", *b as i8)).collect();
-            format!("[B;{}]", items.join(","))
-        }
-        Nbt::IntArray(ints) => {
-            let items: Vec<String> = ints.iter().map(i32::to_string).collect();
-            format!("[I;{}]", items.join(","))
-        }
-        Nbt::String(text) => quote(text),
-        Nbt::List(_) => {
-            let items: Vec<String> = tag.as_list().unwrap_or(&[]).iter().map(snbt).collect();
-            format!("[{}]", items.join(","))
-        }
-        Nbt::Compound(compound) => {
-            let items: Vec<String> = compound
-                .as_slice()
-                .iter()
-                .map(|(key, value)| format!("{key}:{}", snbt(value)))
-                .collect();
-            format!("{{{}}}", items.join(","))
-        }
     }
 }
 
@@ -451,13 +422,93 @@ mod tests {
     }
 
     #[test]
-    fn names_match_with_or_without_their_colour_codes() {
+    fn names_match_as_written_colour_codes_included() {
         let stack = named("§4§oMy Sword");
-        assert!(rule("display.Name", "§4§oMy Sword").matches(Some(&stack)));
-        assert!(rule("display.Name", "My Sword").matches(Some(&stack)));
-        assert!(!rule("display.Name", "My Axe").matches(Some(&stack)));
-        assert!(rule("display.Name", "!My Axe").matches(Some(&stack)));
+        let matches = |value: &str| rule("display.Name", value).matches(Some(&stack));
+        assert!(matches("§4§oMy Sword"));
+        assert!(!matches("My Sword"));
+        assert!(matches("!My Sword"), "a negated plain name stays true");
+        assert!(!matches("My Axe"));
+        assert!(matches("!My Axe"));
+        assert!(!matches("pattern:My*"));
+        assert!(matches("pattern:*My Sword"));
+        assert!(!matches("regex:My Sword"));
+        assert!(matches("regex:§4§o.*"));
         assert!(!rule("display.Name", "My Sword").matches(None));
+    }
+
+    #[test]
+    fn raw_tests_the_text_form_with_any_prefix() {
+        let stack = named("Chopper");
+        let matches = |path: &str, value: &str| rule(path, value).matches(Some(&stack));
+        assert!(matches("display.Name", "raw:\"Chopper\""));
+        assert!(!matches("display.Name", "raw:Chopper"));
+        assert!(matches("display.Name", "raw:pattern:*Chop*"));
+        assert!(
+            !matches("display.Name", "raw:pattern:Chop*"),
+            "the text is quoted"
+        );
+        assert!(matches("display.Name", "raw:ipattern:\"chop*"));
+        assert!(matches("display.Name", "raw:regex:\"Chop+er\""));
+        assert!(matches("display.Name", "raw:iregex:\"CHOPPER\""));
+        assert!(matches("display.Name", "!raw:pattern:*Axe*"));
+        assert!(!matches("display.Name", "!raw:pattern:*Chop*"));
+        // A whole branch, as vanilla prints it: list entries carry their index.
+        assert!(matches(
+            "display",
+            "raw:{Name:\"Chopper\",Lore:[0:\"first\",1:\"§7second line\"]}"
+        ));
+        assert!(matches("display.Lore", "raw:pattern:*1:\"§7second*"));
+
+        let numbers = tag(vec![
+            ("Unbreakable", Nbt::Byte(1)),
+            ("RepairCost", Nbt::Int(7)),
+            ("Speed", Nbt::Float(0.1)),
+            ("Ids", Nbt::IntArray(vec![1, 2])),
+        ]);
+        let matches = |path: &str, value: &str| rule(path, value).matches(Some(&numbers));
+        assert!(matches("Unbreakable", "raw:1b"));
+        assert!(!matches("Unbreakable", "raw:1"));
+        assert!(matches("Speed", "raw:0.1f"));
+        assert!(matches("Ids", "raw:[1,2,]"));
+        // `range:` and `exists:` test the value either way.
+        assert!(matches("RepairCost", "raw:range:5-9"));
+        assert!(matches("RepairCost", "raw:exists:true"));
+        // Without `raw:`, a wildcard or regex sees a number as Java prints it.
+        assert!(matches("Speed", "pattern:0.1"));
+        assert!(matches("Speed", r"regex:0\.1"));
+        assert!(matches("Unbreakable", "pattern:1"));
+    }
+
+    #[test]
+    fn raw_tests_stop_at_a_bounded_depth() {
+        fn nested(depth: usize) -> Nbt {
+            let mut tag = Nbt::String("x".into());
+            for _ in 1..depth {
+                tag = Nbt::list(vec![tag]);
+            }
+            tag
+        }
+        let deep = tag(vec![
+            ("limit", nested(MAX_RAW_DEPTH)),
+            ("over", nested(MAX_RAW_DEPTH + 1)),
+            ("vanilla_limit", nested(512)),
+        ]);
+        let found = |path: &str| rule(path, "raw:pattern:*\"x\"*").matches(Some(&deep));
+        // Printed on a small stack: the depth bound is what keeps it from overflowing.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, || {
+                    assert!(found("limit"));
+                    assert!(!found("over"));
+                    assert!(!found("vanilla_limit"));
+                    assert!(found("*"), "a shallow enough branch still matches");
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
     }
 
     #[test]
@@ -482,7 +533,8 @@ mod tests {
     #[test]
     fn lists_counts_indices_and_existence() {
         let stack = named("x");
-        assert!(rule("display.Lore.*", "second line").matches(Some(&stack)));
+        assert!(rule("display.Lore.*", "§7second line").matches(Some(&stack)));
+        assert!(!rule("display.Lore.*", "second line").matches(Some(&stack)));
         assert!(rule("display.Lore.0", "first").matches(Some(&stack)));
         assert!(!rule("display.Lore.0", "second line").matches(Some(&stack)));
         assert!(rule("display.Lore.count", "2").matches(Some(&stack)));
