@@ -939,6 +939,30 @@ fn rule_files_are_utf_8_or_else_latin_1() {
 }
 
 #[test]
+fn rule_files_over_64_kib_are_skipped() {
+    // A rule padded with a comment to the cap, and to one byte past it.
+    let padded = |bytes: u64| {
+        let mut text = String::from("items=diamond_sword\ntexture=t\n#");
+        let pad = usize::try_from(bytes).expect("small") - text.len();
+        text.push_str(&"x".repeat(pad));
+        text
+    };
+    let (at_cap, over) = (padded(MAX_RULE_FILE), padded(MAX_RULE_FILE + 1));
+    let (_dir, rm) = folder_pack(&[
+        ("optifine/cit/a.properties", at_cap.as_bytes()),
+        ("optifine/cit/b.properties", over.as_bytes()),
+        ("optifine/cit/t.png", b"not read when loading rules"),
+    ]);
+    let rules = CitRules::load(&rm);
+    let files: Vec<&str> = rules
+        .rules()
+        .iter()
+        .map(|rule| rule.file.as_str())
+        .collect();
+    assert_eq!(files, ["optifine/cit/a.properties"]);
+}
+
+#[test]
 fn a_rule_without_texture_uses_the_png_named_like_it_beside_it() {
     let source = Source {
         path: "optifine/cit/items/leather_helmet.properties",

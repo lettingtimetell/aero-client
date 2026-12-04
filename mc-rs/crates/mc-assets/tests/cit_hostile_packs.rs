@@ -13,6 +13,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 use std::time::Instant;
 
 use mc_assets::cit::{CitRules, CitStack};
@@ -72,16 +73,19 @@ fn live() -> i64 {
     LIVE.with(Cell::get)
 }
 
-/// An in-memory pack, so a test costs no disk access.
+/// An in-memory pack, so a test costs no disk access. Opening a file shares its bytes, so
+/// reading part of a big file allocates only what is read.
 #[derive(Clone, Default)]
 struct MemPack {
-    files: BTreeMap<(String, String), Vec<u8>>,
+    files: BTreeMap<(String, String), Arc<[u8]>>,
 }
 
 impl MemPack {
     fn with(mut self, path: &str, bytes: impl Into<Vec<u8>>) -> Self {
-        self.files
-            .insert(("minecraft".to_owned(), path.to_owned()), bytes.into());
+        self.files.insert(
+            ("minecraft".to_owned(), path.to_owned()),
+            bytes.into().into(),
+        );
         self
     }
 
@@ -100,7 +104,7 @@ impl ResourcePack for MemPack {
     fn open(&self, l: &ResourceLocation) -> Option<Box<dyn Read>> {
         self.files
             .get(&Self::key(l))
-            .map(|bytes| Box::new(Cursor::new(bytes.clone())) as Box<dyn Read>)
+            .map(|bytes| Box::new(Cursor::new(Arc::clone(bytes))) as Box<dyn Read>)
     }
 
     fn contains(&self, l: &ResourceLocation) -> bool {
@@ -155,6 +159,32 @@ fn load(pack: MemPack) -> (CitRules, i64, f64) {
     let rules = CitRules::load(&rm);
     let seconds = started.elapsed().as_secs_f64();
     (rules, live() - before, seconds)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rule files: a size cap per file.
+
+/// A 32 MiB rule file is skipped after its first 64 KiB, without reading the rest.
+#[test]
+fn a_huge_rule_file_is_skipped_after_its_first_64_kib() {
+    let text = format!(
+        "items=diamond_sword\ntexture=t\ndamage={}\n",
+        "1 ".repeat(16 << 20)
+    );
+    let pack = MemPack::default()
+        .with("optifine/cit/huge.properties", text)
+        .with("optifine/cit/t.png", png());
+    let rm = pack.into_manager();
+    let before = live();
+    PEAK.with(|peak| peak.set(before));
+    let rules = CitRules::load(&rm);
+    let peak = PEAK.with(Cell::get) - before;
+    eprintln!(
+        "a 32 MiB rule file: {:.1} KiB at the peak",
+        peak as f64 / 1024.0
+    );
+    assert!(rules.is_empty());
+    assert!(peak < MIB, "{peak} bytes at the peak");
 }
 
 // ---------------------------------------------------------------------------------------------

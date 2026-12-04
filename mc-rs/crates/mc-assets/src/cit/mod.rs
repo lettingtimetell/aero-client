@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use mc_data::ItemId;
 use mc_nbt::{Nbt, NbtCompound};
 
-use crate::{ResourceLocation, ResourceManager};
+use crate::{AssetError, ResourceLocation, ResourceManager};
 
 pub use nbt::NbtRule;
 use regex::CompileBudget;
@@ -41,6 +41,10 @@ pub const RULE_DIRS: [&str; 2] = ["mcpatcher/cit/", "optifine/cit/"];
 
 /// A pack cannot make the bake allocate without bound.
 const MAX_RULES: usize = 4096;
+
+/// The largest rule file read, in bytes. Real ones are a few KiB at most; a larger file is
+/// skipped unread past this, so parsing one rule handles a bounded amount of text.
+const MAX_RULE_FILE: u64 = 64 * 1024;
 
 /// The most `nbt.*` tests one rule may have. Real rules have one to a few; a file with more is
 /// skipped before any of them is compiled.
@@ -490,6 +494,9 @@ impl CitRules {
         let mut out = CitRules::default();
         // Shared by every file of the load, the rejected ones too.
         let mut budget = CompileBudget::default();
+        // Rule files over the size cap: how many, and the first, for one warning.
+        let mut oversized = 0_usize;
+        let mut first_oversized = None;
         for (pack, listing) in per_pack.iter().enumerate() {
             let mut files: Vec<&(String, &str)> = listing.iter().collect();
             files.sort();
@@ -503,8 +510,14 @@ impl CitRules {
                     continue;
                 }
                 let location = ResourceLocation::minecraft(path.clone());
-                let text = match rm.load_from_pack(pack, &location) {
+                let text = match rm.load_from_pack_within(pack, &location, MAX_RULE_FILE) {
                     Ok(bytes) => decode_rule_file(&bytes),
+                    // Logged once for the whole load, below.
+                    Err(AssetError::TooLarge { .. }) => {
+                        oversized += 1;
+                        first_oversized.get_or_insert(location);
+                        continue;
+                    }
                     Err(error) => {
                         tracing::warn!(rule = %location, %error, "item texture rule unreadable; skipped");
                         continue;
@@ -530,6 +543,13 @@ impl CitRules {
             for rule in potion_shortcuts(pack, listing) {
                 out.rules.push(rule);
             }
+        }
+        if let Some(first) = first_oversized {
+            tracing::warn!(
+                files = oversized,
+                %first,
+                "custom item textures: rule files over 64 KiB are skipped"
+            );
         }
         if budget.refused() > 0 {
             tracing::warn!(

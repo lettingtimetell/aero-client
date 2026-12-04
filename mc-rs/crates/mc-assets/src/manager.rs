@@ -410,6 +410,19 @@ impl ResourceManager {
         index: usize,
         l: &ResourceLocation,
     ) -> Result<Vec<u8>, AssetError> {
+        self.load_from_pack_within(index, l, self.max_resource_size)
+    }
+
+    /// [`ResourceManager::load_from_pack`] with a smaller cap: at most `limit` bytes are read.
+    ///
+    /// # Errors
+    /// As [`ResourceManager::load_from_pack`]; [`AssetError::TooLarge`] past `limit`.
+    pub(crate) fn load_from_pack_within(
+        &self,
+        index: usize,
+        l: &ResourceLocation,
+        limit: u64,
+    ) -> Result<Vec<u8>, AssetError> {
         let pack = index
             .checked_add(1)
             .and_then(|n| self.packs.len().checked_sub(n))
@@ -418,7 +431,7 @@ impl ResourceManager {
         let reader = pack
             .open(l)
             .ok_or_else(|| AssetError::NotFound(l.clone()))?;
-        read_capped(reader, self.max_resource_size, l.to_string())
+        read_capped(reader, limit.min(self.max_resource_size), l.to_string())
     }
 
     /// Reads this resource from **every** pack that has it, bottom pack first.
