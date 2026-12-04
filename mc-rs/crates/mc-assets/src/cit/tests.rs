@@ -365,15 +365,49 @@ fn potion_shortcut_names_follow_1_8_9_potions() {
         pick("potion", 0),
         Some("optifine/cit/potion/normal/water.png")
     );
-    assert_eq!(
-        pick("potion", 8194),
-        Some("optifine/cit/potion/normal/other.png")
-    );
+    // `normal/other.png`: the potions with no effect, not the effect potions without a file.
+    for no_effect in [16, 32, 64, 8192, 8208] {
+        assert_eq!(
+            pick("potion", no_effect),
+            Some("optifine/cit/potion/normal/other.png"),
+            "{no_effect}"
+        );
+    }
+    assert_eq!(pick("potion", 8194), None, "movespeed has no file");
+    assert_eq!(pick("potion", 8226), None, "nor does movespeed II");
     assert_eq!(pick("potion", 16386), None, "no splash/other.png");
+    assert_eq!(
+        pick("potion", 16400),
+        None,
+        "nor for no-effect splash potions"
+    );
     assert_eq!(
         pick("glass_bottle", 0),
         Some("optifine/cit/potion/normal/empty.png")
     );
+
+    // A no-effect name's own file wins over `normal/other.png`; `splash/other.png` covers the
+    // splash potions without a file.
+    let listing: Vec<(String, &'static str)> = [
+        "optifine/cit/potion/normal/awkward.png",
+        "optifine/cit/potion/normal/other.png",
+        "optifine/cit/potion/splash/other.png",
+    ]
+    .iter()
+    .map(|p| ((*p).to_owned(), "optifine/cit/"))
+    .collect();
+    let mut rules = CitRules {
+        rules: potion_shortcuts(0, &listing),
+        ..CitRules::default()
+    };
+    rules.build_index();
+    let pick = |damage| file_of(&rules, rules.item_rule(&stack("potion", damage, 1)));
+    assert_eq!(pick(16), Some("optifine/cit/potion/normal/awkward.png"));
+    assert_eq!(pick(32), Some("optifine/cit/potion/normal/other.png"));
+    assert_eq!(pick(8194), None);
+    assert_eq!(pick(0), None, "water has its own file name");
+    assert_eq!(pick(16386), Some("optifine/cit/potion/splash/other.png"));
+    assert_eq!(pick(16400), Some("optifine/cit/potion/splash/other.png"));
 
     // A rule file of the same weight wins over a shortcut.
     let mut with_file = CitRules::from_texts(&[(

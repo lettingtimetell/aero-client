@@ -1037,8 +1037,9 @@ const POTION_NAME_BITS: i32 = 0x407F;
 
 /// The rules the `potion/` shortcut folders make for one pack: `potion/normal/<name>.png` and
 /// `potion/splash/<name>.png`, `<name>` as [`potion_shortcut_name`] gives it, plus
-/// `normal/empty.png` for the glass bottle and `normal/other.png` (or `splash/other.png`) for
-/// every potion no other file covers. They lose to every rule file of the same weight.
+/// `normal/empty.png` for the glass bottle, `normal/other.png` for every potion with no effect
+/// that no other file covers, and `splash/other.png` for every splash potion no other file
+/// covers. They lose to every rule file of the same weight.
 fn potion_shortcuts(pack: usize, listing: &[(String, &'static str)]) -> Vec<CitRule> {
     let (Some(potion), Some(bottle)) = (
         mc_data::item_by_name("potion"),
@@ -1097,13 +1098,22 @@ fn potion_shortcuts(pack: usize, listing: &[(String, &'static str)]) -> Vec<CitR
             ("empty", false) => rule.items = vec![bottle],
             ("water", false) => rule.damage = Some(DamageTest::Values(vec![(0, 0)])),
             ("water" | "empty", true) => continue,
-            ("other", _) => {
-                // Below every named file: any potion of this kind.
+            // Below every named file. `normal/other.png` is for the potions with no effect;
+            // `splash/other.png`, which the format does not describe, for any splash potion.
+            ("other", false) => {
                 rule.weight = -1;
-                rule.damage = Some(DamageTest::Values(vec![(
-                    if splash { 16384 } else { 0 },
-                    if splash { 16384 } else { 0 },
-                )]));
+                let mut patterns: Vec<(i64, i64)> = NO_EFFECT_NAMES
+                    .iter()
+                    .flat_map(|name| shortcut_patterns(name, false))
+                    .collect();
+                patterns.sort_unstable();
+                rule.damage = Some(DamageTest::Values(patterns));
+                rule.damage_mask = POTION_NAME_BITS;
+                rule.nonzero_damage = true;
+            }
+            ("other", true) => {
+                rule.weight = -1;
+                rule.damage = Some(DamageTest::Values(vec![(16384, 16384)]));
                 rule.damage_mask = 16384;
                 rule.nonzero_damage = true;
             }
