@@ -157,17 +157,35 @@ fn head_textures(textures: Option<&str>, fallback: SkinModel) -> PlayerHeadTextu
 }
 
 /// [`decode_textures_property`] for a head, logging what a head that falls back to the default
-/// skin actually carries. Once per distinct value (the memo).
+/// skin actually carries. Once per distinct value (the memo), and only the start of what the
+/// server chose ([`log_preview`]).
 fn decode_head_textures(value: &str) -> Option<ProfileTextures> {
     let decoded = decode_textures_property(value);
     match &decoded {
-        None => mc_core::tracing::debug!(value, "player head textures value did not decode"),
+        None => mc_core::tracing::debug!(
+            value = ?log_preview(value),
+            bytes = value.len(),
+            "player head textures value did not decode"
+        ),
         Some(textures) => mc_core::tracing::debug!(
-            skin = ?textures.skin_url,
+            skin = ?textures.skin_url.as_deref().map(log_preview),
             "player head textures value decoded"
         ),
     }
     decoded
+}
+
+/// Characters of a server-chosen text that a log line shows: a whole texture URL, and enough of
+/// a property value to tell it apart.
+const LOGGED_CHARS: usize = 128;
+
+/// The first [`LOGGED_CHARS`] characters of `text`.
+fn log_preview(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .nth(LOGGED_CHARS)
+        .map_or(text.len(), |(at, _)| at);
+    &text[..end]
 }
 
 #[cfg(test)]
@@ -363,5 +381,16 @@ mod tests {
             skin_url(&encode_url("http://textures.minecraft.net/texture/abc")).as_deref(),
             Some("http://textures.minecraft.net/texture/abc")
         );
+    }
+
+    /// A head's log line shows a texture URL whole, but only the start of a long value, cut
+    /// between two characters.
+    #[test]
+    fn a_log_line_shows_only_the_start_of_a_long_value() {
+        assert_eq!(log_preview(HEAD_URL), HEAD_URL);
+        let long = "\u{e9}".repeat(LOGGED_CHARS + 1);
+        let shown = log_preview(&long);
+        assert_eq!(shown.chars().count(), LOGGED_CHARS);
+        assert!(long.starts_with(shown));
     }
 }

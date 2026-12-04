@@ -456,25 +456,27 @@ pub fn player_head_textures<R>(
 /// A decode-once memo for base64 `textures` profile properties (SKIN-4 / TILE-2).
 ///
 /// Player-head renderers resolve their `SkullOwner` profile every frame, and decoding the
-/// ~1 KiB property (base64, then a `serde_json::Value`, then the authlib host check) costs far
-/// more than recognising a value already seen. The decode is a pure function of the property
-/// string, so caching it is invisible; callers keep every side effect (skin requests, the
-/// fallback model) on their own per-frame path.
+/// property (base64, then JSON, then the host checks) costs far more than recognising a value
+/// already seen. The decode is a pure function of the property string, so caching it is
+/// invisible; callers keep every side effect (skin requests, the fallback model) on their own
+/// per-frame path.
 ///
 /// The value is server-chosen, so it is keyed whole in a seeded [`mc_core::FastMap`]: a lookup
 /// hashes and compares it once, and a server cannot steer many values into one probe sequence.
-/// Values longer than [`Self::MAX_VALUE_BYTES`] (real ones are a few hundred bytes) are decoded
-/// on every call instead, so no entry pins a large string. Capped at [`Self::CAPACITY`] values;
-/// past that it starts over rather than evicting piecemeal.
+/// Capped at [`Self::CAPACITY`] values and [`Self::MAX_BYTES`] bytes of them, so a server cannot
+/// make it pin much text; past either cap it starts over rather than evicting piecemeal.
 #[derive(Debug)]
 pub struct TexturesPropertyMemo<T> {
     values: mc_core::FastMap<Box<str>, T>,
+    /// The bytes of the values in `values`.
+    bytes: usize,
 }
 
 impl<T> Default for TexturesPropertyMemo<T> {
     fn default() -> Self {
         Self {
             values: mc_core::FastMap::default(),
+            bytes: 0,
         }
     }
 }
@@ -482,9 +484,10 @@ impl<T> Default for TexturesPropertyMemo<T> {
 impl<T> TexturesPropertyMemo<T> {
     /// Distinct values kept before the memo starts over.
     pub const CAPACITY: usize = 512;
-    /// Longest value memoised, in bytes. Mojang's signed `textures` payloads and custom-head
-    /// values are a few hundred bytes; a longer one is decoded per call, as before the memo.
-    pub const MAX_VALUE_BYTES: usize = 4096;
+    /// Bytes of values kept before the memo starts over. Mojang's signed `textures` payloads and
+    /// custom-head values are a few hundred bytes, and no string in a packet or in NBT comes near
+    /// this; a value longer than it is decoded on every call and never stored.
+    pub const MAX_BYTES: usize = 1 << 20;
 
     /// An empty memo.
     #[must_use]
@@ -511,17 +514,19 @@ impl<T> TexturesPropertyMemo<T> {
         decode: impl FnOnce(&str) -> T,
         with: impl FnOnce(&T) -> R,
     ) -> R {
-        if value.len() > Self::MAX_VALUE_BYTES {
+        if value.len() > Self::MAX_BYTES {
             return with(&decode(value));
         }
         if let Some(decoded) = self.values.get(value) {
             return with(decoded);
         }
-        if self.values.len() >= Self::CAPACITY {
+        if self.values.len() >= Self::CAPACITY || self.bytes + value.len() > Self::MAX_BYTES {
             self.values.clear();
+            self.bytes = 0;
         }
         let decoded = decode(value);
         let result = with(&decoded);
+        self.bytes += value.len();
         self.values.insert(value.into(), decoded);
         result
     }
@@ -1428,9 +1433,9 @@ async fn fetch_skin(
 mod tests {
     use super::*;
 
-    /// SKIN-4: the memo decodes each distinct value once, answers repeats from the memo, never
-    /// confuses two values, and starts over at its cap. Phase 4b review S2: values are keyed
-    /// whole, and an over-long value is decoded every time and never stored.
+    /// The memo decodes each distinct value once, long ones included, answers repeats from the
+    /// memo, never confuses two values (they are keyed whole), and starts over at either cap. A
+    /// value longer than the byte cap is decoded every time and never stored.
     #[test]
     fn textures_property_memo_decodes_each_value_once() {
         let mut memo: TexturesPropertyMemo<usize> = TexturesPropertyMemo::new();
@@ -1456,22 +1461,40 @@ mod tests {
         assert_eq!(second, right, "values sharing their ends must not alias");
         assert_eq!(memo.len(), 2);
 
-        let long = "x".repeat(TexturesPropertyMemo::<usize>::MAX_VALUE_BYTES + 1);
+        let max_bytes = TexturesPropertyMemo::<usize>::MAX_BYTES;
         let mut memo: TexturesPropertyMemo<usize> = TexturesPropertyMemo::new();
         let mut long_decodes = 0;
+        let mut decode_long = |value: &str| {
+            long_decodes += 1;
+            value.len()
+        };
+        // Far longer than any real value, and still decoded once.
+        let long = "x".repeat(64 * 1024);
         for _ in 0..3 {
-            let decoded = memo.with(
-                &long,
-                |value| {
-                    long_decodes += 1;
-                    value.len()
-                },
-                |n| *n,
-            );
-            assert_eq!(decoded, long.len());
+            assert_eq!(memo.with(&long, &mut decode_long, |n| *n), long.len());
         }
-        assert_eq!(long_decodes, 3, "an over-long value is decoded every time");
-        assert!(memo.is_empty(), "and never stored");
+        // Too long to store at all.
+        let too_long = "y".repeat(max_bytes + 1);
+        for _ in 0..2 {
+            assert_eq!(
+                memo.with(&too_long, &mut decode_long, |n| *n),
+                too_long.len()
+            );
+        }
+        assert_eq!(
+            long_decodes, 3,
+            "the long value once, the too long one every time"
+        );
+        assert_eq!(memo.len(), 1, "only the long value is kept");
+
+        // Eight values of an eighth of the byte cap fill it; a ninth starts over.
+        let mut memo: TexturesPropertyMemo<usize> = TexturesPropertyMemo::new();
+        for letter in ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] {
+            memo.with(&letter.to_string().repeat(max_bytes / 8), str::len, |_| ());
+        }
+        assert_eq!(memo.len(), 8);
+        memo.with(&"i".repeat(max_bytes / 8), str::len, |_| ());
+        assert_eq!(memo.len(), 1, "a memo holding its byte cap starts over");
 
         let mut memo: TexturesPropertyMemo<u32> = TexturesPropertyMemo::new();
         for n in 0..TexturesPropertyMemo::<u32>::CAPACITY as u32 {
