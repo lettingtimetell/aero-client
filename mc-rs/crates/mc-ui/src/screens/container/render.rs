@@ -310,88 +310,11 @@ fn builtin_tile_item_from_stack_for_model(
     }
 }
 
-/// The part of `SkinManager.loadProfileTextures` needed by a player skull.
-///
-/// Keep the authlib host gate in lockstep with `app::appearance::decode_textures_property`: a
-/// malformed/off-domain property is a fallback skin, never a reason to fetch an arbitrary URL.
+/// The part of `SkinManager.loadProfileTextures` needed by a player skull: the skin URL, if
+/// any, and the declared arm model, from the decoder every skin and head shares.
 fn decode_profile_textures(value: &str) -> Option<(Option<String>, mc_render::entity::SkinModel)> {
-    // java: authlib's lenient base64 and Gson's lenient `fromJson`, as the world's heads read it.
-    let json = crate::textures_property::decode_json(value)?;
-    let textures = json.get("textures")?;
-    let skin_url = textures
-        .get("SKIN")
-        .and_then(|skin| skin.get("url"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let cape_url = textures
-        .get("CAPE")
-        .and_then(|cape| cape.get("url"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    // Plus the downloader's own host rule, as the client's decoder does.
-    if !skin_url.iter().chain(cape_url.iter()).all(|url| {
-        authlib_texture_domain(url) && mc_render::entity::skin::is_mojang_texture_url(url)
-    }) {
-        return None;
-    }
-    let model = textures
-        .get("SKIN")
-        .and_then(|skin| skin.get("metadata"))
-        .and_then(|metadata| metadata.get("model"))
-        .and_then(serde_json::Value::as_str)
-        .map_or(
-            mc_render::entity::SkinModel::Classic,
-            mc_render::entity::SkinModel::parse,
-        );
-    Some((skin_url, model))
-}
-
-/// authlib 1.5.21's case-sensitive `.minecraft.net`/`.mojang.com` host suffix check.
-fn authlib_texture_domain(url: &str) -> bool {
-    if url.is_empty()
-        || !url.is_ascii()
-        || url
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' ')
-    {
-        return false;
-    }
-    let authority = if let Some(rest) = url.strip_prefix("//") {
-        rest
-    } else {
-        let Some(colon) = url.find(':') else {
-            return false;
-        };
-        let scheme = &url[..colon];
-        if scheme.is_empty()
-            || !scheme.bytes().enumerate().all(|(index, byte)| {
-                byte.is_ascii_alphabetic() || (index != 0 && matches!(byte, b'+' | b'-' | b'.'))
-            })
-        {
-            return false;
-        }
-        let Some(rest) = url[colon + 1..].strip_prefix("//") else {
-            return false;
-        };
-        rest
-    };
-    let Some(authority) = authority
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|authority| !authority.is_empty())
-    else {
-        return false;
-    };
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    if host_port.starts_with('[') {
-        return false;
-    }
-    let host = host_port
-        .split_once(':')
-        .map_or(host_port, |(host, _)| host);
-    !host.is_empty() && (host.ends_with(".minecraft.net") || host.ends_with(".mojang.com"))
+    let textures = crate::textures_property::decode_textures_property(value)?;
+    Some((textures.skin_url, textures.model))
 }
 
 /// `TileEntityBanner.setItemValues`'s item-state extraction.
@@ -2465,35 +2388,60 @@ mod tests {
         );
     }
 
-    /// A head's textures map is written by the server, unsigned. The
-    /// request's parser ends an http authority at a backslash, so this URL connects to
-    /// `evil.example`; authlib's suffix rule done by hand read the host after the `@`.
+    /// A head's textures map is written by the server, unsigned. An inventory head fetches its
+    /// skin only from Mojang's texture host: another host authlib accepts, a port, user info, or
+    /// a backslash (at which the request's parser would end an http authority and connect to
+    /// `evil.example`) all leave the default skin of the head's UUID.
     #[test]
     fn a_skull_texture_naming_another_host_is_not_fetched() {
         use base64::Engine as _;
 
-        let encode = |url: &str| {
+        let skull = |id: &str, url: &str| {
             let url = url.replace('\\', "\\\\");
-            base64::engine::general_purpose::STANDARD
-                .encode(format!(r#"{{"textures":{{"SKIN":{{"url":"{url}"}}}}}}"#))
+            let value = base64::engine::general_purpose::STANDARD
+                .encode(format!(r#"{{"textures":{{"SKIN":{{"url":"{url}"}}}}}}"#));
+            let mut property = NbtCompound::new();
+            property.insert("Value", Nbt::String(value));
+            let mut properties = NbtCompound::new();
+            properties.insert("textures", Nbt::list(vec![Nbt::Compound(property)]));
+            let mut owner = NbtCompound::new();
+            owner.insert("Id", Nbt::String(id.to_owned()));
+            owner.insert("Name", Nbt::String("HostCheckHead".to_owned()));
+            owner.insert("Properties", Nbt::Compound(properties));
+            let mut root = NbtCompound::new();
+            root.insert("SkullOwner", Nbt::Compound(owner));
+            let mut skull = stack("skull", 1);
+            skull.damage = 3;
+            skull.nbt = Some(root);
+            skull
         };
-        let smuggled = r"http://evil.example\@textures.minecraft.net/texture/abc";
-        assert!(
-            authlib_texture_domain(smuggled),
-            "negative control: the old gate"
-        );
-        for url in [
-            smuggled,
+        let owner_key = |id: &str, url: &str| match builtin_tile_item_from_stack(&skull(id, url)) {
+            Some(BuiltinTileItem::PlayerSkull { owner, .. }) => owner.cache_key,
+            other => panic!("a player skull descriptor, not {other:?}"),
+        };
+        // One id per head: equal profiles share the descriptor cache.
+        for (n, url) in [
+            r"http://evil.example\@textures.minecraft.net/texture/abc",
             "https://api.mojang.com/texture/abc",
             "http://textures.minecraft.net:8080/texture/abc",
-        ] {
-            assert_eq!(decode_profile_textures(&encode(url)), None, "{url}");
+            "http://user@textures.minecraft.net/texture/abc",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("0bad4ea0-0000-4000-8000-{n:012}");
+            assert_eq!(
+                owner_key(&id, url),
+                format!("mc-render/entity/skin/{id}"),
+                "{url}"
+            );
         }
-        let (skin, _) = decode_profile_textures(&encode("http://textures.minecraft.net/texture/a"))
-            .expect("Mojang's texture host");
         assert_eq!(
-            skin.as_deref(),
-            Some("http://textures.minecraft.net/texture/a")
+            owner_key(
+                "0bad4ea0-0000-4000-8000-0000000000ff",
+                "http://textures.minecraft.net/texture/a"
+            ),
+            "mc-render/entity/skin/a"
         );
     }
 
