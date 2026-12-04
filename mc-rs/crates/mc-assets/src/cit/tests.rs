@@ -125,6 +125,44 @@ fn weight_then_pack_then_file_order_pick_one_rule() {
 }
 
 #[test]
+fn items_and_enchantments_may_be_id_ranges() {
+    let items_of = |list: &str| {
+        let text = format!("items={list}\ntexture=t\n");
+        parse_one(
+            "optifine/cit/a.properties",
+            &text,
+            &mut CompileBudget::default(),
+        )
+        .map(|rule| rule.map(|rule| rule.items))
+    };
+    let (stick, bowl) = (item("stick"), item("bowl"));
+    assert_eq!(items_of("280-281"), Ok(Some(vec![stick, bowl])));
+    assert_eq!(items_of("281-280"), Ok(Some(vec![stick, bowl])));
+    assert_eq!(items_of("280-281 stick"), Ok(Some(vec![stick, bowl])));
+    // `id:damage` is not an item id: it names nothing, and the damage is not a test.
+    assert!(items_of("373:16").is_err());
+    assert_eq!(items_of("373:16 potion"), Ok(Some(vec![item("potion")])));
+
+    let rules = CitRules::from_texts(&[(
+        "optifine/cit/e.properties",
+        "items=diamond_sword\nenchantmentIDs=16-18 minecraft:knockback\ntexture=x\n",
+    )]);
+    assert_eq!(rules.rules().len(), 1);
+    let on_sword = |id| {
+        let tag = enchanted(&[(id, 1)]);
+        let stack = CitStack {
+            item: item("diamond_sword"),
+            damage: 0,
+            count: 1,
+            nbt: Some(&tag),
+        };
+        rules.item_rule(&stack).is_some()
+    };
+    assert!(on_sword(16) && on_sword(17) && on_sword(18) && on_sword(19));
+    assert!(!on_sword(20) && !on_sword(32));
+}
+
+#[test]
 fn equal_weights_go_by_file_name_whichever_pack_the_file_is_in() {
     // (path, pack, weight); pack 0 is the highest priority.
     let files = [

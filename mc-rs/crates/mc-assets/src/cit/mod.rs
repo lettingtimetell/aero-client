@@ -82,7 +82,8 @@ pub struct CitRule {
     /// The potion shortcuts' test that the stack is not a water bottle (damage 0).
     nonzero_damage: bool,
     stack_size: Option<Vec<(i64, i64)>>,
-    enchantment_ids: Option<Vec<i16>>,
+    /// `enchantments` (or `enchantmentIDs`): ids and id ranges.
+    enchantment_ids: Option<Vec<(i64, i64)>>,
     enchantment_levels: Option<Vec<(i64, i64)>>,
     nbt: Vec<NbtRule>,
     /// `hand=off`: never true in 1.8.9.
@@ -175,7 +176,7 @@ impl CitRule {
             if self
                 .enchantment_ids
                 .as_ref()
-                .is_some_and(|ids| !ids.contains(&id))
+                .is_some_and(|ids| !in_ranges(ids, i64::from(id)))
             {
                 continue;
             }
@@ -733,15 +734,17 @@ fn parse_rule(
     let mut items = Vec::new();
     if let Some(list) = get("items") {
         for name in list.split_whitespace() {
-            // `373:16` (legacy id:damage) names the item; the damage part is a separate test
-            // in this format and is ignored here.
-            let name = name.split_once(':').map_or(name, |(a, b)| {
-                if a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()) {
-                    a
-                } else {
-                    name
-                }
-            });
+            // `280-281`: every item whose id is in the range.
+            if let Some((low, high)) = id_range(name) {
+                items.extend(
+                    mc_data::items()
+                        .iter()
+                        .filter(|props| props.registered && (low..=high).contains(&props.id.0))
+                        .map(|props| props.id),
+                );
+                continue;
+            }
+            // A name or a numeric id; anything else (such as `373:16`) names no item.
             match mc_data::item_by_name(name) {
                 Some(item) => items.push(item),
                 None => tracing::debug!(rule = source.path, item = name, "unknown item ignored"),
@@ -775,7 +778,15 @@ fn parse_rule(
     let enchantment_ids = get("enchantmentIDs")
         .or_else(|| get("enchantments"))
         .map(|text| {
-            let ids: Vec<i16> = text.split_whitespace().filter_map(enchantment_id).collect();
+            // Names, ids and id ranges; the ones that name nothing are left out.
+            let ids: Vec<(i64, i64)> = text
+                .split_whitespace()
+                .filter_map(|token| match enchantment_id(token) {
+                    Some(id) => Some(vec![(i64::from(id), i64::from(id))]),
+                    None => parse_ranges(token, i64::from(i16::MAX)),
+                })
+                .flatten()
+                .collect();
             if ids.is_empty() {
                 Err("no known enchantment")
             } else {
@@ -883,6 +894,15 @@ fn decode_rule_file(bytes: &[u8]) -> String {
         Ok(text) => text.to_owned(),
         Err(_) => bytes.iter().copied().map(char::from).collect(),
     }
+}
+
+/// An `items` entry that is a range of numeric ids, `280-281` (either way round).
+fn id_range(token: &str) -> Option<(u16, u16)> {
+    let (low, high) = token.split_once('-')?;
+    let low: u32 = low.parse().ok()?;
+    let high: u32 = high.parse().ok()?;
+    let clamp = |id: u32| u16::try_from(id).unwrap_or(u16::MAX);
+    Some((clamp(low.min(high)), clamp(low.max(high))))
 }
 
 /// A `texture.<name>` key's name: a file name without folder or extension.
