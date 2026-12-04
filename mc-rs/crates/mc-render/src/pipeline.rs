@@ -1772,24 +1772,47 @@ fn rgba_len_matches(width: u32, height: u32, pixels: &[u8]) -> bool {
         .is_some_and(|n| n == pixels.len() as u64)
 }
 
+/// First-person vertex buffers and lists of up to this many vertices keep their size: every
+/// vanilla held item, arm and map fits, so switching between those never reallocates.
+const FIRST_PERSON_VERTEX_KEEP: usize = 4096;
+
+/// The vertex capacity a first-person buffer (or list) of `capacity` vertices should be rebuilt
+/// with for a frame of `needed` vertices, or `None` to keep it. It grows to fit, and shrinks once
+/// a frame needs at most a quarter of a buffer that grew past [`FIRST_PERSON_VERTEX_KEEP`] (a
+/// big held item was put away), so the peak is not kept for the rest of the session.
+fn first_person_vertex_capacity(capacity: usize, needed: usize) -> Option<usize> {
+    if needed > capacity {
+        Some(needed)
+    } else if capacity > FIRST_PERSON_VERTEX_KEEP && needed <= capacity / 4 {
+        Some(needed.max(FIRST_PERSON_VERTEX_KEEP))
+    } else {
+        None
+    }
+}
+
+/// Upload `vertices` into `buffer`, resizing both by [`first_person_vertex_capacity`].
 fn ensure_first_person_vertex_buffer(
     gpu: &Gpu,
     buffer: &mut wgpu::Buffer,
     capacity: &mut usize,
-    vertices: &[EntityVertex],
+    vertices: &mut Vec<EntityVertex>,
     label: &str,
 ) {
-    if vertices.len() > *capacity {
-        let capacity_bytes = core::mem::size_of_val(vertices) as u64;
+    if let Some(resized) = first_person_vertex_capacity(*capacity, vertices.len()) {
         *buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: capacity_bytes,
+            size: (resized * core::mem::size_of::<EntityVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        *capacity = vertices.len();
+        *capacity = resized;
     }
-    gpu.write_buffer_staged(buffer, 0, bytemuck::cast_slice(vertices));
+    if let Some(resized) = first_person_vertex_capacity(vertices.capacity(), vertices.len()) {
+        vertices.shrink_to(resized);
+    }
+    if !vertices.is_empty() {
+        gpu.write_buffer_staged(buffer, 0, bytemuck::cast_slice(vertices));
+    }
 }
 
 /// Java's `tryBlendFuncSeparate(770, 771, 1, 0)`: source-alpha colour compositing and source
@@ -3446,30 +3469,28 @@ impl RenderPhase for FirstPersonPhase {
             return;
         }
 
-        if !self.item_vertices.is_empty() {
-            ensure_first_person_vertex_buffer(
-                gpu,
-                &mut self.item_vertex_buffer,
-                &mut self.item_vertex_capacity,
-                &self.item_vertices,
-                "first-person item vertices",
-            );
-        }
-        if !self.item_glint_vertices.is_empty() {
-            ensure_first_person_vertex_buffer(
-                gpu,
-                &mut self.item_glint_vertex_buffer,
-                &mut self.item_glint_vertex_capacity,
-                &self.item_glint_vertices,
-                "first-person item glint vertices",
-            );
-        }
+        // The held item's lists also run while empty, so a big item's buffers shrink once it is
+        // put away (an empty list writes nothing).
+        ensure_first_person_vertex_buffer(
+            gpu,
+            &mut self.item_vertex_buffer,
+            &mut self.item_vertex_capacity,
+            &mut self.item_vertices,
+            "first-person item vertices",
+        );
+        ensure_first_person_vertex_buffer(
+            gpu,
+            &mut self.item_glint_vertex_buffer,
+            &mut self.item_glint_vertex_capacity,
+            &mut self.item_glint_vertices,
+            "first-person item glint vertices",
+        );
         if !self.arm_vertices.is_empty() {
             ensure_first_person_vertex_buffer(
                 gpu,
                 &mut self.arm_vertex_buffer,
                 &mut self.arm_vertex_capacity,
-                &self.arm_vertices,
+                &mut self.arm_vertices,
                 "first-person arm vertices",
             );
         }
@@ -3478,7 +3499,7 @@ impl RenderPhase for FirstPersonPhase {
                 gpu,
                 &mut self.map_background_vertex_buffer,
                 &mut self.map_background_vertex_capacity,
-                &self.map_background_vertices,
+                &mut self.map_background_vertices,
                 "first-person map background vertices",
             );
         }
@@ -3487,7 +3508,7 @@ impl RenderPhase for FirstPersonPhase {
                 gpu,
                 &mut self.map_vertex_buffer,
                 &mut self.map_vertex_capacity,
-                &self.map_vertices,
+                &mut self.map_vertices,
                 "first-person map vertices",
             );
         }
@@ -3496,7 +3517,7 @@ impl RenderPhase for FirstPersonPhase {
                 gpu,
                 &mut self.map_icon_vertex_buffer,
                 &mut self.map_icon_vertex_capacity,
-                &self.map_icon_vertices,
+                &mut self.map_icon_vertices,
                 "first-person map icon vertices",
             );
         }
@@ -5666,6 +5687,43 @@ mod tests {
                 .is_some_and(|map| map.rgba.is_none()),
             "a malformed image leaves the previous snapshot"
         );
+    }
+
+    /// The held item's vertex buffer and list grow to fit and shrink back once a big item (an
+    /// HD pack's, or a sealed one) is put away; vanilla's items never resize them.
+    #[test]
+    fn first_person_vertex_buffers_shrink_after_a_big_held_item() {
+        assert_eq!(first_person_vertex_capacity(1, 300), Some(300));
+        assert_eq!(first_person_vertex_capacity(300, 36), None, "small: kept");
+        assert_eq!(first_person_vertex_capacity(4096, 0), None);
+        assert_eq!(first_person_vertex_capacity(12_288, 3_073), None, "over a quarter");
+        assert_eq!(first_person_vertex_capacity(12_288, 300), Some(4096));
+        assert_eq!(first_person_vertex_capacity(12_288, 0), Some(4096));
+        assert_eq!(first_person_vertex_capacity(100_000, 5_000), Some(5_000));
+
+        let Ok(gpu) = Gpu::headless(4, 4, crate::context::GpuOptions::default()) else {
+            eprintln!("skip: no GPU adapter in this environment");
+            return;
+        };
+        let vertex = core::mem::size_of::<EntityVertex>() as u64;
+        let mut buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test vertices"),
+            size: vertex,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut capacity = 1;
+        let mut vertices = vec![EntityVertex::default(); 12_288];
+        ensure_first_person_vertex_buffer(&gpu, &mut buffer, &mut capacity, &mut vertices, "t");
+        assert_eq!((capacity, buffer.size()), (12_288, 12_288 * vertex));
+        // The big item is put away: a sword's worth of vertices, then none.
+        vertices.truncate(300);
+        ensure_first_person_vertex_buffer(&gpu, &mut buffer, &mut capacity, &mut vertices, "t");
+        assert_eq!((capacity, buffer.size()), (4096, 4096 * vertex));
+        assert!(vertices.capacity() < 12_288, "{}", vertices.capacity());
+        vertices.clear();
+        ensure_first_person_vertex_buffer(&gpu, &mut buffer, &mut capacity, &mut vertices, "t");
+        assert_eq!(capacity, 4096, "an empty frame keeps a small buffer");
     }
 
     #[test]
