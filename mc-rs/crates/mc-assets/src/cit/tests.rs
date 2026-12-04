@@ -601,7 +601,7 @@ fn a_rule_rejected_for_its_texture_compiles_no_regex() {
 fn every_regex_compile_of_a_load_is_charged_even_when_its_file_is_rejected() {
     // Each file's one regex is too big, so each file is rejected after a compile that did a
     // regex's worth of work. Ten of those spend this budget; the rest are refused uncompiled.
-    let mut budget = CompileBudget::new(10 * nbt::REGEX_SIZE_LIMIT);
+    let mut budget = CompileBudget::new(10 * regex::REGEX_SIZE_LIMIT);
     for i in 0..100 {
         let text = format!("items=diamond_sword\ntexture=t\nnbt.k=regex:\\\\w{{16}}x{i}\n");
         assert!(parse_one("optifine/cit/a.properties", &text, &mut budget).is_err());
@@ -685,14 +685,6 @@ fn the_memo_answers_what_a_full_search_does() {
     let answers = rules.memo.answers.lock().unwrap().len();
     assert_eq!(answers, 20, "one answer per distinct stack");
     // The same name in a new tag is the same stack; another name is not.
-    fn sword_with(tag: &NbtCompound) -> CitStack<'_> {
-        CitStack {
-            item: item("diamond_sword"),
-            damage: 0,
-            count: 1,
-            nbt: Some(tag),
-        }
-    }
     let (again, other) = (named("Sword"), named("Bow"));
     assert_eq!(
         file_of(&rules, rules.item_rule(&sword_with(&again))),
@@ -770,6 +762,128 @@ fn lookups_from_many_threads_agree_with_a_full_search() {
             });
         }
     });
+}
+
+fn sword_with(tag: &NbtCompound) -> CitStack<'_> {
+    CitStack {
+        item: item("diamond_sword"),
+        damage: 0,
+        count: 1,
+        nbt: Some(tag),
+    }
+}
+
+/// Two rules for every diamond sword: the better one tests the name with `test`, the other has
+/// no tests.
+fn rules_testing_the_name_with(test: &str) -> CitRules {
+    let costly = format!("items=diamond_sword\nweight=1\nnbt.display.Name={test}\ntexture=a\n");
+    CitRules::from_texts(&[
+        ("optifine/cit/a.properties", &costly),
+        (
+            "optifine/cit/b.properties",
+            "items=diamond_sword\ntexture=b\n",
+        ),
+    ])
+}
+
+// A regex too big for a DFA: the NFA engine is charged the text's length times the regex's
+// size, about 11,000 units per byte. A 500-character name fits in a lookup; 4,000 do not.
+const TOO_BIG_FOR_A_DFA: &str = "regex:.*[a-z]{800}9";
+
+#[test]
+fn a_lookup_that_runs_out_of_work_ends_without_a_rule() {
+    let rules = rules_testing_the_name_with(TOO_BIG_FOR_A_DFA);
+    // The costly test runs and fails; the next rule matches.
+    let short = named(&"a".repeat(500));
+    assert_eq!(
+        file_of(&rules, searched(&rules, &sword_with(&short))),
+        Some("optifine/cit/b.properties")
+    );
+    assert!(!rules.over_logged.load(Ordering::Relaxed));
+    // The costly test does not fit: the lookup ends there, without the rule that would match.
+    let long = named(&"a".repeat(4_000));
+    let candidates = rules.candidates(CitKind::Item, item("diamond_sword"));
+    let mut work = Work::lookup();
+    assert_eq!(
+        rules.search_within(candidates, &sword_with(&long), &mut work),
+        None
+    );
+    assert!(work.over());
+    // That answer is remembered like any other, and running out is logged once per load.
+    assert_eq!(rules.item_rule(&sword_with(&long)), None);
+    assert!(rules.over_logged.load(Ordering::Relaxed));
+    let key = rules.memo.key(CitKind::Item, &sword_with(&long));
+    assert_eq!(rules.memo.get(&key), Some(None));
+}
+
+#[test]
+fn a_negated_test_that_runs_out_of_work_does_not_pass() {
+    let rules = rules_testing_the_name_with(&format!("!{TOO_BIG_FOR_A_DFA}"));
+    let short = named("Sword");
+    assert_eq!(
+        file_of(&rules, searched(&rules, &sword_with(&short))),
+        Some("optifine/cit/a.properties")
+    );
+    let long = named(&"a".repeat(4_000));
+    assert_eq!(searched(&rules, &sword_with(&long)), None);
+}
+
+/// A heavy pack like those made for servers' custom items: 300 regex rules on one item, against
+/// a 200-character name and ten 300-character lore lines with colour codes. No rule matches, so
+/// the lookup tests every one.
+#[test]
+fn a_heavy_real_pack_uses_a_small_part_of_a_lookup() {
+    let mut files = Vec::new();
+    for i in 0..100 {
+        files.push((
+            format!("optifine/cit/name/n{i}.properties"),
+            format!("items=diamond_sword\nnbt.display.Name=regex:.*Hyperion Mk{i}.*\ntexture=n\n"),
+        ));
+        files.push((
+            format!("optifine/cit/coloured/c{i}.properties"),
+            format!(
+                "items=diamond_sword\ntexture=c\nnbt.display.Name=iregex:\
+                 (?:\u{a7}[0-9a-fk-or])*aspect of the (?:end|void) {i}(?: .*)?\n"
+            ),
+        ));
+        files.push((
+            format!("optifine/cit/lore/l{i}.properties"),
+            format!(
+                "items=diamond_sword\ntexture=l\nnbt.display.Lore.*=iregex:\
+                 .*(?:strength|crit damage): [+]{i}0[0-9] .*\n"
+            ),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let rules = CitRules::from_texts(&files);
+    assert_eq!(rules.rules().len(), 300);
+
+    let cycled =
+        |text: &str, chars: usize| -> String { text.chars().cycle().take(chars).collect() };
+    let name = cycled(
+        "\u{a7}d\u{a7}lHeroic Hyperion \u{a7}6\u{272a}\u{272a}\u{272a} \u{a7}c\u{278a} ",
+        200,
+    );
+    let line = cycled(
+        "\u{a7}7Strength: \u{a7}c+250 \u{a7}8(Gemstones +5) \u{a7}7Crit Damage: \u{a7}c+120% \
+         \u{a7}9(+20%) \u{a7}8[\u{a7}5\u{2741}\u{a7}8] \u{a7}7Ability: Wither Impact ",
+        300,
+    );
+    let mut display = NbtCompound::new();
+    display.insert("Name", Nbt::String(name));
+    display.insert("Lore", Nbt::list(vec![Nbt::String(line); 10]));
+    let mut tag = NbtCompound::new();
+    tag.insert("display", Nbt::Compound(display));
+
+    let stack = sword_with(&tag);
+    let mut work = Work::lookup();
+    let candidates = rules.candidates(CitKind::Item, stack.item);
+    assert_eq!(rules.search_within(candidates, &stack, &mut work), None);
+    let used = work::LOOKUP - work.left();
+    assert!(used < work::LOOKUP / 8, "{used} units of {}", work::LOOKUP);
 }
 
 /// A folder pack in a temporary directory holding `files` under `assets/minecraft/`.

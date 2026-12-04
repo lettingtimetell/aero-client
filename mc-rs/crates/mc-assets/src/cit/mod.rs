@@ -18,10 +18,13 @@
 
 mod glob;
 mod nbt;
+mod regex;
+mod work;
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use mc_data::ItemId;
@@ -29,8 +32,9 @@ use mc_nbt::{Nbt, NbtCompound};
 
 use crate::{ResourceLocation, ResourceManager};
 
-use nbt::CompileBudget;
 pub use nbt::NbtRule;
+use regex::CompileBudget;
+use work::Work;
 
 /// Where rule files are looked for, under `assets/minecraft/`.
 pub const RULE_DIRS: [&str; 2] = ["mcpatcher/cit/", "optifine/cit/"];
@@ -129,9 +133,25 @@ impl CitRule {
             .or(self.model.as_ref())
     }
 
-    /// Whether every test passes for `stack`. The item list is checked by the caller's index.
+    /// Whether every test passes for `stack`, within a whole lookup's work. The item list is
+    /// checked by the caller's index.
     #[must_use]
     pub fn matches(&self, stack: &CitStack<'_>) -> bool {
+        self.matches_within(stack, &mut Work::lookup())
+    }
+
+    /// [`CitRule::matches`], charging `work`. A rule whose tests do not fit in it does not match.
+    fn matches_within(&self, stack: &CitStack<'_>, work: &mut Work) -> bool {
+        let ranges = |test: Option<&Vec<(i64, i64)>>| test.map_or(0, Vec::len) as u64;
+        let damage_ranges = match &self.damage {
+            Some(DamageTest::Values(ranges) | DamageTest::Percent(ranges)) => Some(ranges),
+            None => None,
+        };
+        if !work.charge(
+            work::STEP + (ranges(damage_ranges) + ranges(self.stack_size.as_ref())) * work::RANGE,
+        ) {
+            return false;
+        }
         if self.off_hand_only || (self.nonzero_damage && stack.damage == 0) {
             return false;
         }
@@ -159,49 +179,71 @@ impl CitRule {
                 return false;
             }
         }
-        if !self.enchantments_match(stack) {
+        if !self.enchantments_match(stack, work) {
             return false;
         }
-        self.nbt.iter().all(|rule| rule.matches(stack.nbt))
+        self.nbt
+            .iter()
+            .all(|rule| rule.matches_within(stack.nbt, work))
     }
 
     /// Whether `stack`'s enchantments pass the rule's enchantment tests. With `enchantments`,
     /// one of the listed enchantments must be on it, at a level `enchantmentLevels` accepts if
     /// that is given too; with `enchantmentLevels` alone, the levels of all its enchantments
-    /// together. A stack with no enchantments passes no enchantment test.
-    fn enchantments_match(&self, stack: &CitStack<'_>) -> bool {
+    /// together. A stack with no enchantments passes no enchantment test. Each entry read is
+    /// charged to `work`.
+    fn enchantments_match(&self, stack: &CitStack<'_>, work: &mut Work) -> bool {
         let accepts = |ranges: &Option<Vec<(i64, i64)>>, value: i64| {
             ranges
                 .as_ref()
                 .is_none_or(|ranges| in_ranges(ranges, value))
         };
-        match (&self.enchantment_ids, &self.enchantment_levels) {
-            (None, None) => true,
-            (Some(ids), levels) => enchantments(stack.nbt).any(|(id, level)| {
-                in_ranges(ids, i64::from(id)) && accepts(levels, i64::from(level))
-            }),
-            (None, Some(levels)) => {
-                let mut found = false;
-                let mut total = 0_i64;
-                for (_, level) in enchantments(stack.nbt) {
+        if self.enchantment_ids.is_none() && self.enchantment_levels.is_none() {
+            return true;
+        }
+        let per_entry = work::ENCHANTMENT
+            + (self.enchantment_ids.as_ref().map_or(0, Vec::len) as u64) * work::RANGE;
+        let mut found = false;
+        let mut total = 0_i64;
+        for entry in enchantments(stack.nbt) {
+            if !work.charge(per_entry) {
+                return false;
+            }
+            let Some((id, level)) = entry else {
+                continue;
+            };
+            match &self.enchantment_ids {
+                Some(ids) => {
+                    if in_ranges(ids, i64::from(id))
+                        && accepts(&self.enchantment_levels, i64::from(level))
+                    {
+                        return true;
+                    }
+                }
+                None => {
                     found = true;
                     total += i64::from(level);
                 }
-                found && in_ranges(levels, total)
             }
         }
+        // With `enchantmentLevels` alone, the levels of all of them together.
+        let levels = self.enchantment_levels.as_ref().map_or(0, Vec::len) as u64;
+        self.enchantment_ids.is_none()
+            && found
+            && work.charge(levels * work::RANGE)
+            && accepts(&self.enchantment_levels, total)
     }
 }
 
-/// The `(id, level)` of each enchantment in a stack's `ench` (or an enchanted book's
-/// `StoredEnchantments`) list.
-fn enchantments(nbt: Option<&NbtCompound>) -> impl Iterator<Item = (i16, i16)> + '_ {
+/// The `(id, level)` of each entry in a stack's `ench` (or an enchanted book's
+/// `StoredEnchantments`) list; `None` for an entry without both.
+fn enchantments(nbt: Option<&NbtCompound>) -> impl Iterator<Item = Option<(i16, i16)>> + '_ {
     let list = nbt.and_then(|nbt| {
         nbt.get("ench")
             .or_else(|| nbt.get("StoredEnchantments"))
             .and_then(Nbt::as_list)
     });
-    list.into_iter().flatten().filter_map(|entry| {
+    list.into_iter().flatten().map(|entry| {
         let entry = entry.as_compound()?;
         let id = entry.get("id")?.as_primitive_i16()?;
         let level = entry.get("lvl")?.as_primitive_i16()?;
@@ -308,6 +350,8 @@ pub struct CitRules {
     armor_index: Vec<Vec<u32>>,
     /// The rule each recently looked-up stack got.
     memo: Memo,
+    /// Whether a lookup has run out of work since the rules were loaded, which is logged once.
+    over_logged: AtomicBool,
 }
 
 /// The most stacks [`Memo`] holds an answer for. When it is full it forgets them all.
@@ -609,12 +653,37 @@ impl CitRules {
         answer
     }
 
-    /// [`CitRules::best`] without the memo: the first of `candidates` that `stack` passes.
+    /// [`CitRules::best`] without the memo: the first of `candidates` that `stack` passes, within
+    /// one lookup's work.
     fn search(&self, candidates: &[u32], stack: &CitStack<'_>) -> Option<u32> {
-        candidates
-            .iter()
-            .copied()
-            .find(|&index| self.rules[index as usize].matches(stack))
+        let mut work = Work::lookup();
+        let found = self.search_within(candidates, stack, &mut work);
+        if work.over() && !self.over_logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                item = stack.item.0,
+                "custom item textures: matching a stack against the packs' rules ran out of time; \
+                 it is drawn as if no rule matched it (logged once per load)"
+            );
+        }
+        found
+    }
+
+    /// The first of `candidates` that `stack` passes, charging `work`; none once it runs out.
+    fn search_within(
+        &self,
+        candidates: &[u32],
+        stack: &CitStack<'_>,
+        work: &mut Work,
+    ) -> Option<u32> {
+        for &index in candidates {
+            if self.rules[index as usize].matches_within(stack, work) {
+                return Some(index);
+            }
+            if work.over() {
+                return None;
+            }
+        }
+        None
     }
 
     /// The item rule that retextures `stack`, if any.

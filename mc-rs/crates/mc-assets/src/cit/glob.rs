@@ -12,6 +12,8 @@
 //! standard library's substring search; one with `?` with a bit-parallel scan (shift-and) that
 //! follows every position of the piece at once.
 
+use super::work;
+
 /// The longest pattern accepted, in characters. Real patterns are a few dozen; this keeps the
 /// scan for a piece with `?` to at most four machine words per character of text.
 pub(crate) const MAX_PATTERN_CHARS: usize = 256;
@@ -31,6 +33,10 @@ pub(crate) struct Glob {
     tail: Option<Piece>,
     /// The pieces between, found in order.
     middle: Vec<Piece>,
+    /// What a match costs besides reading the text, in lookup work units.
+    setup: u64,
+    /// What a match costs per byte of text, lowercasing aside.
+    per_byte: u64,
 }
 
 /// A run of literal characters and `?`s.
@@ -81,19 +87,43 @@ impl Glob {
                 head: pieces.pop(),
                 tail: None,
                 middle: Vec::new(),
+                setup: 0,
+                per_byte: work::GLOB_BYTE,
             });
         }
         let tail = pieces.pop().filter(|piece| piece.len > 0);
         let mut pieces = pieces.into_iter();
         let head = pieces.next().filter(|piece| piece.len > 0);
-        let middle = pieces.filter(|piece| piece.len > 0).collect();
+        let middle: Vec<Piece> = pieces.filter(|piece| piece.len > 0).collect();
+        // A piece between stars with a `?` is scanned for bit by bit, after a setup per
+        // character; the others are found by the standard library.
+        let mut setup = 0;
+        let mut per_byte = work::GLOB_BYTE;
+        for piece in middle.iter().filter(|piece| piece.has_wildcard()) {
+            setup += piece.len as u64 * work::GLOB_SETUP_CHAR;
+            per_byte = per_byte.max(work::GLOB_WILD_STEP * piece.scan_steps());
+        }
         Ok(Glob {
             fold,
             star: true,
             head,
             tail,
             middle,
+            setup,
+            per_byte,
         })
+    }
+
+    /// What matching `text` may cost, in lookup work units.
+    pub(crate) fn cost(&self, text: &str) -> u64 {
+        let bytes = text.len() as u64;
+        let lower = if self.fold {
+            let non_ascii = text.bytes().filter(|byte| !byte.is_ascii()).count() as u64;
+            bytes * work::LOWER_BYTE + non_ascii * work::LOWER_NON_ASCII_BYTE
+        } else {
+            0
+        };
+        work::TEXT + self.setup + bytes * self.per_byte + lower
     }
 
     /// Whether the whole of `text` matches.
@@ -144,6 +174,26 @@ impl Piece {
         self.len += 1;
     }
 
+    fn has_wildcard(&self) -> bool {
+        self.wild != [0; WORDS]
+    }
+
+    /// What scanning for this piece takes per character of text: a step per machine word of the
+    /// piece, and one per step of the binary search among its different literal characters.
+    fn scan_steps(&self) -> u64 {
+        let mut literals: Vec<char> = self
+            .text
+            .chars()
+            .enumerate()
+            .filter(|&(index, _)| !self.is_wild(index))
+            .map(|(_, c)| c)
+            .collect();
+        literals.sort_unstable();
+        literals.dedup();
+        let search = usize::BITS - literals.len().leading_zeros();
+        (self.len.div_ceil(64) + search as usize) as u64
+    }
+
     fn is_wild(&self, index: usize) -> bool {
         (self.wild[index / 64] >> (index % 64)) & 1 != 0
     }
@@ -176,24 +226,27 @@ impl Piece {
 
     /// The leftmost place this piece occurs in `text`: the byte offset just after it.
     fn find(&self, text: &str) -> Option<usize> {
-        if self.wild == [0; WORDS] {
+        if !self.has_wildcard() {
             return text.find(&self.text).map(|at| at + self.text.len());
         }
         // For each literal character of the piece, the positions it may stand at: its own and
         // every wildcard's. Any other character may stand only at the wildcards.
+        let mut literals: Vec<(char, usize)> = self
+            .text
+            .chars()
+            .enumerate()
+            .filter(|&(index, _)| !self.is_wild(index))
+            .map(|(index, c)| (c, index))
+            .collect();
+        literals.sort_unstable();
         let mut masks: Vec<(char, [u64; WORDS])> = Vec::new();
-        for (index, c) in self.text.chars().enumerate() {
-            if self.is_wild(index) {
-                continue;
+        for (c, index) in literals {
+            if masks.last().is_none_or(|(last, _)| *last != c) {
+                masks.push((c, self.wild));
             }
-            let at = match masks.binary_search_by_key(&c, |(key, _)| *key) {
-                Ok(at) => at,
-                Err(at) => {
-                    masks.insert(at, (c, self.wild));
-                    at
-                }
-            };
-            masks[at].1[index / 64] |= 1 << (index % 64);
+            if let Some((_, mask)) = masks.last_mut() {
+                mask[index / 64] |= 1 << (index % 64);
+            }
         }
         // Bit i of `state` is set while the text read so far ends with the piece's first i + 1
         // characters.

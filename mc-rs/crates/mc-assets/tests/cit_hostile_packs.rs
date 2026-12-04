@@ -237,7 +237,8 @@ fn near_limit_regexes_stay_within_the_load_budget() {
 
 /// The longest strings an item tag holds against the longest patterns, each test passing only
 /// at the end of its text: a backtracking matcher took one step per pattern character per text
-/// character, for every test of the rule.
+/// character, for every test of the rule. Now matching is linear, and a lookup's work is bounded
+/// on top of that: on the longest strings, a rule's 32 such tests are more than it may do.
 #[test]
 fn wildcard_tests_on_the_longest_strings_stay_linear() {
     let pattern = format!("*{}b*", "a?".repeat(126));
@@ -263,23 +264,29 @@ fn wildcard_tests_on_the_longest_strings_stay_linear() {
         "the rule with a 302-character pattern is skipped"
     );
 
-    let long = format!("{}b", "a".repeat(65_534));
-    let mut tag = NbtCompound::new();
-    for test in 0..32 {
-        tag.insert(format!("k{test}"), Nbt::String(long.clone()));
+    let tag_of = |chars: usize| {
+        let long = format!("{}b", "a".repeat(chars - 1));
+        let mut tag = NbtCompound::new();
+        for test in 0..32 {
+            tag.insert(format!("k{test}"), Nbt::String(long.clone()));
+        }
+        tag
+    };
+    for (chars, expected) in [(8_192, Some("optifine/cit/ok.properties")), (65_535, None)] {
+        let tag = tag_of(chars);
+        let started = Instant::now();
+        let chosen = rules.item_rule(&sword(Some(&tag)));
+        let seconds = started.elapsed().as_secs_f64();
+        eprintln!(
+            "32 wildcard tests on {chars}-character strings: {:.1} ms",
+            seconds * 1e3
+        );
+        assert_eq!(
+            chosen.map(|index| rules.rule(index).file.as_str()),
+            expected
+        );
+        assert!(seconds < 2.0, "{seconds} s");
     }
-    let started = Instant::now();
-    let chosen = rules.item_rule(&sword(Some(&tag)));
-    let seconds = started.elapsed().as_secs_f64();
-    eprintln!(
-        "32 wildcard tests on 65,535-character strings: {:.1} ms",
-        seconds * 1e3
-    );
-    assert_eq!(
-        chosen.map(|index| rules.rule(index).file.as_str()),
-        Some("optifine/cit/ok.properties")
-    );
-    assert!(seconds < 2.0, "{seconds} s");
 }
 
 /// 500 files whose four regexes all fail (too big), each costing a compile before the file was
@@ -422,7 +429,7 @@ fn a_model_rule_for_every_item_bakes_its_model_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lookups: a stack drawn every frame is matched once.
+// Lookups: a stack drawn every frame is matched once, within a bounded amount of work.
 
 /// 300 regex rules for one item, none matching the stack: each frame drew every stack through
 /// all 300 regexes.
@@ -461,4 +468,38 @@ fn a_stack_drawn_every_frame_is_matched_against_the_rules_once() {
         again * 1e6
     );
     assert!(again * 20.0 < first, "{again} s per remembered lookup");
+}
+
+/// 300 regexes too big for a DFA, against a long name: the NFA engine reads the name once per
+/// state of the regex, and one new stack took seconds to match (minutes for the most such rules
+/// a pack could load, on the longest name). Now each lookup has a bounded amount of work: once
+/// that is spent the lookup ends, without a rule, even the plain rule after the regexes.
+#[test]
+fn matching_a_new_stack_against_slow_regexes_is_bounded() {
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png()).with(
+        "optifine/cit/z.properties",
+        "items=diamond_sword\ntexture=t\n",
+    );
+    for i in 0..300 {
+        pack = pack.with(
+            &format!("optifine/cit/r{i:03}.properties"),
+            format!("items=diamond_sword\nnbt.display.Name=regex:.*[a-z]{{800}}{i}\ntexture=t\n"),
+        );
+    }
+    let (rules, _, _) = load(pack);
+    assert_eq!(rules.rules().len(), 301);
+    let mut display = NbtCompound::new();
+    display.insert("Name", Nbt::String("a".repeat(1_500)));
+    let mut tag = NbtCompound::new();
+    tag.insert("display", Nbt::Compound(display));
+
+    let started = Instant::now();
+    let chosen = rules.item_rule(&sword(Some(&tag)));
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "300 slow regex rules on a 1,500-character name: {:.1} ms",
+        seconds * 1e3
+    );
+    assert_eq!(chosen, None, "the lookup ends before the plain rule");
+    assert!(seconds < 2.0, "{seconds} s");
 }

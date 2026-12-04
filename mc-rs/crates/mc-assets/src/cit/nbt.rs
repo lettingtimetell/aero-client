@@ -8,71 +8,23 @@
 //! another prefix (`raw:pattern:`), tests the tag's text form instead: vanilla's
 //! `NBTBase.toString()`, so a whole compound or list can be matched at once.
 //!
-//! Regexes come from resource packs, which servers can push. Each one may use at most
-//! [`REGEX_SIZE_LIMIT`] of heap, and all the regexes of one load share a [`CompileBudget`].
+//! Regexes ([`Regex`]) come from resource packs, which servers can push, and are compiled within
+//! a [`CompileBudget`] per load.
+//!
+//! Each step along a test's path and each text test is charged to the lookup's [`Work`]. A test
+//! cut short by it fails, negated or not.
+
+use std::borrow::Cow;
 
 use mc_nbt::{Nbt, NbtCompound};
-use regex_automata::meta::Regex;
 
 use super::glob::Glob;
-
-/// The most heap one compiled regex may use. A single `\w` (Unicode) costs about 18 KiB, so this
-/// still fits three of them.
-pub(crate) const REGEX_SIZE_LIMIT: usize = 64 * 1024;
-
-/// What the regexes of one load may cost together: each compiled regex's heap and about as much
-/// again for the search cache it keeps, and [`REGEX_SIZE_LIMIT`] for each compile that failed
-/// on its size (work done for nothing). A typical rule regex costs 4 to 8 KiB of it.
-pub(crate) const REGEX_BUDGET: usize = 32 * 1024 * 1024;
-
-/// Charged on top of a regex's own heap: its shared parts and an empty search cache.
-const REGEX_OVERHEAD: usize = 2 * 1024;
+use super::regex::{CompileBudget, Regex};
+use super::work::{self, Work};
 
 /// How many levels of nesting a `raw:` test prints. Printing recurses once per level, so a tag
 /// nested deeper (vanilla reads up to 512) matches no `raw:` test rather than using up the stack.
 const MAX_RAW_DEPTH: usize = 64;
-
-/// What compiling the `regex:`/`iregex:` tests of one load may still cost.
-///
-/// One budget is shared by every rule file of a load, so a file rejected after its regexes
-/// compiled still counts. Once it is spent, further regex tests are refused, which skips their
-/// rules; the loader logs that once.
-#[derive(Debug)]
-pub(crate) struct CompileBudget {
-    left: usize,
-    refused: usize,
-}
-
-impl Default for CompileBudget {
-    fn default() -> Self {
-        CompileBudget::new(REGEX_BUDGET)
-    }
-}
-
-impl CompileBudget {
-    /// A budget of `bytes`.
-    pub(crate) fn new(bytes: usize) -> CompileBudget {
-        CompileBudget {
-            left: bytes,
-            refused: 0,
-        }
-    }
-
-    /// How many regex tests were refused because the budget was spent.
-    pub(crate) fn refused(&self) -> usize {
-        self.refused
-    }
-
-    /// What is left of the budget.
-    #[cfg(test)]
-    pub(crate) fn left(&self) -> usize {
-        self.left
-    }
-
-    fn charge(&mut self, bytes: usize) {
-        self.left = self.left.saturating_sub(bytes);
-    }
-}
 
 /// One compiled `nbt.` rule.
 #[derive(Debug, Clone)]
@@ -131,9 +83,9 @@ impl NbtRule {
         } else if let Some(rest) = value.strip_prefix("ipattern:") {
             ValueTest::Wildcard(Glob::new(rest, true)?)
         } else if let Some(rest) = value.strip_prefix("regex:") {
-            ValueTest::Regex(compile_regex(rest, false, budget)?)
+            ValueTest::Regex(Regex::compile(rest, false, budget)?)
         } else if let Some(rest) = value.strip_prefix("iregex:") {
-            ValueTest::Regex(compile_regex(rest, true, budget)?)
+            ValueTest::Regex(Regex::compile(rest, true, budget)?)
         } else if let Some(rest) = value.strip_prefix("range:") {
             ValueTest::Range(
                 super::parse_ranges(rest, i64::from(u16::MAX))
@@ -156,22 +108,29 @@ impl NbtRule {
         })
     }
 
-    /// Whether `root` (the stack's tag, `None` for a stack without one) passes.
+    /// Whether `root` (the stack's tag, `None` for a stack without one) passes, within a whole
+    /// lookup's work.
     #[must_use]
     pub fn matches(&self, root: Option<&NbtCompound>) -> bool {
+        self.matches_within(root, &mut Work::lookup())
+    }
+
+    /// [`NbtRule::matches`], charging `work`. A test cut short by it fails, negated or not.
+    pub(crate) fn matches_within(&self, root: Option<&NbtCompound>, work: &mut Work) -> bool {
         let found = match &self.test {
             ValueTest::Exists(want) => {
-                let exists = root
-                    .is_some_and(|root| any_at(&self.path, Node::Compound(root), &mut |_| true));
+                let exists = root.is_some_and(|root| {
+                    any_at(&self.path, Node::Compound(root), work, &mut |_, _| true)
+                });
                 exists == *want
             }
             _ => root.is_some_and(|root| {
-                any_at(&self.path, Node::Compound(root), &mut |tag| {
-                    self.test.check(tag, self.raw)
+                any_at(&self.path, Node::Compound(root), work, &mut |tag, work| {
+                    self.test.check(tag, self.raw, work)
                 })
             }),
         };
-        found != self.negate
+        !work.over() && found != self.negate
     }
 }
 
@@ -183,11 +142,20 @@ enum Node<'a> {
 }
 
 /// Whether any tag reached by `path` from `node` passes `test`. `*` branches; a list's `count`
-/// step yields its size as an int.
-fn any_at(path: &[String], node: Node<'_>, test: &mut dyn FnMut(&Nbt) -> bool) -> bool {
+/// step yields its size as an int. Each tag reached and each key or index read is charged to
+/// `work`.
+fn any_at(
+    path: &[String],
+    node: Node<'_>,
+    work: &mut Work,
+    test: &mut dyn FnMut(&Nbt, &mut Work) -> bool,
+) -> bool {
+    if !work.charge(work::STEP) {
+        return false;
+    }
     let Some((step, rest)) = path.split_first() else {
         return match node {
-            Node::Tag(tag) => test(tag),
+            Node::Tag(tag) => test(tag, work),
             Node::Compound(_) => false,
         };
     };
@@ -200,38 +168,48 @@ fn any_at(path: &[String], node: Node<'_>, test: &mut dyn FnMut(&Nbt) -> bool) -
             return compound
                 .as_slice()
                 .iter()
-                .any(|(_, tag)| any_at(rest, Node::Tag(tag), test));
+                .any(|(_, tag)| any_at(rest, Node::Tag(tag), work, test));
         }
-        return compound
-            .get(step)
-            .is_some_and(|tag| any_at(rest, Node::Tag(tag), test));
+        return work.charge(work::KEY + step.len() as u64 * work::KEY_BYTE)
+            && compound
+                .get(step)
+                .is_some_and(|tag| any_at(rest, Node::Tag(tag), work, test));
     }
     let Node::Tag(tag) = node else {
         return false;
     };
     if let Some(list) = tag.as_list() {
         if step == "*" {
-            return list.iter().any(|item| any_at(rest, Node::Tag(item), test));
+            return list
+                .iter()
+                .any(|item| any_at(rest, Node::Tag(item), work, test));
         }
         if step == "count" && rest.is_empty() {
-            return test(&Nbt::Int(i32::try_from(list.len()).unwrap_or(i32::MAX)));
+            return test(
+                &Nbt::Int(i32::try_from(list.len()).unwrap_or(i32::MAX)),
+                work,
+            );
         }
-        return step
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| list.get(index))
-            .is_some_and(|item| any_at(rest, Node::Tag(item), test));
+        return work.charge(step.len() as u64 * work::KEY_BYTE)
+            && step
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| list.get(index))
+                .is_some_and(|item| any_at(rest, Node::Tag(item), work, test));
     }
     if let Some(values) = tag.as_ints() {
+        if !work.charge(step.len() as u64 * work::KEY_BYTE) {
+            return false;
+        }
         let index = step.parse::<usize>().ok();
+        let mut one =
+            |value: i32, work: &mut Work| work.charge(work::STEP) && test(&Nbt::Int(value), work);
         return match (step.as_str(), index) {
             ("count", _) if rest.is_empty() => {
-                test(&Nbt::Int(i32::try_from(values.len()).unwrap_or(i32::MAX)))
+                one(i32::try_from(values.len()).unwrap_or(i32::MAX), work)
             }
-            ("*", _) if rest.is_empty() => values.iter().any(|v| test(&Nbt::Int(*v))),
-            (_, Some(index)) if rest.is_empty() => {
-                values.get(index).is_some_and(|v| test(&Nbt::Int(*v)))
-            }
+            ("*", _) if rest.is_empty() => values.iter().any(|v| one(*v, work)),
+            (_, Some(index)) if rest.is_empty() => values.get(index).is_some_and(|v| one(*v, work)),
             _ => false,
         };
     }
@@ -240,66 +218,104 @@ fn any_at(path: &[String], node: Node<'_>, test: &mut dyn FnMut(&Nbt) -> bool) -
 
 impl ValueTest {
     /// Whether `tag` passes. With `raw`, the text tests (plain, wildcard, regex) see the tag's
-    /// text form; `range:` and `exists:` test the value either way.
-    fn check(&self, tag: &Nbt, raw: bool) -> bool {
+    /// text form; `range:` and `exists:` test the value either way. The text tests charge
+    /// `work` for what they read.
+    fn check(&self, tag: &Nbt, raw: bool, work: &mut Work) -> bool {
         match self {
-            ValueTest::Exact(want) if raw => raw_text(tag).is_some_and(|text| text == *want),
+            ValueTest::Exact(want) if raw => raw_text(tag, work).is_some_and(|text| text == *want),
             ValueTest::Exact(want) => match tag {
-                Nbt::String(text) => text == want,
-                _ => numeric(tag).is_some_and(|value| exact_number(want, value)),
+                Nbt::String(text) => {
+                    // Only strings of the same length are compared byte by byte.
+                    (text.len() != want.len()
+                        || work.charge(work::TEXT + want.len() as u64 / 8 * work::COMPARE_BYTE))
+                        && text == want
+                }
+                _ => numeric(tag).is_some_and(|value| {
+                    work.charge(want.len() as u64 * work::COMPARE_BYTE) && exact_number(want, value)
+                }),
             },
-            ValueTest::Wildcard(glob) => text_of(tag, raw, |text| glob.matches(text)),
-            ValueTest::Regex(regex) => text_of(tag, raw, |text| regex.is_match(text)),
-            ValueTest::Range(ranges) => integer(tag)
-                .is_some_and(|value| ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&value))),
+            ValueTest::Wildcard(glob) => text_of(tag, raw, work)
+                .is_some_and(|text| work.charge(glob.cost(&text)) && glob.matches(&text)),
+            ValueTest::Regex(regex) => {
+                text_of(tag, raw, work).is_some_and(|text| regex.is_match(&text, work))
+            }
+            ValueTest::Range(ranges) => integer(tag).is_some_and(|value| {
+                work.charge(ranges.len() as u64 * work::RANGE)
+                    && ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&value))
+            }),
             ValueTest::Exists(_) => true,
         }
     }
 }
 
-/// `test` on the text a wildcard or regex sees: with `raw`, the tag's text form; otherwise a
-/// string as written, or a number as Java prints it (no type suffix).
-fn text_of(tag: &Nbt, raw: bool, test: impl Fn(&str) -> bool) -> bool {
+/// The text a wildcard or regex sees: with `raw`, the tag's text form; otherwise a string as
+/// written, or a number as Java prints it (no type suffix).
+fn text_of<'a>(tag: &'a Nbt, raw: bool, work: &mut Work) -> Option<Cow<'a, str>> {
     if raw {
-        return raw_text(tag).is_some_and(|text| test(&text));
+        return raw_text(tag, work).map(Cow::Owned);
     }
     match tag {
-        Nbt::String(text) => test(text),
+        Nbt::String(text) => Some(Cow::Borrowed(text)),
         // The text form is Java's `Float.toString`/`Double.toString` and a type letter.
-        Nbt::Float(_) | Nbt::Double(_) => {
-            let text = tag.to_string();
-            test(&text[..text.len() - 1])
-        }
-        _ => integer(tag).is_some_and(|value| test(&value.to_string())),
+        Nbt::Float(_) | Nbt::Double(_) => work.charge(work::FLOAT).then(|| {
+            let mut text = tag.to_string();
+            text.pop();
+            Cow::Owned(text)
+        }),
+        _ => integer(tag).map(|value| Cow::Owned(value.to_string())),
     }
 }
 
-/// The tag's text form, as vanilla's `NBTBase.toString()` prints it; `None` for a tag nested
-/// more than [`MAX_RAW_DEPTH`] levels deep.
-fn raw_text(tag: &Nbt) -> Option<String> {
-    (!nested_deeper_than(tag, MAX_RAW_DEPTH)).then(|| tag.to_string())
-}
-
-/// Whether `tag` nests more than `limit` levels deep (a tag that holds no others is one
-/// level), found without recursion.
-fn nested_deeper_than(tag: &Nbt, limit: usize) -> bool {
-    let mut pending = vec![(tag, 1)];
-    while let Some((tag, depth)) = pending.pop() {
-        if depth > limit {
-            return true;
-        }
+/// The tag's text form, as vanilla's `NBTBase.toString()` prints it, charged to `work` before it
+/// is printed; `None` for a tag nested more than [`MAX_RAW_DEPTH`] levels deep (found without
+/// recursion) or one that costs more than is left.
+fn raw_text(tag: &Nbt, work: &mut Work) -> Option<String> {
+    /// The tags still to visit in one list or compound.
+    enum Below<'a> {
+        List(std::slice::Iter<'a, Nbt>),
+        Compound(std::slice::Iter<'a, (String, Nbt)>),
+    }
+    /// Charges printing `tag`, stored under a key of `key` bytes, without what it holds.
+    fn charge(tag: &Nbt, key: usize, work: &mut Work) -> bool {
+        // Every printed byte but the punctuation and short numbers: strings, keys and the
+        // elements of an int array (up to 11 characters each).
+        let (unit, bytes) = match tag {
+            Nbt::String(text) => (work::RAW_TAG, text.len()),
+            Nbt::IntArray(values) => (work::RAW_TAG, values.len() * 12),
+            Nbt::Float(_) | Nbt::Double(_) => (work::FLOAT, 0),
+            _ => (work::RAW_TAG, 0),
+        };
+        work.charge(unit + (key + bytes) as u64 * work::RAW_BYTE)
+    }
+    fn below(tag: &Nbt) -> Option<Below<'_>> {
         if let Some(items) = tag.as_list() {
-            pending.extend(items.iter().map(|item| (item, depth + 1)));
-        } else if let Some(compound) = tag.as_compound() {
-            pending.extend(
-                compound
-                    .as_slice()
-                    .iter()
-                    .map(|(_, value)| (value, depth + 1)),
-            );
+            return Some(Below::List(items.iter()));
         }
+        tag.as_compound()
+            .map(|compound| Below::Compound(compound.as_slice().iter()))
     }
-    false
+
+    if !charge(tag, 0, work) {
+        return None;
+    }
+    // One entry per open list or compound, outermost first: never more than the depth limit.
+    let mut open: Vec<Below<'_>> = below(tag).into_iter().collect();
+    while let Some(last) = open.last_mut() {
+        let next = match last {
+            Below::List(items) => items.next().map(|item| (item, 0)),
+            Below::Compound(entries) => entries.next().map(|(key, value)| (value, key.len())),
+        };
+        let Some((item, key)) = next else {
+            open.pop();
+            continue;
+        };
+        // `item` is one level below the last open list or compound.
+        if open.len() + 1 > MAX_RAW_DEPTH || !charge(item, key, work) {
+            return None;
+        }
+        open.extend(below(item));
+    }
+    Some(tag.to_string())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -347,45 +363,6 @@ fn exact_number(want: &str, value: Number) -> bool {
             .trim_end_matches(['f', 'F', 'd', 'D'])
             .parse::<f64>()
             .is_ok_and(|w| (w - value).abs() <= f64::EPSILON * w.abs().max(1.0)),
-    }
-}
-
-/// Compile a `regex:` (or, with `fold`, `iregex:`) value, anchored to the whole string, and
-/// charge it to `budget`. Only the `regex` crate's linear-time NFA engine searches: the DFAs and
-/// the backtracker are off whatever crate features other dependencies turn on, so a regex costs
-/// what [`Regex::memory_usage`] reports plus a search cache no bigger than that.
-fn compile_regex(source: &str, fold: bool, budget: &mut CompileBudget) -> Result<Regex, String> {
-    if budget.left < REGEX_SIZE_LIMIT {
-        budget.refused += 1;
-        return Err("the pack's regex budget is spent".into());
-    }
-    let built = Regex::builder()
-        .syntax(regex_automata::util::syntax::Config::new().case_insensitive(fold))
-        .configure(
-            Regex::config()
-                .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
-                .hybrid(false)
-                .dfa(false)
-                .onepass(false)
-                .backtrack(false),
-        )
-        .build(&format!("^(?:{source})$"));
-    match built {
-        Ok(regex) => {
-            // Its heap, and about as much again for the cache a search keeps.
-            budget.charge(2 * regex.memory_usage() + REGEX_OVERHEAD);
-            Ok(regex)
-        }
-        Err(error) => {
-            // A compile that hit the size limit did that much work for nothing; a syntax error
-            // stops early.
-            budget.charge(if error.size_limit().is_some() {
-                REGEX_SIZE_LIMIT
-            } else {
-                source.len() + REGEX_OVERHEAD
-            });
-            Err(format!("regex {source:?} not supported: {error}"))
-        }
     }
 }
 
@@ -569,6 +546,24 @@ mod tests {
         assert!(rule("ench.*.id", "16").matches(Some(&stack)));
         assert!(rule("ench.0.lvl", "range:4-").matches(Some(&stack)));
         assert!(rule("RepairCost", "pattern:?").matches(Some(&stack)));
+    }
+
+    #[test]
+    fn a_test_cut_short_by_its_lookup_fails_negated_or_not() {
+        let stack = named("My Sword");
+        for value in ["regex:My.*", "!regex:Axe.*", "pattern:My*", "!exists:false"] {
+            let rule = rule("display.Name", value);
+            assert!(rule.matches(Some(&stack)), "{value}");
+            // Room for the first step of the path, not for the key lookup after it.
+            let mut work = Work::new(work::STEP + 1);
+            assert!(!rule.matches_within(Some(&stack), &mut work), "{value}");
+            assert!(work.over());
+        }
+        // A test like a real pack's uses a small part of a lookup.
+        let mut work = Work::lookup();
+        let lore = rule("display.Lore.*", "regex:.*second.*");
+        assert!(lore.matches_within(Some(&stack), &mut work));
+        assert!(work::LOOKUP - work.left() < work::LOOKUP / 1000);
     }
 
     #[test]
