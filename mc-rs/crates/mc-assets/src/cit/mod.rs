@@ -529,7 +529,7 @@ impl CitRules {
         out
     }
 
-    /// Sort each kind's candidates best first: weight, then pack priority, then file order.
+    /// Sort each kind's candidates best first ([`rank`]).
     fn build_index(&mut self) {
         let rules = &self.rules;
         let order = |a: &u32, b: &u32| rank(&rules[*a as usize], &rules[*b as usize]);
@@ -605,8 +605,8 @@ impl CitRules {
         }
     }
 
-    /// The best rule of `kind` for `stack`: the highest weight, then the higher-priority pack,
-    /// then the first file in path order. Remembered per stack ([`Memo`]).
+    /// The best rule of `kind` for `stack`, as [`rank`] orders them. Remembered per stack
+    /// ([`Memo`]).
     fn best(&self, kind: CitKind, stack: &CitStack<'_>) -> Option<u32> {
         let (by_item, any) = self.index(kind);
         let specific = by_item
@@ -641,8 +641,7 @@ impl CitRules {
         }
     }
 
-    /// Whether rule `a` beats rule `b`: higher weight, then a rule file over a potion shortcut,
-    /// then the higher-priority pack, then the earlier file.
+    /// Whether rule `a` beats rule `b` ([`rank`]).
     fn ranks_before(&self, a: u32, b: u32) -> bool {
         rank(&self.rules[a as usize], &self.rules[b as usize]).is_le()
     }
@@ -680,14 +679,21 @@ impl CitRules {
     }
 }
 
-/// Best first: higher weight, then a rule file over a potion shortcut, then the higher-priority
-/// pack, then the earlier file in path order.
+/// Best first, as the format sorts rules: the higher weight, then by file name, which is the
+/// folder and then the name in it, whatever pack the file is in. At equal weight a rule file
+/// comes before a potion shortcut image, and the same file in two packs goes by pack priority.
 pub(crate) fn rank(a: &CitRule, b: &CitRule) -> std::cmp::Ordering {
     b.weight
         .cmp(&a.weight)
         .then(a.potion_shortcut.cmp(&b.potion_shortcut))
+        .then_with(|| folder_and_name(&a.file).cmp(&folder_and_name(&b.file)))
         .then(a.pack.cmp(&b.pack))
-        .then(a.file.cmp(&b.file))
+}
+
+/// A rule's file as rules are sorted by it: its folder, then its name without the extension.
+fn folder_and_name(file: &str) -> (&str, &str) {
+    let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+    (folder, name.rsplit_once('.').map_or(name, |(stem, _)| stem))
 }
 
 /// Parse one rule file. `Ok(None)` for a rule that can never apply in 1.8.9 (elytra) or a

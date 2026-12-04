@@ -125,6 +125,66 @@ fn weight_then_pack_then_file_order_pick_one_rule() {
 }
 
 #[test]
+fn equal_weights_go_by_file_name_whichever_pack_the_file_is_in() {
+    // (path, pack, weight); pack 0 is the highest priority.
+    let files = [
+        ("optifine/cit/z.properties", 0, 0),
+        ("optifine/cit/a.properties", 1, 0),
+        ("optifine/cit/a.properties", 2, 0),
+        ("optifine/cit/a b/y.properties", 0, 0),
+        ("optifine/cit/a/x.properties", 1, 0),
+    ];
+    let rule = |path: &str, pack: usize, weight: i32| {
+        let source = Source {
+            path,
+            root: RULE_DIRS[1],
+            pack,
+        };
+        let text = format!("items=diamond_sword\ntexture=t\nweight={weight}\n");
+        let properties = crate::custom_sky::parse_properties(&text);
+        parse_rule(
+            &source,
+            &properties,
+            &|_| true,
+            &mut CompileBudget::default(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut rules = CitRules {
+        rules: files
+            .iter()
+            .map(|(path, pack, weight)| rule(path, *pack, *weight))
+            .collect(),
+        ..CitRules::default()
+    };
+    rules.build_index();
+    let order: Vec<(&str, usize)> = rules.item_index[usize::from(item("diamond_sword").0)]
+        .iter()
+        .map(|&index| (rules.rule(index).file.as_str(), rules.rule(index).pack))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            // The same file in two packs: the higher-priority pack's first.
+            ("optifine/cit/a.properties", 1),
+            ("optifine/cit/a.properties", 2),
+            ("optifine/cit/z.properties", 0),
+            // The folder before the name: `optifine/cit/a` before `optifine/cit/a b`.
+            ("optifine/cit/a/x.properties", 1),
+            ("optifine/cit/a b/y.properties", 0),
+        ]
+    );
+    // Weight still comes first.
+    rules.rules.push(rule("optifine/cit/zz.properties", 3, 1));
+    rules.build_index();
+    assert_eq!(
+        file_of(&rules, rules.item_rule(&stack("diamond_sword", 0, 1))),
+        Some("optifine/cit/zz.properties")
+    );
+}
+
+#[test]
 fn damage_percent_enchantments_and_names() {
     let mut named = NbtCompound::new();
     let mut display = NbtCompound::new();
