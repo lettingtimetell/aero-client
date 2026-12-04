@@ -72,6 +72,13 @@ pub(crate) const GLOB_SETUP_CHAR: u64 = 16;
 pub(crate) const LOWER_BYTE: u64 = 3;
 pub(crate) const LOWER_NON_ASCII_BYTE: u64 = 16;
 
+/// Per byte a regex with a word boundary checks for word characters outside ASCII, before its
+/// ASCII DFA may read the text, and on top of that per non-ASCII byte. The check looks each
+/// non-ASCII character up in a Unicode table, as lowercasing does, and is charged the same per
+/// non-ASCII byte.
+pub(crate) const WORD_CHECK_BYTE: u64 = 1;
+pub(crate) const WORD_CHECK_NON_ASCII_BYTE: u64 = 16;
+
 /// Per tag a `raw:` test prints, and per byte of string or key in it.
 pub(crate) const RAW_TAG: u64 = 64;
 pub(crate) const RAW_BYTE: u64 = 2;
@@ -85,8 +92,16 @@ pub(crate) const ENCHANTMENT: u64 = 512;
 
 /// What lowercasing `text` costs.
 pub(crate) fn lowercase(text: &str) -> u64 {
-    let non_ascii = text.bytes().filter(|byte| !byte.is_ascii()).count() as u64;
-    text.len() as u64 * LOWER_BYTE + non_ascii * LOWER_NON_ASCII_BYTE
+    text.len() as u64 * LOWER_BYTE + non_ascii(text) * LOWER_NON_ASCII_BYTE
+}
+
+/// What checking `text` for word characters outside ASCII costs.
+pub(crate) fn word_check(text: &str) -> u64 {
+    text.len() as u64 * WORD_CHECK_BYTE + non_ascii(text) * WORD_CHECK_NON_ASCII_BYTE
+}
+
+fn non_ascii(text: &str) -> u64 {
+    text.bytes().filter(|byte| !byte.is_ascii()).count() as u64
 }
 
 /// What the current lookup may still cost, and the stack's strings it has lowercased.

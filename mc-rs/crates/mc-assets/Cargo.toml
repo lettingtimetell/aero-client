@@ -16,8 +16,9 @@ mc-nbt.workspace     = true          # item stack tags, for custom item texture 
 # because they report each compiled regex's heap size, which the per-load regex budget is charged
 # with, and let each search be charged before it runs.
 regex-automata     = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-pikevm", "dfa-build", "dfa-search", "unicode-case", "unicode-perl", "unicode-word-boundary"] }
-# The `regex` crate's parser, to give `\d`, `\s` and `\w` their ASCII meaning, as in Java's.
-regex-syntax       = { version = "0.8", default-features = false, features = ["std"] }
+# The `regex` crate's parser, to give `\d`, `\s` and `\w` their ASCII meaning, as in Java's, and
+# its table of Unicode word characters, which the NFA engine's `\b` uses.
+regex-syntax       = { version = "0.8", default-features = false, features = ["std", "unicode-perl"] }
 thiserror.workspace  = true
 serde.workspace      = true
 serde_json.workspace = true

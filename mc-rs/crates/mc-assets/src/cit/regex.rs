@@ -11,8 +11,10 @@
 //! searches in time linear in the text times the NFA's size, whatever the pattern. A small NFA
 //! also gets a DFA, built when the pack loads, which searches in time linear in the text alone:
 //! most real patterns get one. A DFA cannot place a Unicode word boundary (`\b`) next to a
-//! non-ASCII character, so for a pattern with one it stops at the first non-ASCII byte and the
-//! NFA engine reads the text instead.
+//! non-ASCII character, so for a pattern with one it stops at the first non-ASCII byte. Such a
+//! pattern also gets a second DFA whose word boundaries are ASCII's, for texts where the two
+//! kinds of boundary are the same: those without word characters outside ASCII, such as most
+//! text with colour codes ([`has_non_ascii_word`]). On any other text the NFA engine reads it.
 //!
 //! The format's regexes are Java's (`java.util.regex`), and its `\d`, `\s` and `\w` are ASCII
 //! only, where the `regex` crate's are Unicode: each pattern's are made ASCII before it compiles
@@ -108,6 +110,9 @@ pub(crate) struct Regex {
     nfa: PikeVM,
     /// Shared, as the NFA is, so a copy costs no memory.
     dfa: Option<Arc<dense::DFA<Vec<u32>>>>,
+    /// For a pattern with a Unicode word boundary: a DFA of the same pattern with ASCII word
+    /// boundaries, which gives the same answers on a text without word characters outside ASCII.
+    ascii_words: Option<Arc<dense::DFA<Vec<u32>>>>,
     /// What the NFA engine is charged per byte of text: the NFA's size over
     /// [`work::NFA_BYTES_PER_UNIT`].
     nfa_byte: u64,
@@ -136,21 +141,14 @@ impl Regex {
         } else {
             source
         };
-        let java = match java_classes(pattern) {
+        let (java, ascii_words) = match java_classes(pattern) {
             Ok(java) => java,
             Err(error) => {
                 budget.charge(source.len() + REGEX_OVERHEAD);
                 return Err(format!("regex {source:?} not supported: {error}"));
             }
         };
-        let built = thompson::Compiler::new()
-            .configure(
-                NFA::config()
-                    .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
-                    .which_captures(WhichCaptures::None),
-            )
-            .build(&format!("^(?:{java})$"));
-        let nfa = match built {
+        let nfa = match build_nfa(&java) {
             Ok(nfa) => nfa,
             Err(error) => {
                 // A compile that hit the size limit did that much work for nothing; a syntax
@@ -165,12 +163,20 @@ impl Regex {
         };
         budget.charge(nfa.memory_usage() + REGEX_OVERHEAD);
         let dfa = build_dfa(&nfa, budget);
+        // Its NFA is only built from and dropped: the pattern's own NFA has already been paid
+        // for, and this one is about the same size. Its DFA comes out of the same allowance.
+        let ascii_words = ascii_words
+            .filter(|_| nfa.look_set_any().contains_word_unicode())
+            .and_then(|ascii| build_nfa(&ascii).ok())
+            .filter(|ascii| !ascii.look_set_any().contains_word_unicode())
+            .and_then(|ascii| build_dfa(&ascii, budget));
         let nfa_byte = (nfa.memory_usage() as u64 / work::NFA_BYTES_PER_UNIT).max(1);
         let nfa = PikeVM::new_from_nfa(nfa)
             .map_err(|error| format!("regex {source:?} not supported: {error}"))?;
         Ok(Regex {
             nfa,
             dfa,
+            ascii_words,
             nfa_byte,
             lower,
         })
@@ -187,6 +193,23 @@ impl Regex {
         // Every search also reads the end of the text.
         let bytes = text.len() as u64 + 1;
         let input = Input::new(text).anchored(Anchored::Yes);
+        // The pattern's own DFA reads an ASCII text to the end. Telling one apart, a machine word
+        // at a time, is a small part of what reading the text is charged, as counting its
+        // non-ASCII bytes for a charge is.
+        if let (Some(ascii_words), false) = (&self.ascii_words, text.is_ascii()) {
+            if !work.charge(work::word_check(text)) {
+                return false;
+            }
+            if !has_non_ascii_word(text) {
+                if !work.charge(work::TEXT + bytes * work::DFA_BYTE) {
+                    return false;
+                }
+                // It has no quit bytes, so it always answers.
+                if let Ok(found) = ascii_words.try_search_fwd(&input) {
+                    return found.is_some();
+                }
+            }
+        }
         if let Some(dfa) = &self.dfa {
             if !work.charge(work::TEXT + bytes * work::DFA_BYTE) {
                 return false;
@@ -199,6 +222,33 @@ impl Regex {
         work.charge(work::TEXT.saturating_add(bytes.saturating_mul(self.nfa_byte)))
             && self.nfa.is_match(&mut self.nfa.create_cache(), input)
     }
+}
+
+/// Whether `text` has a word character outside ASCII, as the NFA engine's Unicode `\b` sees one:
+/// a character of the `regex` crate's Unicode `\w`, which is Unicode Technical Standard #18's
+/// (`Alphabetic`, `Mark`, `Decimal_Number`, `Connector_Punctuation` and `Join_Control`), looked
+/// up in the same table. Inside ASCII it is `[0-9A-Za-z_]`, as ASCII's `\w` is, so on a text
+/// without one, every character is a word character under both or neither, and a Unicode and an
+/// ASCII word boundary fall in the same places: `§` and the other symbols are not word
+/// characters, and `é`, `٣` and the combining marks are.
+fn has_non_ascii_word(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|c| {
+            // Without the Unicode tables, every character counts, which keeps the NFA engine.
+            !c.is_ascii() && regex_syntax::try_is_word_character(c).unwrap_or(true)
+        })
+}
+
+/// The Thompson NFA for `pattern`, anchored to the whole text, within [`REGEX_SIZE_LIMIT`].
+fn build_nfa(pattern: &str) -> Result<NFA, Box<thompson::BuildError>> {
+    thompson::Compiler::new()
+        .configure(
+            NFA::config()
+                .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
+                .which_captures(WhichCaptures::None),
+        )
+        .build(&format!("^(?:{pattern})$"))
+        .map_err(Box::new)
 }
 
 /// A DFA for `nfa`, when the NFA is small enough and the load can still afford building one.
@@ -238,16 +288,86 @@ fn build_dfa(nfa: &NFA, budget: &mut CompileBudget) -> Option<Arc<dense::DFA<Vec
 /// flag still matches no ASCII letter.
 ///
 /// The pattern is parsed alone, so one that would close the group it is wrapped in is an error.
-fn java_classes(source: &str) -> Result<String, String> {
+///
+/// With it, when the pattern has a word boundary assertion, comes the same pattern with each
+/// such assertion made ASCII's: `\b` as `(?-u:\b)`.
+fn java_classes(source: &str) -> Result<(String, Option<String>), String> {
     let mut parsed = ast::parse::Parser::new()
         .parse(source)
         .map_err(|error| error.kind().to_string())?;
-    // The parser limits how deeply the pattern nests, which bounds this recursion.
+    // The parser limits how deeply the pattern nests, which bounds these recursions.
     ascii_in_ast(&mut parsed);
-    let mut java = String::with_capacity(source.len() + 16);
-    // Printing to a `String` does not fail.
-    let _ = ast::print::Printer::new().print(&parsed, &mut java);
-    Ok(java)
+    let print = |parsed: &Ast| {
+        let mut out = String::with_capacity(source.len() + 16);
+        // Printing to a `String` does not fail.
+        let _ = ast::print::Printer::new().print(parsed, &mut out);
+        out
+    };
+    let java = print(&parsed);
+    let ascii_words = ascii_word_boundaries(&mut parsed).then(|| print(&parsed));
+    Ok((java, ascii_words))
+}
+
+/// Makes every word boundary assertion in `ast` ASCII's, by wrapping it in `(?-u:...)`; whether
+/// there was one.
+fn ascii_word_boundaries(ast: &mut Ast) -> bool {
+    match ast {
+        Ast::Assertion(assertion) if is_word_boundary(&assertion.kind) => {
+            let span = assertion.span;
+            let assertion = std::mem::replace(ast, Ast::empty(span));
+            let not_unicode = |kind| ast::FlagsItem { span, kind };
+            *ast = Ast::group(ast::Group {
+                span,
+                kind: ast::GroupKind::NonCapturing(ast::Flags {
+                    span,
+                    items: vec![
+                        not_unicode(ast::FlagsItemKind::Negation),
+                        not_unicode(ast::FlagsItemKind::Flag(ast::Flag::Unicode)),
+                    ],
+                }),
+                ast: Box::new(assertion),
+            });
+            true
+        }
+        Ast::Repetition(repetition) => ascii_word_boundaries(&mut repetition.ast),
+        Ast::Group(group) => ascii_word_boundaries(&mut group.ast),
+        Ast::Alternation(alternation) => ascii_word_boundaries_in(&mut alternation.asts),
+        Ast::Concat(concat) => ascii_word_boundaries_in(&mut concat.asts),
+        Ast::Empty(_)
+        | Ast::Flags(_)
+        | Ast::Literal(_)
+        | Ast::Dot(_)
+        | Ast::Assertion(_)
+        | Ast::ClassUnicode(_)
+        | Ast::ClassPerl(_)
+        | Ast::ClassBracketed(_) => false,
+    }
+}
+
+/// [`ascii_word_boundaries`] for each of `asts`, every one of them; whether any had one.
+fn ascii_word_boundaries_in(asts: &mut [Ast]) -> bool {
+    let mut found = false;
+    for ast in asts {
+        found |= ascii_word_boundaries(ast);
+    }
+    found
+}
+
+/// Whether `kind` is one of the word boundary assertions: `\b`, `\B`, `\<`, `\>`, `\b{start}`
+/// and the like.
+fn is_word_boundary(kind: &ast::AssertionKind) -> bool {
+    use ast::AssertionKind as Kind;
+    match kind {
+        Kind::StartLine | Kind::EndLine | Kind::StartText | Kind::EndText => false,
+        Kind::WordBoundary
+        | Kind::NotWordBoundary
+        | Kind::WordBoundaryStart
+        | Kind::WordBoundaryEnd
+        | Kind::WordBoundaryStartAngle
+        | Kind::WordBoundaryEndAngle
+        | Kind::WordBoundaryStartHalf
+        | Kind::WordBoundaryEndHalf => true,
+    }
 }
 
 fn ascii_in_ast(ast: &mut Ast) {
@@ -338,6 +458,15 @@ mod tests {
         regex.is_match(text, &mut Work::lookup())
     }
 
+    /// `regex` searched by the NFA engine alone, which places every Unicode word boundary.
+    fn nfa_only(regex: &Regex) -> Regex {
+        Regex {
+            dfa: None,
+            ascii_words: None,
+            ..regex.clone()
+        }
+    }
+
     #[test]
     fn real_patterns_get_a_dfa_that_agrees_with_the_nfa() {
         let texts = [
@@ -365,10 +494,7 @@ mod tests {
         ] {
             let regex = compiled(source, lower);
             assert!(regex.dfa.is_some(), "{source:?} gets a DFA");
-            let nfa_only = Regex {
-                dfa: None,
-                ..regex.clone()
-            };
+            let nfa_only = nfa_only(&regex);
             for text in texts {
                 assert_eq!(
                     matches(&regex, text),
@@ -437,6 +563,142 @@ mod tests {
         let cost = work::TEXT + (text.len() as u64 + 1) * regex.nfa_byte;
         assert!(!regex.is_match(&text, &mut Work::new(cost - 1)));
         assert!(regex.is_match(&text, &mut Work::new(cost)));
+
+        // With a word boundary, an ASCII text is read by the pattern's own DFA, as any other
+        // pattern's.
+        let regex = compiled(".*\\bSword\\b.*", false);
+        assert!(regex.ascii_words.is_some());
+        let text = "My Sword [+5]";
+        let cost = work::TEXT + (text.len() as u64 + 1) * work::DFA_BYTE;
+        assert!(!regex.is_match(text, &mut Work::new(cost - 1)));
+        assert!(regex.is_match(text, &mut Work::new(cost)));
+        // On any other text, the check for word characters outside ASCII comes first: on a text
+        // without one, the ASCII word boundaries' DFA reads it.
+        let text = "\u{a7}7My Sword \u{a7}8[+5]";
+        let dfa = work::TEXT + (text.len() as u64 + 1) * work::DFA_BYTE;
+        let cost = work::word_check(text) + dfa;
+        assert!(!regex.is_match(text, &mut Work::new(cost - 1)));
+        assert!(regex.is_match(text, &mut Work::new(cost)));
+        // On a text with one, the pattern's own DFA stops at the first non-ASCII byte, and the
+        // NFA engine reads the text.
+        let text = "\u{e9}p\u{e9}e Sword";
+        let cost = work::word_check(text)
+            + work::TEXT
+            + (text.len() as u64 + 1) * work::DFA_BYTE
+            + work::TEXT
+            + (text.len() as u64 + 1) * regex.nfa_byte;
+        assert!(!regex.is_match(text, &mut Work::new(cost - 1)));
+        assert!(regex.is_match(text, &mut Work::new(cost)));
+    }
+
+    #[test]
+    fn word_characters_are_the_unicode_ones_and_ascii_inside_ascii() {
+        // Inside ASCII, Unicode's word characters are ASCII's: `[0-9A-Za-z_]`.
+        for byte in 0..=0x7f_u8 {
+            let c = char::from(byte);
+            assert_eq!(
+                regex_syntax::try_is_word_character(c).expect("the Unicode tables"),
+                byte.is_ascii_alphanumeric() || byte == b'_',
+                "{c:?}"
+            );
+        }
+        // Letters, decimal digits and combining marks are word characters; `§`, other symbols,
+        // punctuation and spaces are not.
+        for c in [
+            '\u{e9}', '\u{df}', '\u{663}', '\u{301}', '\u{3a3}', '\u{212a}',
+        ] {
+            assert!(has_non_ascii_word(&format!("a{c}")), "{c:?}");
+        }
+        for c in [
+            '\u{a7}', '\u{a0}', '\u{2022}', '\u{272a}', '\u{2741}', '\u{2014}',
+        ] {
+            assert!(!has_non_ascii_word(&format!("a{c}b")), "{c:?}");
+        }
+        assert!(!has_non_ascii_word("plain ASCII text_09"));
+    }
+
+    #[test]
+    fn ascii_word_boundaries_agree_with_unicode_ones_where_they_are_used() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        // ASCII letters, digits and punctuation; colour codes; accented letters, which are word
+        // characters; non-ASCII digits, a combining mark, symbols and a no-break space.
+        let alphabet = [
+            "a", "b", "w", "o", "r", "d", "W", "O", "R", "D", "S", "7", "0", "_", " ", " ", "-",
+            ".", "\u{a7}", "\u{a7}7", "\u{a7}l", "\u{e9}", "\u{c9}", "\u{df}", "\u{663}",
+            "\u{301}", "\u{a0}", "\u{272a}", "\u{130}", "\u{212a}", "word", "Word", "WORD",
+        ];
+        let patterns = [
+            (".*\\bword\\b.*", false),
+            (".*\\bword\\b.*", true),
+            (".*\\Bor\\B.*", false),
+            (".*\\Bor.*", true),
+            ("(?:\u{a7}[0-9a-fk-or])*\\bword.*", true),
+            (".*\\b[0-9]+\\b.*", false),
+            ("\\b.*\\b", false),
+            (".*\\b\\w+\\b.*", false),
+            (".*[^a]\\bw.*", false),
+            (".*\\<word\\>.*", false),
+            (".*\\b{start}w.*", false),
+            (".*d\\b{end}.*", true),
+        ];
+        let regexes: Vec<(Regex, Regex)> = patterns
+            .iter()
+            .map(|&(source, lower)| {
+                let regex = compiled(source, lower);
+                assert!(regex.ascii_words.is_some(), "{source:?} gets an ASCII DFA");
+                let reference = nfa_only(&regex);
+                (regex, reference)
+            })
+            .collect();
+        // Texts read by the ASCII DFA, and texts where it would have answered otherwise than the
+        // NFA engine: all of those have a word character outside ASCII, so it never reads them.
+        // It is checked on ASCII texts too, which the pattern's own DFA reads.
+        let (mut read_by_ascii, mut would_differ) = (0, 0);
+        for _ in 0..4_000 {
+            let text: String = (0..next(12))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            for ((source, lower), (regex, reference)) in patterns.iter().zip(&regexes) {
+                let text = if *lower {
+                    text.to_lowercase()
+                } else {
+                    text.clone()
+                };
+                let want = reference.is_match(&text, &mut Work::lookup());
+                assert_eq!(
+                    regex.is_match(&text, &mut Work::lookup()),
+                    want,
+                    "{source:?} on {text:?}"
+                );
+                let ascii = regex.ascii_words.as_ref().expect("an ASCII DFA");
+                let input = Input::new(&text).anchored(Anchored::Yes);
+                let ascii_says = ascii.try_search_fwd(&input).expect("never quits").is_some();
+                if has_non_ascii_word(&text) {
+                    would_differ += usize::from(ascii_says != want);
+                } else {
+                    assert_eq!(ascii_says, want, "{source:?} on {text:?}, ASCII DFA");
+                    read_by_ascii += usize::from(!text.is_ascii());
+                }
+            }
+        }
+        eprintln!(
+            "{read_by_ascii} searches read by the ASCII DFA; {would_differ} where it would have \
+             answered otherwise, all kept from it"
+        );
+        assert!(
+            read_by_ascii > 5_000,
+            "{read_by_ascii} texts read by the ASCII DFA"
+        );
+        assert!(
+            would_differ > 100,
+            "{would_differ} texts the check kept from it"
+        );
     }
 
     /// `source` (with `lower`, for `iregex:`) matches each of `yes` and none of `no`.
