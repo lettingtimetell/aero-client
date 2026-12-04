@@ -25,6 +25,7 @@ use mc_nbt::{Nbt, NbtCompound};
 
 use crate::{ResourceLocation, ResourceManager};
 
+use nbt::CompileBudget;
 pub use nbt::{strip_formatting, NbtRule};
 
 /// Where rule files are looked for, under `assets/minecraft/`.
@@ -32,6 +33,10 @@ pub const RULE_DIRS: [&str; 2] = ["mcpatcher/cit/", "optifine/cit/"];
 
 /// A pack cannot make the bake allocate without bound.
 const MAX_RULES: usize = 4096;
+
+/// The most `nbt.*` tests one rule may have. Real rules have one to a few; a file with more is
+/// skipped before any of them is compiled.
+const MAX_NBT_TESTS: usize = 32;
 
 /// The stack a rule is tested against.
 #[derive(Debug, Clone, Copy)]
@@ -336,6 +341,8 @@ impl CitRules {
         };
 
         let mut out = CitRules::default();
+        // Shared by every file of the load, the rejected ones too.
+        let mut budget = CompileBudget::default();
         for (pack, listing) in per_pack.iter().enumerate() {
             let mut files: Vec<&(String, &str)> = listing.iter().collect();
             files.sort();
@@ -362,9 +369,12 @@ impl CitRules {
                     break;
                 }
                 let source = Source { path, root, pack };
-                match parse_rule(&source, &properties, &exists) {
+                let refused = budget.refused();
+                match parse_rule(&source, &properties, &exists, &mut budget) {
                     Ok(Some(rule)) => out.rules.push(rule),
                     Ok(None) => {}
+                    // Logged once for the whole load, below.
+                    Err(_) if budget.refused() > refused => {}
                     Err(why) => {
                         tracing::warn!(rule = %location, reason = %why, "item texture rule skipped");
                     }
@@ -373,6 +383,13 @@ impl CitRules {
             for rule in potion_shortcuts(pack, listing) {
                 out.rules.push(rule);
             }
+        }
+        if budget.refused() > 0 {
+            tracing::warn!(
+                refused = budget.refused(),
+                "custom item textures: the packs' regexes used up their memory budget; the rules \
+                 with the refused regex tests are skipped"
+            );
         }
         out.build_index();
         if !out.rules.is_empty() {
@@ -386,6 +403,7 @@ impl CitRules {
     #[must_use]
     pub fn from_texts(files: &[(&str, &str)]) -> CitRules {
         let mut out = CitRules::default();
+        let mut budget = CompileBudget::default();
         for (path, text) in files {
             let root = RULE_DIRS
                 .iter()
@@ -401,7 +419,7 @@ impl CitRules {
                 root,
                 pack: 0,
             };
-            if let Ok(Some(rule)) = parse_rule(&source, &properties, &|_| true) {
+            if let Ok(Some(rule)) = parse_rule(&source, &properties, &|_| true, &mut budget) {
                 out.rules.push(rule);
             }
         }
@@ -560,10 +578,14 @@ fn rank(a: &CitRule, b: &CitRule) -> std::cmp::Ordering {
 
 /// Parse one rule file. `Ok(None)` for a rule that can never apply in 1.8.9 (elytra) or a
 /// custom enchantment glint (glints stay vanilla's).
+///
+/// Its `nbt.*` tests are compiled last, charged to `budget`, so a file rejected for a cheaper
+/// reason (a missing texture) costs no regex compile.
 fn parse_rule(
     source: &Source<'_>,
     properties: &HashMap<String, String>,
     exists: &dyn Fn(&str) -> bool,
+    budget: &mut CompileBudget,
 ) -> Result<Option<CitRule>, String> {
     // Older packs' key names.
     let get = |key: &str| -> Option<&str> {
@@ -647,16 +669,6 @@ fn parse_rule(
     let weight = get("weight").and_then(|w| w.parse().ok()).unwrap_or(0);
     let off_hand_only = get("hand") == Some("off");
 
-    let mut nbt = Vec::new();
-    let mut nbt_keys: Vec<(&String, &String)> = properties
-        .iter()
-        .filter(|(key, _)| key.starts_with("nbt."))
-        .collect();
-    nbt_keys.sort();
-    for (key, value) in nbt_keys {
-        nbt.push(NbtRule::parse(&key["nbt.".len()..], value.trim())?);
-    }
-
     let dir = source
         .path
         .rfind('/')
@@ -697,6 +709,26 @@ fn parse_rule(
     }
     if kind == CitKind::Armor && textures.is_empty() {
         return Err("armor rules need texture.<layer> entries".into());
+    }
+
+    let mut nbt_keys: Vec<(&String, &String)> = properties
+        .iter()
+        .filter(|(key, _)| key.starts_with("nbt."))
+        .collect();
+    if nbt_keys.len() > MAX_NBT_TESTS {
+        return Err(format!(
+            "{} nbt tests; a rule may have at most {MAX_NBT_TESTS}",
+            nbt_keys.len()
+        ));
+    }
+    nbt_keys.sort();
+    let mut nbt = Vec::with_capacity(nbt_keys.len());
+    for (key, value) in nbt_keys {
+        nbt.push(NbtRule::compile(
+            &key["nbt.".len()..],
+            value.trim(),
+            budget,
+        )?);
     }
 
     Ok(Some(CitRule {

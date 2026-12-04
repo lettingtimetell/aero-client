@@ -336,6 +336,103 @@ fn texture_paths_resolve_like_the_format_says() {
     );
 }
 
+fn parse_one(
+    path: &str,
+    text: &str,
+    budget: &mut CompileBudget,
+) -> Result<Option<CitRule>, String> {
+    let properties = crate::custom_sky::parse_properties(text);
+    let source = Source {
+        path,
+        root: RULE_DIRS[1],
+        pack: 0,
+    };
+    parse_rule(&source, &properties, &|_| true, budget)
+}
+
+#[test]
+fn a_regex_may_use_at_most_64_kib() {
+    // A Unicode `\w` compiles to about 18 KiB.
+    assert!(NbtRule::parse("display.Name", r"regex:\w{3}").is_ok());
+    let error = NbtRule::parse("display.Name", r"regex:\w{4}").unwrap_err();
+    assert!(error.contains("not supported"), "{error}");
+}
+
+#[test]
+fn a_rule_with_more_nbt_tests_than_the_cap_compiles_none() {
+    let rule_with = |tests: usize| {
+        let mut text = String::from("items=diamond_sword\ntexture=t\n");
+        for i in 0..tests {
+            text.push_str(&format!("nbt.k{i}=regex:Sword {i}\n"));
+        }
+        text
+    };
+    let mut budget = CompileBudget::default();
+    let full = budget.left();
+    let too_many = parse_one(
+        "optifine/cit/a.properties",
+        &rule_with(MAX_NBT_TESTS + 1),
+        &mut budget,
+    );
+    assert!(too_many.is_err());
+    assert_eq!(budget.left(), full, "nothing was compiled");
+    let at_cap = parse_one(
+        "optifine/cit/a.properties",
+        &rule_with(MAX_NBT_TESTS),
+        &mut budget,
+    );
+    assert_eq!(at_cap.unwrap().unwrap().nbt.len(), MAX_NBT_TESTS);
+    assert!(budget.left() < full);
+}
+
+#[test]
+fn a_rule_rejected_for_its_texture_compiles_no_regex() {
+    let properties = crate::custom_sky::parse_properties(
+        "items=diamond_sword\ntexture=missing\nnbt.display.Name=regex:.*Sword.*\n",
+    );
+    let source = Source {
+        path: "optifine/cit/a.properties",
+        root: RULE_DIRS[1],
+        pack: 0,
+    };
+    let mut budget = CompileBudget::default();
+    let full = budget.left();
+    let result = parse_rule(&source, &properties, &|_| false, &mut budget);
+    assert!(result.is_err());
+    assert_eq!(budget.left(), full);
+}
+
+#[test]
+fn every_regex_compile_of_a_load_is_charged_even_when_its_file_is_rejected() {
+    // Each file's one regex is too big, so each file is rejected after a compile that did a
+    // regex's worth of work. Ten of those spend this budget; the rest are refused uncompiled.
+    let mut budget = CompileBudget::new(10 * nbt::REGEX_SIZE_LIMIT);
+    for i in 0..100 {
+        let text = format!("items=diamond_sword\ntexture=t\nnbt.k=regex:\\\\w{{16}}x{i}\n");
+        assert!(parse_one("optifine/cit/a.properties", &text, &mut budget).is_err());
+    }
+    assert_eq!(budget.refused(), 90);
+}
+
+#[test]
+fn regexes_are_charged_their_heap_until_the_budget_is_spent() {
+    let mut budget = CompileBudget::new(1 << 20);
+    let mut compiled = 0;
+    while NbtRule::compile(
+        "display.Name",
+        &format!("regex:.*Sword {compiled}.*"),
+        &mut budget,
+    )
+    .is_ok()
+    {
+        compiled += 1;
+        assert!(compiled < 10_000, "the budget never ran out");
+    }
+    assert_eq!(budget.refused(), 1);
+    // A small regex is charged a few KiB: a MiB holds a few hundred of them.
+    assert!((100..1000).contains(&compiled), "{compiled}");
+}
+
 /// A real pack folder (or several, `;`-separated, highest priority first): every rule file
 /// must parse, and each must name a texture or model that exists.
 /// `MC_CIT_PACKS=<dir>[;<dir>...]`; skipped when unset.

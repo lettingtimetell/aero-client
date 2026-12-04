@@ -7,8 +7,66 @@
 //! Strings are compared as written and, failing that, with their `§` formatting codes removed, so
 //! a rule matches whether or not the pack wrote the colour codes of a coloured name. `raw:`
 //! compares the tag's SNBT form exactly instead.
+//!
+//! Regexes come from resource packs, which servers can push. Each one may use at most
+//! [`REGEX_SIZE_LIMIT`] of heap, and all the regexes of one load share a [`CompileBudget`].
 
 use mc_nbt::{Nbt, NbtCompound};
+use regex_automata::meta::Regex;
+
+/// The most heap one compiled regex may use. A single `\w` (Unicode) costs about 18 KiB, so this
+/// still fits three of them.
+pub(crate) const REGEX_SIZE_LIMIT: usize = 64 * 1024;
+
+/// What the regexes of one load may cost together: each compiled regex's heap and about as much
+/// again for the search cache it keeps, and [`REGEX_SIZE_LIMIT`] for each compile that failed
+/// on its size (work done for nothing). A typical rule regex costs 4 to 8 KiB of it.
+pub(crate) const REGEX_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Charged on top of a regex's own heap: its shared parts and an empty search cache.
+const REGEX_OVERHEAD: usize = 2 * 1024;
+
+/// What compiling the `regex:`/`iregex:` tests of one load may still cost.
+///
+/// One budget is shared by every rule file of a load, so a file rejected after its regexes
+/// compiled still counts. Once it is spent, further regex tests are refused, which skips their
+/// rules; the loader logs that once.
+#[derive(Debug)]
+pub(crate) struct CompileBudget {
+    left: usize,
+    refused: usize,
+}
+
+impl Default for CompileBudget {
+    fn default() -> Self {
+        CompileBudget::new(REGEX_BUDGET)
+    }
+}
+
+impl CompileBudget {
+    /// A budget of `bytes`.
+    pub(crate) fn new(bytes: usize) -> CompileBudget {
+        CompileBudget {
+            left: bytes,
+            refused: 0,
+        }
+    }
+
+    /// How many regex tests were refused because the budget was spent.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused
+    }
+
+    /// What is left of the budget.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
+    fn charge(&mut self, bytes: usize) {
+        self.left = self.left.saturating_sub(bytes);
+    }
+}
 
 /// One compiled `nbt.` rule.
 #[derive(Debug, Clone)]
@@ -26,7 +84,7 @@ enum ValueTest {
     /// `pattern:`/`ipattern:`: `*` any run, `?` one character, `\` escapes.
     Wildcard { pattern: Vec<WildToken>, fold: bool },
     /// `regex:`/`iregex:`, anchored to the whole string.
-    Regex(regex::Regex),
+    Regex(Regex),
     /// `range:`: integer values and ranges.
     Range(Vec<(i64, i64)>),
     /// `exists:true`/`exists:false`.
@@ -45,7 +103,18 @@ enum WildToken {
 impl NbtRule {
     /// Compile `nbt.<path>=<value>`; `path` is the key without `nbt.`. `None` (with the reason)
     /// for a value that cannot be compiled, such as a regex this engine does not support.
+    ///
+    /// A regex is charged to a budget of its own; the loader shares one budget across a load.
     pub fn parse(path: &str, value: &str) -> Result<NbtRule, String> {
+        NbtRule::compile(path, value, &mut CompileBudget::default())
+    }
+
+    /// [`NbtRule::parse`], charging a regex to `budget`.
+    pub(crate) fn compile(
+        path: &str,
+        value: &str,
+        budget: &mut CompileBudget,
+    ) -> Result<NbtRule, String> {
         let path: Vec<String> = path.split('.').map(str::to_owned).collect();
         if path.iter().any(String::is_empty) {
             return Err(format!("empty step in nbt path {path:?}"));
@@ -65,9 +134,9 @@ impl NbtRule {
                 fold: true,
             }
         } else if let Some(rest) = value.strip_prefix("regex:") {
-            ValueTest::Regex(compile_regex(rest, false)?)
+            ValueTest::Regex(compile_regex(rest, false, budget)?)
         } else if let Some(rest) = value.strip_prefix("iregex:") {
-            ValueTest::Regex(compile_regex(rest, true)?)
+            ValueTest::Regex(compile_regex(rest, true, budget)?)
         } else if let Some(rest) = value.strip_prefix("range:") {
             ValueTest::Range(
                 super::parse_ranges(rest, i64::from(u16::MAX))
@@ -378,12 +447,43 @@ fn wild_match(pattern: &[WildToken], text: &str, fold: bool) -> bool {
     pattern[p..].iter().all(|token| *token == WildToken::Any)
 }
 
-fn compile_regex(source: &str, fold: bool) -> Result<regex::Regex, String> {
-    regex::RegexBuilder::new(&format!("^(?:{source})$"))
-        .case_insensitive(fold)
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|error| format!("regex {source:?} not supported: {error}"))
+/// Compile a `regex:` (or, with `fold`, `iregex:`) value, anchored to the whole string, and
+/// charge it to `budget`. Only the `regex` crate's linear-time NFA engine searches: the DFAs and
+/// the backtracker are off whatever crate features other dependencies turn on, so a regex costs
+/// what [`Regex::memory_usage`] reports plus a search cache no bigger than that.
+fn compile_regex(source: &str, fold: bool, budget: &mut CompileBudget) -> Result<Regex, String> {
+    if budget.left < REGEX_SIZE_LIMIT {
+        budget.refused += 1;
+        return Err("the pack's regex budget is spent".into());
+    }
+    let built = Regex::builder()
+        .syntax(regex_automata::util::syntax::Config::new().case_insensitive(fold))
+        .configure(
+            Regex::config()
+                .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
+                .hybrid(false)
+                .dfa(false)
+                .onepass(false)
+                .backtrack(false),
+        )
+        .build(&format!("^(?:{source})$"));
+    match built {
+        Ok(regex) => {
+            // Its heap, and about as much again for the cache a search keeps.
+            budget.charge(2 * regex.memory_usage() + REGEX_OVERHEAD);
+            Ok(regex)
+        }
+        Err(error) => {
+            // A compile that hit the size limit did that much work for nothing; a syntax error
+            // stops early.
+            budget.charge(if error.size_limit().is_some() {
+                REGEX_SIZE_LIMIT
+            } else {
+                source.len() + REGEX_OVERHEAD
+            });
+            Err(format!("regex {source:?} not supported: {error}"))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,9 @@ mc-core.workspace    = true
 mc-data.workspace    = true          # BlockState/ItemId, block/item registries
 mc-math.workspace    = true          # Facing for BakedQuad.face
 mc-nbt.workspace     = true          # item stack tags, for custom item texture rules
-regex              = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }  # custom item texture `regex:` tests
+# Custom item texture `regex:` tests. The `regex` crate's engine itself, used directly because it
+# reports each compiled regex's heap size, which the per-load regex budget is charged with.
+regex-automata     = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "unicode-case", "unicode-perl", "unicode-word-boundary"] }
 thiserror.workspace  = true
 serde.workspace      = true
 serde_json.workspace = true

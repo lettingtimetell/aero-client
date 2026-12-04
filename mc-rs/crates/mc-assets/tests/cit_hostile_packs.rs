@@ -1,0 +1,251 @@
+//! Custom item textures against hostile resource packs. Servers can push packs and the option is
+//! on by default, so nothing a pack's `cit` folder holds may pin unbounded memory or make loading
+//! or drawing slow.
+//!
+//! This binary counts the bytes live on the test's own thread (a counting global allocator; the
+//! library is unchanged), so the memory bounds below are measured, not estimated.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+use std::time::Instant;
+
+use mc_assets::cit::{CitRules, CitStack};
+use mc_assets::{ResourceLocation, ResourceManager, ResourcePack};
+use mc_nbt::{Nbt, NbtCompound};
+
+struct Counting;
+
+thread_local! {
+    static LIVE: Cell<i64> = const { Cell::new(0) };
+    static PEAK: Cell<i64> = const { Cell::new(0) };
+}
+
+fn grew(bytes: usize) {
+    let _ = LIVE.try_with(|live| {
+        live.set(live.get() + bytes as i64);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+    });
+}
+
+fn shrank(bytes: usize) {
+    let _ = LIVE.try_with(|live| live.set(live.get() - bytes as i64));
+}
+
+// SAFETY: forwards every call to the system allocator unchanged; only counts on the side.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        grew(layout.size());
+        // SAFETY: the caller's contract is passed through.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        grew(layout.size());
+        // SAFETY: as above.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        grew(new_size);
+        shrank(layout.size());
+        // SAFETY: as above.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        shrank(layout.size());
+        // SAFETY: as above.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const MIB: i64 = 1 << 20;
+
+fn live() -> i64 {
+    LIVE.with(Cell::get)
+}
+
+/// An in-memory pack, so a test costs no disk access.
+#[derive(Clone, Default)]
+struct MemPack {
+    files: BTreeMap<(String, String), Vec<u8>>,
+}
+
+impl MemPack {
+    fn with(mut self, path: &str, bytes: impl Into<Vec<u8>>) -> Self {
+        self.files
+            .insert(("minecraft".to_owned(), path.to_owned()), bytes.into());
+        self
+    }
+
+    fn into_manager(self) -> ResourceManager {
+        let mut manager = ResourceManager::new();
+        manager.push_pack(Box::new(self));
+        manager
+    }
+
+    fn key(l: &ResourceLocation) -> (String, String) {
+        (l.namespace.clone(), l.path.clone())
+    }
+}
+
+impl ResourcePack for MemPack {
+    fn open(&self, l: &ResourceLocation) -> Option<Box<dyn Read>> {
+        self.files
+            .get(&Self::key(l))
+            .map(|bytes| Box::new(Cursor::new(bytes.clone())) as Box<dyn Read>)
+    }
+
+    fn contains(&self, l: &ResourceLocation) -> bool {
+        self.files.contains_key(&Self::key(l))
+    }
+
+    fn lists(&self, l: &ResourceLocation) -> Option<bool> {
+        Some(self.contains(l))
+    }
+
+    fn name(&self) -> &str {
+        "in-memory test pack"
+    }
+
+    fn namespaces(&self) -> Vec<String> {
+        let mut namespaces: Vec<String> = self.files.keys().map(|(ns, _)| ns.clone()).collect();
+        namespaces.dedup();
+        namespaces
+    }
+
+    fn list_files(&self, namespace: &str, dir_prefix: &str) -> Vec<String> {
+        self.files
+            .keys()
+            .filter(|(ns, path)| ns == namespace && path.starts_with(dir_prefix))
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+}
+
+fn png() -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 10, 10, 255]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode a test PNG");
+    out.into_inner()
+}
+
+fn sword(nbt: Option<&NbtCompound>) -> CitStack<'_> {
+    CitStack {
+        item: mc_data::item_by_name("diamond_sword").expect("diamond_sword"),
+        damage: 0,
+        count: 1,
+        nbt,
+    }
+}
+
+/// Load `pack`'s rules, and the bytes still live on this thread afterwards.
+fn load(pack: MemPack) -> (CitRules, i64, f64) {
+    let rm = pack.into_manager();
+    let before = live();
+    let started = Instant::now();
+    let rules = CitRules::load(&rm);
+    let seconds = started.elapsed().as_secs_f64();
+    (rules, live() - before, seconds)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regex tests: a size limit per regex, a cap per rule, a memory budget per load.
+
+/// 9 KB of `nbt.kN=regex:\w{50}` lines: before the limits, this one rule pinned 434 MiB.
+#[test]
+fn a_rule_file_with_hundreds_of_regex_tests_compiles_none_of_them() {
+    let mut text = String::from("items=diamond_sword\ntexture=t\n");
+    for i in 0..400 {
+        // `\\w` in the file is `\w` after the properties unescaping.
+        text.push_str(&format!("nbt.k{i}=regex:\\\\w{{50}}\n"));
+    }
+    let pack = MemPack::default()
+        .with("optifine/cit/a.properties", text.as_bytes())
+        .with("optifine/cit/t.png", png());
+    let (rules, retained, seconds) = load(pack);
+    eprintln!(
+        "{} bytes of rule text: {} rules, {:.1} KiB retained, {:.3} s",
+        text.len(),
+        rules.rules().len(),
+        retained as f64 / 1024.0,
+        seconds
+    );
+    assert!(rules.is_empty(), "more nbt tests than a rule may have");
+    assert!(retained < MIB, "{retained} bytes retained");
+}
+
+/// Hundreds of rule files, each with the most tests a rule may have, every one a regex just
+/// under the size limit: without a budget, about 2 GiB. Matching every rule once (each search
+/// keeps a cache) stays inside the budget too.
+#[test]
+fn near_limit_regexes_stay_within_the_load_budget() {
+    let files = 600;
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for file in 0..files {
+        let mut text = String::from("items=diamond_sword\ntexture=t\n");
+        for test in 0..32 {
+            // Three Unicode `\w` (about 55 KiB of NFA) and a literal that keeps them apart.
+            text.push_str(&format!("nbt.k{test}=regex:\\\\w{{3}}{file}x{test}\n"));
+        }
+        pack = pack.with(&format!("optifine/cit/f{file:04}.properties"), text);
+    }
+    let (rules, retained, seconds) = load(pack);
+    // A tag the first file's tests all accept: every kept rule searches at least its first
+    // regex, and the first rule all 32 of its own.
+    let mut tag = NbtCompound::new();
+    for test in 0..32 {
+        tag.insert(format!("k{test}"), Nbt::String(format!("abc0x{test}")));
+    }
+    let before = live();
+    let chosen = rules.item_rule(&sword(Some(&tag)));
+    let searched = live() - before;
+    assert_eq!(
+        chosen.map(|index| rules.rule(index).file.as_str()),
+        Some("optifine/cit/f0000.properties")
+    );
+    eprintln!(
+        "{files} files x 32 near-limit regexes: {} rules kept, {:.1} MiB retained, {:.1} MiB more \
+         after matching them all, {:.2} s",
+        rules.rules().len(),
+        retained as f64 / MIB as f64,
+        searched as f64 / MIB as f64,
+        seconds
+    );
+    assert!(!rules.is_empty(), "the budget's worth of rules still load");
+    assert!(
+        rules.rules().len() < files,
+        "the budget stops the rest ({} kept)",
+        rules.rules().len()
+    );
+    assert!(
+        retained + searched < 40 * MIB,
+        "{retained} + {searched} bytes for the load's regexes"
+    );
+}
+
+/// 500 files whose four regexes all fail (too big), each costing a compile before the file was
+/// rejected: 3.8 s of loading before the limits. Rejected files are charged too.
+#[test]
+fn failing_regex_files_are_charged_to_the_same_budget() {
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for file in 0..500 {
+        let mut text = String::from("items=diamond_sword\ntexture=t\n");
+        for test in 0..4 {
+            text.push_str(&format!("nbt.k{test}=regex:\\\\w{{16}}x{file}\n"));
+        }
+        pack = pack.with(&format!("optifine/cit/f{file:03}.properties"), text);
+    }
+    let (rules, retained, seconds) = load(pack);
+    eprintln!(
+        "500 files x 4 failing regexes: {} rules, {:.1} KiB retained, {:.2} s",
+        rules.rules().len(),
+        retained as f64 / 1024.0,
+        seconds
+    );
+    assert!(rules.is_empty());
+    assert!(retained < MIB, "{retained} bytes retained");
+}
