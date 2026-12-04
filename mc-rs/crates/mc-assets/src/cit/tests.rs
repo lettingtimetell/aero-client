@@ -480,12 +480,26 @@ fn texture_paths_resolve_like_the_format_says() {
         "textures/items/custom_sword.png",
         "models/item/fancy.json",
         "optifine/cit/swords/local.json",
+        "gems:textures/items/ruby.png",
     ];
-    let exists = |path: &str| present.contains(&path);
+    let exists = |location: &ResourceLocation| {
+        let path = location.path.as_str();
+        if location.namespace == "minecraft" {
+            present.contains(&path)
+        } else {
+            present.contains(&format!("{}:{path}", location.namespace).as_str())
+        }
+    };
     let dir = "optifine/cit/swords/";
     let root = "optifine/cit/";
     let texture = |value| resolve(value, dir, root, ".png", &exists).map(|l| l.path);
     let model = |value| resolve(value, dir, root, ".json", &exists).map(|l| l.path);
+    // Another namespace is looked up too, rather than drawing the missing texture.
+    assert_eq!(
+        resolve("gems:textures/items/ruby", dir, root, ".png", &exists),
+        Some(ResourceLocation::new("gems", "textures/items/ruby"))
+    );
+    assert_eq!(texture("gems:textures/items/opal"), None);
     assert_eq!(
         texture("blade").as_deref(),
         Some("optifine/cit/swords/blade")
@@ -820,7 +834,7 @@ fn a_rule_without_texture_uses_the_png_named_like_it_beside_it() {
         parse_rule(
             &source,
             &properties,
-            &|path| present.contains(&path),
+            &|location| present.contains(&location.path.as_str()),
             &mut CompileBudget::default(),
         )
     };

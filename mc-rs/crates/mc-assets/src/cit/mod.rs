@@ -439,8 +439,9 @@ impl CitRules {
             .flatten()
             .map(|(path, _)| path.as_str())
             .collect();
-        let exists = |path: &str| {
-            listed.contains(path) || rm.contains(&ResourceLocation::minecraft(path.to_owned()))
+        let exists = |location: &ResourceLocation| {
+            (location.namespace == "minecraft" && listed.contains(location.path.as_str()))
+                || rm.contains(location)
         };
 
         let mut out = CitRules::default();
@@ -705,7 +706,7 @@ fn folder_and_name(file: &str) -> (&str, &str) {
 fn parse_rule(
     source: &Source<'_>,
     properties: &HashMap<String, String>,
-    exists: &dyn Fn(&str) -> bool,
+    exists: &dyn Fn(&ResourceLocation) -> bool,
     budget: &mut CompileBudget,
 ) -> Result<Option<CitRule>, String> {
     // Older packs' key names.
@@ -835,7 +836,8 @@ fn parse_rule(
         // Unnamed: the texture named like the file, beside it.
         None => {
             let path = format!("{dir}{stem}");
-            exists(&format!("{path}.png")).then(|| ResourceLocation::minecraft(path))
+            exists(&ResourceLocation::minecraft(format!("{path}.png")))
+                .then(|| ResourceLocation::minecraft(path))
         }
     };
     // An armor rule's `texture` alone is every sheet its items wear.
@@ -922,20 +924,22 @@ fn resolve(
     dir: &str,
     root: &str,
     extension: &str,
-    exists: &dyn Fn(&str) -> bool,
+    exists: &dyn Fn(&ResourceLocation) -> bool,
 ) -> Option<ResourceLocation> {
     let value = value.trim().replace('\\', "/");
     if value.is_empty() || value.split('/').any(|part| part == "..") {
         return None;
     }
     let bare = value.strip_suffix(extension).unwrap_or(&value).to_owned();
+    let found = |location: &ResourceLocation| {
+        exists(&ResourceLocation::new(
+            &location.namespace,
+            format!("{}{extension}", location.path),
+        ))
+    };
     if let Some((namespace, path)) = bare.split_once(':') {
-        if namespace != "minecraft" {
-            // Only the `minecraft` namespace is listed; trust the reference.
-            return Some(ResourceLocation::new(namespace, path.to_owned()));
-        }
-        return exists(&format!("{path}{extension}"))
-            .then(|| ResourceLocation::minecraft(path.to_owned()));
+        let location = ResourceLocation::new(namespace, path.to_owned());
+        return found(&location).then_some(location);
     }
     let mut candidates: Vec<String> = Vec::new();
     if let Some(rest) = bare.strip_prefix("./") {
@@ -962,8 +966,8 @@ fn resolve(
     }
     candidates
         .into_iter()
-        .find(|path| exists(&format!("{path}{extension}")))
         .map(ResourceLocation::minecraft)
+        .find(found)
 }
 
 /// 1.8.9's names for potions with no effect, by [`potion_prefix_index`].
