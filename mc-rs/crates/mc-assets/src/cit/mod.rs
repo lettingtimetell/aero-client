@@ -569,7 +569,7 @@ impl CitRules {
 
 /// Best first: higher weight, then a rule file over a potion shortcut, then the higher-priority
 /// pack, then the earlier file in path order.
-fn rank(a: &CitRule, b: &CitRule) -> std::cmp::Ordering {
+pub(crate) fn rank(a: &CitRule, b: &CitRule) -> std::cmp::Ordering {
     b.weight
         .cmp(&a.weight)
         .then(a.potion_shortcut.cmp(&b.potion_shortcut))

@@ -4,6 +4,10 @@
 //!
 //! This binary counts the bytes live on the test's own thread (a counting global allocator; the
 //! library is unchanged), so the memory bounds below are measured, not estimated.
+//!
+//! The bake tests need the vanilla jar (see `tests/common/mod.rs`).
+
+mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -12,7 +16,8 @@ use std::io::{Cursor, Read};
 use std::time::Instant;
 
 use mc_assets::cit::{CitRules, CitStack};
-use mc_assets::{ResourceLocation, ResourceManager, ResourcePack};
+use mc_assets::model::{bake_all_with_extras, BakeExtras, CitTable};
+use mc_assets::{BakedAssets, ResourceLocation, ResourceManager, ResourcePack, ZipResourcePack};
 use mc_nbt::{Nbt, NbtCompound};
 
 struct Counting;
@@ -298,4 +303,120 @@ fn failing_regex_files_are_charged_to_the_same_budget() {
     );
     assert!(rules.is_empty());
     assert!(retained < MIB, "{retained} bytes retained");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Baked models: equal replacements are baked once and shared.
+
+/// Every registered 1.8.9 item, as an `items=` list.
+fn every_item() -> String {
+    mc_data::items()
+        .iter()
+        .filter(|props| props.registered)
+        .map(|props| props.name)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Bake the jar with `pack` on top and custom item textures on, and the seconds it took.
+fn bake(pack: MemPack) -> (BakedAssets, f64) {
+    let jar = common::vanilla_jar("cit_hostile_packs (jars/versions/1.8.9/1.8.9.jar)");
+    let mut rm = ResourceManager::new();
+    rm.push_pack(Box::new(
+        ZipResourcePack::open(&jar).expect("open 1.8.9.jar"),
+    ));
+    rm.push_pack(Box::new(pack));
+    let started = Instant::now();
+    let (baked, report) = bake_all_with_extras(
+        &rm,
+        8192,
+        4,
+        BakeExtras {
+            connected_textures: false,
+            custom_items: true,
+        },
+    )
+    .expect("bake");
+    let seconds = started.elapsed().as_secs_f64();
+    assert!(report.is_clean(), "the pack breaks nothing");
+    (baked, seconds)
+}
+
+fn table(baked: &BakedAssets) -> &CitTable {
+    baked.cit().expect("asked for custom items")
+}
+
+/// The model key of `name`'s first item model.
+fn key(name: &str) -> u32 {
+    u32::from(mc_data::item_by_name(name).expect("a 1.8.9 item").0) << 16
+}
+
+/// One rule drawing every item with one texture: one model per set of display transforms, not
+/// one per item (271 before).
+#[test]
+fn a_texture_rule_for_every_item_shares_its_models() {
+    let pack = MemPack::default()
+        .with(
+            "optifine/cit/all.properties",
+            format!("items={}\ntexture=t\n", every_item()),
+        )
+        .with("optifine/cit/t.png", png());
+    let (baked, seconds) = bake(pack);
+    let table = table(&baked);
+    eprintln!(
+        "a texture for every item: {} models, {} quads, {} items, bake {seconds:.2} s",
+        table.model_count(),
+        table.quad_count(),
+        table.slot_count()
+    );
+    assert!(
+        table.slot_count() > 200,
+        "every flat item draws the texture"
+    );
+    assert!(table.model_count() < 16, "{} models", table.model_count());
+    let sword = table.model(0, key("diamond_sword")).expect("a sword model");
+    let other = table.model(0, key("iron_sword")).expect("a sword model");
+    assert!(std::ptr::eq(sword, other), "two swords share one model");
+    let flat = table.model(0, key("paper")).expect("a flat model");
+    assert!(!std::ptr::eq(sword, flat), "held like a tool, unlike paper");
+}
+
+/// One `model=` rule over every item: the model is baked once (515 copies and 16 s before).
+#[test]
+fn a_model_rule_for_every_item_bakes_its_model_once() {
+    let mut elements = Vec::new();
+    for i in 0..200 {
+        let (x, y) = ((i % 16) as f32, (i / 16) as f32);
+        let face = r##"{"texture":"#t"}"##;
+        elements.push(format!(
+            r#"{{"from":[{x},{y},7],"to":[{},{},9],"faces":{{"north":{face},"south":{face},"east":{face},"west":{face},"up":{face},"down":{face}}}}}"#,
+            x + 1.0,
+            y + 1.0
+        ));
+    }
+    let model = format!(
+        r#"{{"textures":{{"t":"./tex","particle":"./tex"}},"elements":[{}]}}"#,
+        elements.join(",")
+    );
+    let pack = MemPack::default()
+        .with(
+            "optifine/cit/m/all.properties",
+            format!("items={}\nmodel=./heavy\n", every_item()),
+        )
+        .with("optifine/cit/m/heavy.json", model)
+        .with("optifine/cit/m/tex.png", png());
+    let (baked, seconds) = bake(pack);
+    let table = table(&baked);
+    eprintln!(
+        "a 1,200-quad model for every item: {} models, {} quads, {} item models, bake {seconds:.2} s",
+        table.model_count(),
+        table.quad_count(),
+        table.slot_count()
+    );
+    assert_eq!(table.model_count(), 1);
+    assert_eq!(table.quad_count(), 1200);
+    assert!(table.slot_count() > 300);
+    let sword = table.model(0, key("diamond_sword")).expect("drawn");
+    let stone = table.model(0, key("stone")).expect("drawn");
+    assert!(std::ptr::eq(sword, stone));
 }

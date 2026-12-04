@@ -1,8 +1,14 @@
-//! Custom item textures, baked: one replacement model per (item rule, item model variant).
+//! Custom item textures, baked: a replacement model for each (item rule, item model variant)
+//! the rule changes.
 //!
 //! The rules come from [`crate::cit`]. Every texture they draw is stitched into the item atlas
 //! with the vanilla ones, and every replacement model is baked once per bake, so drawing a
 //! retextured item is a rule match plus a map lookup ([`super::item_model_for_stack`]).
+//!
+//! Equal replacements are baked once and shared: a pack model file whoever uses it, a whole-icon
+//! texture per set of display transforms, a vanilla model with the same textures swapped. What
+//! one bake may build is bounded ([`LIMITS`]); past that, the lower-ranked rules draw vanilla
+//! items, with one warning.
 //!
 //! What a rule replaces, per vanilla item model variant (`bow`, `bow_pulling_0`, `dye_black`):
 //!
@@ -14,12 +20,13 @@
 //! * `texture` alone: the whole flat icon becomes that one texture, drawn untinted (the
 //!   potion shortcut folders rely on this: their images are already coloured).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::blockmodel::ResolvedModel;
 use super::item::{item_model_key, registrations_for, texture_location};
-use super::BakedModel;
+use super::{BakedModel, ItemCameraTransforms};
 use crate::cit::{CitKind, CitRule, CitRules};
 use crate::sprite::{Sprite, UvRect};
 use crate::{ResourceLocation, ResourceManager};
@@ -48,11 +55,34 @@ pub fn custom_items_table() -> Option<&'static CitTable> {
 #[derive(Debug, Default)]
 pub struct CitTable {
     rules: CitRules,
-    /// `(rule index << 32) | item model key` -> the model drawn instead.
-    models: HashMap<u64, BakedModel>,
+    /// The distinct replacement models.
+    models: Vec<BakedModel>,
+    /// How many quads `models` hold together.
+    quads: usize,
+    /// `(rule index << 32) | item model key` -> the index in `models` of the model drawn instead.
+    slots: HashMap<u64, u32>,
     /// Armor rule index -> its worn-armor textures, as entity texture keys.
     armor: HashMap<u32, ArmorTextures>,
 }
+
+/// Upper bounds on what one bake's custom item textures build.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Distinct replacement models.
+    models: usize,
+    /// Quads across all of them (a quad is 88 bytes).
+    quads: usize,
+    /// (rule, item model) pairs that draw a replacement.
+    slots: usize,
+}
+
+/// What one bake may build: about 180 MiB of quads at most. A large real pack makes one model
+/// of a few hundred quads per rule, and has at most 4,096 rules.
+const LIMITS: Limits = Limits {
+    models: 16_384,
+    quads: 2 << 20,
+    slots: 1 << 18,
+};
 
 /// An armor rule's textures as the keys the entity renderer loads (`namespace:path.png`), made
 /// once per bake so a worn piece costs a rule match and no allocation.
@@ -98,13 +128,26 @@ impl CitTable {
     /// The model rule `rule` draws instead of the item model with `key`, if it replaces it.
     #[must_use]
     pub fn model(&self, rule: u32, key: u32) -> Option<&BakedModel> {
-        self.models.get(&table_key(rule, key))
+        let index = *self.slots.get(&table_key(rule, key))?;
+        self.models.get(index as usize)
     }
 
-    /// How many replacement models were baked.
+    /// How many distinct replacement models were baked.
     #[must_use]
     pub fn model_count(&self) -> usize {
         self.models.len()
+    }
+
+    /// How many quads the replacement models hold together.
+    #[must_use]
+    pub fn quad_count(&self) -> usize {
+        self.quads
+    }
+
+    /// How many (rule, item model) pairs draw a replacement model.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// The texture a worn armor piece draws instead of the vanilla sheet `vanilla` (an entity
@@ -280,6 +323,112 @@ pub(super) fn atlas_textures(rm: &ResourceManager, rules: &CitRules) -> Vec<Reso
     out
 }
 
+/// What a replacement model is made from. Equal sources make equal models, so each is baked once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ModelSource {
+    /// A pack's model file, whichever rules and items use it.
+    Custom(ResourceLocation),
+    /// The whole flat icon as one texture, with a vanilla model's display transforms (as bits).
+    Icon(ResourceLocation, Box<[u32; 54]>),
+    /// The vanilla model of an item model variant with some of its textures swapped: each
+    /// `(texture value, replacement)`, sorted.
+    Retextured(String, Vec<(String, ResourceLocation)>),
+}
+
+/// The replacement models of one bake, each baked once, and the (rule, item model) pairs that
+/// draw them; bounded by [`Limits`].
+struct Models {
+    limits: Limits,
+    made: HashMap<ModelSource, Option<u32>>,
+    models: Vec<BakedModel>,
+    quads: usize,
+    slots: HashMap<u64, u32>,
+    /// Set when a limit is reached: nothing more is baked or assigned after that.
+    full: bool,
+}
+
+impl Models {
+    fn new(limits: Limits) -> Models {
+        Models {
+            limits,
+            made: HashMap::new(),
+            models: Vec::new(),
+            quads: 0,
+            slots: HashMap::new(),
+            full: false,
+        }
+    }
+
+    /// The model `source` makes, baked by `bake` the first time; `None` for an empty one or
+    /// once a limit is reached.
+    fn get_or_bake(
+        &mut self,
+        source: ModelSource,
+        bake: impl FnOnce(&ModelSource) -> Option<BakedModel>,
+    ) -> Option<u32> {
+        if let Some(made) = self.made.get(&source) {
+            return *made;
+        }
+        if self.full {
+            return None;
+        }
+        let made = bake(&source)
+            .filter(|model| !model.is_empty())
+            .and_then(|model| {
+                let quads = quad_count(&model);
+                if self.models.len() >= self.limits.models || self.quads + quads > self.limits.quads
+                {
+                    self.full = true;
+                    return None;
+                }
+                self.quads += quads;
+                self.models.push(model);
+                Some(self.models.len() as u32 - 1)
+            });
+        if !self.full {
+            self.made.insert(source, made);
+        }
+        made
+    }
+
+    /// Draw model `model` for the (rule, item model) pair `key`, if the limit allows.
+    fn assign(&mut self, key: u64, model: u32) {
+        if self.slots.len() >= self.limits.slots {
+            self.full = true;
+            return;
+        }
+        self.slots.insert(key, model);
+    }
+}
+
+fn quad_count(model: &BakedModel) -> usize {
+    model.general_quads.len() + model.face_quads.iter().map(Vec::len).sum::<usize>()
+}
+
+/// Display transforms as bits, to tell equal ones apart in a hash key.
+fn transform_bits(transforms: &ItemCameraTransforms) -> Box<[u32; 54]> {
+    let mut out = [0; 54];
+    let all = [
+        &transforms.third_person,
+        &transforms.first_person,
+        &transforms.head,
+        &transforms.gui,
+        &transforms.ground,
+        &transforms.fixed,
+    ];
+    let values = all.iter().flat_map(|transform| {
+        transform
+            .rotation
+            .iter()
+            .chain(&transform.translation)
+            .chain(&transform.scale)
+    });
+    for (slot, value) in out.iter_mut().zip(values) {
+        *slot = value.to_bits();
+    }
+    Box::new(out)
+}
+
 /// Bake every replacement model the item rules make, against a stitched atlas's `sprites`.
 /// A texture missing from `sprites` (it did not fit the atlas) leaves that rule's models out,
 /// so the item stays vanilla rather than turning into the missing texture.
@@ -290,7 +439,16 @@ pub(super) fn build(
     sprites: &HashMap<ResourceLocation, Sprite>,
     missing_uv: UvRect,
 ) -> CitTable {
-    let mut models = HashMap::new();
+    build_within(rm, rules, sprites, missing_uv, LIMITS)
+}
+
+fn build_within(
+    rm: &ResourceManager,
+    rules: CitRules,
+    sprites: &HashMap<ResourceLocation, Sprite>,
+    missing_uv: UvRect,
+    limits: Limits,
+) -> CitTable {
     let armor = rules
         .rules()
         .iter()
@@ -298,14 +456,16 @@ pub(super) fn build(
         .filter(|(_, rule)| rule.kind == CitKind::Armor)
         .map(|(index, rule)| (index as u32, ArmorTextures::new(rule)))
         .collect();
+    let mut models = Models::new(limits);
     let mut vanilla: HashMap<String, Option<ResolvedModel>> = HashMap::new();
-    let mut custom: HashMap<ResourceLocation, Option<CustomModel>> = HashMap::new();
     let has = |location: &ResourceLocation| sprites.contains_key(location);
-    for (index, rule) in rules.rules().iter().enumerate() {
-        if rule.kind != CitKind::Item {
-            continue;
-        }
-        let index = index as u32;
+    // Best rules first, so the limits leave out the ones that would rarely be drawn.
+    let mut order: Vec<u32> = (0..rules.rules().len() as u32)
+        .filter(|&index| rules.rule(index).kind == CitKind::Item)
+        .collect();
+    order.sort_by(|&a, &b| crate::cit::rank(rules.rule(a), rules.rule(b)));
+    'rules: for index in order {
+        let rule = rules.rule(index);
         if !rule
             .texture
             .iter()
@@ -316,106 +476,162 @@ pub(super) fn build(
             continue;
         }
         for (item, metadata, variant) in variants_for(rule) {
-            let key = table_key(index, item_model_key(item, metadata));
-            if let Some(location) = rule.model_for(&variant) {
-                let model = custom
-                    .entry(location.clone())
-                    .or_insert_with(|| load_custom_model(rm, location));
-                if let Some(model) = model {
-                    let dir = model.dir.clone();
-                    let face = |value: &str| custom_model_texture(rm, &dir, value);
-                    let baked = super::bake::bake_item_model_with(
-                        &model.resolved,
-                        sprites,
-                        missing_uv,
-                        &|layer, value| (face(value), layer as i32),
-                        &face,
-                    );
-                    if !baked.is_empty() {
-                        models.insert(key, baked);
-                    }
-                }
-                continue;
+            if models.full {
+                break 'rules;
             }
-            let Some(resolved) = vanilla
-                .entry(variant.clone())
-                .or_insert_with(|| {
-                    ResolvedModel::resolve(
-                        rm,
-                        &ResourceLocation::minecraft(format!("item/{variant}")),
-                    )
-                    .ok()
+            let made = if let Some(location) = rule.model_for(&variant) {
+                models.get_or_bake(ModelSource::Custom(location.clone()), |_| {
+                    bake_custom(rm, location, sprites, missing_uv)
                 })
-                .as_ref()
-            else {
-                continue;
+            } else {
+                let Some(resolved) = vanilla
+                    .entry(variant.clone())
+                    .or_insert_with(|| {
+                        ResolvedModel::resolve(
+                            rm,
+                            &ResourceLocation::minecraft(format!("item/{variant}")),
+                        )
+                        .ok()
+                    })
+                    .as_ref()
+                else {
+                    continue;
+                };
+                let swaps = swaps(rule, resolved);
+                let generated = matches!(
+                    resolved.builtin.as_deref(),
+                    Some("generated" | "compass" | "clock")
+                );
+                if !swaps.is_empty() {
+                    models.get_or_bake(ModelSource::Retextured(variant, swaps), |source| {
+                        let ModelSource::Retextured(_, swaps) = source else {
+                            return None;
+                        };
+                        retexture(resolved, swaps, sprites, missing_uv)
+                    })
+                } else if let (true, Some(texture)) = (generated, rule.texture.as_ref()) {
+                    let source =
+                        ModelSource::Icon(texture.clone(), transform_bits(&resolved.transforms));
+                    models.get_or_bake(source, |_| icon(texture, resolved, sprites, missing_uv))
+                } else {
+                    continue;
+                }
             };
-            if let Some(baked) = retexture(rule, resolved, sprites, missing_uv) {
-                models.insert(key, baked);
+            if let Some(model) = made {
+                models.assign(table_key(index, item_model_key(item, metadata)), model);
             }
         }
     }
+    if models.full {
+        tracing::warn!(
+            models = models.models.len(),
+            quads = models.quads,
+            slots = models.slots.len(),
+            "custom item textures: the packs' replacement models reached their limit; the \
+             lower-ranked rules draw vanilla items"
+        );
+    }
     tracing::info!(
         rules = rules.rules().len(),
-        models = models.len(),
+        models = models.models.len(),
+        quads = models.quads,
+        slots = models.slots.len(),
         "custom item textures baked"
     );
     CitTable {
         rules,
-        models,
+        models: models.models,
+        quads: models.quads,
+        slots: models.slots,
         armor,
     }
 }
 
-/// A vanilla item model with the rule's textures swapped in, or `None` when the rule changes
-/// nothing about it.
+/// A pack's model file, baked; its texture values are resolved once each.
+fn bake_custom(
+    rm: &ResourceManager,
+    location: &ResourceLocation,
+    sprites: &HashMap<ResourceLocation, Sprite>,
+    missing_uv: UvRect,
+) -> Option<BakedModel> {
+    let model = load_custom_model(rm, location)?;
+    let resolved: RefCell<HashMap<String, Option<ResourceLocation>>> = RefCell::default();
+    let face = |value: &str| {
+        if let Some(found) = resolved.borrow().get(value) {
+            return found.clone();
+        }
+        let found = custom_model_texture(rm, &model.dir, value);
+        resolved
+            .borrow_mut()
+            .insert(value.to_owned(), found.clone());
+        found
+    };
+    let baked = super::bake::bake_item_model_with(
+        &model.resolved,
+        sprites,
+        missing_uv,
+        &|layer, value| (face(value), layer as i32),
+        &face,
+    );
+    (!baked.is_empty()).then_some(baked)
+}
+
+/// The textures of `resolved` that `rule` swaps (`texture.<name>`): each texture value and its
+/// replacement, sorted.
+fn swaps(rule: &CitRule, resolved: &ResolvedModel) -> Vec<(String, ResourceLocation)> {
+    let mut out: Vec<(String, ResourceLocation)> = model_texture_values(resolved)
+        .into_iter()
+        .filter_map(|value| {
+            let name = basename(value);
+            rule.textures
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, location)| (value.to_owned(), location.clone()))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A vanilla item model with `swaps` made; its other textures and every layer's tint stay.
 fn retexture(
-    rule: &CitRule,
+    resolved: &ResolvedModel,
+    swaps: &[(String, ResourceLocation)],
+    sprites: &HashMap<ResourceLocation, Sprite>,
+    missing_uv: UvRect,
+) -> Option<BakedModel> {
+    let swapped = |value: &str| {
+        swaps
+            .iter()
+            .find(|(from, _)| from == value)
+            .map(|(_, to)| to.clone())
+            .or_else(|| texture_location(value))
+    };
+    let baked = super::bake::bake_item_model_with(
+        resolved,
+        sprites,
+        missing_uv,
+        &|layer, value| (swapped(value), layer as i32),
+        &swapped,
+    );
+    (!baked.is_empty()).then_some(baked)
+}
+
+/// The whole flat icon `texture`, untinted, with `resolved`'s display transforms.
+fn icon(
+    texture: &ResourceLocation,
     resolved: &ResolvedModel,
     sprites: &HashMap<ResourceLocation, Sprite>,
     missing_uv: UvRect,
 ) -> Option<BakedModel> {
-    let named = |value: &str| {
-        let name = basename(value);
-        rule.textures
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, location)| location.clone())
-    };
-    let generated = matches!(
-        resolved.builtin.as_deref(),
-        Some("generated" | "compass" | "clock")
-    );
-    let any_named = model_texture_values(resolved)
-        .into_iter()
-        .any(|value| named(value).is_some());
-    let mut baked = if any_named {
-        super::bake::bake_item_model_with(
-            resolved,
-            sprites,
-            missing_uv,
-            &|layer, value| {
-                (
-                    named(value).or_else(|| texture_location(value)),
-                    layer as i32,
-                )
-            },
-            &|value| named(value).or_else(|| texture_location(value)),
-        )
-    } else if let (true, Some(texture)) = (generated, rule.texture.as_ref()) {
-        // The whole icon is the one texture, untinted.
-        let single = HashMap::from([("layer0".to_owned(), texture.to_string())]);
-        let mut model =
-            super::item::expand_builtin_generated_with(&single, sprites, missing_uv, &|_, _| {
-                (Some(texture.clone()), -1)
-            });
-        model.transforms = resolved.transforms;
-        model
-    } else {
-        return None;
-    };
-    baked.transforms = resolved.transforms;
-    (!baked.is_empty()).then_some(baked)
+    let single = HashMap::from([("layer0".to_owned(), texture.to_string())]);
+    let mut model =
+        super::item::expand_builtin_generated_with(&single, sprites, missing_uv, &|_, _| {
+            (Some(texture.clone()), -1)
+        });
+    model.transforms = resolved.transforms;
+    (!model.is_empty()).then_some(model)
 }
 
 /// The model to draw for `stack`: its custom item texture's replacement when a rule applies,
@@ -483,5 +699,92 @@ mod tests {
     fn table_keys_do_not_collide_across_rules() {
         assert_ne!(table_key(1, 5), table_key(0, 5));
         assert_ne!(table_key(0, u32::MAX), table_key(1, 0));
+    }
+
+    fn model_of(quads: usize) -> BakedModel {
+        let quad = super::super::BakedQuad {
+            verts: [super::super::Vertex::default(); 4],
+            face: None,
+            shade_face: None,
+            tint_index: None,
+            shade: false,
+        };
+        BakedModel {
+            general_quads: vec![quad; quads],
+            ..BakedModel::default()
+        }
+    }
+
+    fn custom(name: &str) -> ModelSource {
+        ModelSource::Custom(ResourceLocation::minecraft(name.to_owned()))
+    }
+
+    #[test]
+    fn an_equal_source_is_baked_once() {
+        let mut models = Models::new(LIMITS);
+        let bakes = std::cell::Cell::new(0);
+        let bake = |_: &ModelSource| {
+            bakes.set(bakes.get() + 1);
+            Some(model_of(2))
+        };
+        let first = models.get_or_bake(custom("a"), bake);
+        let again = models.get_or_bake(custom("a"), bake);
+        let other = models.get_or_bake(custom("b"), bake);
+        assert_eq!((first, again, other), (Some(0), Some(0), Some(1)));
+        assert_eq!(bakes.get(), 2);
+        assert_eq!(models.quads, 4);
+        // An empty model is remembered as none, and costs nothing.
+        assert_eq!(models.get_or_bake(custom("c"), |_| Some(model_of(0))), None);
+        assert_eq!(models.models.len(), 2);
+        assert!(!models.full);
+    }
+
+    #[test]
+    fn the_quad_limit_stops_the_bake() {
+        let limits = Limits { quads: 5, ..LIMITS };
+        let mut models = Models::new(limits);
+        assert_eq!(
+            models.get_or_bake(custom("a"), |_| Some(model_of(3))),
+            Some(0)
+        );
+        assert_eq!(models.get_or_bake(custom("b"), |_| Some(model_of(3))), None);
+        assert!(models.full);
+        assert_eq!(
+            models.get_or_bake(custom("c"), |_| Some(model_of(1))),
+            None,
+            "nothing more is baked once a limit is reached"
+        );
+        assert_eq!(models.get_or_bake(custom("a"), |_| None), Some(0));
+        assert_eq!(models.quads, 3);
+    }
+
+    #[test]
+    fn the_model_and_slot_limits_stop_the_bake() {
+        let mut models = Models::new(Limits {
+            models: 1,
+            ..LIMITS
+        });
+        assert_eq!(
+            models.get_or_bake(custom("a"), |_| Some(model_of(1))),
+            Some(0)
+        );
+        assert_eq!(models.get_or_bake(custom("b"), |_| Some(model_of(1))), None);
+        assert!(models.full);
+
+        let mut models = Models::new(Limits { slots: 2, ..LIMITS });
+        for key in 0..3 {
+            models.assign(key, 0);
+        }
+        assert_eq!(models.slots.len(), 2);
+        assert!(models.full);
+    }
+
+    #[test]
+    fn display_transforms_tell_icons_apart() {
+        let plain = ItemCameraTransforms::default();
+        let mut held = plain;
+        held.first_person.rotation[1] = -135.0;
+        assert_eq!(transform_bits(&plain), transform_bits(&plain));
+        assert_ne!(transform_bits(&plain), transform_bits(&held));
     }
 }
