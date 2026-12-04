@@ -159,37 +159,37 @@ impl CitRule {
                 return false;
             }
         }
-        if (self.enchantment_ids.is_some() || self.enchantment_levels.is_some())
-            && self.enchantment_level(stack).is_none()
-        {
+        if !self.enchantments_match(stack) {
             return false;
         }
         self.nbt.iter().all(|rule| rule.matches(stack.nbt))
     }
 
-    /// The level of the strongest enchantment on `stack` that this rule's enchantment tests
-    /// accept, or `None` when none does. With no enchantment tests, the strongest of all.
-    #[must_use]
-    pub fn enchantment_level(&self, stack: &CitStack<'_>) -> Option<i32> {
-        let mut best: Option<i32> = None;
-        for (id, level) in enchantments(stack.nbt) {
-            if self
-                .enchantment_ids
+    /// Whether `stack`'s enchantments pass the rule's enchantment tests. With `enchantments`,
+    /// one of the listed enchantments must be on it, at a level `enchantmentLevels` accepts if
+    /// that is given too; with `enchantmentLevels` alone, the levels of all its enchantments
+    /// together. A stack with no enchantments passes no enchantment test.
+    fn enchantments_match(&self, stack: &CitStack<'_>) -> bool {
+        let accepts = |ranges: &Option<Vec<(i64, i64)>>, value: i64| {
+            ranges
                 .as_ref()
-                .is_some_and(|ids| !in_ranges(ids, i64::from(id)))
-            {
-                continue;
+                .is_none_or(|ranges| in_ranges(ranges, value))
+        };
+        match (&self.enchantment_ids, &self.enchantment_levels) {
+            (None, None) => true,
+            (Some(ids), levels) => enchantments(stack.nbt).any(|(id, level)| {
+                in_ranges(ids, i64::from(id)) && accepts(levels, i64::from(level))
+            }),
+            (None, Some(levels)) => {
+                let mut found = false;
+                let mut total = 0_i64;
+                for (_, level) in enchantments(stack.nbt) {
+                    found = true;
+                    total += i64::from(level);
+                }
+                found && in_ranges(levels, total)
             }
-            if self
-                .enchantment_levels
-                .as_ref()
-                .is_some_and(|ranges| !in_ranges(ranges, i64::from(level)))
-            {
-                continue;
-            }
-            best = Some(best.map_or(i32::from(level), |b| b.max(i32::from(level))));
         }
-        best
     }
 }
 

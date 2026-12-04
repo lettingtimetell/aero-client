@@ -163,6 +163,55 @@ fn items_and_enchantments_may_be_id_ranges() {
 }
 
 #[test]
+fn enchantment_levels_alone_count_all_levels_together() {
+    // The format's examples: "Match any enchantment, with 8-10 total levels across all
+    // enchantments", and "Match Flame or Fire Aspect, level 3 or higher".
+    let rules = CitRules::from_texts(&[
+        (
+            "optifine/cit/total.properties",
+            "items=diamond_sword\nenchantmentLevels=8-10\ntexture=x\n",
+        ),
+        (
+            "optifine/cit/fiery.properties",
+            "items=bow diamond_axe\nenchantmentIDs=flame minecraft:fire_aspect\n\
+             enchantmentLevels=3-\ntexture=x\n",
+        ),
+    ]);
+    assert_eq!(rules.rules().len(), 2);
+    let matched = |name: &str, entries: &[(i16, i16)]| {
+        let tag = enchanted(entries);
+        let stack = CitStack {
+            item: item(name),
+            damage: 0,
+            count: 1,
+            nbt: Some(&tag),
+        };
+        rules.item_rule(&stack).is_some()
+    };
+    let (sharpness, unbreaking, fire_aspect, flame) = (16, 34, 20, 50);
+    assert!(!matched("diamond_sword", &[(sharpness, 5)]));
+    assert!(matched("diamond_sword", &[(sharpness, 5), (unbreaking, 3)]));
+    assert!(matched(
+        "diamond_sword",
+        &[(sharpness, 5), (unbreaking, 3), (fire_aspect, 2)]
+    ));
+    assert!(!matched(
+        "diamond_sword",
+        &[
+            (sharpness, 5),
+            (unbreaking, 3),
+            (fire_aspect, 2),
+            (flame, 1)
+        ]
+    ));
+    assert!(!matched("diamond_sword", &[]), "no enchantments: no match");
+    // With enchantment ids, the level is that enchantment's own.
+    assert!(matched("bow", &[(flame, 3)]));
+    assert!(matched("diamond_axe", &[(fire_aspect, 4), (unbreaking, 1)]));
+    assert!(!matched("diamond_axe", &[(fire_aspect, 1), (sharpness, 5)]));
+}
+
+#[test]
 fn equal_weights_go_by_file_name_whichever_pack_the_file_is_in() {
     // (path, pack, weight); pack 0 is the highest priority.
     let files = [
