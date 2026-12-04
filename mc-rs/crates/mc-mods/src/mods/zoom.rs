@@ -7,9 +7,9 @@
 //! Client half: `m3_controls.rs` (the FOV divisor,
 //! its easing, the scroll wheel, the zoomed sensitivity, the smooth camera and the held item).
 //!
-//! The held item has its own FOV (java: `getFOVModifier(partialTicks, false)`). The zoom divides
-//! it by the same divisor as the world's, so the held item stays drawn and zooms in and out with
-//! the view ("Show held item"). Off, it is hidden until the zoom has eased all the way back out.
+//! The held item has its own FOV (java: `getFOVModifier(partialTicks, false)`), which the zoom
+//! leaves alone: divided like the world's, it would magnify the item off screen. So while zoomed
+//! the item is hidden, or with "Show held item" on, stays drawn at its usual size.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -74,9 +74,9 @@ static OPTIONS: [OptionDescriptor; 7] = [
         id: SHOW_HAND,
         label: "Show held item",
         kind: OptionKind::Toggle,
-        default: OptionValue::Bool(true),
-        description: "Your held item stays on screen and zooms in and out with everything \
-                      else. Off: it is hidden until the zoom has fully eased out.",
+        default: OptionValue::Bool(false),
+        description: "Keeps your held item on screen, at its usual size, while you zoom. Off: \
+                      it is hidden while zoomed.",
     },
 ];
 

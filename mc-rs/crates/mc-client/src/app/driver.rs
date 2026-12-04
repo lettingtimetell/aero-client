@@ -17584,8 +17584,9 @@ impl Client {
             // <<NW-MODS:fov-underwater>> (the held item's squeeze, as the world camera's)
             f = self.underwater_fov(f, f * 60.0 / 70.0);
         }
-        // Zoom: the held item zooms with the world, by the same divisor.
-        self.zoom_fov(f)
+        // The zoom leaves this FOV alone. Divided like the world's, it would magnify the held
+        // item off screen, and the fire and in-wall overlays drawn with it would grow too.
+        f
     }
 
     /// Record the feet position the next tick will move away from.
