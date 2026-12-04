@@ -474,6 +474,33 @@ fn detect_spans(rgba: &[u8], w: i32, h: i32) -> Vec<SpanAcc> {
 /// texture from being squashed by one texel at the seam. Java computes both from one shared
 /// set of mutably-aliased locals; this keeps them as two clearly-named passes instead.
 fn span_element(span: &SpanAcc, w: f32, h: f32, texture: &str, tint: i32) -> (RawElement, Facing) {
+    let (from, to, facing, uv) = span_geometry(span, w, h);
+    let mut faces = HashMap::new();
+    faces.insert(
+        facing_name(facing).to_string(),
+        RawFace {
+            uv: Some(uv),
+            texture: texture.to_string(),
+            cullface: None,
+            rotation: 0,
+            tintindex: tint,
+        },
+    );
+    (
+        RawElement {
+            from,
+            to,
+            rotation: None as Option<RawRotation>,
+            faces,
+            shade: true,
+        },
+        facing,
+    )
+}
+
+/// [`span_element`]'s numbers: the element's `from` and `to`, its one face's facing, and that
+/// face's `0..16` UV rectangle.
+fn span_geometry(span: &SpanAcc, w: f32, h: f32) -> ([f32; 3], [f32; 3], Facing, [f32; 4]) {
     let lo = span.min as f32;
     let hi = span.max as f32;
     let fixed = span.fixed as f32;
@@ -555,28 +582,7 @@ fn span_element(span: &SpanAcc, w: f32, h: f32, texture: &str, tint: i32) -> (Ra
         SpanFacing::Left => ([px0, py0, 7.5], [px0, py1, 8.5]),
         SpanFacing::Right => ([px1, py0, 7.5], [px1, py1, 8.5]),
     };
-
-    let mut faces = HashMap::new();
-    faces.insert(
-        facing_name(facing).to_string(),
-        RawFace {
-            uv: Some([fu0, fv0, fu1, fv1]),
-            texture: texture.to_string(),
-            cullface: None,
-            rotation: 0,
-            tintindex: tint,
-        },
-    );
-    (
-        RawElement {
-            from,
-            to,
-            rotation: None as Option<RawRotation>,
-            faces,
-            shade: true,
-        },
-        facing,
-    )
+    (from, to, facing, [fu0, fv0, fu1, fv1])
 }
 
 fn facing_name(f: Facing) -> &'static str {
@@ -641,7 +647,8 @@ pub fn bake_generated_layer_17(
     )
 }
 
-/// One layer of a `builtin/generated` item as a closed mesh (the sealed held item).
+/// One layer of a `builtin/generated` item as a closed mesh (the sealed held item), or `None`
+/// when that mesh would have more than `max_quads` quads.
 ///
 /// Every texel that is solid (alpha above [`OLD_ITEM_EMPTY_ALPHA`]) in any of `frames` becomes
 /// its own little box: a front and a back face, plus a side face wherever one of the frames has
@@ -656,6 +663,10 @@ pub fn bake_generated_layer_17(
 /// Each face samples only the middle of its own texel, so nearest filtering never picks up a
 /// neighbour's colour. `frames` are the sprite's frames (`width` x `height` RGBA8 texels each) and
 /// `uv` its atlas rectangle.
+///
+/// The mesh grows with the number of texels (an HD resource pack's 512x512 sword would be about
+/// 175,000 quads), so it is counted before anything is built, and the count stops as soon as it
+/// passes `max_quads`.
 #[must_use]
 pub fn bake_generated_layer_closed(
     layer_index: i32,
@@ -663,79 +674,111 @@ pub fn bake_generated_layer_closed(
     width: u32,
     height: u32,
     uv: UvRect,
-) -> Vec<BakedQuad> {
+    max_quads: usize,
+) -> Option<Vec<BakedQuad>> {
     let (w, h) = (width as i32, height as i32);
-    let mut out = Vec::new();
     if w < 1 || h < 1 {
-        return out;
+        return Some(Vec::new());
     }
-    let solid_mask: Vec<bool> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            frames
-                .iter()
-                .any(|f| !is_transparent(f, x, y, w, h, OLD_ITEM_EMPTY_ALPHA))
-        })
-        .collect();
-    let solid =
-        |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && solid_mask[(y * w + x) as usize];
-    // Whether the side toward `(x + dx, y + dy)` needs a wall: some frame has the texel solid and
-    // that neighbour empty.
-    let wall = |x: i32, y: i32, dx: i32, dy: i32| {
-        frames.iter().any(|f| {
-            !is_transparent(f, x, y, w, h, OLD_ITEM_EMPTY_ALPHA)
-                && is_transparent(f, x + dx, y + dy, w, h, OLD_ITEM_EMPTY_ALPHA)
-        })
+    let solid_in = |frame: &[u8], x: i32, y: i32| {
+        !is_transparent(frame, x, y, w, h, OLD_ITEM_EMPTY_ALPHA)
     };
+    // Every frame's solid texels are in the mesh, so the first frame alone can rule out an
+    // oversized layer before anything is allocated.
+    if let Some(&first) = frames.first() {
+        let mut solid = 0usize;
+        for y in 0..h {
+            solid += (0..w).filter(|&x| solid_in(first, x, y)).count();
+            if solid.saturating_mul(2) > max_quads {
+                return None;
+            }
+        }
+    }
+    // Per texel: whether it is solid in any frame, and one bit per side (in `SpanFacing::ALL`
+    // order) that needs a wall because some frame has the texel solid and that neighbour empty.
+    let texels = width as usize * height as usize;
+    let mut solid = vec![false; texels];
+    let mut walls = vec![0u8; texels];
+    let mut quads = 0usize;
+    for &frame in frames {
+        for y in 0..h {
+            for x in 0..w {
+                if !solid_in(frame, x, y) {
+                    continue;
+                }
+                let at = (y * w + x) as usize;
+                if !solid[at] {
+                    solid[at] = true;
+                    quads += 2;
+                }
+                for (side, dir) in SpanFacing::ALL.into_iter().enumerate() {
+                    let (dx, dy) = dir.offset();
+                    let bit = 1u8 << side;
+                    if walls[at] & bit == 0 && !solid_in(frame, x + dx, y + dy) {
+                        walls[at] |= bit;
+                        quads += 1;
+                    }
+                }
+            }
+            if quads > max_quads {
+                return None;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(quads);
     let (fw, fh) = (width as f32, height as f32);
     let (sx, sy) = (16.0 / fw, 16.0 / fh);
     // A 1/32 texel inset keeps every sample inside its own texel, past the sampler's sub-texel
     // rounding (often 1/256 of a texel).
     const INSET: f32 = 1.0 / 32.0;
+    // `bake_quad` reads only the face's UV, rotation and tint, and the element's corners, so
+    // neither needs a texture name or a face table: nothing is allocated per texel.
     let face = |uv: [f32; 4]| RawFace {
         uv: Some(uv),
-        texture: "layer".to_string(),
+        texture: String::new(),
         cullface: None,
         rotation: 0,
         tintindex: layer_index,
     };
+    let element = |from: [f32; 3], to: [f32; 3]| RawElement {
+        from,
+        to,
+        rotation: None,
+        faces: HashMap::new(),
+        shade: true,
+    };
     for y in 0..h {
         for x in 0..w {
-            if !solid(x, y) {
+            let at = (y * w + x) as usize;
+            if !solid[at] {
                 continue;
             }
             let (u0, u1) = ((x as f32 + INSET) * sx, ((x + 1) as f32 - INSET) * sx);
             let (v0, v1) = ((y as f32 + INSET) * sy, ((y + 1) as f32 - INSET) * sy);
-            let texel_uv = [u0, v0, u1, v1];
             // A side face samples its texel along its length and only the texel's centre across
             // its thickness, as vanilla's do: a texel's worth of UV squeezed into a sliver of
             // screen would otherwise pick a blurred mip level and fail the alpha test.
             let (cu, cv) = ((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
-            // The same expressions `span_element` uses, so shared corners are bit-identical.
-            let from = [x as f32 * sx, 16.0 - (y + 1) as f32 * sy, 7.5];
-            let to = [(x + 1) as f32 * sx, 16.0 - y as f32 * sy, 8.5];
-            let mut faces = HashMap::new();
-            faces.insert("north".to_string(), face([u1, v0, u0, v1]));
-            faces.insert("south".to_string(), face(texel_uv));
-            let core = RawElement {
-                from,
-                to,
-                rotation: None,
-                faces,
-                shade: true,
-            };
-            for (name, facing) in [("north", Facing::North), ("south", Facing::South)] {
+            // The same expressions `span_geometry` uses, so shared corners are bit-identical.
+            let core = element(
+                [x as f32 * sx, 16.0 - (y + 1) as f32 * sy, 7.5],
+                [(x + 1) as f32 * sx, 16.0 - y as f32 * sy, 8.5],
+            );
+            for (facing, texel_uv) in [
+                (Facing::North, [u1, v0, u0, v1]),
+                (Facing::South, [u0, v0, u1, v1]),
+            ] {
                 out.push(bake_quad(
                     &core,
                     facing,
-                    &core.faces[name],
+                    &face(texel_uv),
                     uv,
                     BakeRotation::default(),
                 ));
             }
-            for dir in SpanFacing::ALL {
-                let (dx, dy) = dir.offset();
-                if !wall(x, y, dx, dy) {
+            for (side, dir) in SpanFacing::ALL.into_iter().enumerate() {
+                if walls[at] & (1u8 << side) == 0 {
                     continue;
                 }
                 let (fixed, var) = if dir.is_vertical() { (y, x) } else { (x, y) };
@@ -745,25 +788,23 @@ pub fn bake_generated_layer_closed(
                     max: var,
                     fixed,
                 };
-                let (mut element, facing) = span_element(&span, fw, fh, "layer", layer_index);
-                let name = facing_name(facing);
+                let (from, to, facing, _) = span_geometry(&span, fw, fh);
                 let side_uv = if dir.is_vertical() {
                     [u0, cv, u1, cv]
                 } else {
                     [cu, v1, cu, v0]
                 };
-                element.faces.insert(name.to_string(), face(side_uv));
                 out.push(bake_quad(
-                    &element,
+                    &element(from, to),
                     facing,
-                    &element.faces[name],
+                    &face(side_uv),
                     uv,
                     BakeRotation::default(),
                 ));
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// [`bake_layer`] over explicit frames, with the edge faces' emptiness threshold.
@@ -1258,6 +1299,96 @@ mod tests {
             .count()
     }
 
+    /// The closed (sealed) layer of a still sprite, quad for quad as it was first built: through
+    /// a face table per texel and [`span_element`] per wall.
+    fn closed_reference(rgba: &[u8], w: i32, h: i32) -> Vec<BakedQuad> {
+        let solid = |x: i32, y: i32| !is_transparent(rgba, x, y, w, h, OLD_ITEM_EMPTY_ALPHA);
+        let (sx, sy) = (16.0 / w as f32, 16.0 / h as f32);
+        let inset = 1.0 / 32.0;
+        let face = |uv: [f32; 4]| RawFace {
+            uv: Some(uv),
+            texture: "layer".to_string(),
+            cullface: None,
+            rotation: 0,
+            tintindex: 0,
+        };
+        let mut out = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                if !solid(x, y) {
+                    continue;
+                }
+                let (u0, u1) = ((x as f32 + inset) * sx, ((x + 1) as f32 - inset) * sx);
+                let (v0, v1) = ((y as f32 + inset) * sy, ((y + 1) as f32 - inset) * sy);
+                let (cu, cv) = ((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
+                let mut faces = HashMap::new();
+                faces.insert("north".to_string(), face([u1, v0, u0, v1]));
+                faces.insert("south".to_string(), face([u0, v0, u1, v1]));
+                let core = RawElement {
+                    from: [x as f32 * sx, 16.0 - (y + 1) as f32 * sy, 7.5],
+                    to: [(x + 1) as f32 * sx, 16.0 - y as f32 * sy, 8.5],
+                    rotation: None,
+                    faces,
+                    shade: true,
+                };
+                for (name, facing) in [("north", Facing::North), ("south", Facing::South)] {
+                    let quad = bake_quad(
+                        &core,
+                        facing,
+                        &core.faces[name],
+                        UvRect::FULL,
+                        BakeRotation::default(),
+                    );
+                    out.push(quad);
+                }
+                for dir in SpanFacing::ALL {
+                    let (dx, dy) = dir.offset();
+                    if solid(x + dx, y + dy) {
+                        continue;
+                    }
+                    let (fixed, var) = if dir.is_vertical() { (y, x) } else { (x, y) };
+                    let span = SpanAcc {
+                        facing: dir,
+                        min: var,
+                        max: var,
+                        fixed,
+                    };
+                    let (mut element, facing) =
+                        span_element(&span, w as f32, h as f32, "layer", 0);
+                    let name = facing_name(facing);
+                    let side_uv = if dir.is_vertical() {
+                        [u0, cv, u1, cv]
+                    } else {
+                        [cu, v1, cu, v0]
+                    };
+                    element.faces.insert(name.to_string(), face(side_uv));
+                    let quad = bake_quad(
+                        &element,
+                        facing,
+                        &element.faces[name],
+                        UvRect::FULL,
+                        BakeRotation::default(),
+                    );
+                    out.push(quad);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_closed_still_layer_is_one_box_per_solid_texel_built_without_a_face_table() {
+        // An L of four texels and a faint one (alpha 10, empty for the walls) in a 5x4 sprite.
+        let mut rgba = sprite_with(5, 4, &[(1, 1), (2, 1), (3, 1), (1, 2)]);
+        rgba[(2 * 5 + 2) * 4..][..4].copy_from_slice(&[180, 120, 60, 10]);
+        let closed = bake_generated_layer_closed(0, &[&rgba], 5, 4, UvRect::FULL, usize::MAX)
+            .expect("no budget");
+        // Front and back per texel, plus a wall on each side toward an empty neighbour:
+        // (1,1) up/left, (2,1) up/down, (3,1) up/down/right, (1,2) down/left/right.
+        assert_eq!(closed.len(), 4 * 2 + 2 + 2 + 3 + 3);
+        assert_eq!(closed, closed_reference(&rgba, 5, 4));
+    }
+
     /// An animated sprite whose outline changes between frames: every frame's own outline is
     /// walled, not only the outline of all frames together.
     #[test]
@@ -1266,7 +1397,8 @@ mod tests {
         // at x = 2/4, is the item's outline although (2,1) is solid in A.
         let a = sprite_with(4, 4, &[(1, 1), (2, 1)]);
         let b = sprite_with(4, 4, &[(1, 1)]);
-        let closed = bake_generated_layer_closed(0, &[&a, &b], 4, 4, UvRect::FULL);
+        let closed =
+            bake_generated_layer_closed(0, &[&a, &b], 4, 4, UvRect::FULL, usize::MAX).unwrap();
         assert_eq!(closed_sides_at(&closed, 0.5), 1, "the wall frame B needs");
         // Two boxes: (1,1) has walls up, down, left and right; (2,1) up, down and right.
         assert_eq!(closed.len(), 2 * 2 + 4 + 3);
@@ -1274,13 +1406,34 @@ mod tests {
         // sides of x = 2/4, one wall facing each way.
         let a = sprite_with(4, 4, &[(1, 1)]);
         let b = sprite_with(4, 4, &[(2, 1)]);
-        let closed = bake_generated_layer_closed(0, &[&a, &b], 4, 4, UvRect::FULL);
+        let closed =
+            bake_generated_layer_closed(0, &[&a, &b], 4, 4, UvRect::FULL, usize::MAX).unwrap();
         assert_eq!(closed_sides_at(&closed, 0.5), 2);
         assert_eq!(closed.len(), 2 * 2 + 4 + 4);
         // Still frames (the same texels twice) add nothing to one frame's mesh.
-        let one = bake_generated_layer_closed(0, &[&a], 4, 4, UvRect::FULL);
-        let twice = bake_generated_layer_closed(0, &[&a, &a], 4, 4, UvRect::FULL);
+        let one = bake_generated_layer_closed(0, &[&a], 4, 4, UvRect::FULL, usize::MAX).unwrap();
+        let twice =
+            bake_generated_layer_closed(0, &[&a, &a], 4, 4, UvRect::FULL, usize::MAX).unwrap();
         assert_eq!(one, twice);
+    }
+
+    /// The closed mesh is counted before it is built and refused past its budget, at any size.
+    #[test]
+    fn a_closed_layer_over_its_budget_is_refused() {
+        // A solid 8x8 square: 64 boxes, front and back, and 32 outer walls.
+        let square = opaque_square(8, 8);
+        let exact = 64 * 2 + 32;
+        let full = bake_generated_layer_closed(0, &[&square], 8, 8, UvRect::FULL, exact);
+        assert_eq!(full.map(|quads| quads.len()), Some(exact));
+        assert!(bake_generated_layer_closed(0, &[&square], 8, 8, UvRect::FULL, exact - 1).is_none());
+        // A second frame's extra walls count too.
+        let mut notched = square.clone();
+        notched[(3 * 8 + 3) * 4 + 3] = 0;
+        let both = bake_generated_layer_closed(0, &[&square, &notched], 8, 8, UvRect::FULL, exact);
+        assert!(both.is_none(), "the notch's four walls go past the budget");
+        // A 512x512 sprite is refused (from its first rows: nothing is built).
+        let hd = opaque_square(512, 512);
+        assert!(bake_generated_layer_closed(0, &[&hd], 512, 512, UvRect::FULL, 2048).is_none());
     }
 
     #[test]

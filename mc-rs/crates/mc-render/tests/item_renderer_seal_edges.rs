@@ -15,6 +15,8 @@
 //! * A GUI-3D item (a block) is not sealed and is byte-identical.
 //! * An animated item whose outline changes between frames keeps walls along the outline of the
 //!   frame on screen (a resource pack's glowing sword).
+//! * An HD resource pack's item past the quad budget keeps vanilla's mesh, byte-identical.
+//! * Holding an item again reuses its sealed mesh, and turning the option off drops them all.
 //!
 //! With `MC_RFX_PNG_DIR` set, a zoomed before/after strip per item is written there, the filled
 //! pixels in green. Skips (loudly) without a wgpu adapter or the vanilla jar; set `MC_JARS_DIR`.
@@ -513,4 +515,137 @@ fn an_animated_item_keeps_walls_along_the_outline_on_screen() {
         animated <= still * 2 + 100,
         "the animated sword's edges opened: {still} -> {animated}"
     );
+}
+
+/// An HD resource pack's swords: the 32x32 one is sealed; the 128x128 and 512x512 ones, whose
+/// closed mesh would pass the quad budget, keep vanilla's mesh, pixel for pixel.
+#[test]
+fn hd_items_past_the_quad_budget_keep_vanillas_mesh() {
+    let _installed = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut gpu) = gpu() else {
+        return;
+    };
+    let Some(jar) = vanilla_jar() else {
+        return;
+    };
+    let vanilla = jar_resources(&jar);
+    // (item, its texture, how many times 16x16, sealed)
+    let swords = [
+        ("golden_sword", "gold_sword", 2u32, true),
+        ("iron_sword", "iron_sword", 8, false),
+        ("diamond_sword", "diamond_sword", 32, false),
+    ];
+    let textures: Vec<(&str, image::RgbaImage)> = swords
+        .iter()
+        .map(|&(_, texture, scale, _)| {
+            let plain = vanilla_texture(&vanilla, texture);
+            let (w, h) = (plain.width() * scale, plain.height() * scale);
+            let hd = image::imageops::resize(&plain, w, h, image::imageops::FilterType::Nearest);
+            (texture, hd)
+        })
+        .collect();
+    let pack = tempfile::tempdir().expect("a temporary pack folder");
+    let items: Vec<_> = textures
+        .iter()
+        .map(|(name, image)| (*name, image, None::<&str>))
+        .collect();
+    write_pack(pack.path(), &items);
+    let (rm, atlas) = install_with_pack(&jar, Some(pack.path()));
+    mc_render::entity::item::pin_item_glint_clock(Some(1_234));
+    for (name, _, scale, sealed) in swords {
+        let model = mc_assets::item_model_for(item(name)).clone();
+        for glint in [false, true] {
+            let off = render_held(&mut gpu, &rm, &atlas, model.clone(), glint, false);
+            let on = render_held(&mut gpu, &rm, &atlas, model.clone(), glint, true);
+            let size = 16 * scale;
+            assert_eq!(on.sealed, sealed, "{name} at {size}x{size}");
+            if !sealed {
+                assert!(
+                    off.pixels == on.pixels,
+                    "{name} at {size}x{size}: vanilla's mesh, so vanilla's pixels"
+                );
+            }
+        }
+    }
+}
+
+/// Draw `handle`'s phase once over magenta and read the frame back.
+fn render_phase(gpu: &mut Gpu, handle: &Handle) -> Vec<u8> {
+    let mut camera = Camera::default();
+    camera.set_viewport(W, H);
+    camera.hand_fov = 70.0;
+    let mut phases = PhaseList::new();
+    phases.clear_color = wgpu::Color {
+        r: 1.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    phases.insert(PhaseOrder::FIRST_PERSON, Box::new(handle.clone()));
+    let frame = gpu.acquire().expect("acquire offscreen frame");
+    phases.render(gpu, frame.view(), &camera, 0.0);
+    gpu.read_pixels().expect("readback")
+}
+
+/// Latch `model` in `handle`'s phase, as the client does at an equip swap, and draw it.
+fn hold(gpu: &mut Gpu, handle: &Handle, model: &BakedModel) -> Vec<u8> {
+    handle
+        .0
+        .borrow_mut()
+        .set_item_model(Some(model.clone()), model.gui_3d);
+    let pixels = render_phase(gpu, handle);
+    assert!(handle.0.borrow().item_drawn_with_sealed_edges());
+    pixels
+}
+
+/// One phase holding items in turn, as in play: switching back to an item, or a bow drawing
+/// through its stages again, reuses the kept sealed mesh (the same pixels, nothing more kept);
+/// turning the option off draws vanilla's mesh and drops every copy.
+#[test]
+fn holding_an_item_again_reuses_its_sealed_mesh() {
+    let _installed = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut gpu) = gpu() else {
+        return;
+    };
+    let Some(jar) = vanilla_jar() else {
+        return;
+    };
+    let (rm, atlas) = install_with_pack(&jar, None);
+    mc_render::entity::item::pin_item_glint_clock(Some(1_234));
+    let mut phase = FirstPersonPhase::new(&gpu);
+    phase.set_atlas(&gpu, &atlas);
+    phase.load_glint_texture(&gpu, &rm);
+    phase.render_state.prev_equipped_progress = 1.0;
+    phase.render_state.equipped_progress = 1.0;
+    phase.seal_item_edges = true;
+    let handle = Handle(Rc::new(RefCell::new(phase)));
+    let kept = |handle: &Handle| handle.0.borrow().sealed_models_kept();
+
+    let sword = mc_assets::item_model_for(item("iron_sword")).clone();
+    let pickaxe = mc_assets::item_model_for(item("diamond_pickaxe")).clone();
+    let first = hold(&mut gpu, &handle, &sword);
+    let _ = hold(&mut gpu, &handle, &pickaxe);
+    let again = hold(&mut gpu, &handle, &sword);
+    assert!(first == again, "the kept sword draws as it did first");
+    assert_eq!(kept(&handle), 2);
+
+    let bow = item("bow");
+    let stages: Vec<BakedModel> = std::iter::once(mc_assets::item_model_for(bow).clone())
+        .chain((1..=3u16).map(|stage| mc_assets::item_model_for_variant(bow, stage).clone()))
+        .collect();
+    let drawn: Vec<Vec<u8>> = stages
+        .iter()
+        .map(|stage| hold(&mut gpu, &handle, stage))
+        .collect();
+    let redrawn: Vec<Vec<u8>> = stages
+        .iter()
+        .map(|stage| hold(&mut gpu, &handle, stage))
+        .collect();
+    assert!(drawn == redrawn, "a second draw of the bow reuses its stages");
+    assert_eq!(kept(&handle), 2 + stages.len());
+
+    handle.0.borrow_mut().seal_item_edges = false;
+    let _ = render_phase(&mut gpu, &handle);
+    assert!(!handle.0.borrow().item_drawn_with_sealed_edges());
+    assert_eq!(kept(&handle), 0, "off: the copies are dropped");
 }

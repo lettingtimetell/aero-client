@@ -2012,7 +2012,9 @@ pub struct FirstPersonPhase {
     pub seal_item_edges: bool,
     /// The closed-mesh copy of `item_model`: `None` until first needed for the latched model,
     /// `Some(None)` when that model keeps the vanilla mesh.
-    item_model_sealed: Option<Option<BakedModel>>,
+    item_model_sealed: Option<Option<std::rc::Rc<BakedModel>>>,
+    /// The closed-mesh copies of the most recently held models.
+    sealed_cache: sealed_item::SealedCache,
     /// Whether this frame's held item is the closed-mesh copy.
     item_sealed: bool,
     /// The held-item pipeline layout and shader, kept to build those lazily.
@@ -2345,6 +2347,7 @@ impl FirstPersonPhase {
             solid_item_pipelines: None,
             seal_item_edges: false,
             item_model_sealed: None,
+            sealed_cache: sealed_item::SealedCache::default(),
             item_sealed: false,
             item_pipeline_layout: layout,
             item_shader: shader,
@@ -2357,9 +2360,10 @@ impl FirstPersonPhase {
         if atlas.w == 0 || atlas.h == 0 || !rgba_len_matches(atlas.w, atlas.h, &atlas.texture) {
             return;
         }
-        // The 1.7-edged copy reads the old atlas's texels.
+        // The 1.7-edged and sealed copies read the old atlas's texels.
         self.item_model_old = None;
         self.item_model_sealed = None;
+        self.sealed_cache.clear();
         let mut source_levels = Vec::with_capacity(1 + atlas.mipmaps.len());
         source_levels.push(atlas.texture.clone());
         source_levels.extend(atlas.mipmaps.iter().cloned());
@@ -3092,7 +3096,7 @@ impl FirstPersonPhase {
             let model = match &self.item_model_sealed {
                 Some(Some(sealed)) if self.seal_item_edges_apply() => {
                     self.item_sealed = true;
-                    sealed
+                    sealed.as_ref()
                 }
                 _ => model,
             };
@@ -3360,11 +3364,15 @@ impl FirstPersonPhase {
             && self.item_map.is_none()
     }
 
-    /// Build the closed-mesh copy of the latched item once, when the option needs it; drop it
-    /// when the option is off. Off, this is one `bool` and one `Option` test.
+    /// Find the closed-mesh copy of the latched item when the option needs it: kept from an
+    /// earlier hold, or built once now. Off, the copies are dropped; then this is one `bool` and
+    /// two emptiness tests.
     fn prepare_sealed_item(&mut self) {
         if !self.seal_item_edges {
-            self.item_model_sealed = None;
+            if self.item_model_sealed.is_some() || !self.sealed_cache.is_empty() {
+                self.item_model_sealed = None;
+                self.sealed_cache.clear();
+            }
             return;
         }
         if self.item_model_sealed.is_some() || !self.seal_item_edges_apply() {
@@ -3373,12 +3381,14 @@ impl FirstPersonPhase {
         let Some(model) = &self.item_model else {
             return;
         };
-        let sealed = {
-            let levels = self.atlas.source_levels.borrow();
-            levels.first().and_then(|atlas| {
-                sealed_item::sealed_model(model, atlas, self.atlas.width, self.atlas.height)
-            })
-        };
+        let (width, height) = (self.atlas.width, self.atlas.height);
+        let levels = self.atlas.source_levels.borrow();
+        let sealed = self.sealed_cache.get_or_insert_with(model, || {
+            levels
+                .first()
+                .and_then(|atlas| sealed_item::sealed_model(model, atlas, width, height))
+        });
+        drop(levels);
         self.item_model_sealed = Some(sealed);
     }
 
@@ -3386,6 +3396,13 @@ impl FirstPersonPhase {
     #[must_use]
     pub fn item_drawn_with_sealed_edges(&self) -> bool {
         self.item_sealed
+    }
+
+    /// How many held models' closed-mesh copies (or verdicts to keep the vanilla mesh) are
+    /// kept, so holding one again does not build it again.
+    #[must_use]
+    pub fn sealed_models_kept(&self) -> usize {
+        self.sealed_cache.len()
     }
 }
 
