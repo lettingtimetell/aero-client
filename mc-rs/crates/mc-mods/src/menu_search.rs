@@ -876,6 +876,10 @@ mod tests {
             ("rain", Mod("weather_changer")),
             ("thunderstorm", Mod("weather_changer")),
             ("storm", Mod("weather_changer")),
+            // Item Renderer's held-item edges, by name and by what they fix.
+            ("sealed edges", Setting("item_renderer", "sealed_edges")),
+            ("item cracks", Setting("item_renderer", "sealed_edges")),
+            ("see-through edges", Setting("item_renderer", "sealed_edges")),
         ];
         let index = index();
         let mut results = SearchResults::default();

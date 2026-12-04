@@ -292,6 +292,8 @@ mod tests {
         settings.set_enabled("block_overlay", true);
         settings.set_enabled("crosshair", true);
         settings.set_bool("item_renderer", "shiny_potions", true);
+        // Item Renderer's "Sealed edges" changes only the held item, not Shiny potions.
+        settings.set_bool("item_renderer", item_renderer::SEALED_EDGES, false);
         state.sync(&settings);
         assert_eq!(state.brightness.get(), Some(fullbright::BRIGHTNESS_FULL));
         assert_eq!(state.time_of_day.get(), Some(6_000), "noon by default");

@@ -4,19 +4,19 @@
 //! `category` line must name the mod's home in `crate::menu_layout`, which decides where the
 //! menu lists it (a test keeps the two in step).
 //!
-//! Every option is visual only. The render half is `mc_assets::cit` with
-//! `mc_assets::model::item_model_for_stack` ("Custom item textures") and
-//! `mc_render::entity::item` ("Glint on tile entity items"); the client glue is
+//! Every option is visual only. The render half is `mc_render::pipeline::sealed_item` ("Sealed
+//! edges"), `mc_assets::cit` with `mc_assets::model::item_model_for_stack` ("Custom item
+//! textures") and `mc_render::entity::item` ("Glint on tile entity items"); the client glue is
 //! `mc-client/src/app/mods/nw_rfx.rs`, `mc-client/src/app/mods/cit.rs` and, for "Shiny potions",
 //! `mc-client/src/app/mods/m4_visual.rs`.
-//!
-//! The held item's sealed edges (`mc_render::pipeline::sealed_item`) are not an option: with the
-//! mod on, the held item is always drawn sealed; off, it is vanilla's.
 
 use serde_json::{Map, Value};
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
+
+/// The "Sealed edges" option id.
+pub const SEALED_EDGES: &str = "sealed_edges";
 
 /// The "Custom item textures" option id.
 pub const CUSTOM_TEXTURES: &str = "custom_textures";
@@ -42,6 +42,15 @@ pub const LEGACY_SHINY_POTS_ID: &str = "shiny_pots";
 
 /// The sub-options, in menu order.
 static OPTIONS: &[OptionDescriptor] = &[
+    // The held item drawn as a closed mesh. See `mc_render::pipeline::sealed_item`.
+    OptionDescriptor {
+        id: SEALED_EDGES,
+        label: "Sealed edges",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(true),
+        description: "Closes the hairline cracks along the edges of the item in your hand; its \
+                      edges may shift by a pixel. Off, your held item is drawn as in vanilla.",
+    },
     // Resource packs' `cit` folders: item textures chosen by name, damage, enchantments or
     // other item data. See `mc_assets::cit`.
     OptionDescriptor {
@@ -126,13 +135,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn starts_on_with_only_custom_textures_on() {
+    fn starts_on_with_sealed_edges_and_custom_textures_on() {
         assert_eq!(DESCRIPTOR.id, "item_renderer");
         assert!(DESCRIPTOR.default_enabled);
         let ids: Vec<_> = DESCRIPTOR.options.iter().map(|option| option.id).collect();
         assert_eq!(
             ids,
             [
+                SEALED_EDGES,
                 CUSTOM_TEXTURES,
                 TILE_ITEM_GLINT,
                 SHINY_POTIONS,
@@ -148,6 +158,7 @@ mod tests {
                 .default
                 .clone()
         };
+        assert_eq!(default(SEALED_EDGES), OptionValue::Bool(true));
         assert_eq!(default(CUSTOM_TEXTURES), OptionValue::Bool(true));
         assert_eq!(default(TILE_ITEM_GLINT), OptionValue::Bool(false));
         assert_eq!(default(SHINY_POTIONS), OptionValue::Bool(false));

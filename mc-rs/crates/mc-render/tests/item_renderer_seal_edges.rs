@@ -1,4 +1,4 @@
-//! Item Renderer's sealed held-item edges (on whenever the mod is on;
+//! Item Renderer's "Sealed edges" (on by default with the mod;
 //! `mc_render::pipeline::FirstPersonPhase::seal_item_edges`) on a real GPU with the real 1.8.9
 //! jar.
 //!

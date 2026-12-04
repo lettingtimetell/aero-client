@@ -1,7 +1,9 @@
-//! The client half of the ASCII Super Secret Setting, and the
-//! settings snapshot for 1.7 Animations' "1.7 item edges" (`translucent_held`, pushed into the
-//! first-person phase by `driver.rs`; the rendering is
-//! `mc_render::pipeline::old_item_edges`).
+//! The client half of the ASCII Super Secret Setting, and the settings snapshot for how the
+//! held item and item glint are drawn:
+//! * 1.7 Animations' "1.7 item edges" (`translucent_held`) and Item Renderer's "Sealed edges",
+//!   pushed into the first-person phase by `driver.rs` (the rendering is
+//!   `mc_render::pipeline::old_item_edges` and `mc_render::pipeline::sealed_item`);
+//! * Item Renderer's "Glint on tile entity items", set in `mc_render::entity::item`.
 //!
 //! The render half is [`AsciiPhase`] (`mc_render::post::ascii`) at [`AsciiPhase::ORDER`],
 //! registered by [`Client::install_rfx`]. The `super_secret_settings` mod's "Shader" choice
@@ -35,8 +37,8 @@ pub(crate) struct RfxState {
     /// 1.7 Animations is on with its "1.7 item edges" option (`translucent_held`): pushed into
     /// the first-person phase every frame (`mc_render::pipeline::old_item_edges`).
     pub(crate) old_item_edges: bool,
-    /// Item Renderer is on, so the held item is drawn with sealed edges: pushed into the
-    /// first-person phase every frame (`mc_render::pipeline::FirstPersonPhase::seal_item_edges`).
+    /// Item Renderer is on with its "Sealed edges" option: pushed into the first-person phase
+    /// every frame (`mc_render::pipeline::FirstPersonPhase::seal_item_edges`).
     pub(crate) seal_item_edges: bool,
     /// The phase, shared with the `PhaseList`. `None` until `Client::install`.
     phase: Option<Shared<AsciiPhase>>,
@@ -56,12 +58,13 @@ fn old_item_edges(settings: &mc_mods::ModSettings) -> bool {
     settings.enabled("old_animations") && settings.bool("old_animations", "translucent_held")
 }
 
-/// Item Renderer's "Glint on tile entity items": the mod on and its option on.
-/// The held item's sealed edges: on whenever Item Renderer is on (no option of its own).
+/// Item Renderer's "Sealed edges": the mod on and its option on.
 fn seal_item_edges(settings: &mc_mods::ModSettings) -> bool {
-    settings.enabled(mc_mods::mods::item_renderer::DESCRIPTOR.id)
+    use mc_mods::mods::item_renderer::{DESCRIPTOR, SEALED_EDGES};
+    settings.enabled(DESCRIPTOR.id) && settings.bool(DESCRIPTOR.id, SEALED_EDGES)
 }
 
+/// Item Renderer's "Glint on tile entity items": the mod on and its option on.
 fn tile_item_glint(settings: &mc_mods::ModSettings) -> bool {
     use mc_mods::mods::item_renderer::{DESCRIPTOR, TILE_ITEM_GLINT};
     settings.enabled(DESCRIPTOR.id) && settings.bool(DESCRIPTOR.id, TILE_ITEM_GLINT)
@@ -304,5 +307,25 @@ mod tests {
         assert!(seal_item_edges(&settings), "Item Renderer is on by default");
         settings.set_enabled("item_renderer", false);
         assert!(!seal_item_edges(&settings), "mod off: vanilla's held item");
+    }
+
+    /// "Sealed edges" off: the held item is vanilla's while the mod and its other options stay
+    /// on.
+    #[test]
+    fn sealed_edges_off_keeps_the_rest_of_item_renderer() {
+        use mc_mods::mods::item_renderer::{
+            CUSTOM_TEXTURES, DESCRIPTOR, SEALED_EDGES, SHINY_POTIONS, TILE_ITEM_GLINT,
+        };
+        let mut settings = mc_mods::ModSettings::default();
+        settings.set_bool(DESCRIPTOR.id, TILE_ITEM_GLINT, true);
+        settings.set_bool(DESCRIPTOR.id, SHINY_POTIONS, true);
+        settings.set_bool(DESCRIPTOR.id, SEALED_EDGES, false);
+        assert!(!seal_item_edges(&settings), "option off: vanilla's held item");
+        assert!(tile_item_glint(&settings), "the glint option still applies");
+        assert!(settings.enabled(DESCRIPTOR.id));
+        assert!(settings.bool(DESCRIPTOR.id, CUSTOM_TEXTURES));
+        assert!(settings.bool(DESCRIPTOR.id, SHINY_POTIONS));
+        settings.set_bool(DESCRIPTOR.id, SEALED_EDGES, true);
+        assert!(seal_item_edges(&settings));
     }
 }

@@ -2030,8 +2030,9 @@ pub struct FirstPersonPhase {
     /// use and dropped when the option goes off.
     solid_item_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     // Sealed held-item edges. See [`sealed_item`].
-    /// Draw a flat held item as a closed mesh, without the hairline cracks along its edges. The
-    /// client sets it every frame (on with Item Renderer); `false`, the default, is vanilla.
+    /// Draw a flat held item as a closed mesh, which closes the hairline cracks along its edges.
+    /// The client sets it every frame (Item Renderer's "Sealed edges"); `false`, the default, is
+    /// vanilla.
     pub seal_item_edges: bool,
     /// The closed-mesh copy of `item_model`: `None` until first needed for the latched model,
     /// `Some(None)` when that model keeps the vanilla mesh.

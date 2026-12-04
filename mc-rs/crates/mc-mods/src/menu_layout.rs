@@ -1047,6 +1047,18 @@ pub fn default_on_note(descriptor: &crate::ModDescriptor) -> Option<&'static str
 pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
     (
         "item_renderer",
+        "sealed_edges",
+        &[
+            "cracks",
+            "gaps",
+            "seams",
+            "see-through",
+            "hairline",
+            "held item",
+        ],
+    ),
+    (
+        "item_renderer",
         "shiny_potions",
         &["shiny pots", "potion glint", "1.7"],
     ),
