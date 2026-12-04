@@ -139,6 +139,30 @@ fn items_and_enchantments_may_be_id_ranges() {
     assert_eq!(items_of("280-281"), Ok(Some(vec![stick, bowl])));
     assert_eq!(items_of("281-280"), Ok(Some(vec![stick, bowl])));
     assert_eq!(items_of("280-281 stick"), Ok(Some(vec![stick, bowl])));
+    // Overlapping, touching and repeated ranges: each item once.
+    assert_eq!(
+        items_of(&"282-283 280-281 281-282 ".repeat(1_000)),
+        Ok(Some(vec![
+            stick,
+            bowl,
+            item("mushroom_stew"),
+            item("golden_sword")
+        ]))
+    );
+    assert_eq!(
+        merge_ranges(vec![(5, 9), (1, 2), (3, 3), (11, 12), (8, 10)]),
+        [(1, 3), (5, 12)]
+    );
+    for (id, inside) in [
+        (0, false),
+        (1, true),
+        (3, true),
+        (4, false),
+        (12, true),
+        (13, false),
+    ] {
+        assert_eq!(in_merged_ranges(&[(1, 3), (5, 12)], id), inside, "{id}");
+    }
     // `id:damage` is not an item id: it names nothing, and the damage is not a test.
     assert!(items_of("373:16").is_err());
     assert_eq!(items_of("373:16 potion"), Ok(Some(vec![item("potion")])));

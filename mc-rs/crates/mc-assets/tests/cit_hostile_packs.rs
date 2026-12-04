@@ -187,6 +187,41 @@ fn a_huge_rule_file_is_skipped_after_its_first_64_kib() {
     assert!(peak < MIB, "{peak} bytes at the peak");
 }
 
+/// 32 rule files of 64 KiB, each listing a range of every item id 9,000 times over. Each range
+/// added every item again: 3 million entries per file, all kept by its rule (8 MiB). Now the
+/// ranges are merged first, and each item is read once.
+#[test]
+fn overlapping_item_ranges_are_read_once() {
+    let ranges = " 0-9999".repeat(9_000);
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for file in 0..32 {
+        pack = pack.with(
+            &format!("optifine/cit/r{file:02}.properties"),
+            format!("items={ranges}\ntexture=t\n"),
+        );
+    }
+    let rm = pack.into_manager();
+    let before = live();
+    PEAK.with(|peak| peak.set(before));
+    let started = Instant::now();
+    let rules = CitRules::load(&rm);
+    let seconds = started.elapsed().as_secs_f64();
+    let peak = PEAK.with(Cell::get) - before;
+    let retained = live() - before;
+    eprintln!(
+        "32 files of 9,000 item ranges: {} rules of {} items, {:.1} KiB at the peak, {:.1} KiB \
+         retained, {seconds:.2} s",
+        rules.rules().len(),
+        rules.rules()[0].items.len(),
+        peak as f64 / 1024.0,
+        retained as f64 / 1024.0
+    );
+    assert_eq!(rules.rules().len(), 32);
+    assert!(rules.rules()[0].items.len() > 300, "every item");
+    assert!(peak < 4 * MIB, "{peak} bytes at the peak");
+    assert!(retained < MIB, "{retained} bytes retained");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Regex tests: a size limit per regex, a cap per rule, a memory budget per load.
 

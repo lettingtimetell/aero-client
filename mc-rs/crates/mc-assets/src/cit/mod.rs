@@ -792,15 +792,11 @@ fn parse_rule(
     };
     let mut items = Vec::new();
     if let Some(list) = get("items") {
+        let mut ranges = Vec::new();
         for name in list.split_whitespace() {
             // `280-281`: every item whose id is in the range.
-            if let Some((low, high)) = id_range(name) {
-                items.extend(
-                    mc_data::items()
-                        .iter()
-                        .filter(|props| props.registered && (low..=high).contains(&props.id.0))
-                        .map(|props| props.id),
-                );
+            if let Some(range) = id_range(name) {
+                ranges.push(range);
                 continue;
             }
             // A name or a numeric id; anything else (such as `373:16`) names no item.
@@ -808,6 +804,16 @@ fn parse_rule(
                 Some(item) => items.push(item),
                 None => tracing::debug!(rule = source.path, item = name, "unknown item ignored"),
             }
+        }
+        // Merged first, so each item is read once however many ranges the list has.
+        let ranges = merge_ranges(ranges);
+        if !ranges.is_empty() {
+            items.extend(
+                mc_data::items()
+                    .iter()
+                    .filter(|props| props.registered && in_merged_ranges(&ranges, props.id.0))
+                    .map(|props| props.id),
+            );
         }
         if items.is_empty() {
             return Err("none of its items exist in 1.8.9".into());
@@ -817,6 +823,7 @@ fn parse_rule(
     }
     items.sort_by_key(|item| item.0);
     items.dedup();
+    items.shrink_to_fit();
 
     let damage = match get("damage") {
         None => None,
@@ -961,6 +968,25 @@ fn id_range(token: &str) -> Option<(u16, u16)> {
     let high: u32 = high.parse().ok()?;
     let clamp = |id: u32| u16::try_from(id).unwrap_or(u16::MAX);
     Some((clamp(low.min(high)), clamp(low.max(high))))
+}
+
+/// `ranges` in order, with the ones that overlap or touch made one.
+fn merge_ranges(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+    for (low, high) in ranges {
+        match merged.last_mut() {
+            Some(last) if low <= last.1.saturating_add(1) => last.1 = last.1.max(high),
+            _ => merged.push((low, high)),
+        }
+    }
+    merged
+}
+
+/// Whether `id` is in one of `ranges`, which [`merge_ranges`] made.
+fn in_merged_ranges(ranges: &[(u16, u16)], id: u16) -> bool {
+    let at = ranges.partition_point(|&(_, high)| high < id);
+    ranges.get(at).is_some_and(|&(low, _)| low <= id)
 }
 
 /// A `texture.<name>` key's name: a file name without folder or extension.
