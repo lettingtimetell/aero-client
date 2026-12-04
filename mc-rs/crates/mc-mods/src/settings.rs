@@ -1531,19 +1531,17 @@ impl ModSettings {
             }
         }
         // The Shiny Pots mod became Item Renderer's "Shiny potions". A Shiny Pots saved on
-        // carries over (Item Renderer and "Shiny potions" on, the same glow area) while
-        // "Shiny potions" has never been saved; the old entry stays an unknown mod.
+        // carries over (Item Renderer and "Shiny potions" on, the same glow area), and a pin on
+        // it pins Item Renderer, while "Shiny potions" has never been saved; the old entry stays
+        // an unknown mod and the old pin an unknown pin.
         self.carry_over_shiny_pots(mods, report);
     }
 
     /// The Shiny Pots half of [`Self::apply_json`]'s carry-overs: see
-    /// [`crate::mods::item_renderer::migrate_shiny_pots`].
+    /// [`crate::mods::item_renderer::migrate_shiny_pots`]. Runs after the pins are read.
     fn carry_over_shiny_pots(&mut self, mods: &Map<String, Value>, report: &mut LoadReport) {
         use crate::mods::item_renderer::{
             migrate_shiny_pots, DESCRIPTOR, LEGACY_SHINY_POTS_ID, SHINY_POTIONS, SHINY_POTIONS_AREA,
-        };
-        let Some(area) = mods.get(LEGACY_SHINY_POTS_ID).and_then(migrate_shiny_pots) else {
-            return;
         };
         let already_saved = mods
             .get(DESCRIPTOR.id)
@@ -1556,6 +1554,18 @@ impl ModSettings {
         if already_saved {
             return;
         }
+        // Pinned to My setup (on or off): Item Renderer takes the place next to it.
+        let pinned = |id: &str| self.pinned.iter().position(|pin| pin == id);
+        if let (Some(at), None) = (pinned(LEGACY_SHINY_POTS_ID), pinned(DESCRIPTOR.id)) {
+            self.pinned.insert(at + 1, DESCRIPTOR.id.to_owned());
+            report.migrated.push(format!(
+                "{LEGACY_SHINY_POTS_ID}: pinned, so {} is pinned",
+                DESCRIPTOR.id
+            ));
+        }
+        let Some(area) = mods.get(LEGACY_SHINY_POTS_ID).and_then(migrate_shiny_pots) else {
+            return;
+        };
         let descriptor = self.catalog[index];
         let (Some(on), Some(glow)) = (
             descriptor.option_index(SHINY_POTIONS),
@@ -3002,5 +3012,37 @@ mod tests {
         let (s, report) = ModSettings::from_json_str(off);
         assert!(!s.bool("item_renderer", "shiny_potions"));
         assert!(report.migrated.is_empty(), "{:?}", report.migrated);
+    }
+
+    /// A Shiny Pots pinned to My setup (on or off) pins Item Renderer in its place, once:
+    /// unpinned after a save, Item Renderer stays unpinned. The old pin stays for an older build.
+    #[test]
+    fn a_shiny_pots_pin_carries_over_to_item_renderer_once() {
+        let old = r#"{"format":1,"pinned":["zoom","shiny_pots","fps"],"mods":{
+            "shiny_pots":{"enabled":false}}}"#;
+        let (mut s, report) = ModSettings::from_json_str(old);
+        assert_eq!(
+            s.pinned_ids(),
+            ["zoom", "shiny_pots", "item_renderer", "fps"]
+        );
+        let item_renderer = s.index_of("item_renderer").expect("in the catalog");
+        assert!(s.pinned_at(item_renderer));
+        assert!(!s.bool("item_renderer", "shiny_potions"), "Shiny Pots was off");
+        assert_eq!(report.migrated.len(), 1, "{:?}", report.migrated);
+
+        // The player unpins it; the next start keeps it unpinned.
+        assert!(s.set_pinned_at(item_renderer, false));
+        let (again, report) = ModSettings::from_json_str(&s.to_json_string());
+        assert!(!again.pinned_at(item_renderer));
+        assert_eq!(again.pinned_ids(), ["zoom", "shiny_pots", "fps"]);
+        assert!(report.migrated.is_empty(), "{:?}", report.migrated);
+
+        // Item Renderer already pinned: nothing moves. Shiny Pots on: on and pinned.
+        let both = r#"{"format":1,"pinned":["item_renderer","shiny_pots"],"mods":{
+            "shiny_pots":{"enabled":true}}}"#;
+        let (s, report) = ModSettings::from_json_str(both);
+        assert_eq!(s.pinned_ids(), ["item_renderer", "shiny_pots"]);
+        assert!(s.bool("item_renderer", "shiny_potions"));
+        assert_eq!(report.migrated.len(), 1, "{:?}", report.migrated);
     }
 }
