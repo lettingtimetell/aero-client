@@ -47,6 +47,13 @@ const MAX_RULES: usize = 4096;
 /// skipped unread past this, so parsing one rule handles a bounded amount of text.
 const MAX_RULE_FILE: u64 = 64 * 1024;
 
+/// The most rule files one load reads, and the most bytes it reads from them. Every file read
+/// counts, kept or rejected, with what was read of it: one byte past [`MAX_RULE_FILE`] for a
+/// file too large. A pack's files past either are skipped unread. Real packs have up to a few
+/// thousand files of one to a few KiB.
+const MAX_FILES_READ: usize = 16_384;
+const MAX_BYTES_READ: u64 = 64 * 1024 * 1024;
+
 /// What the rules of one load may keep together, as [`CitRule::held`] estimates it: their lists,
 /// paths, names and locations. Real rules keep one to a few KiB each. Their regexes are charged
 /// to a budget of their own.
@@ -516,6 +523,34 @@ impl RuleMemory {
     }
 }
 
+/// What one load has read of the packs' rule files ([`MAX_FILES_READ`], [`MAX_BYTES_READ`]).
+#[derive(Debug, Default)]
+struct Reads {
+    files: usize,
+    bytes: u64,
+    /// Whether a file was left unread for want of room.
+    stopped: bool,
+}
+
+impl Reads {
+    /// Whether another file may be read: one more file, and the most a read can take (one byte
+    /// past [`MAX_RULE_FILE`]), fit.
+    fn room(&self) -> bool {
+        self.files < MAX_FILES_READ && self.bytes + MAX_RULE_FILE < MAX_BYTES_READ
+    }
+
+    /// Count a file read, and what was read of it: the file, or the one byte past the cap that
+    /// shows a file is too large, or for a read that failed, the most a read takes.
+    fn count(&mut self, read: &Result<Vec<u8>, AssetError>) {
+        self.files += 1;
+        self.bytes += match read {
+            Ok(bytes) => bytes.len() as u64,
+            Err(AssetError::TooLarge { limit, .. }) => limit + 1,
+            Err(_) => MAX_RULE_FILE + 1,
+        };
+    }
+}
+
 /// The rule-file text and location a rule is parsed from, for [`parse_rule`].
 struct Source<'a> {
     /// e.g. `mcpatcher/cit/egg/egg_2.properties`.
@@ -568,6 +603,7 @@ impl CitRules {
             left: bytes,
             spent: false,
         };
+        let mut reads = Reads::default();
         for (pack, listing) in per_pack.iter().enumerate() {
             let mut files: Vec<&(String, &str)> = listing.iter().collect();
             files.sort();
@@ -583,8 +619,14 @@ impl CitRules {
                 if !path.ends_with(".properties") || is_global {
                     continue;
                 }
+                if !reads.room() {
+                    reads.stopped = true;
+                    break;
+                }
                 let location = ResourceLocation::minecraft(path.clone());
-                let text = match rm.load_from_pack_within(pack, &location, MAX_RULE_FILE) {
+                let read = rm.load_from_pack_within(pack, &location, MAX_RULE_FILE);
+                reads.count(&read);
+                let text = match read {
                     Ok(bytes) => decode_rule_file(&bytes),
                     // Logged once for the whole load, below.
                     Err(AssetError::TooLarge { .. }) => {
@@ -617,6 +659,7 @@ impl CitRules {
             if memory.spent {
                 break;
             }
+            // The potion shortcuts are made from the pack's listing, without reading a file.
             for rule in potion_shortcuts(pack, listing) {
                 memory.keep(rule, &mut out.rules);
             }
@@ -626,6 +669,14 @@ impl CitRules {
                 files = oversized,
                 %first,
                 "custom item textures: rule files over 64 KiB are skipped"
+            );
+        }
+        if reads.stopped {
+            tracing::warn!(
+                files = reads.files,
+                bytes = reads.bytes,
+                "custom item textures: the packs have more rule files than one load reads \
+                 (16,384 files or 64 MiB); the rest are skipped"
             );
         }
         if budget.refused() > 0 {

@@ -413,7 +413,9 @@ impl ResourceManager {
         self.load_from_pack_within(index, l, self.max_resource_size)
     }
 
-    /// [`ResourceManager::load_from_pack`] with a smaller cap: at most `limit` bytes are read.
+    /// [`ResourceManager::load_from_pack`] with a smaller cap: at most `limit` bytes are read,
+    /// and one more to find a longer resource, which is all a zip decompresses of it
+    /// ([`ResourcePack::open_within`]).
     ///
     /// # Errors
     /// As [`ResourceManager::load_from_pack`]; [`AssetError::TooLarge`] past `limit`.
@@ -428,10 +430,11 @@ impl ResourceManager {
             .and_then(|n| self.packs.len().checked_sub(n))
             .and_then(|i| self.packs.get(i))
             .ok_or_else(|| AssetError::NotFound(l.clone()))?;
+        let limit = limit.min(self.max_resource_size);
         let reader = pack
-            .open(l)
+            .open_within(l, limit)
             .ok_or_else(|| AssetError::NotFound(l.clone()))?;
-        read_capped(reader, limit.min(self.max_resource_size), l.to_string())
+        read_capped(reader, limit, l.to_string())
     }
 
     /// Reads this resource from **every** pack that has it, bottom pack first.

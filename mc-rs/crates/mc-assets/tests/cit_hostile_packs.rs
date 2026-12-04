@@ -12,7 +12,9 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -73,11 +75,43 @@ fn live() -> i64 {
     LIVE.with(Cell::get)
 }
 
+/// What has been read from a pack: the files opened, and the bytes read from them.
+#[derive(Default)]
+struct Reads {
+    files: AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl Reads {
+    fn files(&self) -> usize {
+        self.files.load(Ordering::Relaxed)
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// A reader that counts what is read through it.
+struct Counted<R> {
+    inner: R,
+    reads: Arc<Reads>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.reads.bytes.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
 /// An in-memory pack, so a test costs no disk access. Opening a file shares its bytes, so
-/// reading part of a big file allocates only what is read.
+/// reading part of a big file allocates only what is read. It counts what is read from it.
 #[derive(Clone, Default)]
 struct MemPack {
     files: BTreeMap<(String, String), Arc<[u8]>>,
+    reads: Arc<Reads>,
 }
 
 impl MemPack {
@@ -102,9 +136,12 @@ impl MemPack {
 
 impl ResourcePack for MemPack {
     fn open(&self, l: &ResourceLocation) -> Option<Box<dyn Read>> {
-        self.files
-            .get(&Self::key(l))
-            .map(|bytes| Box::new(Cursor::new(Arc::clone(bytes))) as Box<dyn Read>)
+        let bytes = self.files.get(&Self::key(l))?;
+        self.reads.files.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(Counted {
+            inner: Cursor::new(Arc::clone(bytes)),
+            reads: Arc::clone(&self.reads),
+        }))
     }
 
     fn contains(&self, l: &ResourceLocation) -> bool {
@@ -220,6 +257,149 @@ fn overlapping_item_ranges_are_read_once() {
     assert!(rules.rules()[0].items.len() > 300, "every item");
     assert!(peak < 4 * MIB, "{peak} bytes at the peak");
     assert!(retained < MIB, "{retained} bytes retained");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rule files: a cap on what one load reads.
+
+/// The most rule files and bytes one load reads.
+const MAX_FILES_READ: usize = 16_384;
+const MAX_BYTES_READ: u64 = 64 << 20;
+
+/// 20,000 small rule files: a load reads 16,384 of them and no more.
+#[test]
+fn a_load_reads_at_most_16384_rule_files() {
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for file in 0..20_000 {
+        pack = pack.with(
+            &format!("optifine/cit/f{file:05}.properties"),
+            "# Nothing but a comment.\n",
+        );
+    }
+    let reads = Arc::clone(&pack.reads);
+    let (rules, _, _) = load(pack);
+    eprintln!(
+        "20,000 small rule files: {} read, {} bytes",
+        reads.files(),
+        reads.bytes()
+    );
+    assert!(rules.is_empty());
+    assert_eq!(reads.files(), MAX_FILES_READ);
+}
+
+/// A pack wrapped to count what it hands out: each reader it opens is read to its end first, so
+/// for a zip, which decompresses an entry before it hands out a reader, this counts every byte
+/// decompressed.
+struct Drained<P> {
+    inner: P,
+    reads: Arc<Reads>,
+}
+
+impl<P: ResourcePack> Drained<P> {
+    fn drain(&self, reader: Option<Box<dyn Read>>) -> Option<Box<dyn Read>> {
+        let mut bytes = Vec::new();
+        reader?.read_to_end(&mut bytes).ok()?;
+        self.reads.files.fetch_add(1, Ordering::Relaxed);
+        self.reads
+            .bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Some(Box::new(Cursor::new(bytes)))
+    }
+}
+
+impl<P: ResourcePack> ResourcePack for Drained<P> {
+    fn open(&self, l: &ResourceLocation) -> Option<Box<dyn Read>> {
+        self.drain(self.inner.open(l))
+    }
+
+    fn open_within(&self, l: &ResourceLocation, limit: u64) -> Option<Box<dyn Read>> {
+        self.drain(self.inner.open_within(l, limit))
+    }
+
+    fn contains(&self, l: &ResourceLocation) -> bool {
+        self.inner.contains(l)
+    }
+
+    fn lists(&self, l: &ResourceLocation) -> Option<bool> {
+        self.inner.lists(l)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn namespaces(&self) -> Vec<String> {
+        self.inner.namespaces()
+    }
+
+    fn list_files(&self, namespace: &str, dir_prefix: &str) -> Vec<String> {
+        self.inner.list_files(namespace, dir_prefix)
+    }
+}
+
+/// A zip in Cargo's directory for test files, named `name`, of `files` rule files that each
+/// decompress to `size` bytes of comments: a few KiB each in the archive.
+fn zip_of_large_rule_files(name: &str, files: usize, size: usize) -> PathBuf {
+    let deflated = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    // One entry, compressed once and copied under every name.
+    let mut one = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    one.start_file("one", deflated).expect("entry");
+    let line = "# Nothing but comments, again and again.\n";
+    let text = line.repeat(size / line.len() + 1);
+    one.write_all(&text.as_bytes()[..size]).expect("write");
+    let one = one.finish().expect("finish").into_inner();
+    let mut source = zip::ZipArchive::new(Cursor::new(one)).expect("read back");
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.zip", std::process::id()));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create the zip"));
+    for file in 0..files {
+        let entry = source.by_name("one").expect("the entry");
+        zip.raw_copy_file_rename(
+            entry,
+            format!("assets/minecraft/optifine/cit/f{file:05}.properties"),
+        )
+        .expect("copy");
+    }
+    zip.finish().expect("finish");
+    path
+}
+
+/// A zip of 1,200 rule files that each decompress to 4 MiB, about 4 KiB each in the archive. A
+/// zip entry is decompressed before it is read, so each could cost 4 MiB of work and memory just
+/// to be skipped as too large. A load decompresses 64 KiB and one byte of each, and stops once
+/// another file could take it past 64 MiB.
+#[test]
+fn large_rule_files_in_a_zip_are_decompressed_only_up_to_the_caps() {
+    let path = zip_of_large_rule_files("cit-large-rule-files", 1_200, 4 << 20);
+    let zip = ZipResourcePack::open(&path).expect("open the zip");
+    let reads = Arc::new(Reads::default());
+    let mut rm = ResourceManager::new();
+    rm.push_pack(Box::new(Drained {
+        inner: zip,
+        reads: Arc::clone(&reads),
+    }));
+    let before = live();
+    PEAK.with(|peak| peak.set(before));
+    let rules = CitRules::load(&rm);
+    let peak = PEAK.with(Cell::get) - before;
+    drop(rm);
+    let _ = std::fs::remove_file(&path);
+    eprintln!(
+        "1,200 rule files of 4 MiB in a zip: {} opened, {:.2} MiB decompressed, {:.1} KiB at \
+         the peak",
+        reads.files(),
+        reads.bytes() as f64 / MIB as f64,
+        peak as f64 / 1024.0
+    );
+    assert!(rules.is_empty());
+    // Each file is decompressed up to one byte past 64 KiB, and no file is begun that could take
+    // the load past 64 MiB.
+    let per_file = (64 << 10) + 1;
+    assert_eq!(reads.files(), (MAX_BYTES_READ / per_file) as usize);
+    assert_eq!(reads.bytes(), reads.files() as u64 * per_file);
+    assert!(reads.bytes() <= MAX_BYTES_READ);
+    assert!(peak < MIB, "{peak} bytes at the peak");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -514,16 +694,24 @@ fn a_big_real_pack_loads_with_room_to_spare() {
         text_bytes += text.len();
         pack = pack.with(&format!("optifine/cit/items/i{i:04}.properties"), text);
     }
+    let reads = Arc::clone(&pack.reads);
     let (rules, retained, seconds) = load(pack);
     eprintln!(
         "2,000 real-sized rule files ({:.2} MiB): {} rules, {:.2} MiB retained with their \
-         regexes, {seconds:.2} s",
+         regexes; {} files and {:.2} MiB read; {seconds:.2} s",
         text_bytes as f64 / MIB as f64,
         rules.rules().len(),
-        retained as f64 / MIB as f64
+        retained as f64 / MIB as f64,
+        reads.files(),
+        reads.bytes() as f64 / MIB as f64
     );
     assert_eq!(rules.rules().len(), 2_000);
     assert!(retained < RULE_MEMORY / 4, "{retained} bytes retained");
+    // Far from what one load reads: an eighth of the files, a sixteenth of the bytes.
+    assert_eq!(reads.files(), 2_000);
+    assert_eq!(reads.bytes(), text_bytes as u64);
+    assert!(reads.files() <= MAX_FILES_READ / 8);
+    assert!(reads.bytes() <= MAX_BYTES_READ / 16);
 }
 
 // ---------------------------------------------------------------------------------------------

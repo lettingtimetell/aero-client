@@ -48,6 +48,16 @@ pub trait ResourcePack {
     /// [`ResourceManager::load`](crate::ResourceManager::load) when you want a typed error.
     fn open(&self, l: &ResourceLocation) -> Option<Box<dyn Read>>;
 
+    /// [`open`](ResourcePack::open), for a caller that reads at most `limit` bytes and one more
+    /// (to tell a longer resource from one that ends at the limit). A pack that must decompress
+    /// a resource before handing out a reader, as a zip does, decompresses no more than that.
+    /// The default opens it as `open` does, which is right for a pack whose reader reads as it
+    /// goes.
+    fn open_within(&self, l: &ResourceLocation, limit: u64) -> Option<Box<dyn Read>> {
+        let _ = limit;
+        self.open(l)
+    }
+
     /// Whether this pack provides the resource.
     fn contains(&self, l: &ResourceLocation) -> bool;
 

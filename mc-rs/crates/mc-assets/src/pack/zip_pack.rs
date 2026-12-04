@@ -228,6 +228,43 @@ impl ResourcePack for ZipResourcePack {
         }
     }
 
+    /// Decompresses at most `limit` bytes of the entry and one more, so a caller that reads no
+    /// more than that never makes a large entry decompress whole. A `limit` as large as a cap
+    /// `open` keeps to (an entry's, or the smaller one for metadata) opens as `open` does, so no
+    /// entry is read past its cap.
+    fn open_within(&self, l: &ResourceLocation, limit: u64) -> Option<Box<dyn Read>> {
+        let smallest_cap = self
+            .limits
+            .max_entry_size
+            .min(crate::pack::MAX_MCMETA_BYTES);
+        if limit >= smallest_cap {
+            return self.open(l);
+        }
+        if !self.contains(l) {
+            return None;
+        }
+        let name = l.pack_entry_name();
+        let mut archive = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = archive
+            .by_name(&name)
+            .map_err(|e| e.to_string())
+            .and_then(|entry| {
+                let mut bytes = Vec::new();
+                entry
+                    .take(limit + 1)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|e| e.to_string())
+            });
+        match read {
+            Ok(bytes) => Some(Box::new(Cursor::new(bytes))),
+            Err(e) => {
+                tracing::warn!(pack = %self.name, location = %l, error = %e, "failed to read zip entry");
+                None
+            }
+        }
+    }
+
     // java: FileResourcePack.java:52
     fn contains(&self, l: &ResourceLocation) -> bool {
         l.is_safe() && self.entries.contains(&l.pack_entry_name())
