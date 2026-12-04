@@ -160,13 +160,13 @@ fn load(pack: MemPack) -> (CitRules, i64, f64) {
 // ---------------------------------------------------------------------------------------------
 // Regex tests: a size limit per regex, a cap per rule, a memory budget per load.
 
-/// 9 KB of `nbt.kN=regex:\w{50}` lines: before the limits, this one rule pinned 434 MiB.
+/// 9 KB of `nbt.kN=regex:.{150}` lines, each regex just under the size limit: more tests than a
+/// rule may have, so none of them is compiled.
 #[test]
 fn a_rule_file_with_hundreds_of_regex_tests_compiles_none_of_them() {
     let mut text = String::from("items=diamond_sword\ntexture=t\n");
     for i in 0..400 {
-        // `\\w` in the file is `\w` after the properties unescaping.
-        text.push_str(&format!("nbt.k{i}=regex:\\\\w{{50}}\n"));
+        text.push_str(&format!("nbt.k{i}=regex:.{{150}}\n"));
     }
     let pack = MemPack::default()
         .with("optifine/cit/a.properties", text.as_bytes())
@@ -184,8 +184,8 @@ fn a_rule_file_with_hundreds_of_regex_tests_compiles_none_of_them() {
 }
 
 /// Hundreds of rule files, each with the most tests a rule may have, every one a regex just
-/// under the size limit: without a budget, about 2 GiB. Matching every rule once (each search
-/// keeps a cache) stays inside the budget too.
+/// under the size limit: without a budget, about 2 GiB. Matching a stack against them keeps
+/// nothing: each search's cache is dropped after it.
 #[test]
 fn near_limit_regexes_stay_within_the_load_budget() {
     let files = 600;
@@ -193,17 +193,17 @@ fn near_limit_regexes_stay_within_the_load_budget() {
     for file in 0..files {
         let mut text = String::from("items=diamond_sword\ntexture=t\n");
         for test in 0..32 {
-            // Three Unicode `\w` (about 55 KiB of NFA) and a literal that keeps them apart.
-            text.push_str(&format!("nbt.k{test}=regex:\\\\w{{3}}{file}x{test}\n"));
+            // An optional run of 150 `.` (about 40 KiB of NFA), and a literal that keeps the
+            // regexes apart.
+            text.push_str(&format!("nbt.k{test}=regex:(?:.{{150}})?{file}x{test}\n"));
         }
         pack = pack.with(&format!("optifine/cit/f{file:04}.properties"), text);
     }
     let (rules, retained, seconds) = load(pack);
-    // A tag the first file's tests all accept: every kept rule searches at least its first
-    // regex, and the first rule all 32 of its own.
+    // A tag the first file's tests all accept: the first rule searches all 32 of its regexes.
     let mut tag = NbtCompound::new();
     for test in 0..32 {
-        tag.insert(format!("k{test}"), Nbt::String(format!("abc0x{test}")));
+        tag.insert(format!("k{test}"), Nbt::String(format!("0x{test}")));
     }
     let before = live();
     let chosen = rules.item_rule(&sword(Some(&tag)));
@@ -214,7 +214,7 @@ fn near_limit_regexes_stay_within_the_load_budget() {
     );
     eprintln!(
         "{files} files x 32 near-limit regexes: {} rules kept, {:.1} MiB retained, {:.1} MiB more \
-         after matching them all, {:.2} s",
+         after matching a stack, {:.2} s",
         rules.rules().len(),
         retained as f64 / MIB as f64,
         searched as f64 / MIB as f64,
@@ -290,14 +290,14 @@ fn wildcard_tests_on_the_longest_strings_stay_linear() {
 }
 
 /// 500 files whose four regexes all fail (too big), each costing a compile before the file was
-/// rejected: 3.8 s of loading before the limits. Rejected files are charged too.
+/// rejected: before the limits, seconds of loading. Rejected files are charged too.
 #[test]
 fn failing_regex_files_are_charged_to_the_same_budget() {
     let mut pack = MemPack::default().with("optifine/cit/t.png", png());
     for file in 0..500 {
         let mut text = String::from("items=diamond_sword\ntexture=t\n");
         for test in 0..4 {
-            text.push_str(&format!("nbt.k{test}=regex:\\\\w{{16}}x{file}\n"));
+            text.push_str(&format!("nbt.k{test}=regex:.{{300}}x{file}\n"));
         }
         pack = pack.with(&format!("optifine/cit/f{file:03}.properties"), text);
     }

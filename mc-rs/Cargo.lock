@@ -1775,6 +1775,7 @@ dependencies = [
  "mc-math",
  "mc-nbt",
  "regex-automata",
+ "regex-syntax",
  "serde",
  "serde_json",
  "tempfile",

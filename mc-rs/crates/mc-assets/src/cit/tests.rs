@@ -547,10 +547,13 @@ fn parse_one(
 
 #[test]
 fn a_regex_may_use_at_most_64_kib() {
-    // A Unicode `\w` compiles to about 18 KiB.
-    assert!(NbtRule::parse("display.Name", r"regex:\w{3}").is_ok());
-    let error = NbtRule::parse("display.Name", r"regex:\w{4}").unwrap_err();
+    // Compiling a `.` takes about 420 bytes.
+    assert!(NbtRule::parse("display.Name", "regex:.{150}").is_ok());
+    let error = NbtRule::parse("display.Name", "regex:.{160}").unwrap_err();
     assert!(error.contains("not supported"), "{error}");
+    // Java's `\w` is ASCII, so many of them fit (a Unicode one took 18 KiB).
+    assert!(NbtRule::parse("display.Name", r"regex:\w{50}").is_ok());
+    assert!(NbtRule::parse("display.Name", r"regex:[^\W\d]{50}").is_ok());
 }
 
 #[test]
@@ -603,7 +606,7 @@ fn every_regex_compile_of_a_load_is_charged_even_when_its_file_is_rejected() {
     // regex's worth of work. Ten of those spend this budget; the rest are refused uncompiled.
     let mut budget = CompileBudget::new(10 * regex::REGEX_SIZE_LIMIT);
     for i in 0..100 {
-        let text = format!("items=diamond_sword\ntexture=t\nnbt.k=regex:\\\\w{{16}}x{i}\n");
+        let text = format!("items=diamond_sword\ntexture=t\nnbt.k=regex:.{{300}}x{i}\n");
         assert!(parse_one("optifine/cit/a.properties", &text, &mut budget).is_err());
     }
     assert_eq!(budget.refused(), 90);
