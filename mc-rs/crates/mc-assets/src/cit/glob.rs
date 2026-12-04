@@ -21,31 +21,66 @@ pub(crate) const MAX_PATTERN_CHARS: usize = 256;
 const WORDS: usize = MAX_PATTERN_CHARS / 64;
 
 /// A compiled `pattern:` or `ipattern:` value.
+///
+/// Its pieces are parts of one string, so a pattern of many short pieces keeps a few bytes for
+/// each.
 #[derive(Debug, Clone)]
 pub(crate) struct Glob {
     /// `ipattern:`: the text is lowercased before matching (the pattern already is).
     fold: bool,
     /// Whether the pattern has a `*`. Without one, `head` is the whole pattern.
     star: bool,
+    /// The pattern's characters without its `*`s and escaping `\`s, with a `?` in each
+    /// wildcard's place.
+    chars: Box<str>,
+    /// Which characters of `chars` are wildcards (a `?` written without `\`), by position.
+    wild: [u64; WORDS],
     /// The piece before the first `*`, which must start the text.
-    head: Option<Piece>,
+    head: Option<Span>,
     /// The piece after the last `*`, which must end the text.
-    tail: Option<Piece>,
+    tail: Option<Span>,
     /// The pieces between, found in order.
-    middle: Vec<Piece>,
+    middle: Box<[Span]>,
     /// What a match costs besides reading the text, in lookup work units.
     setup: u64,
     /// What a match costs per byte of text, lowercasing aside.
     per_byte: u64,
 }
 
-/// A run of literal characters and `?`s.
-#[derive(Debug, Clone, Default)]
-struct Piece {
+/// A run of literal characters and `?`s between `*`s: a part of [`Glob::chars`].
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    /// Where it is in `chars`, in bytes.
+    start: u16,
+    end: u16,
+    /// Its first character's position among the pattern's characters.
+    first: u16,
+    /// How many characters.
+    len: u16,
+}
+
+impl Span {
+    /// The span from `from` to `to`, each a `(byte, character)` position in `chars`. A pattern
+    /// has at most [`MAX_PATTERN_CHARS`] characters, of at most four bytes each.
+    fn new(from: (usize, usize), to: (usize, usize)) -> Span {
+        let narrow = |at: usize| u16::try_from(at).expect("a pattern is at most 1 KiB");
+        Span {
+            start: narrow(from.0),
+            end: narrow(to.0),
+            first: narrow(from.1),
+            len: narrow(to.1 - from.1),
+        }
+    }
+}
+
+/// A piece of the pattern, as it is matched.
+#[derive(Clone, Copy)]
+struct Piece<'a> {
     /// The characters, with a `?` in each wildcard's place.
-    text: String,
-    /// Which character positions are wildcards (a `?` written without `\`).
-    wild: [u64; WORDS],
+    text: &'a str,
+    /// The pattern's wildcards, and where this piece starts among its characters.
+    wild: &'a [u64; WORDS],
+    first: usize,
     /// How many characters.
     len: usize,
 }
@@ -66,46 +101,65 @@ impl Glob {
                 "pattern of {count} characters; at most {MAX_PATTERN_CHARS} are supported"
             ));
         }
-        let mut pieces = vec![Piece::default()];
-        let mut chars = pattern.chars();
-        while let Some(c) = chars.next() {
-            if c == '*' {
-                pieces.push(Piece::default());
-                continue;
-            }
-            let piece = pieces.last_mut().expect("there is always a piece");
-            match c {
-                '?' => piece.push('?', true),
-                '\\' => piece.push(chars.next().unwrap_or('\\'), false),
-                c => piece.push(c, false),
-            }
+        let mut chars = String::with_capacity(pattern.len());
+        let mut wild = [0; WORDS];
+        let mut spans = Vec::new();
+        // Where the piece being read starts, and how far `chars` has got: (byte, character).
+        let mut from = (0, 0);
+        let mut at = 0;
+        let mut input = pattern.chars();
+        while let Some(c) = input.next() {
+            let c = match c {
+                '*' => {
+                    spans.push(Span::new(from, (chars.len(), at)));
+                    from = (chars.len(), at);
+                    continue;
+                }
+                '?' => {
+                    wild[at / 64] |= 1 << (at % 64);
+                    '?'
+                }
+                '\\' => input.next().unwrap_or('\\'),
+                c => c,
+            };
+            chars.push(c);
+            at += 1;
         }
-        if pieces.len() == 1 {
+        spans.push(Span::new(from, (chars.len(), at)));
+        let chars: Box<str> = chars.into();
+        if spans.len() == 1 {
             return Ok(Glob {
                 fold,
                 star: false,
-                head: pieces.pop(),
+                chars,
+                wild,
+                head: spans.pop(),
                 tail: None,
-                middle: Vec::new(),
+                middle: Box::default(),
                 setup: 0,
                 per_byte: work::GLOB_BYTE,
             });
         }
-        let tail = pieces.pop().filter(|piece| piece.len > 0);
-        let mut pieces = pieces.into_iter();
-        let head = pieces.next().filter(|piece| piece.len > 0);
-        let middle: Vec<Piece> = pieces.filter(|piece| piece.len > 0).collect();
+        let tail = spans.pop().filter(|span| span.len > 0);
+        let mut spans = spans.into_iter();
+        let head = spans.next().filter(|span| span.len > 0);
+        let middle: Box<[Span]> = spans.filter(|span| span.len > 0).collect();
         // A piece between stars with a `?` is scanned for bit by bit, after a setup per
         // character; the others are found by the standard library.
         let mut setup = 0;
         let mut per_byte = work::GLOB_BYTE;
-        for piece in middle.iter().filter(|piece| piece.has_wildcard()) {
-            setup += piece.len as u64 * work::GLOB_SETUP_CHAR;
-            per_byte = per_byte.max(work::GLOB_WILD_STEP * piece.scan_steps());
+        for span in middle.iter() {
+            let piece = Piece::of(&chars, &wild, *span);
+            if piece.has_wildcard() {
+                setup += piece.len as u64 * work::GLOB_SETUP_CHAR;
+                per_byte = per_byte.max(work::GLOB_WILD_STEP * piece.scan_steps());
+            }
         }
         Ok(Glob {
             fold,
             star: true,
+            chars,
+            wild,
             head,
             tail,
             middle,
@@ -138,44 +192,77 @@ impl Glob {
         if !self.star {
             return self
                 .head
-                .as_ref()
-                .is_some_and(|piece| piece.prefix(text) == Some(text.len()));
+                .is_some_and(|head| self.piece(head).prefix(text) == Some(text.len()));
         }
         let mut from = 0;
-        if let Some(head) = &self.head {
-            let Some(end) = head.prefix(text) else {
+        if let Some(head) = self.head {
+            let Some(end) = self.piece(head).prefix(text) else {
                 return false;
             };
             from = end;
         }
         let mut to = text.len();
-        if let Some(tail) = &self.tail {
-            let Some(start) = tail.suffix(&text[from..]) else {
+        if let Some(tail) = self.tail {
+            let Some(start) = self.piece(tail).suffix(&text[from..]) else {
                 return false;
             };
             to = from + start;
         }
-        for piece in &self.middle {
-            let Some(end) = piece.find(&text[from..to]) else {
+        for span in self.middle.iter() {
+            let Some(end) = self.piece(*span).find(&text[from..to]) else {
                 return false;
             };
             from += end;
         }
         true
     }
+
+    fn piece(&self, span: Span) -> Piece<'_> {
+        Piece::of(&self.chars, &self.wild, span)
+    }
 }
 
-impl Piece {
-    fn push(&mut self, c: char, wild: bool) {
-        if wild {
-            self.wild[self.len / 64] |= 1 << (self.len % 64);
+impl<'a> Piece<'a> {
+    fn of(chars: &'a str, wild: &'a [u64; WORDS], span: Span) -> Piece<'a> {
+        Piece {
+            text: &chars[usize::from(span.start)..usize::from(span.end)],
+            wild,
+            first: usize::from(span.first),
+            len: usize::from(span.len),
         }
-        self.text.push(c);
-        self.len += 1;
+    }
+
+    fn is_wild(&self, index: usize) -> bool {
+        let at = self.first + index;
+        (self.wild[at / 64] >> (at % 64)) & 1 != 0
+    }
+
+    /// Which of the piece's characters are wildcards, by their position in the piece.
+    fn mask(&self) -> [u64; WORDS] {
+        let (word, shift) = (self.first / 64, self.first % 64);
+        let mut out = [0; WORDS];
+        for (index, slot) in out.iter_mut().enumerate() {
+            let low = self.wild.get(word + index).map_or(0, |bits| bits >> shift);
+            let high = match shift {
+                0 => 0,
+                _ => self
+                    .wild
+                    .get(word + index + 1)
+                    .map_or(0, |bits| bits << (64 - shift)),
+            };
+            // Only the piece's own characters.
+            let keep = match self.len.saturating_sub(index * 64) {
+                0 => 0,
+                left @ 1..64 => (1 << left) - 1,
+                _ => u64::MAX,
+            };
+            *slot = (low | high) & keep;
+        }
+        out
     }
 
     fn has_wildcard(&self) -> bool {
-        self.wild != [0; WORDS]
+        self.mask() != [0; WORDS]
     }
 
     /// What scanning for this piece takes per character of text: a step per machine word of the
@@ -192,10 +279,6 @@ impl Piece {
         literals.dedup();
         let search = usize::BITS - literals.len().leading_zeros();
         (self.len.div_ceil(64) + search as usize) as u64
-    }
-
-    fn is_wild(&self, index: usize) -> bool {
-        (self.wild[index / 64] >> (index % 64)) & 1 != 0
     }
 
     /// If `text` starts with this piece, the byte length of that start.
@@ -226,8 +309,9 @@ impl Piece {
 
     /// The leftmost place this piece occurs in `text`: the byte offset just after it.
     fn find(&self, text: &str) -> Option<usize> {
-        if !self.has_wildcard() {
-            return text.find(&self.text).map(|at| at + self.text.len());
+        let wild = self.mask();
+        if wild == [0; WORDS] {
+            return text.find(self.text).map(|at| at + self.text.len());
         }
         // For each literal character of the piece, the positions it may stand at: its own and
         // every wildcard's. Any other character may stand only at the wildcards.
@@ -242,7 +326,7 @@ impl Piece {
         let mut masks: Vec<(char, [u64; WORDS])> = Vec::new();
         for (c, index) in literals {
             if masks.last().is_none_or(|(last, _)| *last != c) {
-                masks.push((c, self.wild));
+                masks.push((c, wild));
             }
             if let Some((_, mask)) = masks.last_mut() {
                 mask[index / 64] |= 1 << (index % 64);
@@ -256,7 +340,7 @@ impl Piece {
         for (at, c) in text.char_indices() {
             let mask = masks
                 .binary_search_by_key(&c, |(key, _)| *key)
-                .map_or(&self.wild, |found| &masks[found].1);
+                .map_or(&wild, |found| &masks[found].1);
             let mut carry = 1;
             for (word, mask) in state.iter_mut().zip(mask).take(words) {
                 let next = *word >> 63;
@@ -398,6 +482,79 @@ mod tests {
                 "pattern {pattern:?} against {text:?}"
             );
         }
+    }
+
+    /// Whether `text` matches, by dynamic programming over the pattern's tokens: for long
+    /// patterns, where backtracking would take too long.
+    fn reference_long(pattern: &[Option<char>], star: &[bool], text: &[char]) -> bool {
+        // `matched[j]`: the tokens so far match the first `j` characters of the text.
+        let mut matched = vec![false; text.len() + 1];
+        matched[0] = true;
+        for (want, star) in pattern.iter().zip(star) {
+            let mut next = vec![false; text.len() + 1];
+            if *star {
+                let mut any = false;
+                for (next, matched) in next.iter_mut().zip(&matched) {
+                    any |= *matched;
+                    *next = any;
+                }
+            } else {
+                for ((next, matched), got) in next[1..].iter_mut().zip(&matched).zip(text) {
+                    *next = *matched && want.is_none_or(|want| want == *got);
+                }
+            }
+            matched = next;
+        }
+        matched[text.len()]
+    }
+
+    /// Pieces up to 100 characters long, whose wildcards fall in every machine word of the
+    /// scan, against texts made from the pattern (which often match) and changed in one place.
+    #[test]
+    fn long_pieces_agree_with_the_reference() {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        // How many texts did not match, and how many did.
+        let mut outcomes = [0; 2];
+        for _ in 0..2_000 {
+            let mut pattern = String::new();
+            for piece in 0..1 + next(4) {
+                if piece > 0 {
+                    pattern.push('*');
+                }
+                for _ in 0..next(100) {
+                    pattern.push(['a', 'b', '?', 'a', 'b', 'c'][next(6)]);
+                }
+            }
+            let pattern: String = pattern.chars().take(MAX_PATTERN_CHARS).collect();
+            let mut text: Vec<char> = Vec::new();
+            for c in pattern.chars() {
+                match c {
+                    '?' => text.push(['a', 'b', 'c'][next(3)]),
+                    '*' => text.extend((0..next(8)).map(|_| ['a', 'b', 'c'][next(3)])),
+                    c => text.push(c),
+                }
+            }
+            if !text.is_empty() && next(2) == 0 {
+                let at = next(text.len());
+                text[at] = ['a', 'b', 'c', 'd'][next(4)];
+            }
+            let (want, star) = tokens(&pattern);
+            let line: String = text.iter().collect();
+            let matched = glob(&pattern).matches(&line);
+            assert_eq!(
+                matched,
+                reference_long(&want, &star, &text),
+                "pattern {pattern:?} against {line:?}"
+            );
+            outcomes[usize::from(matched)] += 1;
+        }
+        assert!(outcomes.iter().all(|&count| count > 200), "{outcomes:?}");
     }
 
     /// The longest pattern against the longest string an item tag can hold, in shapes that made

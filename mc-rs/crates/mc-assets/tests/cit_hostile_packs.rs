@@ -319,6 +319,31 @@ fn wildcard_tests_on_the_longest_strings_stay_linear() {
     }
 }
 
+/// 256 rules of 32 wildcard tests, each with the most pieces a pattern can have: a test keeps a
+/// few bytes per piece (about 9 KiB per test before, 35 times its text).
+#[test]
+fn wildcards_of_many_pieces_keep_a_few_bytes_per_piece() {
+    let pattern = "*a".repeat(126);
+    let mut pack = MemPack::default().with("optifine/cit/t.png", png());
+    for file in 0..256 {
+        let mut text = String::from("items=diamond_sword\ntexture=t\n");
+        for test in 0..32 {
+            text.push_str(&format!("nbt.k{test}=pattern:{pattern}{file}\n"));
+        }
+        pack = pack.with(&format!("optifine/cit/g{file:03}.properties"), text);
+    }
+    let (rules, retained, seconds) = load(pack);
+    let per_test = retained / (256 * 32);
+    eprintln!(
+        "256 rules x 32 wildcards of 127 pieces: {} rules, {:.1} MiB retained, {per_test} bytes \
+         per test, {seconds:.2} s",
+        rules.rules().len(),
+        retained as f64 / MIB as f64
+    );
+    assert_eq!(rules.rules().len(), 256);
+    assert!(per_test < 2048, "{per_test} bytes per test");
+}
+
 /// 500 files whose four regexes all fail (too big), each costing a compile before the file was
 /// rejected: before the limits, seconds of loading. Rejected files are charged too.
 #[test]
