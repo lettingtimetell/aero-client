@@ -2327,6 +2327,13 @@ fn column_and_entity_churn_returns_the_renderer_to_its_baseline() {
             screen.frame(rig);
             quiet = if busy(&rig.client) == 0 { quiet + 1 } else { 0 };
         }
+        if quiet < 4 {
+            // The checks after this fail on what is missing; this says why.
+            eprintln!(
+                "SEQ settle gave up after a minute: {} mesh or upload tasks still queued",
+                busy(&rig.client)
+            );
+        }
     };
     let cycle = |screen: &mut Screen, rig: &mut Rig, round: i32| {
         let columns: Vec<(i32, i32)> = (-3..=3)
