@@ -15,6 +15,8 @@
 //!
 //! Off, every hook costs one `u64` generation compare (in [`Client::x6_sync`]) plus a `bool`.
 
+use std::collections::HashMap;
+
 use mc_math::{DVec3, Vec3};
 use mc_mods::ModSettings;
 use mc_render::entity::hitbox::{HitboxPhase, HITBOX_PHASE_ORDER};
@@ -25,7 +27,7 @@ use mc_render::{Camera, Gpu, PhaseList};
 
 use super::super::{Client, Shared};
 use crate::session::{RenderViewTarget, Session};
-use crate::sync::entities::{EntityTracker, TrackedEntity, TrackedKind};
+use crate::sync::entities::{TrackedEntity, TrackedKind};
 
 /// The render-view entity a spectator looks out of, while the view is first person.
 ///
@@ -288,18 +290,19 @@ impl X6State {
 /// `local_max_health` for your own F5 label (`key` [`super::x9_aa::LOCAL_PLAYER_KEY`]),
 /// otherwise the player's `generic.maxHealth` from S20, or 20 (`EntityPlayer`'s default) until
 /// the server sends one.
+///
+/// `max_healths` is the driver's per-entity S20 value: modifiers applied in Java's order, then
+/// clamped to the attribute's range as `EntityLivingBase.getMaxHealth` is (0 to 1,024 in
+/// 1.8.9, no upper bound in 1.7.10). One hash lookup, no allocation.
 pub(crate) fn below_name_max_health(
-    entities: &EntityTracker,
+    max_healths: &HashMap<i32, f32>,
     local_max_health: f32,
     key: i32,
 ) -> f32 {
     if key == super::x9_aa::LOCAL_PLAYER_KEY {
         return local_max_health;
     }
-    entities
-        .get(key)
-        .and_then(|tracked| tracked.attribute_value_any(&["generic.maxHealth", "Max Health"]))
-        .map_or(20.0, |max_health| max_health as f32)
+    max_healths.get(&key).copied().unwrap_or(20.0)
 }
 
 /// `Entity.getVectorForRotation(pitch, yaw)`.
@@ -899,47 +902,27 @@ mod tests {
     }
 
     /// Your own label reads your max health; another player's reads their S20
-    /// `generic.maxHealth`, 20 until one arrives (and for an id nothing is tracked under).
+    /// `generic.maxHealth`, 20 until one arrives.
     #[test]
     fn a_score_line_compares_with_its_own_players_max_health() {
-        use mc_protocol::play::s2c::{AttributePropertySnapshot, EntityProperties};
-
-        let mut world = mc_world::World::new();
-        let mut entities = EntityTracker::new();
+        let mut max_healths = HashMap::new();
         let local = super::super::x9_aa::LOCAL_PLAYER_KEY;
-        assert_eq!(below_name_max_health(&entities, 30.0, local), 30.0);
-        assert_eq!(below_name_max_health(&entities, 30.0, 7), 20.0, "untracked");
-
-        entities.spawn(
-            &mut world,
-            7,
-            TrackedKind::Player,
-            None,
-            [0, 0, 0],
-            0.0,
-            0.0,
-            DVec3::ZERO,
-            mc_world::entity::Metadata::new(),
-        );
+        assert_eq!(below_name_max_health(&max_healths, 30.0, local), 30.0);
         assert_eq!(
-            below_name_max_health(&entities, 30.0, 7),
+            below_name_max_health(&max_healths, 30.0, 7),
             20.0,
             "no S20 yet"
         );
-        assert!(entities.apply_attributes(
-            7,
-            &EntityProperties {
-                entity_id: 7,
-                properties: vec![AttributePropertySnapshot {
-                    key: "generic.maxHealth".into(),
-                    base_value: 40.0,
-                    modifiers: Vec::new(),
-                }],
-            },
-        ));
-        assert_eq!(below_name_max_health(&entities, 30.0, 7), 40.0);
+        max_healths.insert(7, 40.0);
+        assert_eq!(below_name_max_health(&max_healths, 30.0, 7), 40.0);
         assert_eq!(
-            below_name_max_health(&entities, 30.0, local),
+            below_name_max_health(&max_healths, 30.0, 8),
+            20.0,
+            "another player's"
+        );
+        max_healths.insert(local, 50.0);
+        assert_eq!(
+            below_name_max_health(&max_healths, 30.0, local),
             30.0,
             "your own label never reads another entity"
         );

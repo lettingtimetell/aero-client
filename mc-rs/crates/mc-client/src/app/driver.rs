@@ -2332,7 +2332,9 @@ pub struct Client {
     /// `EntityWither.field_82221_e` / `field_82220_d`, keyed by network entity id.
     wither_heads: HashMap<i32, WitherHeadState>,
     /// Remote `generic.maxHealth` values from S20. A Wither constructor starts at 300, so that
-    /// is the fallback until the server's property packet arrives.
+    /// is the fallback until the server's property packet arrives. Nametags' "Color scores by
+    /// health" reads a player's here (`mods::x6_entities::below_name_max_health`, 20 until one
+    /// arrives).
     wither_max_health: HashMap<i32, f32>,
     /// Complete per-entity max-health snapshots. UUID identity is retained so each S20 can
     /// atomically replace/remove modifiers and malformed duplicates leave prior state intact.
@@ -21229,17 +21231,18 @@ impl Client {
         // Nametags' "Color scores by health" puts the color for the points' share of that
         // player's max health in front of them; off, the line is vanilla's.
         let health_colors = self.x6.health_colors();
+        let max_healths = &self.wither_max_health;
         let scores: Vec<Option<String>> = match &mut self.session {
             Some(session) => {
                 let state = session.state_mut();
-                let (board, entities) = (&mut state.scoreboard, &state.entities);
                 let local_max_health = state.local.max_health;
+                let board = &mut state.scoreboard;
                 plates
                     .iter()
                     .map(|(_, _, distance_sq, _, _, _, player, key)| match player {
                         Some(name) if *distance_sq < 100.0 && health_colors => {
                             let max_health = mods::x6_entities::below_name_max_health(
-                                entities,
+                                max_healths,
                                 local_max_health,
                                 *key,
                             );
