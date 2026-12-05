@@ -160,8 +160,8 @@ fn latency_numbers_push_the_score_left_instead_of_covering_it() {
 }
 
 /// java17 lets a long name run under the ping icon. A latency number would cover it with text,
-/// so with numbers the name is cut a pixel before its cell's number; with the icon it is drawn
-/// whole, as in java17.
+/// so with numbers the name is cut to end 2 pixels before its cell's number, the space 1.8.9
+/// leaves; with the icon it is drawn whole, as in java17.
 #[test]
 fn a_long_name_stops_before_its_latency_number() {
     let mut font = uniform_font();
@@ -188,10 +188,12 @@ fn a_long_name_stops_before_its_latency_number() {
     let numbers = draw(TabPing::Numbers, &mut font);
     let name = xs_in(&numbers, 0x55FFFF);
     let latency = xs_in(&numbers, 0xAA0000);
+    // A glyph's quad stops 1.01 pixels short of its advance, so the name and its shadow (a
+    // pixel to the right) end there.
+    let name_end = max(&name) + 1.01;
     assert!(
-        max(&name) < min(&latency),
-        "the name ends at {}, its latency starts at {}",
-        max(&name),
+        min(&latency) - name_end >= 2.0,
+        "the name ends at {name_end}, its latency starts at {}: 2 pixels apart at least",
         min(&latency)
     );
     assert!(max(&name) > (left + 110) as f32, "only the end is cut");

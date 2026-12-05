@@ -76,6 +76,10 @@ impl TabGridV5 {
 /// stops a pixel short of the next column), at `x + width - 12`.
 const ICON_WIDTH: i32 = 10;
 
+/// The pixels a name keeps clear before its latency number: a name that would reach the number
+/// is cut that far before it, the space 1.8.9's list leaves between its names and numbers.
+const NAME_GAP: i32 = 2;
+
 /// java17's room rule for a score whose right edge is `score_right` pixels into the cell:
 /// `var28 - var27 > 5` (`GuiIngame.java:434`), with `var27` five pixels past the name.
 const fn score_has_room(score_right: i32, name_width: i32) -> bool {
@@ -170,8 +174,10 @@ impl TabListOverlay {
                 None
             };
             // java17 never shortens a name: a long one runs under the ping icon. A number would
-            // cover it with text, so a name that reaches its number is cut a pixel before it.
-            match latency.map(|(_, start)| start.floor() as i32 - x) {
+            // cover it with text, so a name that reaches its number is cut to end, shadow
+            // included, `NAME_GAP` pixels before it. Italic and underlined names reach a pixel
+            // further, still clear of the number.
+            match latency.map(|(_, start)| start.floor() as i32 - x - NAME_GAP) {
                 Some(room) if font.string_width(&cell.name) > room => {
                     let name = font.trim_to_width(&cell.name, room);
                     font.draw_string_with_shadow(d, &name, x as f32, y as f32, 0x00FF_FFFF);
