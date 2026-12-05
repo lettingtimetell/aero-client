@@ -80,6 +80,23 @@ const ICON_WIDTH: i32 = 10;
 /// is cut that far before it, the space 1.8.9's list leaves between its names and numbers.
 const NAME_GAP: i32 = 2;
 
+/// The least room a name must keep before a latency number for the `tab_list` mod's numbers to
+/// be drawn. java17's cells are `300 / columns` pixels wide, so past 100 slots (with the jar's
+/// font) a number would leave the names a few letters, or none: such cells draw the bars
+/// instead.
+const NUMBERS_NAME_ROOM: i32 = 30;
+
+/// The number that room is measured against, a typical latency. Only the cell width decides,
+/// so a list doesn't switch between bars and numbers as the pings gain or lose digits.
+const NUMBERS_REFERENCE: &str = "999ms";
+
+/// Whether cells `column_width` pixels wide leave a name [`NUMBERS_NAME_ROOM`] pixels before a
+/// [`NUMBERS_REFERENCE`] number, placed and spaced as `draw_v5` places them.
+fn numbers_fit(font: &FontRenderer, column_width: i32) -> bool {
+    let number = (font.string_width(NUMBERS_REFERENCE) as f32 * PING_TEXT_SCALE).ceil() as i32;
+    column_width - 2 - number - NAME_GAP >= NUMBERS_NAME_ROOM
+}
+
 /// java17's room rule for a score whose right edge is `score_right` pixels into the cell:
 /// `var28 - var27 > 5` (`GuiIngame.java:434`), with `var27` five pixels past the name.
 const fn score_has_room(score_right: i32, name_width: i32) -> bool {
@@ -122,11 +139,17 @@ impl TabListOverlay {
     /// The cells keep java17's fixed width, so the `tab_list` mod's latency numbers, wider than
     /// the 10-pixel icon, push the scores left by the widest one instead of covering them
     /// (1.8.9's columns grow instead); a pushed score is drawn only with java17's room next to
-    /// its name.
+    /// its name. Cells too narrow to leave a name room before a number draw the bars instead.
     pub fn draw_v5(&self, d: &mut DrawList, font: &mut FontRenderer, width: i32, max_players: u8) {
         let cells = &self.v5.cells;
         let style = self.style;
         let grid = TabGridV5::for_max_players(max_players);
+        // The mod's numbers, or java17's bars in cells too narrow for them (`numbers_fit`):
+        // drawn exactly as the bars style draws them.
+        let ping = match style.ping {
+            TabPing::Numbers if !numbers_fit(font, grid.column_width) => TabPing::Bars,
+            ping => ping,
+        };
         let left = (width - grid.columns * grid.column_width) / 2;
         let top = 10;
         d.rect(
@@ -147,7 +170,7 @@ impl TabListOverlay {
         // cells, as many as the maximum player count.
         let mut number_widths = [0; u8::MAX as usize];
         let mut latency_width = ICON_WIDTH;
-        if style.ping == TabPing::Numbers {
+        if ping == TabPing::Numbers {
             let drawn = cells.iter().take(usize::from(max_players));
             for (cell, number_width) in drawn.zip(&mut number_widths) {
                 let mut buf = [0u8; 24];
@@ -166,7 +189,7 @@ impl TabListOverlay {
             };
             // X3's latency number for this cell, and where it starts.
             let mut buf = [0u8; 24];
-            let latency = if style.ping == TabPing::Numbers {
+            let latency = if ping == TabPing::Numbers {
                 let text = ping_number_text(&mut buf, cell.ping_ms);
                 let width = number_widths[index as usize] as f32 * PING_TEXT_SCALE;
                 Some((text, (x + latency_right) as f32 - width))
@@ -198,7 +221,7 @@ impl TabListOverlay {
                     font.draw_string_with_shadow(d, score, score_x as f32, y as f32, 0x00FF_FFFF);
                 }
             }
-            if style.ping == TabPing::Bars {
+            if ping == TabPing::Bars {
                 d.blit(
                     icons,
                     x + latency_right - ICON_WIDTH,

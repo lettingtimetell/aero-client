@@ -234,6 +234,51 @@ fn a_score_pushed_left_still_needs_room_after_the_name() {
     assert!(score_drawn(cell(20), TabPing::Numbers, &mut font));
 }
 
+/// java17's cells shrink with the slots: past 100 slots a latency number would leave the names a
+/// few letters, so with the `tab_list` mod's numbers on, such cells draw java17's bars instead,
+/// exactly as the bars style does. Only the cell width decides, never the pings.
+#[test]
+fn cells_too_narrow_for_numbers_draw_the_bars() {
+    let mut font = uniform_font();
+    let draw = |max: u8, ping: TabPing, ping_ms: i32, font: &mut FontRenderer| {
+        let mut overlay = overlay_with(
+            (0..max)
+                .map(|i| TabCellV5 {
+                    name: format!("p{i}"),
+                    score: Some("\u{a7}e7".to_owned()),
+                    ping_ms,
+                })
+                .collect(),
+        );
+        overlay.style = TabListStyle {
+            ping,
+            ..TabListStyle::VANILLA
+        };
+        let mut d = DrawList::new();
+        overlay.draw_v5(&mut d, font, 854, max);
+        d
+    };
+    for ping_ms in [0, 345, 32_767] {
+        // From 101 slots the cells are 50 pixels or narrower: a `999ms` number (19 pixels here)
+        // would leave a name 27.
+        for max in [101u8, 120, 200, 255] {
+            let numbers = draw(max, TabPing::Numbers, ping_ms, &mut font);
+            let bars = draw(max, TabPing::Bars, ping_ms, &mut font);
+            assert!(
+                numbers.vertices() == bars.vertices() && numbers.batches() == bars.batches(),
+                "max {max}, {ping_ms} ms: the bars, as the bars style draws them"
+            );
+        }
+        // 100 slots: 60-pixel cells leave it 37, so the numbers stay, five-digit ones too.
+        let numbers = draw(100, TabPing::Numbers, ping_ms, &mut font);
+        assert!(icon_corners(&numbers).is_empty(), "{ping_ms} ms: no bars");
+        assert!(
+            !xs_in(&numbers, ping_number_color(ping_ms) as u32).is_empty(),
+            "{ping_ms} ms: the numbers"
+        );
+    }
+}
+
 #[test]
 fn a_score_needs_more_than_five_pixels_of_room() {
     let grid = TabGridV5::for_max_players(20);
