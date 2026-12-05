@@ -5,12 +5,16 @@
 //! menu lists it (a test keeps the two in step).
 //!
 //! Client half: `m3_controls.rs` (the FOV divisor,
-//! its easing, the scroll wheel, the zoomed sensitivity and the smooth camera).
+//! its easing, the scroll wheel, the zoomed sensitivity, the smooth camera and the held item).
+//!
+//! The held item has its own FOV (java: `getFOVModifier(partialTicks, false)`), which the zoom
+//! leaves alone: divided like the world's, it would magnify the item off screen. So while zoomed
+//! the item is hidden, or with "Show held item" on, stays drawn at its usual size.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
 
-static OPTIONS: [OptionDescriptor; 6] = [
+static OPTIONS: [OptionDescriptor; 7] = [
     OptionDescriptor {
         id: "key",
         label: "Zoom key",
@@ -66,7 +70,18 @@ static OPTIONS: [OptionDescriptor; 6] = [
         default: OptionValue::Float(100.0),
         description: "Mouse speed while zoomed, as a share of your normal sensitivity.",
     },
+    OptionDescriptor {
+        id: SHOW_HAND,
+        label: "Show held item",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(false),
+        description: "Keeps your held item on screen, at its usual size, while you zoom. Off: \
+                      it is hidden while zoomed.",
+    },
 ];
+
+/// The "Show held item" option id.
+pub const SHOW_HAND: &str = "show_hand";
 
 /// The catalog entry.
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {

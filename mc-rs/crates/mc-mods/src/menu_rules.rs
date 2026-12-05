@@ -645,7 +645,12 @@ pub static GROUPS: &[OptionGroup] = &[
     group(
         "zoom",
         "While zoomed",
-        &["scroll", "smooth_camera", "sensitivity"],
+        &[
+            "scroll",
+            "smooth_camera",
+            "sensitivity",
+            crate::mods::zoom::SHOW_HAND,
+        ],
     ),
     group(
         "skins_3d",
