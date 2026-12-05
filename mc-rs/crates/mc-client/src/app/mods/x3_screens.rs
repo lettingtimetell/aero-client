@@ -84,7 +84,7 @@ impl X3State {
                     .clamp(0.0, 1.0),
                 background_color: settings.color("tab_list", "background_color"),
                 row_color: settings.color("tab_list", "row_color"),
-                health_colors: settings.bool("tab_list", "health_colors"),
+                health_colors: settings.bool("tab_list", mc_mods::mods::tab_list::HEALTH_COLORS),
             }
         } else {
             TabListStyle::VANILLA
@@ -322,7 +322,7 @@ mod tests {
         settings.set_bool("tab_list", "footer", false);
         settings.set_choice("tab_list", "ping", 2);
         settings.set_f32("tab_list", "background_opacity", 40.0);
-        settings.set_bool("tab_list", "health_colors", true);
+        settings.set_bool("tab_list", mc_mods::mods::tab_list::HEALTH_COLORS, true);
         state.sync(&settings);
         assert_eq!(
             state.tab_style,

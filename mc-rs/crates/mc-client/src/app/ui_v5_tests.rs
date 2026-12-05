@@ -555,19 +555,14 @@ fn the_1_7_10_lists_scores_take_your_max_healths_colors_only_while_on() {
     assert_eq!(score(&mut client, 20.0), yellow, "the option off");
     assert_eq!(score(&mut client, 40.0), yellow, "off at any max health");
 
-    client
-        .mods
-        .settings
-        .set_bool("tab_list", "health_colors", true);
+    let option = mc_mods::mods::tab_list::HEALTH_COLORS;
+    client.mods.settings.set_bool("tab_list", option, true);
     // 19 of 20: green, above three quarters.
     assert_eq!(score(&mut client, 20.0), Some("\u{a7}a19".to_owned()));
     // 19 of your 40: gold, above a quarter.
     assert_eq!(score(&mut client, 40.0), Some("\u{a7}619".to_owned()));
 
-    client
-        .mods
-        .settings
-        .set_bool("tab_list", "health_colors", false);
+    client.mods.settings.set_bool("tab_list", option, false);
     assert_eq!(score(&mut client, 40.0), yellow, "switched back off");
 }
 

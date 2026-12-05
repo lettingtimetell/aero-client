@@ -252,7 +252,8 @@ pub fn ping_number_color(ping_ms: i32) -> i32 {
 /// The formatting code a score is drawn after for its share of `max_health`: dark green above
 /// it (absorption), then green above three quarters, yellow above half, gold above a quarter and
 /// red at a quarter or less. A score exactly on a boundary takes the lower color. A
-/// `max_health` that is not a positive number counts as 20, a player's default.
+/// `max_health` that is not a positive, finite number (zero, negative, NaN or infinite) counts
+/// as 20, a player's default.
 ///
 /// | Share of the max health | Code | Color |
 /// |---|---|---|

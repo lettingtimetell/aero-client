@@ -7,7 +7,7 @@
 //! Everything is applied inside `mc_ui::screens::tab_list::TabListOverlay::draw` through its
 //! `TabListStyle`; with the mod off the style is vanilla's and the draw is unchanged.
 //!
-//! **Color scores by health** (`health_colors`, off by default) draws each number score (an
+//! **Color scores by health** ([`HEALTH_COLORS`], off by default) draws each number score (an
 //! objective with the INTEGER render type, and every list objective in 1.7.10) in a color for
 //! its share of your own max health instead of vanilla's yellow
 //! (`mc_ui::screens::tab_list::health_color_code`). The client cannot tell what an objective
@@ -19,6 +19,9 @@ use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue
 
 /// The `ping` choices, in order. Index 0 is vanilla's five-bar icon.
 pub const PING_CHOICES: &[&str] = &["Bars", "Numbers", "Hidden"];
+
+/// "Color scores by health"'s option id. A settings-file key: never rename it.
+pub const HEALTH_COLORS: &str = "health_colors";
 
 static OPTIONS: [OptionDescriptor; 7] = [
     OptionDescriptor {
@@ -45,7 +48,7 @@ static OPTIONS: [OptionDescriptor; 7] = [
         description: "Bars (vanilla), the latency in ms colored by quality, or nothing.",
     },
     OptionDescriptor {
-        id: "health_colors",
+        id: HEALTH_COLORS,
         label: "Color scores by health",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(false),
