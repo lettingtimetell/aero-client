@@ -29,8 +29,8 @@
 //! under a player's name within ten blocks (the scoreboard's below-name objective) gets the
 //! color for its share of that player's max health in front of the points
 //! (`mc_ui::screens::tab_list::health_color_code`) and a `§r` after them: only the points are
-//! colored, and the objective's name is drawn as vanilla draws it. The client half is the
-//! below-name block in `app/driver.rs`.
+//! colored, and the objective's name is drawn as vanilla draws it. The client half is
+//! `X6State::below_name_scores` in `app/mods/x6_entities.rs`.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};

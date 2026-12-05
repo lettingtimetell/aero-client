@@ -6,8 +6,8 @@
 //!   `mc_ui::nameplate::NameplateCache` and `NameplatePhase` when settings change) and your own
 //!   label in third person ([`Client::x6_own_nametag`]). Aero adds "Always
 //!   show mob names" ([`X6State::always_mob_names`]; the rest is `super::w18_fb`) and "Color
-//!   scores by health" ([`X6State::health_colors`], [`below_name_max_health`]; the score line
-//!   itself is built in the driver's below-name block).
+//!   scores by health" (the line under each name, [`X6State::below_name_scores`], which the
+//!   driver's below-name block calls).
 //! * **Hitboxes** (`hitboxes`, PvP): wide-line boxes in `mc_render::entity::hitbox::HitboxPhase`,
 //!   replacing vanilla's thin F3+B lines while the mod is on ([`Client::x6_frame`]).
 //! * **Spectating** (item 35): [`first_person_view_entity`], the entity a spectator looks out of,
@@ -283,6 +283,42 @@ impl X6State {
     /// Nametags' "Color scores by health" (`false` while the mod is off).
     pub(crate) fn health_colors(&self) -> bool {
         self.nametags.health_colors
+    }
+
+    /// The line under each label's name, in the order of `labels`: for each label, the player
+    /// it names (`None` for every other entity), its squared distance, and its key (the network
+    /// id, or [`super::x9_aa::LOCAL_PLAYER_KEY`] for your own F5 label). `max_healths` is the
+    /// driver's per-entity S20 max health ([`below_name_max_health`]).
+    ///
+    /// java: `RenderPlayer.renderOffsetLivingLabel` (`:139-152`) draws the below-name line for a
+    /// player within ten blocks (`if (p_177069_10_ < 100.0D)`, squared distance):
+    /// [`crate::sync::scoreboard::Scoreboard::below_name_line`], whose lookup creates a zero row.
+    /// With "Color scores by health" on, the points take the color for their share of that
+    /// player's max health.
+    pub(crate) fn below_name_scores<'a>(
+        &self,
+        session: Option<&mut Session>,
+        max_healths: &HashMap<i32, f32>,
+        labels: impl Iterator<Item = (Option<&'a str>, f32, i32)>,
+    ) -> Vec<Option<String>> {
+        let Some(session) = session else {
+            return labels.map(|_| None).collect();
+        };
+        let state = session.state_mut();
+        let local_max_health = state.local.max_health;
+        let board = &mut state.scoreboard;
+        labels
+            .map(|(player, distance_sq, key)| match player {
+                Some(name) if distance_sq < 100.0 && self.health_colors() => {
+                    let max_health = below_name_max_health(max_healths, local_max_health, key);
+                    board.below_name_line_colored(name, |points| {
+                        mc_ui::screens::tab_list::health_color_code(points, max_health)
+                    })
+                }
+                Some(name) if distance_sq < 100.0 => board.below_name_line(name),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -1027,5 +1063,163 @@ mod x15_session_tests {
         // Later frames without a world do nothing.
         client.x6_frame(&gpu, &camera, 0.0);
         assert!(!phase.with(|p| p.enabled()));
+    }
+}
+
+/// Nametags' "Color scores by health" through the client: packets in, each label's line out
+/// ([`X6State::below_name_scores`], as the driver calls it).
+#[cfg(test)]
+mod below_name_tests {
+    use mc_protocol::play::s2c::{
+        AttributeModifierOperation, AttributeModifierSnapshot, AttributePropertySnapshot,
+        DisplayScoreboard, EntityProperties, ScoreboardObjective, ScoreboardObjectiveMode,
+        ScoreboardRenderType, SpawnPlayer, UpdateScore, UpdateScoreAction,
+    };
+    use mc_protocol::play::S2CPlay;
+    use mc_protocol::Angle;
+
+    use super::super::x9_aa::tests::{join_world, offline_client};
+    use super::super::x9_aa::LOCAL_PLAYER_KEY;
+    use super::*;
+    use crate::net::ToGame;
+
+    /// java: `Potion.healthBoost`'s max health modifier (operation 0, +4 per level).
+    const HEALTH_BOOST: u128 = 0x5D6F_0BA2_1186_46AC_B896_C61C_5CEE_99CC;
+
+    fn spawn(entity_id: i32) -> S2CPlay {
+        S2CPlay::SpawnPlayer(SpawnPlayer {
+            entity_id,
+            player_uuid: uuid::Uuid::from_u128(entity_id as u128),
+            x: 8 * 32,
+            y: 70 * 32,
+            z: 12 * 32,
+            yaw: Angle(0),
+            pitch: Angle(0),
+            current_item: 0,
+            metadata: Vec::new(),
+        })
+    }
+
+    /// S20 with a `generic.maxHealth` of `base_value`, plus Health Boost's `boost` when not 0.
+    fn max_health(entity_id: i32, base_value: f64, boost: f64) -> S2CPlay {
+        let modifiers = if boost == 0.0 {
+            Vec::new()
+        } else {
+            vec![AttributeModifierSnapshot {
+                uuid: uuid::Uuid::from_u128(HEALTH_BOOST),
+                amount: boost,
+                operation: AttributeModifierOperation::Add,
+            }]
+        };
+        S2CPlay::EntityProperties(EntityProperties {
+            entity_id,
+            properties: vec![AttributePropertySnapshot {
+                key: "generic.maxHealth".into(),
+                base_value,
+                modifiers,
+            }],
+        })
+    }
+
+    fn set_score(player: &str, value: i32) -> S2CPlay {
+        S2CPlay::UpdateScore(UpdateScore {
+            player_name: player.into(),
+            objective_name: "hp".into(),
+            action: UpdateScoreAction::Change { value },
+        })
+    }
+
+    /// Off (the mod or the option), every line is vanilla's `points + " " + displayName`. On,
+    /// the points take the color for their share of that player's own max health: from S20
+    /// with its modifiers, clamped to 1,024 as vanilla clamps it, 20 without one, and yours for
+    /// your own F5 label. A player ten blocks away or more, or any other entity, gets no line,
+    /// and no zero row either.
+    #[test]
+    fn the_line_under_a_name_compares_with_that_players_max_health_only_while_on() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (to_game, _to_net) = join_world(&mut client);
+        let packets = [
+            S2CPlay::ScoreboardObjective(ScoreboardObjective {
+                objective_name: "hp".into(),
+                mode: ScoreboardObjectiveMode::Create {
+                    display_name: "HP".into(),
+                    render_type: ScoreboardRenderType::Integer,
+                },
+            }),
+            S2CPlay::DisplayScoreboard(DisplayScoreboard {
+                position: 2,
+                objective_name: "hp".into(),
+            }),
+            set_score("Rival", 19),
+            set_score("Ava", 16),
+            set_score("Tank", 1_000),
+            set_score("Dev", 19),
+            spawn(77),
+            spawn(78),
+            spawn(79),
+            // Rival: 20 and Health Boost V's 20. Tank: 2,048, which vanilla clamps to 1,024.
+            max_health(77, 20.0, 20.0),
+            max_health(79, 2_048.0, 0.0),
+            // You (`join_world`'s entity 27).
+            max_health(27, 30.0, 0.0),
+        ];
+        for packet in packets {
+            to_game.try_send(ToGame::Packet(packet)).expect("room");
+        }
+        client.poll();
+
+        let labels: [(Option<&str>, f32, i32); 6] = [
+            (Some("Rival"), 25.0, 77),
+            (Some("Ava"), 25.0, 78),
+            (Some("Tank"), 99.9, 79),
+            (Some("Dev"), 0.0, LOCAL_PLAYER_KEY),
+            (Some("Far"), 100.0, 80),
+            (None, 4.0, 81),
+        ];
+        let lines = |client: &mut Client| {
+            client.x6_sync();
+            client.x6.below_name_scores(
+                client.session.as_mut(),
+                &client.wither_max_health,
+                labels.iter().copied(),
+            )
+        };
+        let owned = |lines: [Option<&str>; 6]| lines.map(|line| line.map(str::to_owned));
+        let vanilla = owned([
+            Some("19 HP"),
+            Some("16 HP"),
+            Some("1000 HP"),
+            Some("19 HP"),
+            None,
+            None,
+        ]);
+        assert_eq!(lines(&mut client), vanilla, "the mod off");
+        client.mods.settings.set_enabled("nametags", true);
+        assert_eq!(lines(&mut client), vanilla, "the option off");
+
+        client
+            .mods
+            .settings
+            .set_bool("nametags", mc_mods::mods::nametags::HEALTH_COLORS, true);
+        let colored = owned([
+            // 19 of 40: gold, above a quarter.
+            Some("\u{a7}619\u{a7}r HP"),
+            // 16 of 20 (no S20): green, above three quarters.
+            Some("\u{a7}a16\u{a7}r HP"),
+            // 1,000 of 1,024: green (of 2,048 it would be gold).
+            Some("\u{a7}a1000\u{a7}r HP"),
+            // 19 of your 30: yellow, above half.
+            Some("\u{a7}e19\u{a7}r HP"),
+            None,
+            None,
+        ]);
+        assert_eq!(lines(&mut client), colored, "on");
+
+        client.mods.settings.set_enabled("nametags", false);
+        assert_eq!(lines(&mut client), vanilla, "the mod's switch wins");
+        let board = &client.session.as_ref().expect("joined").state().scoreboard;
+        assert_eq!(board.score("Far", "hp"), None, "no lookup past ten blocks");
     }
 }

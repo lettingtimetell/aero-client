@@ -21228,35 +21228,17 @@ impl Client {
             });
         }
 
-        // Nametags' "Color scores by health" puts the color for the points' share of that
-        // player's max health in front of them; off, the line is vanilla's.
-        let health_colors = self.x6.health_colors();
-        let max_healths = &self.wither_max_health;
-        let scores: Vec<Option<String>> = match &mut self.session {
-            Some(session) => {
-                let state = session.state_mut();
-                let local_max_health = state.local.max_health;
-                let board = &mut state.scoreboard;
-                plates
-                    .iter()
-                    .map(|(_, _, distance_sq, _, _, _, player, key)| match player {
-                        Some(name) if *distance_sq < 100.0 && health_colors => {
-                            let max_health = mods::x6_entities::below_name_max_health(
-                                max_healths,
-                                local_max_health,
-                                *key,
-                            );
-                            board.below_name_line_colored(name, |points| {
-                                mc_ui::screens::tab_list::health_color_code(points, max_health)
-                            })
-                        }
-                        Some(name) if *distance_sq < 100.0 => board.below_name_line(name),
-                        _ => None,
-                    })
-                    .collect()
-            }
-            None => plates.iter().map(|_| None).collect(),
-        };
+        // Each label's line, vanilla's or (Nametags' "Color scores by health") with the points
+        // colored by that player's max health (`mods/x6_entities.rs`).
+        let scores = self.x6.below_name_scores(
+            self.session.as_mut(),
+            &self.wither_max_health,
+            plates
+                .iter()
+                .map(|(_, _, distance_sq, _, _, _, player, key)| {
+                    (player.as_deref(), *distance_sq, *key)
+                }),
+        );
         // Attribution only (a no-op unless `MC_PROFILE` is set); runs to the end.
         mc_core::profile_scope!("client.labels");
         self.nameplate_cache.begin_frame();
@@ -44227,10 +44209,12 @@ mod tests {
         let (below_name, _) = below_name
             .split_once("render.nameplates.with(|phase| phase.finish(gpu));")
             .expect("below-name block ends before nameplate phase finish");
+        // The line itself (the ten-block cut, vanilla's line or the colored one) is
+        // `X6State::below_name_scores`, which `mods::x6_entities`' tests drive directly.
         assert!(
-            below_name
-                .contains("Some(name) if *distance_sq < 100.0 => board.below_name_line(name)"),
-            "the live caller must request the Java <100 block score line"
+            below_name.contains("self.x6.below_name_scores(")
+                && below_name.contains("(player.as_deref(), *distance_sq, *key)"),
+            "the live caller must request each label's line with its own distance and key"
         );
         assert!(
             below_name.contains("score: score.as_deref(),"),
