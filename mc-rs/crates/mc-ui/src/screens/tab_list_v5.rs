@@ -68,8 +68,18 @@ impl TabGridV5 {
     /// when `(x + width - 12 - 5) - (x + name_width + 5) > 5`.
     #[must_use]
     pub const fn has_score_room(&self, name_width: i32) -> bool {
-        (self.column_width - 12 - 5) - (name_width + 5) > 5
+        score_has_room(self.column_width - 12 - 5, name_width)
     }
+}
+
+/// java17's ping icon: 10 pixels wide, its right edge one pixel inside the cell's plate (which
+/// stops a pixel short of the next column), at `x + width - 12`.
+const ICON_WIDTH: i32 = 10;
+
+/// java17's room rule for a score whose right edge is `score_right` pixels into the cell:
+/// `k4 - j4 > 5`, with `j4` five pixels past the name.
+const fn score_has_room(score_right: i32, name_width: i32) -> bool {
+    score_right - (name_width + 5) > 5
 }
 
 /// The 1.7.10 list's cells and the inputs they were built from.
@@ -104,6 +114,11 @@ impl TabListOverlay {
     /// Draw 1.7.10's player list for a screen `width` GUI pixels wide: the grid for
     /// `max_players`, the cells [`Self::refresh_v5`] built in its first slots. java17
     /// `GuiIngame.renderGameOverlay:388-483`.
+    ///
+    /// The cells keep java17's fixed width, so the `tab_list` mod's latency numbers, wider than
+    /// the 10-pixel icon, push the scores left by the widest one instead of covering them
+    /// (1.8.9's columns grow instead); a pushed score is drawn only with java17's room next to
+    /// its name.
     pub fn draw_v5(&self, d: &mut DrawList, font: &mut FontRenderer, width: i32, max_players: u8) {
         let cells = &self.v5.cells;
         let style = self.style;
@@ -119,6 +134,23 @@ impl TabListOverlay {
         );
         let plate = scaled_alpha(style.row_color, style.background);
         let icons = UiTexture::icons();
+        // The latency's column, right to left from the icon's right edge (`latency_right`
+        // pixels into the cell): the icon's 10 pixels, or the widest latency number when that
+        // is wider. The scores keep java17's 5-pixel gap before it (`k4 = l1 + j3 - 12 - 5`).
+        let latency_right = grid.column_width - 2;
+        let latency_width = match style.ping {
+            TabPing::Numbers => cells
+                .iter()
+                .take(usize::try_from(grid.cells).unwrap_or(0))
+                .map(|cell| {
+                    let mut buf = [0u8; 24];
+                    let text = ping_number_text(&mut buf, cell.ping_ms);
+                    (font.string_width(text) as f32 * PING_TEXT_SCALE).ceil() as i32
+                })
+                .fold(ICON_WIDTH, i32::max),
+            TabPing::Bars | TabPing::Hidden => ICON_WIDTH,
+        };
+        let score_right = latency_right - latency_width - 5;
         for index in 0..grid.cells {
             let x = left + index % grid.columns * grid.column_width;
             let y = top + index / grid.columns * 9;
@@ -126,27 +158,49 @@ impl TabListOverlay {
             let Some(cell) = cells.get(index as usize) else {
                 continue;
             };
-            font.draw_string_with_shadow(d, &cell.name, x as f32, y as f32, 0x00FF_FFFF);
-            if let Some(score) = &cell.score {
-                let right = x + grid.column_width - 12 - 5;
-                let score_x = right - font.string_width(score);
-                font.draw_string_with_shadow(d, score, score_x as f32, y as f32, 0x00FF_FFFF);
+            // X3's latency number for this cell, and where it starts.
+            let mut buf = [0u8; 24];
+            let latency = if style.ping == TabPing::Numbers {
+                let text = ping_number_text(&mut buf, cell.ping_ms);
+                let start =
+                    (x + latency_right) as f32 - font.string_width(text) as f32 * PING_TEXT_SCALE;
+                Some((text, start))
+            } else {
+                None
+            };
+            // java17 never shortens a name: a long one runs under the ping icon. A number would
+            // cover it with text, so a name that reaches its number is cut a pixel before it.
+            match latency.map(|(_, start)| start.floor() as i32 - x) {
+                Some(room) if font.string_width(&cell.name) > room => {
+                    let name = font.trim_to_width(&cell.name, room);
+                    font.draw_string_with_shadow(d, &name, x as f32, y as f32, 0x00FF_FFFF);
+                }
+                _ => {
+                    font.draw_string_with_shadow(d, &cell.name, x as f32, y as f32, 0x00FF_FFFF);
+                }
             }
-            match style.ping {
-                TabPing::Bars => d.blit(
+            if let Some(score) = &cell.score {
+                // The cell has java17's room at java17's place; a score pushed left by wider
+                // latency numbers needs the same room where it is now.
+                if latency_width == ICON_WIDTH
+                    || score_has_room(score_right, font.string_width(&cell.name))
+                {
+                    let score_x = x + score_right - font.string_width(score);
+                    font.draw_string_with_shadow(d, score, score_x as f32, y as f32, 0x00FF_FFFF);
+                }
+            }
+            match (style.ping, latency) {
+                (TabPing::Bars, _) => d.blit(
                     icons,
-                    x + grid.column_width - 12,
+                    x + latency_right - ICON_WIDTH,
                     y,
                     0,
                     176 + ping_sprite_row(cell.ping_ms) * 8,
                     10,
                     8,
                 ),
-                TabPing::Numbers => {
-                    let mut buf = [0u8; 24];
-                    let text = ping_number_text(&mut buf, cell.ping_ms);
-                    let text_x = (x + grid.column_width - 1) as f32
-                        - font.string_width(text) as f32 * PING_TEXT_SCALE;
+                // X3: right-aligned against the icon's right edge, like 1.8.9's numbers.
+                (TabPing::Numbers, Some((text, text_x))) => {
                     let text_y = y as f32 + (8.0 - 8.0 * PING_TEXT_SCALE) * 0.5;
                     d.with_transform(
                         Transform::translate(text_x, text_y).then_scale(PING_TEXT_SCALE),
@@ -161,7 +215,7 @@ impl TabListOverlay {
                         },
                     );
                 }
-                TabPing::Hidden => {}
+                (TabPing::Numbers | TabPing::Hidden, _) => {}
             }
         }
     }
