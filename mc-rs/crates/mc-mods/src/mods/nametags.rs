@@ -72,7 +72,7 @@ static OPTIONS: [OptionDescriptor; 6] = [
         label: "Color scores by health",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(false),
-        description: "The score under a player's name goes from green to dark red as it falls \
+        description: "The score under a player's name goes from green to red as it falls \
                       below their max health, dark green above it. For servers that show \
                       health there.",
     },

@@ -250,9 +250,20 @@ pub fn ping_number_color(ping_ms: i32) -> i32 {
 }
 
 /// The formatting code a score is drawn after for its share of `max_health`: dark green above
-/// it (absorption), then green above three quarters, yellow above half, red above a quarter and
-/// dark red at a quarter or less. A score exactly on a boundary takes the lower color. A
+/// it (absorption), then green above three quarters, yellow above half, gold above a quarter and
+/// red at a quarter or less. A score exactly on a boundary takes the lower color. A
 /// `max_health` that is not a positive number counts as 20, a player's default.
+///
+/// | Share of the max health | Code | Color |
+/// |---|---|---|
+/// | above 1 | `§2` | dark green |
+/// | above ¾, up to 1 | `§a` | green |
+/// | above ½, up to ¾ | `§e` | yellow |
+/// | above ¼, up to ½ | `§6` | gold |
+/// | ¼ or less | `§c` | red |
+///
+/// Dark red is left out on purpose: it is hard to read on the list's dark rows and on a label's
+/// backdrop.
 ///
 /// Used by [`TabListStyle::health_colors`] and by the `nametags` mod's "Color scores by health"
 /// for the line under player names.
@@ -272,9 +283,9 @@ pub fn health_color_code(score: i32, max_health: f32) -> &'static str {
     } else if quarters > max * 2.0 {
         "\u{a7}e"
     } else if quarters > max {
-        "\u{a7}c"
+        "\u{a7}6"
     } else {
-        "\u{a7}4"
+        "\u{a7}c"
     }
 }
 
@@ -1092,29 +1103,29 @@ mod tests {
             (16, "\u{a7}a"),
             (15, "\u{a7}e"),
             (11, "\u{a7}e"),
-            (10, "\u{a7}c"),
-            (6, "\u{a7}c"),
-            (5, "\u{a7}4"),
-            (0, "\u{a7}4"),
-            (-3, "\u{a7}4"),
+            (10, "\u{a7}6"),
+            (6, "\u{a7}6"),
+            (5, "\u{a7}c"),
+            (0, "\u{a7}c"),
+            (-3, "\u{a7}c"),
         ] {
             assert_eq!(health_color_code(score, 20.0), code, "{score} of 20");
         }
         // The boundaries follow the max: 30 of 40 is exactly three quarters, 7.5 half of 15.
         assert_eq!(health_color_code(30, 40.0), "\u{a7}e");
         assert_eq!(health_color_code(31, 40.0), "\u{a7}a");
-        assert_eq!(health_color_code(7, 15.0), "\u{a7}c");
+        assert_eq!(health_color_code(7, 15.0), "\u{a7}6");
         assert_eq!(health_color_code(8, 15.0), "\u{a7}e");
         // No usable max health: 20.
         for max_health in [0.0, -4.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(health_color_code(10, max_health), "\u{a7}c", "{max_health}");
+            assert_eq!(health_color_code(10, max_health), "\u{a7}6", "{max_health}");
             assert_eq!(health_color_code(20, max_health), "\u{a7}a", "{max_health}");
         }
         assert_eq!(health_color_code(i32::MAX, 20.0), "\u{a7}2");
-        assert_eq!(health_color_code(i32::MIN, 20.0), "\u{a7}4");
+        assert_eq!(health_color_code(i32::MIN, 20.0), "\u{a7}c");
         // Without a health reference the score keeps vanilla's yellow.
         assert_eq!(score_color_code(3, None), "\u{a7}e");
-        assert_eq!(score_color_code(3, Some(20.0)), "\u{a7}4");
+        assert_eq!(score_color_code(3, Some(20.0)), "\u{a7}c");
     }
 
     /// The last vertex's colour as `0xRRGGBB`: text draws its shadow first.
@@ -1144,8 +1155,8 @@ mod tests {
         assert_eq!(color(22, Some(20.0)), 0x00AA00, "dark green above max");
         assert_eq!(color(19, Some(20.0)), 0x55FF55, "green");
         assert_eq!(color(14, Some(20.0)), 0xFFFF55, "yellow");
-        assert_eq!(color(10, Some(20.0)), 0xFF5555, "red");
-        assert_eq!(color(4, Some(20.0)), 0xAA0000, "dark red");
+        assert_eq!(color(10, Some(20.0)), 0xFFAA00, "gold");
+        assert_eq!(color(4, Some(20.0)), 0xFF5555, "red");
 
         // The overlay passes its reference only while the style asks for it.
         let draw = |overlay: &mut TabListOverlay| {
@@ -1173,7 +1184,7 @@ mod tests {
         assert_eq!(draw(&mut overlay), 0xFFFF55, "off: yellow at any health");
         overlay.style.health_colors = true;
         assert_eq!(overlay.health_reference(), Some(20.0));
-        assert_eq!(draw(&mut overlay), 0xFF5555, "10 of 20: red");
+        assert_eq!(draw(&mut overlay), 0xFFAA00, "10 of 20: gold");
         overlay.set_max_health(12.0);
         assert_eq!(draw(&mut overlay), 0x55FF55, "10 of 12: green");
     }

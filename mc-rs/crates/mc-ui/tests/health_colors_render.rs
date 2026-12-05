@@ -1,7 +1,7 @@
 //! "Color scores by health" (the `tab_list` and `nametags` mods), rendered with the jar's font
 //! and read back. Off, the list's scores are vanilla's yellow and the line under a name is
 //! white; on, each score takes the color for its share of the max health
-//! (`tab_list::health_color_code`): dark green above it, then green, yellow, red and dark red by
+//! (`tab_list::health_color_code`): dark green above it, then green, yellow, gold and red by
 //! quarters.
 //!
 //! `MC_HEALTH_COLORS_PNG_DIR=<dir>` also writes the frames there (`tab-off.png`, `tab-on.png`,
@@ -32,8 +32,8 @@ const TAGS: (u32, u32) = (480, 200);
 const DARK_GREEN: [u8; 3] = [0x00, 0xAA, 0x00];
 const GREEN: [u8; 3] = [0x55, 0xFF, 0x55];
 const YELLOW: [u8; 3] = [0xFF, 0xFF, 0x55];
+const GOLD: [u8; 3] = [0xFF, 0xAA, 0x00];
 const RED: [u8; 3] = [0xFF, 0x55, 0x55];
-const DARK_RED: [u8; 3] = [0xAA, 0x00, 0x00];
 const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
 fn gpu((w, h): (u32, u32)) -> Option<Gpu> {
@@ -201,7 +201,7 @@ fn the_tab_lists_scores_take_the_health_colors_only_while_on() {
         ((left + column_width - 11) * SCALE) as u32,
     );
 
-    let bands = [DARK_GREEN, GREEN, YELLOW, RED, DARK_RED];
+    let bands = [DARK_GREEN, GREEN, YELLOW, GOLD, RED];
     // No header: the rows start at GUI y 10 and are 9 apart.
     for (index, ((name, score), color)) in PLAYERS.iter().zip(bands).enumerate() {
         let top = (10 + 9 * index as u32) * SCALE as u32;
@@ -322,7 +322,7 @@ fn the_line_under_a_name_takes_the_health_color_only_while_on() {
     save(&on, TAGS, "nametags-on");
 
     let (w, h) = TAGS;
-    for color in [GREEN, YELLOW, DARK_RED] {
+    for color in [GREEN, YELLOW, RED] {
         assert_eq!(
             count(&off, TAGS, (0, w), (0, h), color),
             0,
@@ -331,7 +331,7 @@ fn the_line_under_a_name_takes_the_health_color_only_while_on() {
     }
     // Left to right: 19, 12 and 4 of 20.
     let thirds = [(0, w / 3), (w / 3, 2 * w / 3), (2 * w / 3, w)];
-    for (third, color) in thirds.into_iter().zip([GREEN, YELLOW, DARK_RED]) {
+    for (third, color) in thirds.into_iter().zip([GREEN, YELLOW, RED]) {
         assert!(
             count(&on, TAGS, third, (0, h), color) > 20,
             "on: {color:?} in {third:?}"
