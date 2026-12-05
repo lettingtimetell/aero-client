@@ -579,6 +579,17 @@ impl Scoreboard {
     /// The 100-block cut (`if (p_177069_10_ < 100.0D)`) is the caller's, because it is squared
     /// eye distance rather than scoreboard state.
     pub fn below_name_line(&mut self, player: &str) -> Option<String> {
+        self.below_name_line_colored(player, |_| "")
+    }
+
+    /// [`Self::below_name_line`] with the formatting code `color` picks for the points in front
+    /// of them (the `nametags` mod's "Color scores by health"). With no code of its own the
+    /// objective's display name takes the same color. Same lookup, same zero-row side effect.
+    pub fn below_name_line_colored(
+        &mut self,
+        player: &str,
+        color: impl FnOnce(i32) -> &'static str,
+    ) -> Option<String> {
         let objective = self.objective_in_display_slot(SLOT_BELOW_NAME)?;
         let name = objective.name.clone();
         let display_name = objective.display_name.clone();
@@ -588,7 +599,7 @@ impl Scoreboard {
         if changed {
             self.touch();
         }
-        Some(format!("{points} {display_name}"))
+        Some(format!("{}{points} {display_name}", color(points)))
     }
 
     /// Every score under `objective`, **ascending**, with vanilla's tiebreak.
@@ -1611,6 +1622,34 @@ mod tests {
             None,
             "removed objective drops its rows"
         );
+    }
+
+    /// The colored line is vanilla's with the picked code in front: the picker sees the points,
+    /// and the lookup creates the zero row and moves the revision exactly as vanilla's does.
+    #[test]
+    fn the_colored_below_name_line_prefixes_the_code_its_points_pick() {
+        let mut board = Scoreboard::new();
+        let pick = |points: i32| if points > 10 { "\u{a7}a" } else { "\u{a7}c" };
+        assert_eq!(board.below_name_line_colored("bob", pick), None);
+        board.apply(&create("health", "HP"));
+        board.apply(&display(2, "health"));
+        let before = board.revision();
+        assert_eq!(
+            board.below_name_line_colored("bob", pick).as_deref(),
+            Some("\u{a7}c0 HP")
+        );
+        assert_eq!(board.score("bob", "health"), Some(0), "the zero row");
+        assert_ne!(board.revision(), before, "an insertion moves the revision");
+        let after = board.revision();
+        board.apply(&set_score("bob", "health", 18));
+        let changed = board.revision();
+        assert_ne!(changed, after);
+        assert_eq!(
+            board.below_name_line_colored("bob", pick).as_deref(),
+            Some("\u{a7}a18 HP")
+        );
+        assert_eq!(board.revision(), changed, "a lookup alone changes nothing");
+        assert_eq!(board.below_name_line("bob").as_deref(), Some("18 HP"));
     }
 
     #[test]

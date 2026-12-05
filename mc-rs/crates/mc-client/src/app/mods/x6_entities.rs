@@ -5,7 +5,9 @@
 //! * **Nametags** (`nametags`, Players): a [`NameplateStyle`] for every entity label (pushed to
 //!   `mc_ui::nameplate::NameplateCache` and `NameplatePhase` when settings change) and your own
 //!   label in third person ([`Client::x6_own_nametag`]). Aero adds "Always
-//!   show mob names" ([`X6State::always_mob_names`]; the rest is `super::w18_fb`).
+//!   show mob names" ([`X6State::always_mob_names`]; the rest is `super::w18_fb`) and "Color
+//!   scores by health" ([`X6State::health_colors`], [`below_name_max_health`]; the score line
+//!   itself is built in the driver's below-name block).
 //! * **Hitboxes** (`hitboxes`, PvP): wide-line boxes in `mc_render::entity::hitbox::HitboxPhase`,
 //!   replacing vanilla's thin F3+B lines while the mod is on ([`Client::x6_frame`]).
 //! * **Spectating** (item 35): [`first_person_view_entity`], the entity a spectator looks out of,
@@ -23,7 +25,7 @@ use mc_render::{Camera, Gpu, PhaseList};
 
 use super::super::{Client, Shared};
 use crate::session::{RenderViewTarget, Session};
-use crate::sync::entities::{TrackedEntity, TrackedKind};
+use crate::sync::entities::{EntityTracker, TrackedEntity, TrackedKind};
 
 /// The render-view entity a spectator looks out of, while the view is first person.
 ///
@@ -81,6 +83,9 @@ pub(crate) struct Nametags {
     /// "Always show mob names": a named mob is labelled without the
     /// crosshair test (`super::w18_fb`). `false` while the mod is off.
     mob_names: bool,
+    /// "Color scores by health": the below-name score line is drawn in
+    /// `mc_ui::screens::tab_list::health_color_code`'s color. `false` while the mod is off.
+    health_colors: bool,
 }
 
 /// The entity groups the Hitboxes mod can show.
@@ -242,6 +247,7 @@ impl X6State {
                         .clamp(0.5, NameplateStyle::VANILLA.scale),
                 },
                 mob_names: s.bool("nametags", mc_mods::mods::nametags::ALWAYS_MOB_NAMES),
+                health_colors: s.bool("nametags", mc_mods::mods::nametags::HEALTH_COLORS),
             }
         } else {
             Nametags::default()
@@ -271,6 +277,29 @@ impl X6State {
     pub(crate) fn always_mob_names(&self) -> bool {
         self.nametags.mob_names
     }
+
+    /// Nametags' "Color scores by health" (`false` while the mod is off).
+    pub(crate) fn health_colors(&self) -> bool {
+        self.nametags.health_colors
+    }
+}
+
+/// The max health Nametags' "Color scores by health" compares a label's score line with:
+/// `local_max_health` for your own F5 label (`key` [`super::x9_aa::LOCAL_PLAYER_KEY`]),
+/// otherwise the player's `generic.maxHealth` from S20, or 20 (`EntityPlayer`'s default) until
+/// the server sends one.
+pub(crate) fn below_name_max_health(
+    entities: &EntityTracker,
+    local_max_health: f32,
+    key: i32,
+) -> f32 {
+    if key == super::x9_aa::LOCAL_PLAYER_KEY {
+        return local_max_health;
+    }
+    entities
+        .get(key)
+        .and_then(|tracked| tracked.attribute_value_any(&["generic.maxHealth", "Max Health"]))
+        .map_or(20.0, |max_health| max_health as f32)
 }
 
 /// `Entity.getVectorForRotation(pitch, yaw)`.
@@ -847,9 +876,14 @@ mod tests {
         settings.set_bool("nametags", "always_mob_names", true);
         assert!(state.sync(&settings));
         assert!(state.always_mob_names());
+        assert!(!state.health_colors());
+        settings.set_bool("nametags", "health_colors", true);
+        assert!(state.sync(&settings));
+        assert!(state.health_colors());
         settings.set_enabled("nametags", false);
         assert!(state.sync(&settings));
         assert!(!state.always_mob_names(), "the mod's switch wins");
+        assert!(!state.health_colors(), "the mod's switch wins");
         settings.set_enabled("nametags", true);
         assert!(state.sync(&settings));
         assert!(state.hitboxes.active(false), "Show: Always");
@@ -862,6 +896,53 @@ mod tests {
         assert!(state.sync(&settings));
         assert!(!state.hitboxes.active(false), "With F3+B: off until F3+B");
         assert!(state.hitboxes.active(true));
+    }
+
+    /// Your own label reads your max health; another player's reads their S20
+    /// `generic.maxHealth`, 20 until one arrives (and for an id nothing is tracked under).
+    #[test]
+    fn a_score_line_compares_with_its_own_players_max_health() {
+        use mc_protocol::play::s2c::{AttributePropertySnapshot, EntityProperties};
+
+        let mut world = mc_world::World::new();
+        let mut entities = EntityTracker::new();
+        let local = super::super::x9_aa::LOCAL_PLAYER_KEY;
+        assert_eq!(below_name_max_health(&entities, 30.0, local), 30.0);
+        assert_eq!(below_name_max_health(&entities, 30.0, 7), 20.0, "untracked");
+
+        entities.spawn(
+            &mut world,
+            7,
+            TrackedKind::Player,
+            None,
+            [0, 0, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            mc_world::entity::Metadata::new(),
+        );
+        assert_eq!(
+            below_name_max_health(&entities, 30.0, 7),
+            20.0,
+            "no S20 yet"
+        );
+        assert!(entities.apply_attributes(
+            7,
+            &EntityProperties {
+                entity_id: 7,
+                properties: vec![AttributePropertySnapshot {
+                    key: "generic.maxHealth".into(),
+                    base_value: 40.0,
+                    modifiers: Vec::new(),
+                }],
+            },
+        ));
+        assert_eq!(below_name_max_health(&entities, 30.0, 7), 40.0);
+        assert_eq!(
+            below_name_max_health(&entities, 30.0, local),
+            30.0,
+            "your own label never reads another entity"
+        );
     }
 
     #[test]

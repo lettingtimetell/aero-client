@@ -122,3 +122,31 @@ fn cells_are_rebuilt_only_when_their_inputs_change() {
     overlay.refresh_v5((2, 1, 21), build);
     assert_eq!(builds.get(), 4);
 }
+
+/// The scores' color is built into the cells, so the health colors' switch and, while it is
+/// on, the max health they compare with rebuild them as well. Off, a max health change costs
+/// nothing.
+#[test]
+fn cells_are_rebuilt_when_the_health_colors_change() {
+    let mut overlay = TabListOverlay::default();
+    let builds = Cell::new(0);
+    let build = || {
+        builds.set(builds.get() + 1);
+        vec![cell("a", 1)]
+    };
+    overlay.refresh_v5((1, 1, 20), build);
+    overlay.set_max_health(30.0);
+    overlay.refresh_v5((1, 1, 20), build);
+    assert_eq!(builds.get(), 1, "off: the max health is not an input");
+    overlay.style.health_colors = true;
+    overlay.refresh_v5((1, 1, 20), build);
+    assert_eq!(builds.get(), 2, "switched on");
+    overlay.refresh_v5((1, 1, 20), build);
+    assert_eq!(builds.get(), 2);
+    overlay.set_max_health(20.0);
+    overlay.refresh_v5((1, 1, 20), build);
+    assert_eq!(builds.get(), 3, "a new max health");
+    overlay.style.health_colors = false;
+    overlay.refresh_v5((1, 1, 20), build);
+    assert_eq!(builds.get(), 4, "switched off");
+}

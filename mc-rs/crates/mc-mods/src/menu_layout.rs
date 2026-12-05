@@ -1096,6 +1096,16 @@ pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
     ),
     ("fullbright", "brightness", &["gamma"]),
     ("tab_list", "ping", &["latency", "ms"]),
+    (
+        "tab_list",
+        "health_colors",
+        &["hp", "hearts", "health indicator"],
+    ),
+    (
+        "nametags",
+        "health_colors",
+        &["hp", "hearts", "health indicator", "below name"],
+    ),
     ("spotify", "opacity", &["transparent", "transparency"]),
     (
         "scoreboard",

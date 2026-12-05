@@ -21226,12 +21226,27 @@ impl Client {
             });
         }
 
+        // Nametags' "Color scores by health" puts the color for the points' share of that
+        // player's max health in front of them; off, the line is vanilla's.
+        let health_colors = self.x6.health_colors();
         let scores: Vec<Option<String>> = match &mut self.session {
             Some(session) => {
-                let board = &mut session.state_mut().scoreboard;
+                let state = session.state_mut();
+                let (board, entities) = (&mut state.scoreboard, &state.entities);
+                let local_max_health = state.local.max_health;
                 plates
                     .iter()
-                    .map(|(_, _, distance_sq, _, _, _, player, _)| match player {
+                    .map(|(_, _, distance_sq, _, _, _, player, key)| match player {
+                        Some(name) if *distance_sq < 100.0 && health_colors => {
+                            let max_health = mods::x6_entities::below_name_max_health(
+                                entities,
+                                local_max_health,
+                                *key,
+                            );
+                            board.below_name_line_colored(name, |points| {
+                                mc_ui::screens::tab_list::health_color_code(points, max_health)
+                            })
+                        }
                         Some(name) if *distance_sq < 100.0 => board.below_name_line(name),
                         _ => None,
                     })
@@ -22977,6 +22992,14 @@ impl Client {
         self.tab_list.update_with_counter(show, now_ms, self.tick);
         if !show {
             return;
+        }
+        // The `tab_list` mod's health colors compare every row's score with your own max
+        // health. Nothing to hand over while they are off.
+        if self.tab_list.style.health_colors {
+            if let Some(session) = &self.session {
+                self.tab_list
+                    .set_max_health(session.state().local.max_health);
+            }
         }
         // A 1.7.10 session's grid (`app/ui_v5.rs`).
         if self.draw_tab_list_v5(d, ctx) {

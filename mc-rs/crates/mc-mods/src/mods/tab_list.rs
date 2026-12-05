@@ -1,4 +1,4 @@
-//! Tab List: Edit the player list: header, footer and ping.
+//! Tab List: Edit the player list: header, footer, ping and health colors.
 //!
 //! Keep the `id` stable (it is the settings-file key); the
 //! `category` line must name the mod's home in `crate::menu_layout`, which decides where the
@@ -6,6 +6,10 @@
 //!
 //! Everything is applied inside `mc_ui::screens::tab_list::TabListOverlay::draw` through its
 //! `TabListStyle`; with the mod off the style is vanilla's and the draw is unchanged.
+//!
+//! **Color scores by health** (`health_colors`, off by default) draws each integer score in a
+//! color for its share of your own max health instead of vanilla's yellow
+//! (`mc_ui::screens::tab_list::health_color_code`), for servers that put health in the list.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -13,7 +17,7 @@ use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue
 /// The `ping` choices, in order. Index 0 is vanilla's five-bar icon.
 pub const PING_CHOICES: &[&str] = &["Bars", "Numbers", "Hidden"];
 
-static OPTIONS: [OptionDescriptor; 6] = [
+static OPTIONS: [OptionDescriptor; 7] = [
     OptionDescriptor {
         id: "header",
         label: "Show header",
@@ -36,6 +40,14 @@ static OPTIONS: [OptionDescriptor; 6] = [
         },
         default: OptionValue::Choice(1),
         description: "Bars (vanilla), the latency in ms colored by quality, or nothing.",
+    },
+    OptionDescriptor {
+        id: "health_colors",
+        label: "Color scores by health",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(false),
+        description: "Scores go from green to dark red as they fall below your max health, \
+                      dark green above it. For servers that show health in the list.",
     },
     OptionDescriptor {
         id: "background_color",
@@ -71,7 +83,8 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "tab_list",
     name: "Tab List",
     category: Category::Interface,
-    description: "Hide the header or footer, show ping as numbers or hide it.",
+    description: "Hide the header or footer, show ping as numbers or hide it, color health \
+                  scores.",
     default_enabled: false,
     options: &OPTIONS,
     hud_elements: &[],
