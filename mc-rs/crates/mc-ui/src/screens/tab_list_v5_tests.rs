@@ -234,6 +234,55 @@ fn a_score_pushed_left_still_needs_room_after_the_name() {
     assert!(score_drawn(cell(20), TabPing::Numbers, &mut font));
 }
 
+/// java17's room rule ignores the score's own width, so a wide score pushed left by latency
+/// numbers could still sit on the end of its name: it is drawn only if it starts at least 2
+/// pixels after the name. With the icon, java17's rule alone decides, as in java17.
+#[test]
+fn a_pushed_score_starts_at_least_two_pixels_after_its_name() {
+    let mut font = uniform_font();
+    let left = (854 - 150) / 2;
+    let score_xs = |name: &str, ping: TabPing, font: &mut FontRenderer| {
+        let mut overlay = overlay_with(vec![TabCellV5 {
+            name: name.to_owned(),
+            // Seven digits: 35 pixels.
+            score: Some("\u{a7}e1234567".to_owned()),
+            ping_ms: 1_234,
+        }]);
+        overlay.style = TabListStyle {
+            ping,
+            ..TabListStyle::VANILLA
+        };
+        let mut d = DrawList::new();
+        overlay.draw_v5(&mut d, font, 854, 20);
+        xs_in(&d, 0xFFFF55)
+    };
+    // 20 slots: a 1234 ms number is 23 pixels, so the score ends at 148 - 23 - 5 = 120 and
+    // starts at 85. A letter is 5 pixels here, a space 4.
+    for (name, width, drawn) in [
+        ("aaaaa aaaaa aaaaa", 83, true),  // ends 2 pixels before the score
+        ("aaaaaaaa aaaaaaaa", 84, false), // 1 pixel
+        ("aaaaaaaaaaaaaaaaaaaa", 100, false), // under it
+    ] {
+        assert_eq!(font.string_width(name), width);
+        assert!(
+            score_has_room(120, width),
+            "{name}: java17's room at the pushed place"
+        );
+        let numbers = score_xs(name, TabPing::Numbers, &mut font);
+        assert_eq!(!numbers.is_empty(), drawn, "{name}");
+        if drawn {
+            let first = numbers.iter().copied().fold(f32::MAX, f32::min);
+            assert_eq!(first, (left + 85) as f32, "{name}");
+        }
+        // The icon: java17's rule alone, even where the score (from 133 - 35 = 98) covers
+        // the name's end.
+        assert!(
+            !score_xs(name, TabPing::Bars, &mut font).is_empty(),
+            "{name}: bars"
+        );
+    }
+}
+
 /// java17's cells shrink with the slots: past 100 slots a latency number would leave the names a
 /// few letters, so with the `tab_list` mod's numbers on, such cells draw java17's bars instead,
 /// exactly as the bars style does. Only the cell width decides, never the pings.

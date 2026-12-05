@@ -76,8 +76,9 @@ impl TabGridV5 {
 /// stops a pixel short of the next column), at `x + width - 12`.
 const ICON_WIDTH: i32 = 10;
 
-/// The pixels a name keeps clear before its latency number: a name that would reach the number
-/// is cut that far before it, the space 1.8.9's list leaves between its names and numbers.
+/// The pixels kept clear after a name when latency numbers are drawn, the space 1.8.9's list
+/// leaves between its names and numbers: a name that would reach its number is cut to end that
+/// far before it, and a score the numbers push left must start that far after it.
 const NAME_GAP: i32 = 2;
 
 /// The least room a name must keep before a latency number for the `tab_list` mod's numbers to
@@ -139,7 +140,8 @@ impl TabListOverlay {
     /// The cells keep java17's fixed width, so the `tab_list` mod's latency numbers, wider than
     /// the 10-pixel icon, push the scores left by the widest one instead of covering them
     /// (1.8.9's columns grow instead); a pushed score is drawn only with java17's room next to
-    /// its name. Cells too narrow to leave a name room before a number draw the bars instead.
+    /// its name, starting at least 2 pixels after it. Cells too narrow to leave a name room
+    /// before a number draw the bars instead.
     pub fn draw_v5(&self, d: &mut DrawList, font: &mut FontRenderer, width: i32, max_players: u8) {
         let cells = &self.v5.cells;
         let style = self.style;
@@ -201,23 +203,30 @@ impl TabListOverlay {
             // java17 never shortens a name: a long one runs under the ping icon. A number would
             // cover it with text, so a name that reaches its number is cut to end, shadow
             // included, `NAME_GAP` pixels before it. Italic and underlined names reach a pixel
-            // further, still clear of the number.
-            match latency.map(|(_, start)| start.floor() as i32 - x - NAME_GAP) {
+            // further, still clear of the number. `drawn_width`: the name's width as drawn
+            // (numbers only).
+            let drawn_width = match latency.map(|(_, start)| start.floor() as i32 - x - NAME_GAP) {
                 Some(room) if name_width.is_some_and(|width| width > room) => {
                     let name = font.trim_to_width(&cell.name, room);
                     font.draw_string_with_shadow(d, &name, x as f32, y as f32, 0x00FF_FFFF);
+                    Some(font.string_width(&name))
                 }
                 _ => {
                     font.draw_string_with_shadow(d, &cell.name, x as f32, y as f32, 0x00FF_FFFF);
+                    name_width
                 }
-            }
+            };
             if let Some(score) = &cell.score {
-                // The cell has java17's room at java17's place; a score pushed left by wider
-                // latency numbers needs the same room where it is now.
+                let score_x = x + score_right - font.string_width(score);
+                // The cell has java17's room at java17's place. A score pushed left by wider
+                // latency numbers needs the same room where it is now, and must start
+                // `NAME_GAP` pixels after the name as drawn: java17's rule ignores the score's
+                // own width, so a wide score could sit on the end of the name.
                 if latency_width == ICON_WIDTH
-                    || name_width.is_some_and(|width| score_has_room(score_right, width))
+                    || name_width.zip(drawn_width).is_some_and(|(whole, drawn)| {
+                        score_has_room(score_right, whole) && score_x - (x + drawn) >= NAME_GAP
+                    })
                 {
-                    let score_x = x + score_right - font.string_width(score);
                     font.draw_string_with_shadow(d, score, score_x as f32, y as f32, 0x00FF_FFFF);
                 }
             }
