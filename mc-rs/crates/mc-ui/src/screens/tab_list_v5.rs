@@ -143,18 +143,19 @@ impl TabListOverlay {
         // is wider. The scores keep java17's 5-pixel gap before it
         // (`var28 = var22 + var46 - 12 - 5`, `GuiIngame.java:432`).
         let latency_right = grid.column_width - 2;
-        let latency_width = match style.ping {
-            TabPing::Numbers => cells
-                .iter()
-                .take(usize::try_from(grid.cells).unwrap_or(0))
-                .map(|cell| {
-                    let mut buf = [0u8; 24];
-                    let text = ping_number_text(&mut buf, cell.ping_ms);
-                    (font.string_width(text) as f32 * PING_TEXT_SCALE).ceil() as i32
-                })
-                .fold(ICON_WIDTH, i32::max),
-            TabPing::Bars | TabPing::Hidden => ICON_WIDTH,
-        };
+        // Each drawn cell's latency number, measured once here (numbers only); at most 255
+        // cells, as many as the maximum player count.
+        let mut number_widths = [0; u8::MAX as usize];
+        let mut latency_width = ICON_WIDTH;
+        if style.ping == TabPing::Numbers {
+            let drawn = cells.iter().take(usize::from(max_players));
+            for (cell, number_width) in drawn.zip(&mut number_widths) {
+                let mut buf = [0u8; 24];
+                *number_width = font.string_width(ping_number_text(&mut buf, cell.ping_ms));
+                latency_width =
+                    latency_width.max((*number_width as f32 * PING_TEXT_SCALE).ceil() as i32);
+            }
+        }
         let score_right = latency_right - latency_width - 5;
         for index in 0..grid.cells {
             let x = left + index % grid.columns * grid.column_width;
@@ -167,18 +168,19 @@ impl TabListOverlay {
             let mut buf = [0u8; 24];
             let latency = if style.ping == TabPing::Numbers {
                 let text = ping_number_text(&mut buf, cell.ping_ms);
-                let start =
-                    (x + latency_right) as f32 - font.string_width(text) as f32 * PING_TEXT_SCALE;
-                Some((text, start))
+                let width = number_widths[index as usize] as f32 * PING_TEXT_SCALE;
+                Some((text, (x + latency_right) as f32 - width))
             } else {
                 None
             };
+            // The name's width, for its cut and its score's room (numbers only).
+            let name_width = latency.map(|_| font.string_width(&cell.name));
             // java17 never shortens a name: a long one runs under the ping icon. A number would
             // cover it with text, so a name that reaches its number is cut to end, shadow
             // included, `NAME_GAP` pixels before it. Italic and underlined names reach a pixel
             // further, still clear of the number.
             match latency.map(|(_, start)| start.floor() as i32 - x - NAME_GAP) {
-                Some(room) if font.string_width(&cell.name) > room => {
+                Some(room) if name_width.is_some_and(|width| width > room) => {
                     let name = font.trim_to_width(&cell.name, room);
                     font.draw_string_with_shadow(d, &name, x as f32, y as f32, 0x00FF_FFFF);
                 }
@@ -190,7 +192,7 @@ impl TabListOverlay {
                 // The cell has java17's room at java17's place; a score pushed left by wider
                 // latency numbers needs the same room where it is now.
                 if latency_width == ICON_WIDTH
-                    || score_has_room(score_right, font.string_width(&cell.name))
+                    || name_width.is_some_and(|width| score_has_room(score_right, width))
                 {
                     let score_x = x + score_right - font.string_width(score);
                     font.draw_string_with_shadow(d, score, score_x as f32, y as f32, 0x00FF_FFFF);
