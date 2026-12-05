@@ -2308,15 +2308,31 @@ fn column_and_entity_churn_returns_the_renderer_to_its_baseline() {
         return;
     };
     let _watchdog = Watchdog::arm("render churn", Duration::from_secs(600));
+    // Frames until the mesher and the renderer have been idle for four frames in a row, for at
+    // most a minute. java: `ChunkRenderDispatcher.runChunkUploads` stops at the frame's deadline,
+    // so on a busy machine a finished mesh waits in the renderer's ready queue for a later frame,
+    // and a fixed number of frames after the mesher drains can leave sections not uploaded.
     let settle = |screen: &mut Screen, rig: &mut Rig| {
-        for _ in 0..200 {
+        let busy = |client: &Client| {
+            client.mesh_queue_len()
+                + client.mesh_queue_deferred_len()
+                + client.mesh_queue_in_flight_len()
+                + client.render.as_ref().map_or(0, |render| {
+                    render.terrain.borrow().pending_ready_upload_count()
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut quiet = 0;
+        while quiet < 4 && Instant::now() < deadline {
             screen.frame(rig);
-            if rig.client.mesh_queue_len() == 0 && rig.client.mesh_queue_in_flight_len() == 0 {
-                break;
-            }
+            quiet = if busy(&rig.client) == 0 { quiet + 1 } else { 0 };
         }
-        for _ in 0..3 {
-            screen.frame(rig);
+        if quiet < 4 {
+            // The checks after this fail on what is missing; this says why.
+            eprintln!(
+                "SEQ settle gave up after a minute: {} mesh or upload tasks still queued",
+                busy(&rig.client)
+            );
         }
     };
     let cycle = |screen: &mut Screen, rig: &mut Rig, round: i32| {
