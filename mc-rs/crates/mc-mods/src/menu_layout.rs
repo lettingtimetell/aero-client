@@ -1096,11 +1096,9 @@ pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
     ),
     ("fullbright", "brightness", &["gamma"]),
     ("tab_list", "ping", &["latency", "ms"]),
-    (
-        "tab_list",
-        "health_colors",
-        &["hp", "hearts", "health indicator"],
-    ),
+    // No "hearts" for Tab List: its option leaves the hearts column as it is. Under a name the
+    // score is always a number, often a server's health beside a heart.
+    ("tab_list", "health_colors", &["hp", "health indicator"]),
     (
         "nametags",
         "health_colors",

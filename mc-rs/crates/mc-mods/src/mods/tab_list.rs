@@ -7,9 +7,12 @@
 //! Everything is applied inside `mc_ui::screens::tab_list::TabListOverlay::draw` through its
 //! `TabListStyle`; with the mod off the style is vanilla's and the draw is unchanged.
 //!
-//! **Color scores by health** (`health_colors`, off by default) draws each integer score in a
-//! color for its share of your own max health instead of vanilla's yellow
-//! (`mc_ui::screens::tab_list::health_color_code`), for servers that put health in the list.
+//! **Color scores by health** (`health_colors`, off by default) draws each number score (an
+//! objective with the INTEGER render type, and every list objective in 1.7.10) in a color for
+//! its share of your own max health instead of vanilla's yellow
+//! (`mc_ui::screens::tab_list::health_color_code`). The client cannot tell what an objective
+//! counts, so kills or levels are colored too, as the option text says. The hearts column
+//! (HEARTS, how a vanilla 1.8.9 server sends a `health` objective) is left as it is.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -46,8 +49,10 @@ static OPTIONS: [OptionDescriptor; 7] = [
         label: "Color scores by health",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(false),
-        description: "Scores go from green to red as they fall below your max health, \
-                      dark green above it. For servers that show health in the list.",
+        description: "Number scores in the list take a color by how they compare with your \
+                      max health, instead of yellow: dark green above it, then green, yellow, \
+                      gold and red. Any number is colored, kills too. Hearts are left as they \
+                      are.",
     },
     OptionDescriptor {
         id: "background_color",
@@ -83,8 +88,8 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "tab_list",
     name: "Tab List",
     category: Category::Interface,
-    description: "Hide the header or footer, show ping as numbers or hide it, color health \
-                  scores.",
+    description: "Hide the header or footer, show ping as numbers or hide it, color scores by \
+                  health.",
     default_enabled: false,
     options: &OPTIONS,
     hud_elements: &[],
