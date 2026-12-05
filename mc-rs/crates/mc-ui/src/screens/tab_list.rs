@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 
 use crate::font::FontRenderer;
+use crate::modvisual::health_color_code;
 use crate::widget::draw::{DrawList, UiTexture};
 use crate::widget::Transform;
 
@@ -246,47 +247,6 @@ pub fn ping_number_color(ping_ms: i32) -> i32 {
         3 => 0xFF5555, // red: under 1000 ms
         4 => 0xAA0000, // dark red: a second or more
         _ => 0xAAAAAA, // grey: negative = unknown
-    }
-}
-
-/// The formatting code a score is drawn after for its share of `max_health`: dark green above
-/// it (absorption), then green above three quarters, yellow above half, gold above a quarter and
-/// red at a quarter or less. A score exactly on a boundary takes the lower color. A
-/// `max_health` that is not a positive, finite number (zero, negative, NaN or infinite) counts
-/// as 20, a player's default.
-///
-/// | Share of the max health | Code | Color |
-/// |---|---|---|
-/// | above 1 | `§2` | dark green |
-/// | above ¾, up to 1 | `§a` | green |
-/// | above ½, up to ¾ | `§e` | yellow |
-/// | above ¼, up to ½ | `§6` | gold |
-/// | ¼ or less | `§c` | red |
-///
-/// Dark red is left out on purpose: it is hard to read on the list's dark rows and on a label's
-/// backdrop.
-///
-/// Used by [`TabListStyle::health_colors`] and by the `nametags` mod's "Color scores by health"
-/// for the line under player names.
-#[must_use]
-pub fn health_color_code(score: i32, max_health: f32) -> &'static str {
-    let max = if max_health.is_finite() && max_health > 0.0 {
-        f64::from(max_health)
-    } else {
-        20.0
-    };
-    // Four times the score against whole multiples of the max: exact at every boundary.
-    let quarters = f64::from(score) * 4.0;
-    if quarters > max * 4.0 {
-        "\u{a7}2"
-    } else if quarters > max * 3.0 {
-        "\u{a7}a"
-    } else if quarters > max * 2.0 {
-        "\u{a7}e"
-    } else if quarters > max {
-        "\u{a7}6"
-    } else {
-        "\u{a7}c"
     }
 }
 
@@ -1093,40 +1053,16 @@ mod tests {
         }
     }
 
-    /// The five bands against 20, a player's default max health: a score exactly on a boundary
-    /// takes the lower color.
+    /// A list score's code: vanilla's yellow without a health reference, otherwise the health
+    /// band's (`modvisual::health_color_code`, whose own test covers every band).
     #[test]
-    fn health_colors_band_a_score_by_its_share_of_max_health() {
-        for (score, code) in [
-            (21, "\u{a7}2"),
-            (40, "\u{a7}2"),
-            (20, "\u{a7}a"),
-            (16, "\u{a7}a"),
-            (15, "\u{a7}e"),
-            (11, "\u{a7}e"),
-            (10, "\u{a7}6"),
-            (6, "\u{a7}6"),
-            (5, "\u{a7}c"),
-            (0, "\u{a7}c"),
-            (-3, "\u{a7}c"),
-        ] {
-            assert_eq!(health_color_code(score, 20.0), code, "{score} of 20");
+    fn a_list_score_is_yellow_without_a_health_reference() {
+        for points in [i32::MIN, -3, 0, 3, 10, 20, 21, i32::MAX] {
+            assert_eq!(score_color_code(points, None), "\u{a7}e", "{points}");
         }
-        // The boundaries follow the max: 30 of 40 is exactly three quarters, 7.5 half of 15.
-        assert_eq!(health_color_code(30, 40.0), "\u{a7}e");
-        assert_eq!(health_color_code(31, 40.0), "\u{a7}a");
-        assert_eq!(health_color_code(7, 15.0), "\u{a7}6");
-        assert_eq!(health_color_code(8, 15.0), "\u{a7}e");
-        // No usable max health: 20.
-        for max_health in [0.0, -4.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(health_color_code(10, max_health), "\u{a7}6", "{max_health}");
-            assert_eq!(health_color_code(20, max_health), "\u{a7}a", "{max_health}");
-        }
-        assert_eq!(health_color_code(i32::MAX, 20.0), "\u{a7}2");
-        assert_eq!(health_color_code(i32::MIN, 20.0), "\u{a7}c");
-        // Without a health reference the score keeps vanilla's yellow.
-        assert_eq!(score_color_code(3, None), "\u{a7}e");
         assert_eq!(score_color_code(3, Some(20.0)), "\u{a7}c");
+        assert_eq!(score_color_code(10, Some(20.0)), "\u{a7}6");
+        assert_eq!(score_color_code(10, Some(12.0)), "\u{a7}a");
     }
 
     /// The last vertex's colour as `0xRRGGBB`: text draws its shadow first.

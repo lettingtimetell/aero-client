@@ -86,7 +86,7 @@ pub(crate) struct Nametags {
     /// crosshair test (`super::w18_fb`). `false` while the mod is off.
     mob_names: bool,
     /// "Color scores by health": the below-name score line is drawn in
-    /// `mc_ui::screens::tab_list::health_color_code`'s color. `false` while the mod is off.
+    /// `mc_ui::modvisual::health_color_code`'s color. `false` while the mod is off.
     health_colors: bool,
 }
 
@@ -312,7 +312,7 @@ impl X6State {
                 Some(name) if distance_sq < 100.0 && self.health_colors() => {
                     let max_health = below_name_max_health(max_healths, local_max_health, key);
                     board.below_name_line_colored(name, |points| {
-                        mc_ui::screens::tab_list::health_color_code(points, max_health)
+                        mc_ui::modvisual::health_color_code(points, max_health)
                     })
                 }
                 Some(name) if distance_sq < 100.0 => board.below_name_line(name),

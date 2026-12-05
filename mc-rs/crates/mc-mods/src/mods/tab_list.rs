@@ -10,7 +10,7 @@
 //! **Color scores by health** ([`HEALTH_COLORS`], off by default) draws each number score (an
 //! objective with the INTEGER render type, and every list objective in 1.7.10) in a color for
 //! its share of your own max health instead of vanilla's yellow
-//! (`mc_ui::screens::tab_list::health_color_code`). The client cannot tell what an objective
+//! (`mc_ui::modvisual::health_color_code`). The client cannot tell what an objective
 //! counts, so kills or levels are colored too, as the option text says. The hearts column
 //! (HEARTS, how a vanilla 1.8.9 server sends a `health` objective) is left as it is.
 

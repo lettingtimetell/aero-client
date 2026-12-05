@@ -1,7 +1,7 @@
 //! "Color scores by health" (the `tab_list` and `nametags` mods), rendered with the jar's font
 //! and read back. Off, the list's scores are vanilla's yellow and the line under a name is
 //! white; on, each score takes the color for its share of the max health
-//! (`tab_list::health_color_code`): dark green above it, then green, yellow, gold and red by
+//! (`modvisual::health_color_code`): dark green above it, then green, yellow, gold and red by
 //! quarters.
 //!
 //! `MC_HEALTH_COLORS_PNG_DIR=<dir>` also writes the frames there (`tab-off.png`, `tab-on.png`,
@@ -15,10 +15,11 @@ use mc_assets::{ResourceManager, ZipResourcePack};
 use mc_render::entity::{Nameplate, NameplatePhase};
 use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
 use mc_ui::font::{FontData, FontRenderer};
+use mc_ui::modvisual::health_color_code;
 use mc_ui::nameplate::{self, NameplateRequest};
 use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::screens::tab_list::{
-    health_color_code, sort_rows, TabListOverlay, TabListStyle, TabObjective, TabRenderType, TabRow,
+    sort_rows, TabListOverlay, TabListStyle, TabObjective, TabRenderType, TabRow,
 };
 use mc_ui::widget::{DrawList, ScaledResolution, UiPhase};
 
