@@ -198,8 +198,8 @@ impl TabListOverlay {
                     font.draw_string_with_shadow(d, score, score_x as f32, y as f32, 0x00FF_FFFF);
                 }
             }
-            match (style.ping, latency) {
-                (TabPing::Bars, _) => d.blit(
+            if style.ping == TabPing::Bars {
+                d.blit(
                     icons,
                     x + latency_right - ICON_WIDTH,
                     y,
@@ -207,24 +207,22 @@ impl TabListOverlay {
                     176 + ping_sprite_row(cell.ping_ms) * 8,
                     10,
                     8,
-                ),
+                );
+            } else if let Some((text, text_x)) = latency {
                 // X3: right-aligned against the icon's right edge, like 1.8.9's numbers.
-                (TabPing::Numbers, Some((text, text_x))) => {
-                    let text_y = y as f32 + (8.0 - 8.0 * PING_TEXT_SCALE) * 0.5;
-                    d.with_transform(
-                        Transform::translate(text_x, text_y).then_scale(PING_TEXT_SCALE),
-                        |d| {
-                            font.draw_string_with_shadow(
-                                d,
-                                text,
-                                0.0,
-                                0.0,
-                                ping_number_color(cell.ping_ms),
-                            );
-                        },
-                    );
-                }
-                (TabPing::Numbers | TabPing::Hidden, _) => {}
+                let text_y = y as f32 + (8.0 - 8.0 * PING_TEXT_SCALE) * 0.5;
+                d.with_transform(
+                    Transform::translate(text_x, text_y).then_scale(PING_TEXT_SCALE),
+                    |d| {
+                        font.draw_string_with_shadow(
+                            d,
+                            text,
+                            0.0,
+                            0.0,
+                            ping_number_color(cell.ping_ms),
+                        );
+                    },
+                );
             }
         }
     }
