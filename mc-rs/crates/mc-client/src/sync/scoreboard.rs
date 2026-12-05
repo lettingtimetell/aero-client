@@ -579,17 +579,26 @@ impl Scoreboard {
     /// The 100-block cut (`if (p_177069_10_ < 100.0D)`) is the caller's, because it is squared
     /// eye distance rather than scoreboard state.
     pub fn below_name_line(&mut self, player: &str) -> Option<String> {
-        self.below_name_line_colored(player, |_| "")
+        let (points, display_name) = self.below_name_score(player)?;
+        Some(format!("{points} {display_name}"))
     }
 
-    /// [`Self::below_name_line`] with the formatting code `color` picks for the points in front
-    /// of them (the `nametags` mod's "Color scores by health"). With no code of its own the
-    /// objective's display name takes the same color. Same lookup, same zero-row side effect.
+    /// [`Self::below_name_line`] with only the points colored (the `nametags` mod's "Color
+    /// scores by health"): the formatting code `color` picks for them in front, and `§r` after
+    /// them, so the objective's display name is drawn as vanilla draws it, its own formatting
+    /// codes included. Same lookup, same zero-row side effect.
     pub fn below_name_line_colored(
         &mut self,
         player: &str,
         color: impl FnOnce(i32) -> &'static str,
     ) -> Option<String> {
+        let (points, display_name) = self.below_name_score(player)?;
+        Some(format!("{}{points}\u{a7}r {display_name}", color(points)))
+    }
+
+    /// The below-name objective's points for `player` and its display name: the lookup both
+    /// lines share, with `getValueFromObjective`'s zero row.
+    fn below_name_score(&mut self, player: &str) -> Option<(i32, String)> {
         let objective = self.objective_in_display_slot(SLOT_BELOW_NAME)?;
         let name = objective.name.clone();
         let display_name = objective.display_name.clone();
@@ -599,7 +608,7 @@ impl Scoreboard {
         if changed {
             self.touch();
         }
-        Some(format!("{}{points} {display_name}", color(points)))
+        Some((points, display_name))
     }
 
     /// Every score under `objective`, **ascending**, with vanilla's tiebreak.
@@ -1624,10 +1633,12 @@ mod tests {
         );
     }
 
-    /// The colored line is vanilla's with the picked code in front: the picker sees the points,
-    /// and the lookup creates the zero row and moves the revision exactly as vanilla's does.
+    /// The colored line is vanilla's with only the points colored: the picked code in front of
+    /// them and `§r` after them, so the display name keeps vanilla's look, its own codes
+    /// included. The picker sees the points, and the lookup creates the zero row and moves the
+    /// revision exactly as vanilla's does.
     #[test]
-    fn the_colored_below_name_line_prefixes_the_code_its_points_pick() {
+    fn the_colored_below_name_line_colors_only_the_points_its_picker_sees() {
         let mut board = Scoreboard::new();
         let pick = |points: i32| if points > 10 { "\u{a7}a" } else { "\u{a7}c" };
         assert_eq!(board.below_name_line_colored("bob", pick), None);
@@ -1636,7 +1647,7 @@ mod tests {
         let before = board.revision();
         assert_eq!(
             board.below_name_line_colored("bob", pick).as_deref(),
-            Some("\u{a7}c0 HP")
+            Some("\u{a7}c0\u{a7}r HP")
         );
         assert_eq!(board.score("bob", "health"), Some(0), "the zero row");
         assert_ne!(board.revision(), before, "an insertion moves the revision");
@@ -1646,10 +1657,23 @@ mod tests {
         assert_ne!(changed, after);
         assert_eq!(
             board.below_name_line_colored("bob", pick).as_deref(),
-            Some("\u{a7}a18 HP")
+            Some("\u{a7}a18\u{a7}r HP")
         );
         assert_eq!(board.revision(), changed, "a lookup alone changes nothing");
         assert_eq!(board.below_name_line("bob").as_deref(), Some("18 HP"));
+
+        // A display name with codes of its own keeps them after the reset.
+        board.apply(&create("hearts", "\u{a7}4\u{2764}"));
+        board.apply(&display(2, "hearts"));
+        board.apply(&set_score("bob", "hearts", 7));
+        assert_eq!(
+            board.below_name_line("bob").as_deref(),
+            Some("7 \u{a7}4\u{2764}")
+        );
+        assert_eq!(
+            board.below_name_line_colored("bob", pick).as_deref(),
+            Some("\u{a7}c7\u{a7}r \u{a7}4\u{2764}")
+        );
     }
 
     #[test]

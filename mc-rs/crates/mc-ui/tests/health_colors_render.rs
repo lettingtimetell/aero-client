@@ -302,8 +302,8 @@ fn render_nametags(
 }
 
 /// java: `RenderPlayer.renderOffsetLivingLabel` draws `points + " " + displayName` in the
-/// label's white. On, the client puts the band's code in front (`Scoreboard::
-/// below_name_line_colored`), which colors the points and the plain display name after them.
+/// label's white. On, the client puts the band's code in front of the points and `§r` after
+/// them (`Scoreboard::below_name_line_colored`), so only the points change color.
 #[test]
 fn the_line_under_a_name_takes_the_health_color_only_while_on() {
     let Some(mut gpu) = gpu(TAGS) else { return };
@@ -317,9 +317,14 @@ fn the_line_under_a_name_takes_the_health_color_only_while_on() {
     let off = render_nametags(&mut gpu, &mut font, |points| format!("{points} HP"));
     save(&off, TAGS, "nametags-off");
     let on = render_nametags(&mut gpu, &mut font, |points| {
-        format!("{}{points} HP", health_color_code(points, 20.0))
+        format!("{}{points}\u{a7}r HP", health_color_code(points, 20.0))
     });
     save(&on, TAGS, "nametags-on");
+    // The same lines without the reset, for comparison: the code would color the objective's
+    // name too.
+    let whole = render_nametags(&mut gpu, &mut font, |points| {
+        format!("{}{points} HP", health_color_code(points, 20.0))
+    });
 
     let (w, h) = TAGS;
     for color in [GREEN, YELLOW, RED] {
@@ -332,13 +337,20 @@ fn the_line_under_a_name_takes_the_health_color_only_while_on() {
     // Left to right: 19, 12 and 4 of 20.
     let thirds = [(0, w / 3), (w / 3, 2 * w / 3), (2 * w / 3, w)];
     for (third, color) in thirds.into_iter().zip([GREEN, YELLOW, RED]) {
-        assert!(
-            count(&on, TAGS, third, (0, h), color) > 20,
-            "on: {color:?} in {third:?}"
+        let colored = count(&on, TAGS, third, (0, h), color);
+        let white = count(&on, TAGS, third, (0, h), WHITE);
+        assert!(colored > 20, "on: {color:?} in {third:?}");
+        assert!(white > 20, "on: the name above stays white in {third:?}");
+        // The same glyphs as off, each white or in the band's color.
+        assert_eq!(
+            colored + white,
+            count(&off, TAGS, third, (0, h), WHITE),
+            "on: the same glyphs as off in {third:?}"
         );
+        // Only the points: the objective's name after them stays white.
         assert!(
-            count(&on, TAGS, third, (0, h), WHITE) > 20,
-            "on: the name above stays white in {third:?}"
+            colored < count(&whole, TAGS, third, (0, h), color),
+            "on: the objective's name is not {color:?} in {third:?}"
         );
     }
 }
