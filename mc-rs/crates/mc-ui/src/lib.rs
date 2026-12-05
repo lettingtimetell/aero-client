@@ -77,6 +77,7 @@ pub mod modvisual;
 pub mod nameplate;
 pub mod screen_stack;
 pub mod screens;
+pub mod textures_property;
 // Waypoint labels drawn through walls at a constant size on screen.
 pub mod waypoint_label;
 pub mod widget;

@@ -25,9 +25,11 @@ licence that asks the distributor to say where its source is (MPL-2.0, LGPL, GPL
 gets a source line (its crates.io page for the exact version). Then the licence of the bundled
 Inter typeface, the notice of the fdlibm
 routine the client's StrictMath-compatible logarithm is transliterated from (read from the comment
-beside that function in mc-math), and the notices of shader code that follows published code
-(the notice files listed in SHADER_NOTICES, beside the shaders). A missing notice stops the
-script.
+beside that function in mc-math), the notices of the files translated from the Gson library (read
+from the comment at the top of each file in GSON_SOURCES; Gson's licence, Apache-2.0, is referred
+to among the libraries' texts, and the script stops if no library ships it), and the notices of
+shader code that follows published code (the notice files listed in SHADER_NOTICES, beside the
+shaders). A missing notice stops the script.
 
 Offline by design (`--offline --locked`): after a build, every crate is in cargo's cache, and the
 lock file decides the versions, so the notices match the build exactly. The output names no local
@@ -49,6 +51,12 @@ WORKSPACE = Path(__file__).resolve().parents[2]          # mc-rs/
 INTER_DIR = WORKSPACE / "crates/mc-ui/assets/fonts/inter"
 INTER_OFL = INTER_DIR / "OFL.txt"
 FDLIBM_SOURCE = WORKSPACE / "crates/mc-math/src/math_helper.rs"
+# Files translated from Gson 2.2.4 (Apache-2.0), which reads the textures of player profiles in
+# vanilla. Each starts with a comment that says so and quotes Gson's notice word for word.
+GSON_SOURCES = [
+    WORKSPACE / "crates/mc-auth/src/textures/json.rs",
+    WORKSPACE / "crates/mc-auth/src/textures/adapters.rs",
+]
 # Notice files beside shader code that follows published code under a licence that asks for its
 # notice. Each file says what follows what, then quotes the notice word for word.
 SHADER_NOTICES = [
@@ -189,6 +197,23 @@ def fdlibm_notice() -> str:
     sys.exit("no fdlibm notice found beside strict_log in mc-math's math_helper.rs")
 
 
+def gson_notice(path: Path) -> str:
+    """Gson's notice, word for word: the lines of the comment at the top of a file translated from
+    Gson, from its first copyright line to the end of the Apache-2.0 notice."""
+    if not path.is_file():
+        sys.exit(f"missing {path.name}, a file translated from Gson")
+    lines = normalized(path.read_bytes()).split("\n")
+    start = next((i for i, line in enumerate(lines)
+                  if line.startswith("// Copyright (C)") and "Google Inc." in line), None)
+    end = next((i for i, line in enumerate(lines)
+                if line == "// limitations under the License."), None)
+    if start is None or end is None or end < start or not all(
+            line.startswith("//") and not line.startswith("//!") for line in lines[:end + 1]):
+        sys.exit(f"no Gson notice at the top of {path.name}")
+    return "\n".join(line[3:] if line.startswith("// ") else line[2:]
+                     for line in lines[start:end + 1])
+
+
 def shader_notice(path: Path) -> str:
     """A shader notice file, word for word. It must quote a copyright line."""
     if not path.is_file():
@@ -288,6 +313,11 @@ def main() -> int:
                 number = standard[spdx]
                 standard_refs.append(f"standard {spdx} text [text {number}]")
                 users[number - 1].append(f"{pkg['name']} {pkg['version']}")
+    # The code translated from Gson refers to the standard Apache-2.0 text too.
+    gson_licence = standard.get("Apache-2.0")
+    if gson_licence is None:
+        sys.exit("no library ships the Apache-2.0 text that Gson's notice refers to")
+    users[gson_licence - 1].append("code translated from Gson 2.2.4 (section 4)")
 
     feature_note = " ".join(features) if features else "default features"
     # The package's own file names: the Windows zip's, or the Linux archive's.
@@ -305,8 +335,9 @@ def main() -> int:
         "",
         f"Aero Client's program ({program_file}) also contains open-source Rust libraries (one",
         "of them compiles the zlib C library into it), the Inter typeface, a math routine derived",
-        "from fdlibm, shader code that follows published code and the Discord logo. Each keeps its",
-        "own licence; their licence and notice texts follow.",
+        "from fdlibm, code translated from the Gson library, shader code that follows published",
+        "code and the Discord logo. Each keeps its own licence; their licence and notice texts",
+        "follow.",
         "Compile-time code generators (procedural macros) that run during the build and are not",
         "part of the program are not listed.",
         "",
@@ -317,9 +348,10 @@ def main() -> int:
         f"  1. Rust libraries ({len(entries)})",
         "  2. The Inter typeface",
         "  3. A math routine derived from fdlibm",
-        "  4. Shader code that follows published code",
-        "  5. The Discord logo",
-        f"  6. Licence and notice texts ({len(bodies)} distinct)",
+        "  4. Code translated from Gson",
+        "  5. Shader code that follows published code",
+        "  6. The Discord logo",
+        f"  7. Licence and notice texts ({len(bodies)} distinct)",
         "",
         "=" * 78,
         f"1. Rust libraries ({len(entries)})",
@@ -349,16 +381,24 @@ def main() -> int:
             "The program's StrictMath-compatible logarithm (vanilla's random numbers depend on it)",
             "is transliterated from fdlibm 5.3 (e_log.c). Its notice:", "",
             fdlibm_notice(), ""]
-    out += ["=" * 78, "4. Shader code that follows published code", "=" * 78, ""]
+    out += ["=" * 78, "4. Code translated from Gson", "=" * 78, "",
+            "The program reads the textures of player profiles (skins and capes) exactly as",
+            "vanilla does with the Gson 2.2.4 library. Its JSON reader and the type adapters that",
+            "read the textures payload are translated from Gson's source and reduced to what the",
+            "payload needs. Gson is licensed under the Apache License, Version 2.0, whose text is",
+            f"[text {gson_licence}] below. The notices of the translated files:", ""]
+    for path in GSON_SOURCES:
+        out += [gson_notice(path), ""]
+    out += ["=" * 78, "5. Shader code that follows published code", "=" * 78, ""]
     for path in SHADER_NOTICES:
         out += [shader_notice(path), ""]
-    out += ["=" * 78, "5. The Discord logo", "=" * 78, "",
+    out += ["=" * 78, "6. The Discord logo", "=" * 78, "",
             "The title screen's Discord button draws the Discord logo as published by the Simple",
             "Icons project (simpleicons.org, icon \"discord\"), released under CC0 1.0 (public",
             "domain dedication). Discord and the Discord logo are trademarks of Discord Inc. Aero",
             "Client is not affiliated with or endorsed by Discord Inc.; the logo only marks the",
             "link to Aero Client's own Discord server.", ""]
-    out += ["=" * 78, f"6. Licence and notice texts ({len(bodies)} distinct)", "=" * 78, ""]
+    out += ["=" * 78, f"7. Licence and notice texts ({len(bodies)} distinct)", "=" * 78, ""]
     for number, (body, used_by) in enumerate(zip(bodies, users), start=1):
         out.append(f"---- [text {number}] used by: {', '.join(used_by)}")
         out.append("")

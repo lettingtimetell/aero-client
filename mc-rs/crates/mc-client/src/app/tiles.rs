@@ -393,48 +393,6 @@ fn legacy_player_profile(
     })
 }
 
-thread_local! {
-    /// SKIN-4 / TILE-2: every visible player head resolves its owner profile every frame, and the
-    /// base64 + JSON decode of the `textures` property dominated that. The decode is pure, so it
-    /// is done once per distinct property value; the skin request below still runs per frame.
-    static SKULL_TEXTURES: std::cell::RefCell<
-        mc_render::entity::skin::TexturesPropertyMemo<Option<super::appearance::ProfileTextures>>,
-    > = std::cell::RefCell::new(mc_render::entity::skin::TexturesPropertyMemo::new());
-}
-
-/// java: `MinecraftSessionService.getTextures(profile, false)`: decode the profile's first
-/// `textures` property (memoised by value, SKIN-4) into what `skinCacheLoader` caches, the SKIN's
-/// hash-named key and URL plus the arm model. `textures` is that property's value
-/// ([`HeadProfileParts::textures`]).
-fn skull_profile_textures(
-    textures: Option<&str>,
-    fallback: mc_render::entity::SkinModel,
-) -> mc_render::entity::skin::PlayerHeadTextures {
-    let (skin, model) = match textures {
-        Some(value) => SKULL_TEXTURES.with(|memo| {
-            memo.borrow_mut().with(
-                value,
-                super::appearance::decode_textures_property,
-                |textures| {
-                    let model = textures
-                        .as_ref()
-                        .map_or(fallback, |textures| textures.model);
-                    let skin = textures
-                        .as_ref()
-                        .and_then(|textures| textures.skin_url.as_deref())
-                        .and_then(|url| {
-                            super::appearance::skin_texture_key_for_url(url)
-                                .map(|key| (key, url.to_owned()))
-                        });
-                    (skin, model)
-                },
-            )
-        }),
-        None => (None, fallback),
-    };
-    mc_render::entity::skin::PlayerHeadTextures { skin, model }
-}
-
 /// <<W18-PA:skull-descriptor>> java: `TileEntitySkullRenderer.renderSkull`'s
 /// `getSkinManager().loadSkinFromCache(profile)` then `loadSkin(texture)`: the profile goes
 /// through the one descriptor cache every head renderer shares
@@ -444,34 +402,11 @@ fn player_skull_owner_from_profile(profile: &mc_auth::GameProfile) -> BuiltinSku
     player_skull_owner_from_parts(head_parts_from_profile(profile))
 }
 
-/// [`player_skull_owner_from_profile`] on the three profile fields it reads (split out so a head can hand them over borrowed from its item NBT).
+/// [`player_skull_owner_from_profile`] on the three profile fields it reads (split out so a head
+/// can hand them over borrowed from its item NBT). The inventory's head icons take the same path
+/// ([`mc_ui::textures_property::player_head_owner`]).
 fn player_skull_owner_from_parts(parts: HeadProfileParts<'_>) -> BuiltinSkullOwner {
-    let Some(id) = parts.id else {
-        // Java's client-side legacy promotion starts with GameProfile(null, name). The renderer
-        // then calls EntityPlayer.getUUID, which derives UUID.nameUUIDFromBytes from
-        // `OfflinePlayer:<name>` before selecting the default Steve/Alex sheet.
-        let offline_id = mc_auth::offline::offline_uuid(parts.name);
-        let fallback = mc_render::entity::SkinModel::default_for_uuid(offline_id.as_u128());
-        return BuiltinSkullOwner::legacy(parts.name, fallback);
-    };
-    let fallback = mc_render::entity::SkinModel::default_for_uuid(id.as_u128());
-    mc_render::entity::skin::player_head_textures(
-        id.as_u128(),
-        parts.name,
-        || skull_profile_textures(parts.textures, fallback),
-        |textures| match &textures.skin {
-            Some((cache_key, url)) => {
-                mc_render::entity::skin::request_shared_skin(cache_key, url, textures.model);
-                BuiltinSkullOwner::new(cache_key.as_str(), textures.model, fallback)
-            }
-            // java: no SKIN in the textures map: `DefaultPlayerSkin.getDefaultSkin(uuid)`.
-            None => BuiltinSkullOwner::new(
-                super::appearance::skin_texture_key(id),
-                textures.model,
-                fallback,
-            ),
-        },
-    )
+    mc_ui::textures_property::player_head_owner(parts.id, parts.name, parts.textures)
 }
 
 /// Emit a builtin tile item after decoding its wire stack.
@@ -5003,6 +4938,174 @@ mod tests {
             panic!("valid SkullOwner changed family after cache completion");
         };
         assert_eq!(ready_owner.texture_key(), owner.cache_key);
+    }
+
+    /// A plugin-made head: a name and a texture but no `Id` (here the real golden head value,
+    /// with its unquoted JSON keys). Vanilla still draws its texture; only the fallback sheet
+    /// comes from the name.
+    #[test]
+    fn a_player_skull_without_an_id_still_uses_its_texture() {
+        let value = "e3RleHR1cmVzOntTS0lOOnt1cmw6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1\
+                     cmUvNGU1YjMwOGExZWI1Y2FhOTdlNWZiMjU3YjJkOWUxODYxZmRlZjE1MTYxZDUwYTFmNDZmMjIz\
+                     MTVmNDkyOSJ9fX0=";
+        let mut property = NbtCompound::new();
+        property.insert("Value", Nbt::String(value.to_owned()));
+        let mut properties = NbtCompound::new();
+        properties.insert("textures", Nbt::list(vec![Nbt::Compound(property)]));
+        let mut owner = NbtCompound::new();
+        owner.insert("Name", Nbt::String("Golden Head".to_owned()));
+        owner.insert("Properties", Nbt::Compound(properties));
+        let mut root = NbtCompound::new();
+        root.insert("SkullOwner", Nbt::Compound(owner));
+        let mut stack = item_stack(SKULL_ITEM_ID, 3);
+        stack.nbt = Some(root);
+
+        let item = builtin_tile_item_from_stack(&stack).expect("player skull route");
+        let BuiltinTileItem::PlayerSkull { owner, .. } = &item else {
+            panic!("a named SkullOwner stays a player skull");
+        };
+        assert_eq!(
+            Some(owner.cache_key.clone()),
+            crate::app::appearance::skin_texture_key_for_url(
+                "http://textures.minecraft.net/texture/\
+                 4e5b308a1eb5caa97e5fb257b2d9e1861fdef15161d50a1f46f22315f4929"
+            ),
+            "the head's own texture, not the name's default"
+        );
+        assert_eq!(owner.legacy_name, None);
+        let offline = mc_auth::offline::offline_uuid("Golden Head");
+        assert_eq!(
+            owner.fallback_model,
+            mc_render::entity::SkinModel::default_for_uuid(offline.as_u128())
+        );
+    }
+
+    /// One `SkullOwner`, one owner: a head placed in the world and the same head drawn as an item
+    /// in an inventory both resolve it through `mc_ui::textures_property::player_head_owner`, with
+    /// and without an `Id`, with a texture, without one, with one on another host, and as a bare
+    /// name. Heads with an `Id` share the 15 s descriptor cache between the two places, so the
+    /// cases take turns at which place resolves first. The skin is published first, so nothing
+    /// is queued in the process-wide handoff that other tests in this binary read.
+    #[test]
+    fn a_head_has_the_same_owner_in_the_world_and_in_an_inventory() {
+        use mc_render::entity::SkinModel;
+
+        let url = "http://textures.minecraft.net/texture/same-owner-in-world-and-inventory";
+        let off_host = "https://api.mojang.com/texture/same-owner-in-world-and-inventory";
+        let key = crate::app::appearance::skin_texture_key_for_url(url).expect("safe hash");
+        mc_render::entity::skin::publish_shared_skin(
+            &key,
+            &mc_render::entity::SkinTexture {
+                rgba: vec![255; 64 * 64 * 4].into(),
+                layout: mc_render::entity::SkinLayout::Modern64x64,
+                model: SkinModel::Slim,
+            },
+        );
+        let textures = |url: &str| {
+            let payload =
+                format!(r#"{{textures:{{SKIN:{{url:"{url}",metadata:{{model:"slim"}}}}}}}}"#);
+            encode(payload.as_bytes())
+        };
+        let skull = |owner: Nbt| {
+            let mut root = NbtCompound::new();
+            root.insert("SkullOwner", owner);
+            let mut stack = item_stack(SKULL_ITEM_ID, 3);
+            stack.nbt = Some(root);
+            stack
+        };
+        let head = |id: Option<uuid::Uuid>, name: &str, textures: Option<String>| {
+            let mut owner = NbtCompound::new();
+            if let Some(id) = id {
+                owner.insert("Id", Nbt::String(id.to_string()));
+            }
+            owner.insert("Name", Nbt::String(name.to_owned()));
+            if let Some(value) = textures {
+                let mut property = NbtCompound::new();
+                property.insert("Value", Nbt::String(value));
+                let mut properties = NbtCompound::new();
+                properties.insert("textures", Nbt::list(vec![Nbt::Compound(property)]));
+                owner.insert("Properties", Nbt::Compound(properties));
+            }
+            skull(Nbt::Compound(owner))
+        };
+        let by_name = |name: &str| {
+            SkinModel::default_for_uuid(mc_auth::offline::offline_uuid(name).as_u128())
+        };
+        let by_id = |id: uuid::Uuid| SkinModel::default_for_uuid(id.as_u128());
+        let id = |n: u128| uuid::Uuid::from_u128(0x5a3e_0000_0000_4000_8000_0000_0000_0000 | n);
+        // java: no SKIN in the textures map: `DefaultPlayerSkin.getDefaultSkin(uuid)`.
+        let default_skin = |id: uuid::Uuid| {
+            BuiltinSkullOwner::new(
+                crate::app::appearance::skin_texture_key(id),
+                by_id(id),
+                by_id(id),
+            )
+        };
+        let cases = [
+            (
+                head(None, "Textured Head", Some(textures(url))),
+                BuiltinSkullOwner::new(key.as_str(), SkinModel::Slim, by_name("Textured Head")),
+            ),
+            (
+                head(None, "Plain Head", None),
+                BuiltinSkullOwner::legacy("Plain Head", by_name("Plain Head")),
+            ),
+            (
+                head(None, "Elsewhere Head", Some(textures(off_host))),
+                BuiltinSkullOwner::legacy("Elsewhere Head", by_name("Elsewhere Head")),
+            ),
+            (
+                skull(Nbt::String("Bare Name".to_owned())),
+                BuiltinSkullOwner::legacy("Bare Name", by_name("Bare Name")),
+            ),
+            (
+                head(Some(id(1)), "Textured Head", Some(textures(url))),
+                BuiltinSkullOwner::new(key.as_str(), SkinModel::Slim, by_id(id(1))),
+            ),
+            (
+                head(Some(id(2)), "Textured Head", Some(textures(url))),
+                BuiltinSkullOwner::new(key.as_str(), SkinModel::Slim, by_id(id(2))),
+            ),
+            (head(Some(id(3)), "Plain Head", None), default_skin(id(3))),
+            (
+                head(Some(id(4)), "Elsewhere Head", Some(textures(off_host))),
+                default_skin(id(4)),
+            ),
+            (
+                head(Some(id(5)), "Elsewhere Head", Some(textures(off_host))),
+                default_skin(id(5)),
+            ),
+        ];
+        let in_world = |stack: &mc_protocol::ItemStack| match builtin_tile_item_from_stack(stack) {
+            Some(BuiltinTileItem::PlayerSkull { owner, .. }) => owner,
+            other => panic!("a player head, not {other:?}"),
+        };
+        let in_inventory = |stack: &mc_protocol::ItemStack| {
+            let mut draw = mc_ui::widget::DrawList::new();
+            mc_ui::screens::container::render::draw_item_icon_tinted(
+                &mut draw,
+                &mc_ui::widget::UiTexture::gui("textures/atlas/blocks.png"),
+                0,
+                0,
+                stack,
+                0xFFFF_FFFF,
+            );
+            match draw.builtin_tile_items() {
+                [BuiltinTileItem::PlayerSkull { owner, .. }] => owner.clone(),
+                other => panic!("one player head icon, not {other:?}"),
+            }
+        };
+        for (n, (stack, expected)) in cases.iter().enumerate() {
+            let (world, inventory) = if n % 2 == 0 {
+                let world = in_world(stack);
+                (world, in_inventory(stack))
+            } else {
+                let inventory = in_inventory(stack);
+                (in_world(stack), inventory)
+            };
+            assert_eq!(&world, expected, "case {n}, in the world");
+            assert_eq!(&inventory, expected, "case {n}, in an inventory");
+        }
     }
 
     /// <<W18-PA:skull-descriptor>> The client's head path goes through the shared
