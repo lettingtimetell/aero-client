@@ -1,7 +1,8 @@
 //! The 1.7.10 player list with the `tab_list` mod's latency numbers, rendered with the jar's
 //! font and read back. java17's cells have a fixed width and keep the score 5 pixels before the
 //! 10-pixel ping icon; the numbers are wider than the icon, so in every cell the name and the
-//! score must end before its number starts, and the number must stay on the cell's plate.
+//! score must end before its number starts, a score pushed left must start clear of its name,
+//! and the number must stay on the cell's plate.
 //!
 //! `MC_V5_HUD_PNG_DIR=<dir>` also writes the frames there (`tab-1.7.10-numbers-*.png`) for a
 //! look.
@@ -13,7 +14,9 @@ use mc_assets::{ResourceManager, ZipResourcePack};
 use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
 use mc_ui::font::FontRenderer;
 use mc_ui::screen_stack::ScreenCtx;
-use mc_ui::screens::tab_list::{TabCellV5, TabGridV5, TabListOverlay, TabListStyle, TabPing};
+use mc_ui::screens::tab_list::{
+    ping_number_color, TabCellV5, TabGridV5, TabListOverlay, TabListStyle, TabPing,
+};
 use mc_ui::widget::{DrawList, ScaledResolution, UiPhase};
 
 const W: u32 = 854;
@@ -24,8 +27,13 @@ const GUI_W: i32 = 427;
 
 /// `§e`, the score.
 const YELLOW: [u8; 3] = [0xFF, 0xFF, 0x55];
-/// A latency from 300 to 599 ms; no name or score here is drawn in it.
-const GOLD: [u8; 3] = [0xFF, 0xAA, 0x00];
+
+/// The color a latency is written in: gold from 300 to 599 ms, dark red from a second. No name
+/// or score here is drawn in either.
+fn latency_color(ping_ms: i32) -> [u8; 3] {
+    let [_, r, g, b] = ping_number_color(ping_ms).to_be_bytes();
+    [r, g, b]
+}
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless(
@@ -90,7 +98,7 @@ fn columns_in(px: &[u8], (x0, x1): (i32, i32), y: i32, color: [u8; 3]) -> Vec<u3
 const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
 /// Players in the order the server listed them: name, the name's color, latency (all 300-599
-/// ms: gold) and the list objective's points. The last name is too long for a 100-pixel cell.
+/// ms) and the list objective's points. The last name is too long for a 100-pixel cell.
 const PLAYERS: [(&str, [u8; 3], i32, i32); 7] = [
     ("Zed", WHITE, 345, 3),
     ("\u{a7}cRedTeam", [0xFF, 0x55, 0x55], 420, 12),
@@ -101,6 +109,10 @@ const PLAYERS: [(&str, [u8; 3], i32, i32); 7] = [
     ("\u{a7}aLongestNameHere", [0x55, 0xFF, 0x55], 377, 9),
 ];
 
+/// A player on a bad connection: a five-digit latency, the widest a 1.7.10 server can send (its
+/// player list packet carries a `short`).
+const LAGGING: (&str, [u8; 3], i32, i32) = ("Lagger", WHITE, 32_767, 5);
+
 #[test]
 fn latency_numbers_never_cover_a_1_7_10_score() {
     let Some(mut gpu) = gpu() else { return };
@@ -109,7 +121,30 @@ fn latency_numbers_never_cover_a_1_7_10_score() {
         return;
     };
     let mut font = FontRenderer::load(&rm, false, false).expect("the jar's font");
-    for max_players in [20u8, 60] {
+    // The slots, whether the lagging player is listed, and how many scores show. The widest
+    // number pushes every score left, and a pushed score needs java17's room after its name
+    // and must start 2 pixels past it, so fewer show in narrower cells: at 60 slots
+    // `Blue_Knight`'s would touch its name, and the five-digit number leaves none at 100.
+    let scenes = [
+        (20u8, false, 7),
+        (60, false, 5),
+        (80, false, 4),
+        (100, false, 1),
+        (20, true, 8),
+        (60, true, 6),
+        (80, true, 3),
+        (100, true, 0),
+    ];
+    for (max_players, lagging, scores) in scenes {
+        let players: Vec<_> = PLAYERS
+            .iter()
+            .copied()
+            .chain(lagging.then_some(LAGGING))
+            .collect();
+        let scene = format!(
+            "max {max_players}{}",
+            if lagging { ", lagging" } else { "" }
+        );
         let grid = TabGridV5::for_max_players(max_players);
         let mut overlay = TabListOverlay::default();
         overlay.style = TabListStyle {
@@ -118,7 +153,7 @@ fn latency_numbers_never_cover_a_1_7_10_score() {
         };
         // What the client builds: the score only with java17's room after the name.
         overlay.refresh_v5((1, 1, max_players), || {
-            PLAYERS
+            players
                 .iter()
                 .map(|&(name, _, ping_ms, points)| TabCellV5 {
                     name: name.to_owned(),
@@ -145,41 +180,57 @@ fn latency_numbers_never_cover_a_1_7_10_score() {
         let frame = gpu.acquire().expect("acquire offscreen frame");
         phases.render(&gpu, frame.view(), &Camera::default(), 0.0);
         let px = gpu.read_pixels().expect("readback");
-        save(&px, &format!("tab-1.7.10-numbers-max{max_players}"));
+        let lagging_suffix = if lagging { "-lagging" } else { "" };
+        save(
+            &px,
+            &format!("tab-1.7.10-numbers-max{max_players}{lagging_suffix}"),
+        );
 
         let left = (GUI_W - grid.columns * grid.column_width) / 2;
-        let mut scored = 0;
-        for (index, (name, name_color, ..)) in PLAYERS.iter().enumerate() {
+        // The GUI pixel a framebuffer column belongs to.
+        let gui = |column: u32| column as i32 / SCALE;
+        let mut scored = Vec::new();
+        for (index, &(name, name_color, ping_ms, _)) in players.iter().enumerate() {
             let index = index as i32;
             let x = left + index % grid.columns * grid.column_width;
             let y = 10 + index / grid.columns * 9;
             // The cell's plate: `x .. x + width - 1`.
             let cell = (x, x + grid.column_width - 1);
-            let latency = columns_in(&px, cell, y, GOLD);
+            let latency = columns_in(&px, cell, y, latency_color(ping_ms));
             let score = columns_in(&px, cell, y, YELLOW);
             let first_latency = *latency.iter().min().expect("the latency is drawn");
             assert!(
                 *latency.iter().max().unwrap() < ((x + grid.column_width - 1) * SCALE) as u32,
-                "max {max_players}, {name}: the latency stays on the plate"
+                "{scene}, {name}: the latency stays on the plate"
             );
-            let last_name = *columns_in(&px, cell, y, *name_color)
+            let last_name = *columns_in(&px, cell, y, name_color)
                 .iter()
                 .max()
                 .expect("the name is drawn");
+            // After a name's last pixel come its shadow's and then at least 2 clear ones.
             assert!(
-                last_name < first_latency,
-                "max {max_players}, {name}: the name ends at {last_name}, its latency starts at \
-                 {first_latency}"
+                gui(first_latency) - gui(last_name) > 3,
+                "{scene}, {name}: the name ends at {}, its latency starts at {}",
+                gui(last_name),
+                gui(first_latency)
             );
-            if let Some(&last_score) = score.iter().max() {
-                scored += 1;
+            if let (Some(&first_score), Some(&last_score)) =
+                (score.iter().min(), score.iter().max())
+            {
+                scored.push(name);
                 assert!(
                     last_score < first_latency,
-                    "max {max_players}, {name}: the score ends at {last_score}, its latency \
-                     starts at {first_latency}"
+                    "{scene}, {name}: the score ends at {last_score}, its latency starts at \
+                     {first_latency}"
+                );
+                assert!(
+                    gui(first_score) - gui(last_name) > 3,
+                    "{scene}, {name}: the name ends at {}, its score starts at {}",
+                    gui(last_name),
+                    gui(first_score)
                 );
             }
         }
-        assert!(scored >= 4, "max {max_players}: only {scored} scores drawn");
+        assert_eq!(scored.len(), scores, "{scene}: scores drawn for {scored:?}");
     }
 }
