@@ -98,6 +98,7 @@ pub use panorama_blur::PanoramaBlur;
 pub mod old_animations;
 // "1.7 Animations": 1.7's held-item edges for older packs.
 pub mod old_item_edges;
+pub mod sealed_item;
 
 /// Sort key for the phase list. Lower values record first.
 ///
@@ -1771,24 +1772,47 @@ fn rgba_len_matches(width: u32, height: u32, pixels: &[u8]) -> bool {
         .is_some_and(|n| n == pixels.len() as u64)
 }
 
+/// First-person vertex buffers and lists of up to this many vertices keep their size: every
+/// vanilla held item, arm and map fits, so switching between those never reallocates.
+const FIRST_PERSON_VERTEX_KEEP: usize = 4096;
+
+/// The vertex capacity a first-person buffer (or list) of `capacity` vertices should be rebuilt
+/// with for a frame of `needed` vertices, or `None` to keep it. It grows to fit, and shrinks once
+/// a frame needs at most a quarter of a buffer that grew past [`FIRST_PERSON_VERTEX_KEEP`] (a
+/// big held item was put away), so the peak is not kept for the rest of the session.
+fn first_person_vertex_capacity(capacity: usize, needed: usize) -> Option<usize> {
+    if needed > capacity {
+        Some(needed)
+    } else if capacity > FIRST_PERSON_VERTEX_KEEP && needed <= capacity / 4 {
+        Some(needed.max(FIRST_PERSON_VERTEX_KEEP))
+    } else {
+        None
+    }
+}
+
+/// Upload `vertices` into `buffer`, resizing both by [`first_person_vertex_capacity`].
 fn ensure_first_person_vertex_buffer(
     gpu: &Gpu,
     buffer: &mut wgpu::Buffer,
     capacity: &mut usize,
-    vertices: &[EntityVertex],
+    vertices: &mut Vec<EntityVertex>,
     label: &str,
 ) {
-    if vertices.len() > *capacity {
-        let capacity_bytes = core::mem::size_of_val(vertices) as u64;
+    if let Some(resized) = first_person_vertex_capacity(*capacity, vertices.len()) {
         *buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: capacity_bytes,
+            size: (resized * core::mem::size_of::<EntityVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        *capacity = vertices.len();
+        *capacity = resized;
     }
-    gpu.write_buffer_staged(buffer, 0, bytemuck::cast_slice(vertices));
+    if let Some(resized) = first_person_vertex_capacity(vertices.capacity(), vertices.len()) {
+        vertices.shrink_to(resized);
+    }
+    if !vertices.is_empty() {
+        gpu.write_buffer_staged(buffer, 0, bytemuck::cast_slice(vertices));
+    }
 }
 
 /// Java's `tryBlendFuncSeparate(770, 771, 1, 0)`: source-alpha colour compositing and source
@@ -2005,6 +2029,18 @@ pub struct FirstPersonPhase {
     /// The no-blend held-item pipelines under `GL_BACK` and `GL_FRONT` culling, built on first
     /// use and dropped when the option goes off.
     solid_item_pipelines: Option<[wgpu::RenderPipeline; 2]>,
+    // Sealed held-item edges. See [`sealed_item`].
+    /// Draw a flat held item as a closed mesh, which closes the hairline cracks along its edges.
+    /// The client sets it every frame (Item Renderer's "Sealed edges"); `false`, the default, is
+    /// vanilla.
+    pub seal_item_edges: bool,
+    /// The closed-mesh copy of `item_model`: `None` until first needed for the latched model,
+    /// `Some(None)` when that model keeps the vanilla mesh.
+    item_model_sealed: Option<Option<std::rc::Rc<BakedModel>>>,
+    /// The closed-mesh copies of the most recently held models.
+    sealed_cache: sealed_item::SealedCache,
+    /// Whether this frame's held item is the closed-mesh copy.
+    item_sealed: bool,
     /// The held-item pipeline layout and shader, kept to build those lazily.
     item_pipeline_layout: wgpu::PipelineLayout,
     item_shader: wgpu::ShaderModule,
@@ -2333,6 +2369,10 @@ impl FirstPersonPhase {
             item_model_old: None,
             item_solid: false,
             solid_item_pipelines: None,
+            seal_item_edges: false,
+            item_model_sealed: None,
+            sealed_cache: sealed_item::SealedCache::default(),
+            item_sealed: false,
             item_pipeline_layout: layout,
             item_shader: shader,
         }
@@ -2344,8 +2384,10 @@ impl FirstPersonPhase {
         if atlas.w == 0 || atlas.h == 0 || !rgba_len_matches(atlas.w, atlas.h, &atlas.texture) {
             return;
         }
-        // The 1.7-edged copy reads the old atlas's texels.
+        // The 1.7-edged and sealed copies read the old atlas's texels.
         self.item_model_old = None;
+        self.item_model_sealed = None;
+        self.sealed_cache.clear();
         let mut source_levels = Vec::with_capacity(1 + atlas.mipmaps.len());
         source_levels.push(atlas.texture.clone());
         source_levels.extend(atlas.mipmaps.iter().cloned());
@@ -2658,9 +2700,9 @@ impl FirstPersonPhase {
     /// which controls `RenderItem.preTransform`: flat models receive an outer `2.0` before the
     /// universal inner `0.5` render scale, while GUI-3D models receive only that inner half.
     pub fn set_item_model(&mut self, model: Option<BakedModel>, gui_3d: bool) {
-        // A held bow or rod is re-latched every tick: while the option is on,
-        // keep the 1.7-edged copy as long as the model itself is the same.
-        let same = self.old_item_edges
+        // A held bow or rod is re-latched every tick: while either option is on, keep the
+        // 1.7-edged and sealed copies as long as the model itself is the same.
+        let same = (self.old_item_edges || self.seal_item_edges)
             && match (&self.item_model, &model) {
                 (Some(old), Some(new)) => {
                     old.general_quads == new.general_quads
@@ -2671,6 +2713,7 @@ impl FirstPersonPhase {
             };
         if !same {
             self.item_model_old = None;
+            self.item_model_sealed = None;
         }
         self.item_model = model;
         self.item_gui_3d = gui_3d;
@@ -2692,6 +2735,7 @@ impl FirstPersonPhase {
     pub fn set_builtin_item_model(&mut self, model: BakedModel, item: BuiltinTileItem) {
         self.item_model = Some(model);
         self.item_model_old = None;
+        self.item_model_sealed = None;
         self.item_gui_3d = true;
         self.item_translucent_block = false;
         self.item_tint_snapshot.clear();
@@ -2720,7 +2764,6 @@ impl FirstPersonPhase {
         self.item_builtin = Some(item);
         self.item_builtin_texture = None;
         self.item_builtin_texture_key = None;
-        self.item_glint_enabled = false;
     }
 
     /// Ensure the current builtin/entity item has an entity-sheet or banner-composite texture.
@@ -2886,6 +2929,7 @@ impl FirstPersonPhase {
     pub fn clear_item_model(&mut self) {
         self.item_model = None;
         self.item_model_old = None;
+        self.item_model_sealed = None;
         self.item_translucent_block = false;
         self.item_tint_snapshot.clear();
         self.item_builtin = None;
@@ -2924,6 +2968,7 @@ impl FirstPersonPhase {
         self.render_state = held.render_state;
         self.item_model = held.item_model;
         self.item_model_old = None;
+        self.item_model_sealed = None;
         self.item_builtin = held.item_builtin;
         self.item_builtin_texture = None;
         self.item_builtin_texture_key = None;
@@ -2980,6 +3025,9 @@ impl FirstPersonPhase {
         // 1.7 item edges (off: one `bool`).
         self.item_solid = false;
         self.prepare_old_item_edges();
+        // Seal item edges (off: one `bool`).
+        self.item_sealed = false;
+        self.prepare_sealed_item();
         self.arm_vertices.clear();
         self.map_background_vertices.clear();
         self.map_vertices.clear();
@@ -3043,17 +3091,37 @@ impl FirstPersonPhase {
             );
             let model_transform =
                 pose * first_person_builtin_item_transform(&model.transforms.first_person);
+            let start = self.item_vertices.len();
             let _ = self.item_builtin_models.emit_builtin_item(
                 item,
                 model_transform,
                 &mut self.item_vertices,
             );
+            // Item Renderer's "Glint on tile entity items": the foil over the item's own
+            // triangles (a chest's, banner's or head's).
+            if self.item_glint_enabled && crate::entity::item::tile_item_glint() {
+                crate::entity::item::emit_item_glint_from_base(
+                    &self.item_vertices[start..],
+                    1,
+                    system_time_ms,
+                    &mut self.item_glint_vertices,
+                );
+            }
         } else if let Some(model) = &self.item_model {
             // 1.7 item edges: the 1.7-edged copy, drawn without blending.
             let model = match &self.item_model_old {
                 Some(Some(old)) if self.old_item_edges_apply() => {
                     self.item_solid = true;
                     old
+                }
+                _ => model,
+            };
+            // Seal item edges: the closed-mesh copy. It already counts the texels the alpha test
+            // discards as empty, so it replaces the 1.7-edged mesh too (blending stays as chosen).
+            let model = match &self.item_model_sealed {
+                Some(Some(sealed)) if self.seal_item_edges_apply() => {
+                    self.item_sealed = true;
+                    sealed.as_ref()
                 }
                 _ => model,
             };
@@ -3310,6 +3378,59 @@ impl FirstPersonPhase {
     }
 }
 
+/// The sealed held item. See [`sealed_item`].
+impl FirstPersonPhase {
+    /// Whether the option applies to the latched item: on, and a flat `builtin/generated` model
+    /// (the planes-and-walls kind that has the cracks).
+    fn seal_item_edges_apply(&self) -> bool {
+        self.seal_item_edges
+            && !self.item_gui_3d
+            && self.item_builtin.is_none()
+            && self.item_map.is_none()
+    }
+
+    /// Find the closed-mesh copy of the latched item when the option needs it: kept from an
+    /// earlier hold, or built once now. Off, the copies are dropped; then this is one `bool` and
+    /// two emptiness tests.
+    fn prepare_sealed_item(&mut self) {
+        if !self.seal_item_edges {
+            if self.item_model_sealed.is_some() || !self.sealed_cache.is_empty() {
+                self.item_model_sealed = None;
+                self.sealed_cache.clear();
+            }
+            return;
+        }
+        if self.item_model_sealed.is_some() || !self.seal_item_edges_apply() {
+            return;
+        }
+        let Some(model) = &self.item_model else {
+            return;
+        };
+        let (width, height) = (self.atlas.width, self.atlas.height);
+        let levels = self.atlas.source_levels.borrow();
+        let sealed = self.sealed_cache.get_or_insert_with(model, || {
+            levels
+                .first()
+                .and_then(|atlas| sealed_item::sealed_model(model, atlas, width, height))
+        });
+        drop(levels);
+        self.item_model_sealed = Some(sealed);
+    }
+
+    /// Whether the last recorded frame drew the held item as the closed mesh.
+    #[must_use]
+    pub fn item_drawn_with_sealed_edges(&self) -> bool {
+        self.item_sealed
+    }
+
+    /// How many held models' closed-mesh copies (or verdicts to keep the vanilla mesh) are
+    /// kept, so holding one again does not build it again.
+    #[must_use]
+    pub fn sealed_models_kept(&self) -> usize {
+        self.sealed_cache.len()
+    }
+}
+
 impl RenderPhase for FirstPersonPhase {
     fn name(&self) -> &'static str {
         "first-person"
@@ -3350,30 +3471,28 @@ impl RenderPhase for FirstPersonPhase {
             return;
         }
 
-        if !self.item_vertices.is_empty() {
-            ensure_first_person_vertex_buffer(
-                gpu,
-                &mut self.item_vertex_buffer,
-                &mut self.item_vertex_capacity,
-                &self.item_vertices,
-                "first-person item vertices",
-            );
-        }
-        if !self.item_glint_vertices.is_empty() {
-            ensure_first_person_vertex_buffer(
-                gpu,
-                &mut self.item_glint_vertex_buffer,
-                &mut self.item_glint_vertex_capacity,
-                &self.item_glint_vertices,
-                "first-person item glint vertices",
-            );
-        }
+        // The held item's lists also run while empty, so a big item's buffers shrink once it is
+        // put away (an empty list writes nothing).
+        ensure_first_person_vertex_buffer(
+            gpu,
+            &mut self.item_vertex_buffer,
+            &mut self.item_vertex_capacity,
+            &mut self.item_vertices,
+            "first-person item vertices",
+        );
+        ensure_first_person_vertex_buffer(
+            gpu,
+            &mut self.item_glint_vertex_buffer,
+            &mut self.item_glint_vertex_capacity,
+            &mut self.item_glint_vertices,
+            "first-person item glint vertices",
+        );
         if !self.arm_vertices.is_empty() {
             ensure_first_person_vertex_buffer(
                 gpu,
                 &mut self.arm_vertex_buffer,
                 &mut self.arm_vertex_capacity,
-                &self.arm_vertices,
+                &mut self.arm_vertices,
                 "first-person arm vertices",
             );
         }
@@ -3382,7 +3501,7 @@ impl RenderPhase for FirstPersonPhase {
                 gpu,
                 &mut self.map_background_vertex_buffer,
                 &mut self.map_background_vertex_capacity,
-                &self.map_background_vertices,
+                &mut self.map_background_vertices,
                 "first-person map background vertices",
             );
         }
@@ -3391,7 +3510,7 @@ impl RenderPhase for FirstPersonPhase {
                 gpu,
                 &mut self.map_vertex_buffer,
                 &mut self.map_vertex_capacity,
-                &self.map_vertices,
+                &mut self.map_vertices,
                 "first-person map vertices",
             );
         }
@@ -3400,7 +3519,7 @@ impl RenderPhase for FirstPersonPhase {
                 gpu,
                 &mut self.map_icon_vertex_buffer,
                 &mut self.map_icon_vertex_capacity,
-                &self.map_icon_vertices,
+                &mut self.map_icon_vertices,
                 "first-person map icon vertices",
             );
         }
@@ -5570,6 +5689,47 @@ mod tests {
                 .is_some_and(|map| map.rgba.is_none()),
             "a malformed image leaves the previous snapshot"
         );
+    }
+
+    /// The held item's vertex buffer and list grow to fit and shrink back once a big item (an
+    /// HD pack's, or a sealed one) is put away; vanilla's items never resize them.
+    #[test]
+    fn first_person_vertex_buffers_shrink_after_a_big_held_item() {
+        assert_eq!(first_person_vertex_capacity(1, 300), Some(300));
+        assert_eq!(first_person_vertex_capacity(300, 36), None, "small: kept");
+        assert_eq!(first_person_vertex_capacity(4096, 0), None);
+        assert_eq!(
+            first_person_vertex_capacity(12_288, 3_073),
+            None,
+            "over a quarter"
+        );
+        assert_eq!(first_person_vertex_capacity(12_288, 300), Some(4096));
+        assert_eq!(first_person_vertex_capacity(12_288, 0), Some(4096));
+        assert_eq!(first_person_vertex_capacity(100_000, 5_000), Some(5_000));
+
+        let Ok(gpu) = Gpu::headless(4, 4, crate::context::GpuOptions::default()) else {
+            eprintln!("skip: no GPU adapter in this environment");
+            return;
+        };
+        let vertex = core::mem::size_of::<EntityVertex>() as u64;
+        let mut buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test vertices"),
+            size: vertex,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut capacity = 1;
+        let mut vertices = vec![EntityVertex::default(); 12_288];
+        ensure_first_person_vertex_buffer(&gpu, &mut buffer, &mut capacity, &mut vertices, "t");
+        assert_eq!((capacity, buffer.size()), (12_288, 12_288 * vertex));
+        // The big item is put away: a sword's worth of vertices, then none.
+        vertices.truncate(300);
+        ensure_first_person_vertex_buffer(&gpu, &mut buffer, &mut capacity, &mut vertices, "t");
+        assert_eq!((capacity, buffer.size()), (4096, 4096 * vertex));
+        assert!(vertices.capacity() < 12_288, "{}", vertices.capacity());
+        vertices.clear();
+        ensure_first_person_vertex_buffer(&gpu, &mut buffer, &mut capacity, &mut vertices, "t");
+        assert_eq!(capacity, 4096, "an empty frame keeps a small buffer");
     }
 
     #[test]

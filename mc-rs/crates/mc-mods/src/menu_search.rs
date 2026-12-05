@@ -876,6 +876,13 @@ mod tests {
             ("rain", Mod("weather_changer")),
             ("thunderstorm", Mod("weather_changer")),
             ("storm", Mod("weather_changer")),
+            // Item Renderer's held-item edges, by name and by what they fix.
+            ("sealed edges", Setting("item_renderer", "sealed_edges")),
+            ("item cracks", Setting("item_renderer", "sealed_edges")),
+            (
+                "see-through edges",
+                Setting("item_renderer", "sealed_edges"),
+            ),
         ];
         let index = index();
         let mut results = SearchResults::default();
@@ -947,7 +954,7 @@ mod tests {
     fn keywords_list_every_mod_they_name() {
         let index = index();
         let potion = mod_ids(&index.search("potion", &[]));
-        for id in ["potion_status", "shiny_pots", "particles"] {
+        for id in ["potion_status", "item_renderer", "particles"] {
             assert!(potion.contains(&id), "potion → {id}: {potion:?}");
         }
         let shaders = mod_ids(&index.search("shaders", &[]));

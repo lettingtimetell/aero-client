@@ -89,7 +89,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
                     "particles",
                     "fire_height",
                     "stuck_arrows",
-                    "shiny_pots",
+                    "item_renderer",
                 ],
             },
             MenuSection {
@@ -450,13 +450,15 @@ pub static MOD_META: &[ModMeta] = &[
         &["arrows", "arrow", "stuck", "invisible"],
     ),
     meta_row(
-        "shiny_pots",
-        "Potions glow with the 1.7 glint",
+        "item_renderer",
+        "How items are drawn",
         &[
+            "custom item textures",
             "potion",
             "potions",
             "glint",
             "shiny",
+            "shiny pots",
             "enchant glint",
             "1.7",
         ],
@@ -1043,6 +1045,48 @@ pub fn default_on_note(descriptor: &crate::ModDescriptor) -> Option<&'static str
 /// Extra search words for single settings, where people's word is not in the label or the
 /// description: `(mod id, option id, keywords)`. Lower case; search ignores spaces and spelling.
 pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
+    (
+        "item_renderer",
+        "sealed_edges",
+        &[
+            "cracks",
+            "gaps",
+            "seams",
+            "see-through",
+            "hairline",
+            "held item",
+        ],
+    ),
+    (
+        "item_renderer",
+        "shiny_potions",
+        &["shiny pots", "potion glint", "1.7"],
+    ),
+    (
+        "item_renderer",
+        "tile_item_glint",
+        &[
+            "enchanted head",
+            "golden head",
+            "skull",
+            "head",
+            "chest",
+            "banner",
+            "glint",
+        ],
+    ),
+    (
+        "item_renderer",
+        "custom_textures",
+        &[
+            "cit",
+            "custom items",
+            "item textures",
+            "resource pack",
+            "potion",
+            "armor",
+        ],
+    ),
     ("anti_aliasing", "sharpness", &["sharpen", "sharp"]),
     (
         "hitboxes",

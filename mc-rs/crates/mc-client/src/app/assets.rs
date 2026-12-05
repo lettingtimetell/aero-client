@@ -223,11 +223,18 @@ pub struct GameAssets {
     /// Bake with the Connected Textures mod's tiles and table. Set
     /// from the mod settings before the first bake; `false` bakes exactly vanilla.
     pub connected_textures: bool,
+    /// Bake with Item Renderer's custom item textures: the packs' `cit` textures stitched and
+    /// their models baked. `false` bakes exactly vanilla.
+    pub custom_items: bool,
 }
 
 /// The bake-cache key tag of a connected-textures bake: its atlas holds the CTM tiles, so it
 /// answers a different question than the vanilla bake of the same pack stack.
 const CTM_BAKE_KEY: &[u8] = b"connected-textures v1";
+
+/// The bake-cache key tag of a custom-item-textures bake: its atlas holds the packs' custom item
+/// textures. Its version goes up whenever the same packs would bake differently.
+const CIT_BAKE_KEY: &[u8] = b"custom-item-textures v4";
 
 impl std::fmt::Debug for GameAssets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -577,6 +584,11 @@ impl AssetLoader {
                         inputs.push_opaque("connected_textures", CTM_BAKE_KEY);
                     }
                 }
+                if assets.custom_items {
+                    if let Some((_, inputs)) = self.cache.as_mut() {
+                        inputs.push_opaque("custom_items", CIT_BAKE_KEY);
+                    }
+                }
                 // A reload to a stack this run baked or read before (switching back to a pack):
                 // its bake is still published, and `reinstall_keyed` would only drop a new one
                 // for it.
@@ -613,6 +625,9 @@ impl AssetLoader {
                     if assets.connected_textures {
                         baked.attach_ctm(&assets.resources);
                     }
+                    if assets.custom_items {
+                        baked.attach_cit(&assets.resources);
+                    }
                     assets.atlas = baked.atlas.clone();
                     assets.bake = BakeReport {
                         failures: Vec::new(),
@@ -632,11 +647,14 @@ impl AssetLoader {
                 let started = std::time::Instant::now();
                 #[cfg(test)]
                 BAKES_ON_THIS_THREAD.with(|bakes| bakes.set(bakes.get() + 1));
-                let (baked, bake) = mc_assets::model::bake_all_with_ctm(
+                let (baked, bake) = mc_assets::model::bake_all_with_extras(
                     &assets.resources,
                     self.atlas_max_dimension,
                     atlas_mipmap_levels(settings),
-                    assets.connected_textures,
+                    mc_assets::model::BakeExtras {
+                        connected_textures: assets.connected_textures,
+                        custom_items: assets.custom_items,
+                    },
                 )
                 .map_err(assets_err)?;
                 tracing::info!(
@@ -2496,6 +2514,7 @@ impl GameAssets {
             models_installed: false,
             ready: false,
             connected_textures: false,
+            custom_items: false,
         };
         Ok((
             assets,

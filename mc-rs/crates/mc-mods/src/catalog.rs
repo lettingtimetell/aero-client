@@ -24,7 +24,7 @@ pub static ALL: [&ModDescriptor; 68] = [
     &mods::no_hurt_cam::DESCRIPTOR,
     &mods::hitboxes::DESCRIPTOR,
     &mods::stuck_arrows::DESCRIPTOR,
-    &mods::shiny_pots::DESCRIPTOR,
+    &mods::item_renderer::DESCRIPTOR,
     &mods::particles::DESCRIPTOR,
     &mods::fullbright::DESCRIPTOR,
     &mods::connected_textures::DESCRIPTOR,
@@ -149,7 +149,7 @@ mod tests {
     /// rate while the window is in the background. `held_item_name` is vanilla's item name above
     /// the hotbar, named as a switch. `centered_inventory` keeps the inventory where it is
     /// without effects; on by default since 1.1.1.
-    const DEFAULT_ON: [&str; 13] = [
+    const DEFAULT_ON: [&str; 14] = [
         "raw_input",
         "borderless_fullscreen",
         "fog",
@@ -163,6 +163,8 @@ mod tests {
         "background_fps",
         "held_item_name",
         "centered_inventory",
+        // Custom item textures on out of the box.
+        "item_renderer",
     ];
 
     /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is

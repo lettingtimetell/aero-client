@@ -36,7 +36,7 @@ use mc_assets::sprite::UvRect;
 use mc_math::Facing;
 
 /// A texel rectangle in the atlas: `(x, y, width, height)`.
-type TexelRect = (u32, u32, u32, u32);
+pub(super) type TexelRect = (u32, u32, u32, u32);
 
 /// The 1.7-edged copy of a flat held item, or `None` to keep the vanilla model and pipeline
 /// (nothing partly transparent, or not a `builtin/generated` model, or the sprite is not where
@@ -50,6 +50,58 @@ pub fn old_edged_model(
     width: u32,
     height: u32,
 ) -> Option<BakedModel> {
+    let layers = generated_layers(model, atlas, width, height)?;
+    let mut changed = false;
+    let mut out: Vec<BakedQuad> = Vec::with_capacity(model.general_quads.len());
+    for layer in &layers {
+        let rgba = copy_rect(atlas, width, layer.rect);
+        let partial = rgba
+            .chunks_exact(4)
+            .any(|texel| texel[3] != 0 && texel[3] != 255);
+        if partial {
+            out.extend(bake_generated_layer_17(
+                layer.tint,
+                &rgba,
+                layer.rect.2,
+                layer.rect.3,
+                layer.uv,
+            ));
+            changed = true;
+        } else {
+            out.extend_from_slice(&model.general_quads[layer.quads.clone()]);
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut edged = model.clone();
+    edged.general_quads = out;
+    Some(edged)
+}
+
+/// One layer of a flat `builtin/generated` item model, as [`generated_layers`] finds it.
+pub(super) struct GeneratedLayer {
+    /// The layer's quads in the model's `general_quads`: its north and south core quads, then
+    /// its edges.
+    pub(super) quads: std::ops::Range<usize>,
+    /// The layer's sprite in the atlas.
+    pub(super) rect: TexelRect,
+    /// The sprite's atlas UV rectangle.
+    pub(super) uv: UvRect,
+    /// The layer's tint index as the item bakes take it (`-1`: untinted).
+    pub(super) tint: i32,
+}
+
+/// The layers of a flat `builtin/generated` held item (the 1.7-edged and the sealed copies are
+/// both re-baked layer by layer), or `None` for any other model: a GUI-3D block, a model with
+/// cull-face quads, or one whose sprites are not where their UVs say in an atlas of `width` x
+/// `height` texels (`atlas` is its level-0 RGBA8 bytes).
+pub(super) fn generated_layers(
+    model: &BakedModel,
+    atlas: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<Vec<GeneratedLayer>> {
     if model.gui_3d || model.face_quads.iter().any(|quads| !quads.is_empty()) {
         return None;
     }
@@ -68,39 +120,23 @@ pub fn old_edged_model(
     if starts.first() != Some(&0) {
         return None;
     }
-    let mut changed = false;
-    let mut out: Vec<BakedQuad> = Vec::with_capacity(quads.len());
-    for (layer, &start) in starts.iter().enumerate() {
-        let end = starts.get(layer + 1).copied().unwrap_or(quads.len());
-        let layer_quads = &quads[start..end];
-        let south = layer_quads
-            .get(1)
-            .filter(|q| q.face == Some(Facing::South))?;
-        let (rect, uv) = sprite_rect(south, width, height)?;
-        let rgba = copy_rect(atlas, width, rect);
-        let partial = rgba
-            .chunks_exact(4)
-            .any(|texel| texel[3] != 0 && texel[3] != 255);
-        if partial {
-            let layer_index = south.tint_index.map_or(-1, i32::from);
-            out.extend(bake_generated_layer_17(
-                layer_index,
-                &rgba,
-                rect.2,
-                rect.3,
+    starts
+        .iter()
+        .enumerate()
+        .map(|(layer, &start)| {
+            let end = starts.get(layer + 1).copied().unwrap_or(quads.len());
+            let south = quads[start..end]
+                .get(1)
+                .filter(|q| q.face == Some(Facing::South))?;
+            let (rect, uv) = sprite_rect(south, width, height)?;
+            Some(GeneratedLayer {
+                quads: start..end,
+                rect,
                 uv,
-            ));
-            changed = true;
-        } else {
-            out.extend_from_slice(layer_quads);
-        }
-    }
-    if !changed {
-        return None;
-    }
-    let mut edged = model.clone();
-    edged.general_quads = out;
-    Some(edged)
+                tint: south.tint_index.map_or(-1, i32::from),
+            })
+        })
+        .collect()
 }
 
 /// The sprite's texel rectangle `(x, y, w, h)` in the atlas and its UV rectangle, from a core
@@ -129,7 +165,7 @@ fn sprite_rect(core: &BakedQuad, width: u32, height: u32) -> Option<(TexelRect, 
 }
 
 /// The RGBA8 texels of `rect` out of a `width`-texel-wide atlas.
-fn copy_rect(atlas: &[u8], width: u32, (x, y, w, h): TexelRect) -> Vec<u8> {
+pub(super) fn copy_rect(atlas: &[u8], width: u32, (x, y, w, h): TexelRect) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for row in y..y + h {
         let at = ((row * width + x) * 4) as usize;

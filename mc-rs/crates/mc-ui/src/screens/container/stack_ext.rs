@@ -171,6 +171,32 @@ pub use v5::{
     max_stack_size_in, props_in, same_item_respecting_subtypes_in, try_props_in,
 };
 
+/// The model `stack` is drawn with: Item Renderer's custom item texture for it when one applies
+/// (`mc_assets::cit`), else vanilla's model for its damage. `item` is the stack's item, already
+/// checked by the caller. `variant` is an explicit use-state model (a pulled bow's `1..=3`, a
+/// cast fishing rod's `1`).
+///
+/// One thread-local compare more than vanilla's lookup while custom item textures are off.
+#[must_use]
+pub fn item_model(
+    item: ItemId,
+    stack: &ItemStack,
+    variant: Option<u16>,
+) -> &'static mc_assets::BakedModel {
+    mc_assets::model::item_model_for_stack(&cit_stack(item, stack), variant)
+}
+
+/// `stack` as the custom item texture rules see it.
+#[must_use]
+pub fn cit_stack(item: ItemId, stack: &ItemStack) -> mc_assets::cit::CitStack<'_> {
+    mc_assets::cit::CitStack {
+        item,
+        damage: stack.damage,
+        count: stack.count,
+        nbt: stack.nbt.as_ref(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

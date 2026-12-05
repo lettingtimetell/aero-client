@@ -83,9 +83,9 @@ pub use crate::item::{
     ItemId, ItemKind, ItemProps, RecordInfo, ToolMaterial, ToolMaterialInfo, MAX_ITEM_ID, RECORDS,
 };
 pub use crate::misc::{
-    enchantment, enchantments, potion, potion_effects_from_damage, potion_liquid_color_from_damage,
-    potions, sound_event, sound_events, EnchantmentInfo, EnchantmentTarget, PotionEffect,
-    PotionStackEffect, SoundEvent,
+    enchantment, enchantments, potion, potion_effects_from_damage,
+    potion_effects_from_damage_cached, potion_liquid_color_from_damage, potions, sound_event,
+    sound_events, EnchantmentInfo, EnchantmentTarget, PotionEffect, PotionStackEffect, SoundEvent,
 };
 pub use crate::recipe::{
     dynamic_remaining_items, evaluate_dynamic_recipe, find_matching_recipe,

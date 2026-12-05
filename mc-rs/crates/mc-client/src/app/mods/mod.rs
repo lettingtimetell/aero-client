@@ -42,6 +42,8 @@ pub(crate) mod m5_animations;
 pub(crate) mod m6_particles;
 pub(crate) mod m7_postfx;
 pub(crate) mod m8_ctm;
+// Item Renderer's custom item textures.
+pub(crate) mod cit;
 pub(crate) mod m9_waypoints;
 // ---- One marker per lane ----------
 pub(crate) mod w3_sky;

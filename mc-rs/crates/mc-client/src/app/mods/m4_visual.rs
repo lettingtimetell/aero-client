@@ -1,5 +1,5 @@
 //! The Visual window's Fullbright, Time Changer and Block Overlay,
-//! and the PvP window's Crosshair, Fire Height and Shiny Pots.
+//! and the PvP window's Crosshair, Fire Height and Item Renderer's Shiny potions.
 //!
 //! The hooks are `&self` methods because the driver calls them while it holds shared borrows of
 //! `self.render` (the fire hook runs inside a phase closure). The settings snapshot therefore
@@ -12,13 +12,13 @@
 //! * `time_changer`: [`Client::mod_display_world_time`] at the three `SkyEnvironment` builds;
 //! * `fire_height`: [`Client::mod_fire_overlay`] in `drive_atmosphere`;
 //! * `block_overlay`: [`Client::mod_selection_style`] in `drive_block_overlay`;
-//! * `crosshair`, `shiny_pots`: [`Client::mod_m4_frame`] in `Client::frame`.
+//! * `crosshair`, `item_renderer.shiny_potions`: [`Client::mod_m4_frame`] in `Client::frame`.
 //!
 //! Nothing here sends a packet or touches the world: every hook changes only what is drawn.
 
 use std::cell::Cell;
 
-use mc_mods::mods::{crosshair, fullbright, shiny_pots, time_changer};
+use mc_mods::mods::{crosshair, fullbright, item_renderer, time_changer};
 use mc_mods::ModSettings;
 use mc_render::post::overlay::{FireOverlayStyle, FIRST_PERSON_FIRE_ALPHA};
 use mc_render::post::OverlayPhase;
@@ -120,8 +120,11 @@ impl M4State {
                 scale: s.f32("crosshair", crosshair::SCALE).round() as i32,
             }
         }));
-        self.shiny_pots.set(s.enabled("shiny_pots").then(|| {
-            if s.choice("shiny_pots", "area") == shiny_pots::AREA_WHOLE_SLOT {
+        // Item Renderer's "Shiny potions" (the former Shiny Pots mod).
+        let ir = item_renderer::DESCRIPTOR.id;
+        let shiny = s.enabled(ir) && s.bool(ir, item_renderer::SHINY_POTIONS);
+        self.shiny_pots.set(shiny.then(|| {
+            if s.choice(ir, item_renderer::SHINY_POTIONS_AREA) == item_renderer::AREA_WHOLE_SLOT {
                 ShinyPotsArea::WholeSlot
             } else {
                 ShinyPotsArea::ItemBox
@@ -214,7 +217,7 @@ impl Client {
         self.m4_synced().selection.get()
     }
 
-    /// Crosshair and Shiny Pots (before the UI is built): hand mc-ui
+    /// Crosshair and Shiny potions (before the UI is built): hand mc-ui
     /// this frame's values. Two stores; `None` for both is vanilla.
     pub(crate) fn mod_m4_frame(&mut self) {
         let m4 = self.m4_synced();
@@ -288,7 +291,9 @@ mod tests {
         settings.set_enabled("fire_height", true);
         settings.set_enabled("block_overlay", true);
         settings.set_enabled("crosshair", true);
-        settings.set_enabled("shiny_pots", true);
+        settings.set_bool("item_renderer", "shiny_potions", true);
+        // Item Renderer's "Sealed edges" changes only the held item, not Shiny potions.
+        settings.set_bool("item_renderer", item_renderer::SEALED_EDGES, false);
         state.sync(&settings);
         assert_eq!(state.brightness.get(), Some(fullbright::BRIGHTNESS_FULL));
         assert_eq!(state.time_of_day.get(), Some(6_000), "noon by default");
@@ -317,7 +322,11 @@ mod tests {
 
         settings.set_choice("crosshair", "color_mode", crosshair::COLOR_MODE_CUSTOM);
         settings.set_color("crosshair", "color", 0x80FF_0000);
-        settings.set_choice("shiny_pots", "area", shiny_pots::AREA_WHOLE_SLOT);
+        settings.set_choice(
+            "item_renderer",
+            "shiny_potions_area",
+            item_renderer::AREA_WHOLE_SLOT,
+        );
         settings.set_f32("fire_height", "opacity", 50.0);
         settings.set_f32("time_changer", "time", 0.0);
         state.sync(&settings);
@@ -436,13 +445,12 @@ mod tests {
         Some((client, dir))
     }
 
-    const MODS: [&str; 6] = [
+    const MODS: [&str; 5] = [
         "fullbright",
         "time_changer",
         "fire_height",
         "block_overlay",
         "crosshair",
-        "shiny_pots",
     ];
 
     /// The hooks on a real client: identity while the mods are off, the settings while they are
@@ -486,6 +494,11 @@ mod tests {
         for id in MODS {
             client.mods.settings.set_enabled(id, true);
         }
+        // Item Renderer is on by default; its "Shiny potions" is off until turned on.
+        client
+            .mods
+            .settings
+            .set_bool("item_renderer", "shiny_potions", true);
         assert!(client.mod_lightmap(params).fullbright);
         assert!(client.mod_tile_fullbright());
         assert_eq!(client.mod_display_world_time(30_123), 24_000 + 6_000);
@@ -519,6 +532,10 @@ mod tests {
         for id in MODS {
             client.mods.settings.set_enabled(id, false);
         }
+        client
+            .mods
+            .settings
+            .set_bool("item_renderer", "shiny_potions", false);
         assert_vanilla(&mut client, &mut overlay);
     }
 }

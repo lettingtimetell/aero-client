@@ -2751,6 +2751,8 @@ pub struct Client {
     // Anti-aliasing + per-pixel motion blur.
     pub(crate) x9: mods::x9_aa::X9State,
     pub(crate) m8: mods::m8_ctm::M8State,
+    /// Item Renderer's custom item textures. See `app/mods/cit.rs`.
+    pub(crate) cit: mods::cit::CitState,
     /// Waypoints. See `app/mods/m9_waypoints.rs`.
     pub(crate) m9: mods::m9_waypoints::WaypointsState,
     /// Markers. See `app/mods/x13_markers.rs`.
@@ -4448,6 +4450,7 @@ impl Client {
         let ui = mods::game_version::with_version_line(ui, &config, &mods_runtime.settings);
         let m3_state = mods::m3_controls::M3State::new(&mods_runtime.settings);
         let assets = mods::m8_ctm::seed_assets(assets, &mods_runtime.settings);
+        let assets = mods::cit::seed_assets(assets, &mods_runtime.settings);
 
         Ok(Client {
             config,
@@ -4673,6 +4676,7 @@ impl Client {
             m7: Default::default(),
             x9: Default::default(),
             m8: Default::default(),
+            cit: Default::default(),
             m9: Default::default(),
             x13: Default::default(),
             x6: Default::default(),
@@ -15950,14 +15954,15 @@ impl Client {
         } else {
             held.and_then(|stack| {
                 let id = u16::try_from(stack.item_id).ok().map(mc_data::ItemId)?;
-                let model = if mc_data::item_by_name("minecraft:bow") == Some(id) {
-                    mc_assets::item_model_override_for_variant(id, bow_model_variant(use_state))
-                        .model
+                let variant = if mc_data::item_by_name("minecraft:bow") == Some(id) {
+                    Some(bow_model_variant(use_state))
                 } else if held_rod {
-                    mc_assets::item_model_override_for_variant(id, u16::from(rod_cast)).model
+                    Some(u16::from(rod_cast))
                 } else {
-                    mc_assets::item_model_override_for(id, stack.damage).model
+                    None
                 };
+                // Item Renderer's custom item textures, when they apply.
+                let model = mc_ui::screens::container::stack_ext::item_model(id, stack, variant);
                 Some((model.clone(), model.gui_3d))
             })
         };
@@ -16022,9 +16027,11 @@ impl Client {
                         // <<FIRSTPERSONTILEITEM-SWAP>>
                         match (model, builtin) {
                             (Some((model, _gui_3d)), Some(item)) => {
-                                // RenderItem's builtin/entity branch intentionally has no
-                                // renderEffect replay, even if ItemStack.hasEffect() is true.
+                                // RenderItem's builtin/entity branch has no renderEffect replay,
+                                // even if ItemStack.hasEffect() is true; only Item Renderer's
+                                // "Glint on tile entity items" reads this flag for a builtin item.
                                 phase.set_builtin_item_model(model, item);
+                                phase.set_item_glint_enabled(item_has_effect);
                             }
                             (Some((model, gui_3d)), None) => {
                                 phase.set_item_model(Some(model), gui_3d);
@@ -16152,6 +16159,8 @@ impl Client {
                 self.m5_first_person(phase.render_state.item_to_render, phase.old_animations);
             // 1.7 Animations' "1.7 item edges" (`translucent_held`).
             phase.old_item_edges = self.rfx.old_item_edges;
+            // Item Renderer's "Sealed edges" (`mc_render::pipeline::sealed_item`).
+            phase.seal_item_edges = self.rfx.seal_item_edges;
             // (shiny pots: held-potion glint)
         });
     }
@@ -18425,6 +18434,8 @@ impl Client {
         // (Dreamy pack: one u64 compare and one bool while off)
         self.tw_dreamy_frame(partial_ticks);
         self.drive_connected_textures();
+        // (Custom item textures: one u64 compare; turning them on reloads resources once)
+        self.drive_custom_item_textures();
         // (Tall Grass: one u64 compare; a toggle re-meshes once)
         self.drive_tall_grass();
         self.waypoints_frame(gpu, camera, partial_ticks);
@@ -25821,7 +25832,7 @@ fn emit_builtin_held_stack_layer(
     else {
         return false;
     };
-    let model = mc_assets::item_model_override_for(item, stack.damage).model;
+    let model = mc_ui::screens::container::stack_ext::item_model(item, stack, None);
     let uses_tile_entity_item_pose = mc_data::item_props(item).block.is_some_and(|block| {
         mc_data::block_props(block.default_state()).render_type == mc_data::RenderType::TileEntity
     });
@@ -25852,9 +25863,41 @@ fn emit_builtin_held_stack_layer(
                 mc_render::entity::LayerBlend::Opaque,
                 scratch,
             );
+            push_builtin_tile_item_glint(stack, &builtin, scratch, push);
         }
     }
     true
+}
+
+/// Item Renderer's "Glint on tile entity items": the foil over a tile-entity item's triangles (a
+/// chest's, banner's or head's), which the caller just submitted from `scratch`.
+#[allow(clippy::type_complexity)]
+fn push_builtin_tile_item_glint(
+    stack: &mc_protocol::ItemStack,
+    builtin: &mc_render::entity::tilepass::BuiltinTileItem,
+    scratch: &mut Vec<mc_render::entity::EntityVertex>,
+    push: &mut dyn FnMut(
+        &mc_render::entity::tilepass::BuiltinTileItem,
+        &str,
+        mc_render::entity::LayerBlend,
+        &[mc_render::entity::EntityVertex],
+    ),
+) {
+    if !mc_render::entity::item::tile_item_glint() || !first_person_item_has_effect(stack) {
+        return;
+    }
+    let base_len = scratch.len();
+    mc_render::entity::item::append_item_glint(
+        scratch,
+        base_len,
+        mc_render::entity::item::item_glint_system_time_ms(),
+    );
+    push(
+        builtin,
+        mc_render::entity::item::ENCHANTED_ITEM_GLINT_TEXTURE,
+        mc_render::entity::LayerBlend::Glint,
+        &scratch[base_len..],
+    );
 }
 
 /// Route a worn `builtin/entity` block item, a banner or a chest worn as a hat, through the
@@ -25891,7 +25934,7 @@ fn emit_builtin_custom_head_layer(
     if mc_data::item_props(item).block.is_none() {
         return false;
     }
-    let model = mc_assets::item_model_override_for(item, stack.damage).model;
+    let model = mc_ui::screens::container::stack_ext::item_model(item, stack, None);
     let Some(builtin) = crate::app::tiles::builtin_tile_item_from_stack_with_players_and_model(
         stack,
         Some(players),
@@ -25925,6 +25968,7 @@ fn emit_builtin_custom_head_layer(
                 mc_render::entity::LayerBlend::Opaque,
                 scratch,
             );
+            push_builtin_tile_item_glint(stack, &builtin, scratch, push);
         }
     }
     true
@@ -26121,6 +26165,14 @@ fn emit_entity_layer_with_equipment(
                 if scratch.is_empty() {
                     continue;
                 }
+                // Item Renderer's "Custom item textures": a pack's armor rule may swap the sheet
+                // (a match per worn piece; the keys are made once per bake).
+                let cit =
+                    mc_ui::screens::container::stack_ext::cit_stack(mc_data::ItemId(id), stack);
+                let sheet = |overlay: bool| {
+                    let vanilla = armor_texture_key(material, slot, overlay);
+                    mc_assets::model::armor_texture_for_stack(&cit, vanilla).unwrap_or(vanilla)
+                };
                 // java: `LayerArmorBase.renderLayer` (`:74-84`) — the `LEATHER` case colours the
                 // **base** sheet by `ItemArmor.getColor(stack)` and then *falls through* (no
                 // `break`) into the `CHAIN/IRON/GOLD/DIAMOND` case, which rebinds nothing but
@@ -26135,24 +26187,12 @@ fn emit_entity_layer_with_equipment(
                     let base_len = scratch.len();
                     scratch.extend_from_within(..);
                     mc_render::entity::tint(&mut scratch[base_len..], dye);
-                    push(
-                        armor_texture_key(material, slot, false),
-                        layer.blend(),
-                        &scratch[base_len..],
-                    );
+                    push(sheet(false), layer.blend(), &scratch[base_len..]);
                     scratch.truncate(base_len);
-                    push(
-                        armor_texture_key(material, slot, true),
-                        layer.blend(),
-                        scratch,
-                    );
+                    push(sheet(true), layer.blend(), scratch);
                 } else {
                     // Static keys: no per-slot `format!` (ENTM-6); same paths as `armor_texture`.
-                    push(
-                        armor_texture_key(material, slot, false),
-                        layer.blend(),
-                        scratch,
-                    );
+                    push(sheet(false), layer.blend(), scratch);
                 }
                 // java: `LayerArmorBase.renderLayer` calls `renderGlint` after the base/overlay
                 // texture switch.  That helper replays the posed model under the standalone
@@ -26270,11 +26310,9 @@ fn emit_entity_layer_with_equipment(
             );
             // java: `RenderItem.renderItemModelForEntity` (`:284-287`) — a player holding the
             // rod while its `fishEntity` is set draws the rod's `fishing_rod_cast` variant.
-            let model = if fishing_hook_out && stack.item_id == interact::FISHING_ROD_ITEM_ID {
-                mc_assets::item_model_override_for_variant(item, 1).model
-            } else {
-                mc_assets::item_model_override_for(item, stack.damage).model
-            };
+            let variant =
+                (fishing_hook_out && stack.item_id == interact::FISHING_ROD_ITEM_ID).then_some(1);
+            let model = mc_ui::screens::container::stack_ext::item_model(item, stack, variant);
             scratch.clear();
             emit_held_item_model(stack, model, matrix, scratch);
             if !scratch.is_empty() {
@@ -26374,7 +26412,7 @@ fn emit_entity_layer_with_equipment(
             ) else {
                 return;
             };
-            let model = mc_assets::item_model_override_for(item, stack.damage).model;
+            let model = mc_ui::screens::container::stack_ext::item_model(item, stack, None);
             scratch.clear();
             emit_witch_held_item_model(stack, model, matrix, scratch);
             if !scratch.is_empty() {
@@ -26457,9 +26495,26 @@ fn emit_entity_layer_with_equipment(
                         crate::app::appearance::skull_texture(stack.damage).to_owned()
                     });
                     push(&texture, layer.blend(), scratch);
+                    // Item Renderer's "Glint on tile entity items".
+                    if mc_render::entity::item::tile_item_glint() {
+                        let base_len = scratch.len();
+                        emit_equipped_item_glint(
+                            stack,
+                            base_len,
+                            mc_render::entity::item::item_glint_system_time_ms,
+                            scratch,
+                        );
+                        if scratch.len() > base_len {
+                            push(
+                                mc_render::entity::item::ENCHANTED_ITEM_GLINT_TEXTURE,
+                                LayerBlend::Glint,
+                                &scratch[base_len..],
+                            );
+                        }
+                    }
                 }
             } else {
-                let model = mc_assets::item_model_override_for(item, stack.damage).model;
+                let model = mc_ui::screens::container::stack_ext::item_model(item, stack, None);
                 emit_custom_head_item_model(stack, model, matrix, scratch);
                 if !scratch.is_empty() {
                     push(BLOCK_ATLAS_TEXTURE, layer.blend(), scratch);
@@ -38823,9 +38878,8 @@ mod tests {
 
         let source = include_str!("driver.rs");
         assert!(
-            source.contains(
-                "mc_assets::item_model_override_for_variant(id, bow_model_variant(use_state))"
-            ) && source.contains("first_person_equip::refreshes_held_model(")
+            source.contains("Some(bow_model_variant(use_state))")
+                && source.contains("first_person_equip::refreshes_held_model(")
                 && source.contains("dynamic_bow,"),
             "the live first-person caller must refresh pulling stages without an equip swap"
         );

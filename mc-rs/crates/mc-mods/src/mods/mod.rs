@@ -26,6 +26,8 @@ pub mod fullbright;
 pub mod held_item_name;
 pub mod independent_gui;
 pub mod item_info;
+// How held items are drawn.
+pub mod item_renderer;
 pub mod keystrokes;
 pub mod motion_blur;
 pub mod no_hurt_cam;
@@ -36,7 +38,6 @@ pub mod potion_status;
 pub mod raw_input;
 pub mod reach_display;
 pub mod scoreboard;
-pub mod shiny_pots;
 pub mod spotify;
 pub mod tall_grass;
 pub mod time_changer;
