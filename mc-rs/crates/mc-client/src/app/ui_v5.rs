@@ -103,6 +103,8 @@ impl Client {
             max_players,
         );
         let font = &self.font;
+        // The `tab_list` mod's health colors; `refresh_v5` rebuilds when this changes.
+        let health = self.tab_list.health_reference();
         self.tab_list.refresh_v5(key, || {
             let grid = TabGridV5::for_max_players(max_players);
             let objective = state
@@ -127,7 +129,10 @@ impl Client {
                         .and_then(|objective| {
                             state.scoreboard.value_from_objective(&player, objective)
                         })
-                        .map(|points| format!("\u{a7}e{points}"));
+                        .map(|points| {
+                            let color = mc_ui::screens::tab_list::score_color_code(points, health);
+                            format!("{color}{points}")
+                        });
                     TabCellV5 {
                         name,
                         score,

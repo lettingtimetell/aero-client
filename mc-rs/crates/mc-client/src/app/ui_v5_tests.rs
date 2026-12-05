@@ -508,6 +508,64 @@ fn the_1_7_10_player_list_is_a_grid_by_name_and_the_ping_hud_finds_the_player_by
     }
 }
 
+/// The Tab List mod's "Color scores by health" in the 1.7.10 grid (the hook in
+/// `draw_tab_list_v5`): off (the mod or the option), a score is java17's yellow at any max
+/// health; on, it takes the color for its share of your own max health, which `draw_tab_list`
+/// hands to the list.
+#[test]
+fn the_1_7_10_lists_scores_take_your_max_healths_colors_only_while_on() {
+    let Some((mut client, _dir, _to_game, _to_net)) = joined(GameVersion::V1_7_10) else {
+        return;
+    };
+    {
+        let state = client.session.as_mut().unwrap().state_mut();
+        state.players_v5.handle_player_list_item("Amy", true, 40);
+        let board = &mut state.scoreboard;
+        board.apply(&ScoreboardEvent::Objective(s2c47::ScoreboardObjective {
+            objective_name: "hp".to_owned(),
+            mode: s2c47::ScoreboardObjectiveMode::Create {
+                display_name: "Health".to_owned(),
+                render_type: s2c47::ScoreboardRenderType::Integer,
+            },
+        }));
+        board.apply(&ScoreboardEvent::Display(s2c47::DisplayScoreboard {
+            position: 0,
+            objective_name: "hp".to_owned(),
+        }));
+        board.apply(&ScoreboardEvent::Score(s2c47::UpdateScore {
+            player_name: "Amy".to_owned(),
+            objective_name: "hp".to_owned(),
+            action: s2c47::UpdateScoreAction::Change { value: 19 },
+        }));
+    }
+    // One frame with the list held: Amy's cell's score.
+    let score = |client: &mut Client, your_max_health: f32| {
+        let state = client.session.as_mut().unwrap().state_mut();
+        state.local.max_health = your_max_health;
+        client.x3_frame();
+        client.tab_list_held = true;
+        client.draw_tab_list(&mut DrawList::new(), &ctx(), 0);
+        let cells = client.tab_list.cells_v5();
+        let amy = cells.iter().find(|cell| cell.name == "Amy");
+        amy.expect("Amy's cell").score.clone()
+    };
+    let yellow = Some("\u{a7}e19".to_owned());
+    assert_eq!(score(&mut client, 20.0), yellow, "the mod off");
+    client.mods.settings.set_enabled("tab_list", true);
+    assert_eq!(score(&mut client, 20.0), yellow, "the option off");
+    assert_eq!(score(&mut client, 40.0), yellow, "off at any max health");
+
+    let option = mc_mods::mods::tab_list::HEALTH_COLORS;
+    client.mods.settings.set_bool("tab_list", option, true);
+    // 19 of 20: green, above three quarters.
+    assert_eq!(score(&mut client, 20.0), Some("\u{a7}a19".to_owned()));
+    // 19 of your 40: gold, above a quarter.
+    assert_eq!(score(&mut client, 40.0), Some("\u{a7}619".to_owned()));
+
+    client.mods.settings.set_bool("tab_list", option, false);
+    assert_eq!(score(&mut client, 40.0), yellow, "switched back off");
+}
+
 /// The sidebar the HUD draws (the hook in `sidebar_snapshot`): 1.7.10 shows a `#` name and
 /// nothing at all above 15 scores; 1.8.9 hides `#` names and shows the top 15.
 #[test]

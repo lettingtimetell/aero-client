@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 
 use crate::font::FontRenderer;
+use crate::modvisual::health_color_code;
 use crate::widget::draw::{DrawList, UiTexture};
 use crate::widget::Transform;
 
@@ -211,6 +212,9 @@ pub struct TabListStyle {
     pub background_color: u32,
     /// ARGB colour behind each player row.
     pub row_color: u32,
+    /// Draw integer scores in [`health_color_code`]'s color for their share of the max health
+    /// given to [`TabListOverlay::set_max_health`] instead of vanilla's yellow.
+    pub health_colors: bool,
 }
 
 impl TabListStyle {
@@ -222,6 +226,7 @@ impl TabListStyle {
         background: 1.0,
         background_color: BACKDROP,
         row_color: ROW_PLATE,
+        health_colors: false,
     };
 }
 
@@ -242,6 +247,17 @@ pub fn ping_number_color(ping_ms: i32) -> i32 {
         3 => 0xFF5555, // red: under 1000 ms
         4 => 0xAA0000, // dark red: a second or more
         _ => 0xAAAAAA, // grey: negative = unknown
+    }
+}
+
+/// The formatting code before a list score of `points`: vanilla's `EnumChatFormatting.YELLOW`,
+/// or with a max health from [`TabListOverlay::health_reference`] the one
+/// [`health_color_code`] picks.
+#[must_use]
+pub fn score_color_code(points: i32, health_reference: Option<f32>) -> &'static str {
+    match health_reference {
+        Some(max_health) => health_color_code(points, max_health),
+        None => "\u{a7}e",
     }
 }
 
@@ -296,6 +312,9 @@ pub struct TabListOverlay {
     pass_order: Option<bool>,
     /// The 1.7.10 list's cells, rebuilt only when their inputs change (`tab_list_v5.rs`).
     v5: v5::TabCacheV5,
+    /// The max health [`TabListStyle::health_colors`] compares scores with
+    /// ([`Self::set_max_health`]).
+    max_health: f32,
 }
 
 /// The parts of one Tab row `TabListOverlay::draw` can draw separately.
@@ -402,6 +421,20 @@ impl TabListOverlay {
     /// `None` (the default) follows `MC_NW_F3_PASSES`.
     pub fn set_pass_order(&mut self, passes: Option<bool>) {
         self.pass_order = passes;
+    }
+
+    /// The max health every score is colored against while [`TabListStyle::health_colors`] is
+    /// on: the client passes the local player's, so all rows share one reference. Until it is
+    /// set, 20 (see [`health_color_code`]).
+    pub fn set_max_health(&mut self, max_health: f32) {
+        self.max_health = max_health;
+    }
+
+    /// The max health scores are colored against: `None` (vanilla's yellow) while
+    /// [`TabListStyle::health_colors`] is off. See [`score_color_code`].
+    #[must_use]
+    pub fn health_reference(&self) -> Option<f32> {
+        self.style.health_colors.then_some(self.max_health)
     }
 
     /// Update the overlay with Java's exact 20 Hz `GuiIngame.updateCounter` value.
@@ -622,6 +655,7 @@ impl TabListOverlay {
         // latency, in vanilla's order when all are asked for at once.
         let (last_time_opened, now_ms, update_counter) =
             (self.last_time_opened, self.now_ms, self.update_counter);
+        let health = self.health_reference();
         let draw_row = |d: &mut DrawList,
                         font: &mut FontRenderer,
                         hearts: &mut HashMap<String, HeartAnimation>,
@@ -702,6 +736,7 @@ impl TabListOverlay {
                             last_time_opened,
                             now_ms,
                             update_counter,
+                            health,
                         );
                     }
                 }
@@ -829,7 +864,7 @@ fn draw_head_layer(d: &mut DrawList, skin: &UiTexture, x: i32, y: i32, u: f32, u
     );
 }
 
-/// The objective column beside one name.
+/// The objective column beside one name. `health` is [`TabListOverlay::health_reference`].
 // java: GuiPlayerTabOverlay.java:274 (drawScoreboardValues)
 // Keep the Java helper's explicit layout/state arguments; the call sites intentionally pass the
 // live heart animation and timing values independently.
@@ -846,12 +881,14 @@ fn draw_score(
     last_time_opened: u64,
     now_ms: u64,
     update_counter: u64,
+    health: Option<f32>,
 ) {
     match objective.render_type {
         TabRenderType::Integer => {
             // java: `EnumChatFormatting.YELLOW + "" + i`, right-aligned against `p_175247_5_`.
+            // With health colors on, the health color takes the yellow's place.
             let mut buf = [0u8; 24];
-            let text = prefixed_number(&mut buf, "\u{a7}e", score);
+            let text = prefixed_number(&mut buf, score_color_code(score, health), score);
             let x = right - font.string_width(text);
             font.draw_string_with_shadow(d, text, x as f32, y as f32, 0x00FF_FFFF);
         }
@@ -1014,6 +1051,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A list score's code: vanilla's yellow without a health reference, otherwise the health
+    /// band's (`modvisual::health_color_code`, whose own test covers every band).
+    #[test]
+    fn a_list_score_is_yellow_without_a_health_reference() {
+        for points in [i32::MIN, -3, 0, 3, 10, 20, 21, i32::MAX] {
+            assert_eq!(score_color_code(points, None), "\u{a7}e", "{points}");
+        }
+        assert_eq!(score_color_code(3, Some(20.0)), "\u{a7}c");
+        assert_eq!(score_color_code(10, Some(20.0)), "\u{a7}6");
+        assert_eq!(score_color_code(10, Some(12.0)), "\u{a7}a");
+    }
+
+    /// The last vertex's colour as `0xRRGGBB`: text draws its shadow first.
+    fn last_color(list: &DrawList) -> u32 {
+        let [r, g, b, _] = list.vertices().last().expect("something was drawn").color;
+        let channel = |c: f32| (c * 255.0).round() as u32;
+        channel(r) << 16 | channel(g) << 8 | channel(b)
+    }
+
+    /// java: `drawScoreboardValues` writes an integer score in yellow. With a health reference
+    /// the digits take the health color instead; the hearts column is untouched.
+    #[test]
+    fn integer_scores_are_drawn_in_the_health_color_only_with_a_health_reference() {
+        let objective = TabObjective {
+            display_name: "health".into(),
+            render_type: TabRenderType::Integer,
+        };
+        let color = |score: i32, health: Option<f32>| {
+            let mut font = uniform_font();
+            let mut list = DrawList::new();
+            draw_score(
+                &mut list, &mut font, &objective, score, 0, 0, 90, None, 0, 0, 0, health,
+            );
+            last_color(&list)
+        };
+        assert_eq!(color(10, None), 0xFFFF55, "vanilla's yellow");
+        assert_eq!(color(22, Some(20.0)), 0x00AA00, "dark green above max");
+        assert_eq!(color(19, Some(20.0)), 0x55FF55, "green");
+        assert_eq!(color(14, Some(20.0)), 0xFFFF55, "yellow");
+        assert_eq!(color(10, Some(20.0)), 0xFFAA00, "gold");
+        assert_eq!(color(4, Some(20.0)), 0xFF5555, "red");
+
+        // The overlay passes its reference only while the style asks for it.
+        let draw = |overlay: &mut TabListOverlay| {
+            let mut font = uniform_font();
+            let mut list = DrawList::new();
+            let mut player = row("Alex", 0);
+            player.score = Some(10);
+            overlay.draw(
+                &mut list,
+                &mut font,
+                854,
+                &[player],
+                None,
+                None,
+                Some(&objective),
+                false,
+            );
+            last_color(&list)
+        };
+        let mut overlay = TabListOverlay::new();
+        // No latency column: the score is the last thing drawn.
+        overlay.style.ping = TabPing::Hidden;
+        overlay.set_max_health(20.0);
+        assert_eq!(overlay.health_reference(), None);
+        assert_eq!(draw(&mut overlay), 0xFFFF55, "off: yellow at any health");
+        overlay.style.health_colors = true;
+        assert_eq!(overlay.health_reference(), Some(20.0));
+        assert_eq!(draw(&mut overlay), 0xFFAA00, "10 of 20: gold");
+        overlay.set_max_health(12.0);
+        assert_eq!(draw(&mut overlay), 0x55FF55, "10 of 12: green");
     }
 
     /// `DrawList` is non-indexed: [`DrawList::quad`] pushes two triangles, i.e. six vertices, and
@@ -1437,6 +1547,7 @@ mod tests {
             1_000,
             1_000,
             20,
+            None,
         );
         assert_eq!(
             hearts.vertices().len() / QUAD_VERTICES,
@@ -1461,6 +1572,7 @@ mod tests {
             1_000,
             1_000,
             20,
+            None,
         );
         assert!(dead.is_empty(), "Java's `j > 0` guard draws no 0hp text");
     }
@@ -1485,6 +1597,7 @@ mod tests {
             1_000,
             1_000,
             20,
+            None,
         );
         draw_score(
             &mut DrawList::new(),
@@ -1498,6 +1611,7 @@ mod tests {
             1_000,
             1_050,
             21,
+            None,
         );
         let mut flashing = DrawList::new();
         draw_score(
@@ -1512,6 +1626,7 @@ mod tests {
             1_000,
             1_200,
             24,
+            None,
         );
         assert_eq!(state.displayed_health, 20);
         assert_eq!(

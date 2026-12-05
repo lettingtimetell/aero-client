@@ -6,7 +6,8 @@
 //!
 //! * ([`Client::x3_frame`]): sync, push the tab-list style (a small `Copy`),
 //!   hand the tooltip options to an open container screen while the mod is on, and watch the
-//!   in-game server list (below).
+//!   in-game server list (below). The max health the tab list's health colors compare with is
+//!   handed over where the list is drawn (`Client::draw_tab_list`), only while they are on.
 //! * ([`Client::x3_before_vanilla_hud`]), just before the vanilla HUD
 //!   draw: detach the overlay message and the titles while their mods are on, and fill their
 //!   `HudData` with vanilla's colour/alpha at this frame's partial ticks.
@@ -83,6 +84,7 @@ impl X3State {
                     .clamp(0.0, 1.0),
                 background_color: settings.color("tab_list", "background_color"),
                 row_color: settings.color("tab_list", "row_color"),
+                health_colors: settings.bool("tab_list", mc_mods::mods::tab_list::HEALTH_COLORS),
             }
         } else {
             TabListStyle::VANILLA
@@ -320,6 +322,7 @@ mod tests {
         settings.set_bool("tab_list", "footer", false);
         settings.set_choice("tab_list", "ping", 2);
         settings.set_f32("tab_list", "background_opacity", 40.0);
+        settings.set_bool("tab_list", mc_mods::mods::tab_list::HEALTH_COLORS, true);
         state.sync(&settings);
         assert_eq!(
             state.tab_style,
@@ -328,6 +331,7 @@ mod tests {
                 footer: false,
                 ping: TabPing::Hidden,
                 background: 0.4,
+                health_colors: true,
                 ..TabListStyle::VANILLA
             }
         );

@@ -10,7 +10,7 @@
 //! draws all three.
 //!
 //! The `tab_list` mod's style applies as in 1.8.9: the backdrop and cell colours with their
-//! alpha factor, and the latency as bars, numbers or nothing.
+//! alpha factor, the latency as bars, numbers or nothing, and the scores' health colors.
 
 use super::{
     ping_number_color, ping_number_text, ping_sprite_row, scaled_alpha, TabListOverlay, TabPing,
@@ -25,8 +25,9 @@ use crate::widget::Transform;
 pub struct TabCellV5 {
     /// `ScorePlayerTeam.formatPlayerName(team, name)`.
     pub name: String,
-    /// The list objective's score as drawn (`§e` and the points), when there is a list objective
-    /// and room for it ([`TabGridV5::has_score_room`]).
+    /// The list objective's score as drawn (`§e` and the points, or
+    /// [`super::score_color_code`]'s health color and the points), when there is a list
+    /// objective and room for it ([`TabGridV5::has_score_room`]).
     pub score: Option<String>,
     /// `GuiPlayerInfo.responseTime`, in milliseconds.
     pub ping_ms: i32,
@@ -76,17 +77,23 @@ impl TabGridV5 {
 #[derive(Debug, Clone, Default)]
 pub(super) struct TabCacheV5 {
     key: Option<(u64, u64, u8)>,
+    /// [`TabListOverlay::health_reference`]'s bits when the cells were built: the scores'
+    /// color depends on it.
+    health: Option<u32>,
     cells: Vec<TabCellV5>,
 }
 
 impl TabListOverlay {
     /// Keep the 1.7.10 cells for the inputs named by `key` (the caller's player-list and
-    /// scoreboard revisions, and the maximum player count): `build` runs only when `key` changed
-    /// since the last call, so an unchanged list costs no formatting.
+    /// scoreboard revisions, and the maximum player count) and for the scores' color
+    /// ([`Self::health_reference`], which `build` colors the scores with): `build` runs only
+    /// when one of them changed since the last call, so an unchanged list costs no formatting.
     pub fn refresh_v5(&mut self, key: (u64, u64, u8), build: impl FnOnce() -> Vec<TabCellV5>) {
-        if self.v5.key != Some(key) {
+        let health = self.health_reference().map(f32::to_bits);
+        if self.v5.key != Some(key) || self.v5.health != health {
             self.v5.cells = build();
             self.v5.key = Some(key);
+            self.v5.health = health;
         }
     }
 

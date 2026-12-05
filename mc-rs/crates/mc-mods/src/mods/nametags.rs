@@ -24,6 +24,13 @@
 //! hides it; an invisible or ridden mob gets none). Players already show their names and their
 //! team rules stay the server's; armor stands keep their own CustomNameVisible rule, so server
 //! holograms neither change nor double. The client half is `app/mods/w18_fb.rs`.
+//!
+//! **Color scores by health** ([`HEALTH_COLORS`], off by default). The score line vanilla draws
+//! under a player's name within ten blocks (the scoreboard's below-name objective) gets the
+//! color for its share of that player's max health in front of the points
+//! (`mc_ui::modvisual::health_color_code`) and a `§r` after them: only the points are
+//! colored, and the objective's name is drawn as vanilla draws it. The client half is
+//! `X6State::below_name_scores` in `app/mods/x6_entities.rs`.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -32,7 +39,10 @@ use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue
 /// rename it.
 pub const ALWAYS_MOB_NAMES: &str = "always_mob_names";
 
-static OPTIONS: [OptionDescriptor; 5] = [
+/// "Color scores by health"'s option id. A settings-file key: never rename it.
+pub const HEALTH_COLORS: &str = "health_colors";
+
+static OPTIONS: [OptionDescriptor; 6] = [
     OptionDescriptor {
         id: "text_shadow",
         label: "Text shadow",
@@ -56,6 +66,15 @@ static OPTIONS: [OptionDescriptor; 5] = [
         default: OptionValue::Bool(false),
         description: "Show every named mob's nametag like a player's, without aiming at it. \
                       Players and holograms are unchanged.",
+    },
+    OptionDescriptor {
+        id: HEALTH_COLORS,
+        label: "Color scores by health",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(false),
+        description: "The number under a player's name takes a color by how it compares with \
+                      that player's max health: dark green above it, then green, yellow, gold \
+                      and red. Any number is colored; the text after it is unchanged.",
     },
     OptionDescriptor {
         id: "background",
@@ -98,8 +117,8 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "nametags",
     name: "Nametags",
     category: Category::Players,
-    description: "Text shadow, your own nametag in third person, named mobs, background opacity \
-                  and size.",
+    description: "Text shadow, your own nametag in third person, named mobs, health colors, \
+                  background opacity and size.",
     default_enabled: false,
     options: &OPTIONS,
     hud_elements: &[],

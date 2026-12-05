@@ -2332,7 +2332,9 @@ pub struct Client {
     /// `EntityWither.field_82221_e` / `field_82220_d`, keyed by network entity id.
     wither_heads: HashMap<i32, WitherHeadState>,
     /// Remote `generic.maxHealth` values from S20. A Wither constructor starts at 300, so that
-    /// is the fallback until the server's property packet arrives.
+    /// is the fallback until the server's property packet arrives. Nametags' "Color scores by
+    /// health" reads a player's here (`mods::x6_entities::below_name_max_health`, 20 until one
+    /// arrives).
     wither_max_health: HashMap<i32, f32>,
     /// Complete per-entity max-health snapshots. UUID identity is retained so each S20 can
     /// atomically replace/remove modifiers and malformed duplicates leave prior state intact.
@@ -21239,19 +21241,17 @@ impl Client {
             });
         }
 
-        let scores: Vec<Option<String>> = match &mut self.session {
-            Some(session) => {
-                let board = &mut session.state_mut().scoreboard;
-                plates
-                    .iter()
-                    .map(|(_, _, distance_sq, _, _, _, player, _)| match player {
-                        Some(name) if *distance_sq < 100.0 => board.below_name_line(name),
-                        _ => None,
-                    })
-                    .collect()
-            }
-            None => plates.iter().map(|_| None).collect(),
-        };
+        // Each label's line, vanilla's or (Nametags' "Color scores by health") with the points
+        // colored by that player's max health (`mods/x6_entities.rs`).
+        let scores = self.x6.below_name_scores(
+            self.session.as_mut(),
+            &self.wither_max_health,
+            plates
+                .iter()
+                .map(|(_, _, distance_sq, _, _, _, player, key)| {
+                    (player.as_deref(), *distance_sq, *key)
+                }),
+        );
         // Attribution only (a no-op unless `MC_PROFILE` is set); runs to the end.
         mc_core::profile_scope!("client.labels");
         self.nameplate_cache.begin_frame();
@@ -22990,6 +22990,14 @@ impl Client {
         self.tab_list.update_with_counter(show, now_ms, self.tick);
         if !show {
             return;
+        }
+        // The `tab_list` mod's health colors compare every row's score with your own max
+        // health. Nothing to hand over while they are off.
+        if self.tab_list.style.health_colors {
+            if let Some(session) = &self.session {
+                self.tab_list
+                    .set_max_health(session.state().local.max_health);
+            }
         }
         // A 1.7.10 session's grid (`app/ui_v5.rs`).
         if self.draw_tab_list_v5(d, ctx) {
@@ -44257,10 +44265,12 @@ mod tests {
         let (below_name, _) = below_name
             .split_once("render.nameplates.with(|phase| phase.finish(gpu));")
             .expect("below-name block ends before nameplate phase finish");
+        // The line itself (the ten-block cut, vanilla's line or the colored one) is
+        // `X6State::below_name_scores`, which `mods::x6_entities`' tests drive directly.
         assert!(
-            below_name
-                .contains("Some(name) if *distance_sq < 100.0 => board.below_name_line(name)"),
-            "the live caller must request the Java <100 block score line"
+            below_name.contains("self.x6.below_name_scores(")
+                && below_name.contains("(player.as_deref(), *distance_sq, *key)"),
+            "the live caller must request each label's line with its own distance and key"
         );
         assert!(
             below_name.contains("score: score.as_deref(),"),
