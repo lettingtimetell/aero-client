@@ -77,7 +77,7 @@ impl TabGridV5 {
 const ICON_WIDTH: i32 = 10;
 
 /// java17's room rule for a score whose right edge is `score_right` pixels into the cell:
-/// `k4 - j4 > 5`, with `j4` five pixels past the name.
+/// `var28 - var27 > 5` (`GuiIngame.java:434`), with `var27` five pixels past the name.
 const fn score_has_room(score_right: i32, name_width: i32) -> bool {
     score_right - (name_width + 5) > 5
 }
@@ -136,7 +136,8 @@ impl TabListOverlay {
         let icons = UiTexture::icons();
         // The latency's column, right to left from the icon's right edge (`latency_right`
         // pixels into the cell): the icon's 10 pixels, or the widest latency number when that
-        // is wider. The scores keep java17's 5-pixel gap before it (`k4 = l1 + j3 - 12 - 5`).
+        // is wider. The scores keep java17's 5-pixel gap before it
+        // (`var28 = var22 + var46 - 12 - 5`, `GuiIngame.java:432`).
         let latency_right = grid.column_width - 2;
         let latency_width = match style.ping {
             TabPing::Numbers => cells
