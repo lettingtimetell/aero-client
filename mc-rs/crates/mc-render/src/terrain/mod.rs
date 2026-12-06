@@ -61,6 +61,8 @@ pub mod fixture;
 pub mod fluid;
 pub mod frustum;
 pub mod jobs;
+// The Build Height mod's darkened layers.
+pub mod layer_shade;
 pub mod light;
 pub mod mesher;
 pub mod overlay;
@@ -82,6 +84,7 @@ pub use cull::{
 pub use cull_face::{should_side_be_rendered, MeshSettings};
 pub use frustum::Frustum;
 pub use jobs::{mesh_worker_panics, MeshQueue};
+pub use layer_shade::LayerShade;
 pub use mesher::{
     block_meshing_panic_is_being_wrapped, mesh_section, mesh_section_with, BlockMeshingPanic,
     ChunkMesh,

@@ -52,6 +52,13 @@ pub(crate) fn panic_is_being_contained() -> bool {
     CONTAINING_PANIC.with(Cell::get)
 }
 
+/// Marks the current thread as one whose panics the hub contains, like the worker's: a backend's
+/// own helper thread (the D-Bus reader on Linux), which catches its panics itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn contain_panics_on_this_thread() {
+    CONTAINING_PANIC.with(|flag| flag.set(true));
+}
+
 /// What hub handles and OS event callbacks send to the worker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Msg {
@@ -88,6 +95,13 @@ impl Waker {
             queued: Arc::new(AtomicBool::new(false)),
         };
         (waker, receiver)
+    }
+
+    /// Lets the next wake through, as the worker does when it handles one (for a test that
+    /// drives a backend without a worker).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn rearm(&self) {
+        self.queued.store(false, Ordering::Release);
     }
 }
 

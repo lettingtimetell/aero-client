@@ -12,7 +12,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::helper::Hooks;
 use crate::install::{
-    InstallMarker, InstallPaths, APP_DIR, EXE_NAME, LAUNCHER_CMD, LAUNCHER_EXE, MARKER_FILE,
+    InstallMarker, InstallPaths, Platform, APP_DIR, DESKTOP_ENTRY_INSTALLER,
+    DESKTOP_ENTRY_TEMPLATE, LAUNCHER_CMD, LAUNCHER_EXE, LAUNCHER_SCRIPT, MARKER_FILE,
 };
 use crate::net::HttpPolicy;
 use crate::service::{ServiceConfig, Status, Updater};
@@ -21,36 +22,58 @@ use crate::version::Version;
 
 // ---- fixtures -----------------------------------------------------------------------------
 
-/// A fake portable install of `version` in `dir`: `Aero Client\app\{mc-client.exe,
-/// aero-install.json}`, `Aero Client.exe`, `Play Aero Client.cmd` and `README.txt`, each naming
-/// the version.
+/// A fake portable install of `version` in `dir`, laid out as the Windows package:
+/// `Aero Client\app\{mc-client.exe, aero-install.json}`, `Aero Client.exe`, `Play Aero
+/// Client.cmd` and `README.txt`, each naming the version.
 pub(crate) fn fake_install(dir: &Path, version: &str) -> InstallPaths {
+    fake_install_for(dir, version, Platform::WindowsX64)
+}
+
+/// [`fake_install`] with `platform`'s files. The Linux package: `app/{mc-client,
+/// aero-install.json}`, `aero-client` (its text `starter <version>`, like the Windows starter),
+/// `install-desktop-entry.sh`, `aero-client.desktop` and `README.txt`.
+pub(crate) fn fake_install_for(dir: &Path, version: &str, platform: Platform) -> InstallPaths {
     let root = dir.join("Aero Client");
-    write_package_files(&root, version);
+    write_package_files(&root, version, platform);
     InstallPaths::at_root(&root).unwrap()
 }
 
-fn write_package_files(root: &Path, version: &str) {
+fn write_package_files(root: &Path, version: &str, platform: Platform) {
     let app = root.join(APP_DIR);
     std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(app.join(EXE_NAME), format!("exe {version}")).unwrap();
-    std::fs::write(app.join(MARKER_FILE), InstallMarker::new(version).to_json()).unwrap();
-    std::fs::write(root.join(LAUNCHER_EXE), format!("starter {version}")).unwrap();
-    std::fs::write(root.join(LAUNCHER_CMD), format!("@rem cmd {version}")).unwrap();
+    std::fs::write(app.join(platform.exe_name()), format!("exe {version}")).unwrap();
+    std::fs::write(
+        app.join(MARKER_FILE),
+        InstallMarker::for_platform(version, platform).to_json(),
+    )
+    .unwrap();
+    match platform {
+        Platform::WindowsX64 => {
+            std::fs::write(root.join(LAUNCHER_EXE), format!("starter {version}")).unwrap();
+            std::fs::write(root.join(LAUNCHER_CMD), format!("@rem cmd {version}")).unwrap();
+        }
+        Platform::LinuxX86_64 => {
+            std::fs::write(root.join(LAUNCHER_SCRIPT), format!("starter {version}")).unwrap();
+            for name in [DESKTOP_ENTRY_INSTALLER, DESKTOP_ENTRY_TEMPLATE] {
+                std::fs::write(root.join(name), format!("{name} {version}")).unwrap();
+            }
+        }
+    }
     std::fs::write(root.join("README.txt"), format!("readme {version}")).unwrap();
 }
 
-/// A staged release of `version` in `paths`' staging folder; returns its `Aero Client` folder.
+/// A staged release of `version` in `paths`' staging folder, with `paths`' platform's files;
+/// returns its `Aero Client` folder.
 pub(crate) fn fake_staged(paths: &InstallPaths, version: &str) -> PathBuf {
     let root = paths.staged_root(version);
-    write_package_files(&root, version);
+    write_package_files(&root, version, paths.platform);
     root
 }
 
 /// [`fake_staged`], recorded in the state as staged (with its exe's hash).
 pub(crate) fn fake_staged_recorded(paths: &InstallPaths, version: &str) -> PathBuf {
     let root = fake_staged(paths, version);
-    let exe_sha256 = crate::verify::sha256_file(&root.join(APP_DIR).join(EXE_NAME)).unwrap();
+    let exe_sha256 = crate::verify::sha256_file(&paths.staged_exe(version)).unwrap();
     state::update(paths, |state| {
         state.staged = Some(StagedUpdate {
             version: version.to_owned(),
@@ -100,9 +123,9 @@ pub(crate) fn write_zip(items: &[ZipItem]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-/// The release zip of `version` as the packaging script lays it out, plus `extra`.
+/// The Windows release zip of `version` as the packaging script lays it out, plus `extra`.
 pub(crate) fn package_zip(version: &str, extra: &[ZipItem]) -> Vec<u8> {
-    let marker = InstallMarker::new(version).to_json();
+    let marker = InstallMarker::for_platform(version, Platform::WindowsX64).to_json();
     let mut items = vec![
         ZipItem::file(
             "Aero Client/Aero Client.exe",
@@ -125,6 +148,164 @@ pub(crate) fn package_zip(version: &str, extra: &[ZipItem]) -> Vec<u8> {
     ];
     items.extend(extra.iter().cloned());
     write_zip(&items)
+}
+
+/// One tar entry for [`tar_bytes`] and [`write_tar_gz`].
+#[derive(Clone)]
+pub(crate) enum TarItem {
+    /// A regular file with its permission bits.
+    File(String, Vec<u8>, u32),
+    /// A folder (`0755`).
+    Dir(String),
+    /// An entry of another type (the typeflag) with a link target and no data.
+    Other(String, u8, String),
+    /// A GNU long-name record (`L`) for the next entry.
+    LongName(String),
+    /// A pax header (`x`) for the next entry.
+    Pax(Vec<(String, String)>),
+    /// A pax global header (`g`).
+    Global(Vec<(String, String)>),
+}
+
+fn octal_field(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let text = format!("{value:0width$o}");
+    field[..width].copy_from_slice(text.as_bytes());
+    field[width] = 0;
+}
+
+/// A tar header with its checksum: GNU tar's magic with `gnu`, else POSIX ustar's.
+pub(crate) fn tar_header(
+    name: &str,
+    size: u64,
+    mode: u32,
+    typeflag: u8,
+    link: &str,
+    gnu: bool,
+) -> [u8; 512] {
+    let mut header = [0_u8; 512];
+    let name = name.as_bytes();
+    header[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+    octal_field(&mut header[100..108], u64::from(mode));
+    octal_field(&mut header[108..116], 0);
+    octal_field(&mut header[116..124], 0);
+    octal_field(&mut header[124..136], size);
+    octal_field(&mut header[136..148], 1_700_000_000);
+    header[156] = typeflag;
+    let link = link.as_bytes();
+    header[157..157 + link.len().min(100)].copy_from_slice(&link[..link.len().min(100)]);
+    if gnu {
+        header[257..265].copy_from_slice(b"ustar  \0");
+    } else {
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+    }
+    header[265..269].copy_from_slice(b"root");
+    header[297..301].copy_from_slice(b"root");
+    with_checksum(header)
+}
+
+/// `header` with its checksum field computed again.
+pub(crate) fn with_checksum(mut header: [u8; 512]) -> [u8; 512] {
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    header
+}
+
+/// One pax record, `"<length> <key>=<value>\n"`, its length counting itself.
+pub(crate) fn pax_record(key: &str, value: &str) -> String {
+    let body = format!(" {key}={value}\n");
+    let mut digits = 1;
+    loop {
+        let length = digits + body.len();
+        if length.to_string().len() == digits {
+            return format!("{length}{body}");
+        }
+        digits += 1;
+    }
+}
+
+/// The tar stream of `items`: each header and its data padded to 512 bytes, the end marker,
+/// then zeros to a 10 KiB record, as GNU tar writes it.
+pub(crate) fn tar_bytes(items: &[TarItem], gnu: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut push = |header: [u8; 512], data: &[u8]| {
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    };
+    for item in items {
+        match item {
+            TarItem::File(name, data, mode) => push(
+                tar_header(name, data.len() as u64, *mode, b'0', "", gnu),
+                data,
+            ),
+            TarItem::Dir(name) => push(tar_header(name, 0, 0o755, b'5', "", gnu), &[]),
+            TarItem::Other(name, typeflag, link) => {
+                push(tar_header(name, 0, 0o644, *typeflag, link, gnu), &[]);
+            }
+            TarItem::LongName(name) => {
+                let mut data = name.as_bytes().to_vec();
+                data.push(0);
+                let header = tar_header("././@LongLink", data.len() as u64, 0o644, b'L', "", true);
+                push(header, &data);
+            }
+            TarItem::Pax(records) | TarItem::Global(records) => {
+                let data: String = records.iter().map(|(k, v)| pax_record(k, v)).collect();
+                let typeflag = if matches!(item, TarItem::Pax(_)) {
+                    b'x'
+                } else {
+                    b'g'
+                };
+                let header = tar_header("PaxHeader", data.len() as u64, 0o644, typeflag, "", gnu);
+                push(header, data.as_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(&[0; 1024]);
+    out.resize(out.len().div_ceil(10_240) * 10_240, 0);
+    out
+}
+
+/// [`tar_bytes`], gzip-compressed.
+pub(crate) fn write_tar_gz(items: &[TarItem], gnu: bool) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&tar_bytes(items, gnu)).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// The Linux release archive of `version` as `packaging/linux/build-aero.sh` lays it out (GNU
+/// tar's layout, one folder named after the release), each file naming the version, plus
+/// `extra`.
+pub(crate) fn package_tar_gz(version: &str, extra: &[TarItem]) -> Vec<u8> {
+    let top = format!("Aero-Client-{version}-linux-x86_64");
+    let marker = InstallMarker::for_platform(version, Platform::LinuxX86_64).to_json();
+    let file = |path: &str, text: String, mode: u32| {
+        TarItem::File(format!("{top}/{path}"), text.into_bytes(), mode)
+    };
+    let mut items = vec![
+        TarItem::Dir(format!("{top}/")),
+        file("README.txt", format!("readme {version}"), 0o644),
+        file("aero-client", format!("starter {version}"), 0o755),
+        file(
+            "aero-client.desktop",
+            format!("aero-client.desktop {version}"),
+            0o644,
+        ),
+        TarItem::Dir(format!("{top}/app/")),
+        file("app/aero-install.json", marker, 0o644),
+        TarItem::Dir(format!("{top}/app/licenses/")),
+        file("app/licenses/NOTICE.txt", "notice".to_owned(), 0o644),
+        file("app/mc-client", format!("exe {version}"), 0o755),
+        file(
+            "install-desktop-entry.sh",
+            format!("install-desktop-entry.sh {version}"),
+            0o755,
+        ),
+    ];
+    items.extend(extra.iter().cloned());
+    write_tar_gz(&items, true)
 }
 
 /// Processes and time for [`crate::helper::apply`], scripted: the old client has exited (unless
@@ -279,7 +460,7 @@ async fn settle(updater: &Updater, count: u64) -> Status {
 }
 
 fn exe_in_staging(paths: &InstallPaths) -> String {
-    std::fs::read_to_string(paths.staged_root("0.2.0").join(APP_DIR).join(EXE_NAME)).unwrap()
+    std::fs::read_to_string(paths.staged_exe("0.2.0")).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -648,11 +829,12 @@ async fn the_check_honours_the_interval_and_quiet_answers() {
             .as_bytes(),
     )
     .unwrap();
-    let info = crate::github::choose_release(
+    let info = crate::github::choose_release_for(
         &release,
         &Version::new(0, 1, 0),
         &HttpPolicy::loopback(&server.uri()),
         false,
+        paths.platform,
     )
     .unwrap();
     state::update(&paths, |state| {
@@ -830,4 +1012,174 @@ async fn a_rolled_back_update_is_reported_once() {
             offered_again: true,
         }
     );
+}
+
+// ---- the Linux archive ----------------------------------------------------------------------
+
+const TAR_NAME: &str = "Aero-Client-0.2.0-linux-x86_64.tar.gz";
+
+/// An asset of `name` and `bytes` served at `/dl/<name>`, with GitHub's digest.
+fn asset(server: &MockServer, name: &str, bytes: &[u8]) -> Value {
+    json!({
+        "name": name,
+        "size": bytes.len(),
+        "browser_download_url": format!("{}/dl/{name}", server.uri()),
+        "digest": format!("sha256:{}", sha256(bytes)),
+        "state": "uploaded"
+    })
+}
+
+/// Release 0.2.0 with `assets`.
+fn release_with(assets: Vec<Value>) -> Value {
+    json!({
+        "tag_name": "v0.2.0",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/o/r/releases/tag/v0.2.0",
+        "assets": assets
+    })
+}
+
+fn sign(key: &ring::signature::Ed25519KeyPair, asset: &str, bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let message = crate::verify::signed_message(asset, "0.2.0", &sha256(bytes));
+    base64::engine::general_purpose::STANDARD.encode(key.sign(message.as_bytes()).as_ref())
+}
+
+/// A Linux install takes the Linux archive of a release that has both platforms' files: it
+/// downloads it, checks its SHA-256 and signature, and stages it with its permissions; the
+/// Windows zip is never fetched. A signature made for the zip never passes for the archive (the
+/// signed text names the asset).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linux_install_takes_only_the_linux_archive_and_checks_its_signature() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let key = Ed25519KeyPair::from_seed_unchecked(&[9_u8; 32]).unwrap();
+    let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+    let zip = package_zip("0.2.0", &[]);
+    let tar = package_tar_gz("0.2.0", &[]);
+    for (case, tar_signature, expect_ready) in [
+        ("signed for the archive", sign(&key, TAR_NAME, &tar), true),
+        ("the zip's signature", sign(&key, ZIP_NAME, &tar), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fake_install_for(dir.path(), "0.1.0", Platform::LinuxX86_64);
+        let server = MockServer::start().await;
+        let zip_signature = sign(&key, ZIP_NAME, &zip);
+        let assets = vec![
+            asset(&server, ZIP_NAME, &zip),
+            asset(
+                &server,
+                &format!("{ZIP_NAME}.sig"),
+                zip_signature.as_bytes(),
+            ),
+            asset(&server, TAR_NAME, &tar),
+            asset(
+                &server,
+                &format!("{TAR_NAME}.sig"),
+                tar_signature.as_bytes(),
+            ),
+        ];
+        serve_release(&server, &release_with(assets)).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{ZIP_NAME}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip.clone()))
+            .expect(0)
+            .mount(&server)
+            .await;
+        serve(
+            &server,
+            &format!("/dl/{TAR_NAME}"),
+            ResponseTemplate::new(200).set_body_bytes(tar.clone()),
+        )
+        .await;
+        serve(
+            &server,
+            &format!("/dl/{TAR_NAME}.sig"),
+            ResponseTemplate::new(200).set_body_string(tar_signature.clone()),
+        )
+        .await;
+        let updater = Updater::start(paths.clone(), config(&server, Some(public))).unwrap();
+        updater.check();
+        assert!(
+            matches!(settle(&updater, 2).await, Status::Available { .. }),
+            "{case}"
+        );
+        assert_eq!(
+            state::read(&paths)
+                .known_release
+                .map(|release| release.zip.name),
+            Some(TAR_NAME.to_owned()),
+            "{case}"
+        );
+        updater.download();
+        let status = settle(&updater, 3).await;
+        if expect_ready {
+            assert!(matches!(status, Status::Ready { .. }), "{case}: {status:?}");
+            assert_eq!(exe_in_staging(&paths), "exe 0.2.0");
+            assert_eq!(
+                state::read(&paths).staged.map(|staged| staged.zip_sha256),
+                Some(sha256(&tar))
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(paths.staged_exe("0.2.0"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_ne!(mode & 0o100, 0, "the staged client is executable");
+            }
+        } else {
+            assert_eq!(
+                status,
+                failed("The download isn't signed by Aero Client, so it wasn't used."),
+                "{case}"
+            );
+            assert!(!paths.staging_root().exists(), "{case}: nothing staged");
+        }
+        drop(updater);
+        server.verify().await;
+    }
+}
+
+/// Until a release carries this platform's file, the check finds nothing to offer and says
+/// nothing (no card, no error): a Linux install facing a release with only the Windows zip, and
+/// a Windows install facing one with only the Linux archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_without_this_platforms_file_is_quietly_not_offered() {
+    let zip = package_zip("0.2.0", &[]);
+    let tar = package_tar_gz("0.2.0", &[]);
+    for (platform, name, bytes) in [
+        (Platform::LinuxX86_64, ZIP_NAME, &zip),
+        (Platform::WindowsX64, TAR_NAME, &tar),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fake_install_for(dir.path(), "0.1.0", platform);
+        let server = MockServer::start().await;
+        let assets = vec![
+            asset(&server, name, bytes),
+            asset(&server, &format!("{name}.sig"), b"c2lnbmF0dXJl"),
+        ];
+        serve_release(&server, &release_with(assets)).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
+        updater.check();
+        assert_eq!(settle(&updater, 2).await, Status::Idle, "{platform:?}");
+        updater.download();
+        assert_eq!(settle(&updater, 3).await, Status::Idle, "{platform:?}");
+        let state = state::read(&paths);
+        assert_eq!(state.known_release, None, "{platform:?}");
+        assert!(
+            state.last_check_unix.is_some(),
+            "{platform:?}: the check counts"
+        );
+        assert!(!paths.download_dir().exists(), "{platform:?}");
+        drop(updater);
+        server.verify().await;
+    }
 }

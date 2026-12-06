@@ -774,7 +774,6 @@ fn title_screens_sweep() {
         ("chat", Action::OpenOptionsPage(OptionsPage::Chat)),
         ("language", Action::OpenOptionsPage(OptionsPage::Language)),
         ("packs", Action::OpenOptionsPage(OptionsPage::ResourcePacks)),
-        ("snooper", Action::OpenOptionsPage(OptionsPage::Snooper)),
         (
             "skin",
             Action::OpenOptionsPage(OptionsPage::SkinCustomisation),

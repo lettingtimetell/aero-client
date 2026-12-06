@@ -3,14 +3,16 @@
 //! * **Live warnings,** shown only while they are true, under a mod's header: "Does nothing
 //!   right now: Mipmap Levels is Off in Video Settings", "Does nothing while MSAA is on". They
 //!   read the client's `options.txt` settings ([`super::MenuGame::options`]); without them (tests,
-//!   harnesses) none shows.
+//!   harnesses) none shows. A switch the window system makes pointless (Raw Mouse Input and
+//!   Borderless Fullscreen on Wayland) gets its note the same way
+//!   ([`super::MenuGame::window_system`]).
 //! * **The shared HUD style's STYLE block** (decision D5, `mc_mods::hud_style`): a readout's STYLE
 //!   heading gets a "HUD style / Custom" choice. On the HUD style its rows edit the shared style
 //!   (every readout on it changes together) and fold away behind a summary line, so up to 39
 //!   repeated settings disappear from view; on Custom they are its own, as before.
 
 use mc_mods::{hud_style, presets, ModSettings, OptionValue};
-use mc_render::GameSettings;
+use mc_render::{GameSettings, WindowSystem};
 
 use super::keybinds::draw_warn_mark;
 use super::layout::Area;
@@ -80,6 +82,28 @@ pub(super) fn live_warning(id: &str, options: &GameSettings) -> Option<String> {
     }
 }
 
+/// What mod `id`'s switch cannot do on the window system the game runs on, if anything. On
+/// Wayland no program moves the pointer, which Raw Mouse Input off needs (`mc_render`'s
+/// `WindowSystem::moves_pointer`), and there is no exclusive fullscreen.
+#[must_use]
+pub(super) fn window_system_warning(
+    id: &str,
+    system: Option<WindowSystem>,
+) -> Option<&'static str> {
+    match (id, system?) {
+        ("raw_input", WindowSystem::Wayland) => Some(
+            "On Wayland mouse look always reads the mouse directly, as with this switch on: \
+             Wayland lets no game move the pointer, which Off needs. The switch changes nothing \
+             here.",
+        ),
+        ("borderless_fullscreen", WindowSystem::Wayland) => Some(
+            "Wayland has no exclusive fullscreen: fullscreen is always a borderless window here, \
+             whatever this switch says.",
+        ),
+        _ => None,
+    }
+}
+
 /// "White text, shadow, dark box": the shared style in words.
 fn style_summary(settings: &ModSettings) -> String {
     let flag = |id: &str| matches!(settings.hud_style_value(id), Some(OptionValue::Bool(true)));
@@ -107,13 +131,17 @@ impl ModMenuScreen {
         area: &Area,
         y: f32,
     ) -> f32 {
-        let Some(options) = env.game.options else {
-            return y;
-        };
         let Some(descriptor) = env.settings.catalog().get(m) else {
             return y;
         };
-        let Some(text) = live_warning(descriptor.id, options) else {
+        let text = env
+            .game
+            .options
+            .and_then(|options| live_warning(descriptor.id, options))
+            .or_else(|| {
+                window_system_warning(descriptor.id, env.game.window_system).map(str::to_owned)
+            });
+        let Some(text) = text else {
             return y;
         };
         let s = area.s;
@@ -440,5 +468,33 @@ mod tests {
         options.clouds = 0;
         assert!(live_warning("volumetric_clouds", &options).is_some());
         assert_eq!(live_warning("fps", &options), None);
+    }
+
+    /// On Wayland no program moves the pointer and there is no exclusive fullscreen, so Raw
+    /// Mouse Input's and Borderless Fullscreen's switches change nothing there, and their notes
+    /// say so; nowhere else does either note show.
+    #[test]
+    fn window_system_notes_show_only_where_the_switch_does_nothing() {
+        use WindowSystem::{MacOs, Other, Wayland, Windows, X11};
+        let raw = window_system_warning("raw_input", Some(Wayland)).expect("a note");
+        assert!(raw.contains("Wayland") && raw.contains("directly"), "{raw}");
+        let borderless =
+            window_system_warning("borderless_fullscreen", Some(Wayland)).expect("a note");
+        assert!(
+            borderless.contains("Wayland") && borderless.contains("borderless"),
+            "{borderless}"
+        );
+        for id in ["fps", "zoom", "toggle_sprint", "background_fps"] {
+            assert_eq!(window_system_warning(id, Some(Wayland)), None, "{id}");
+        }
+        for system in [Some(Windows), Some(X11), Some(MacOs), Some(Other), None] {
+            for id in ["raw_input", "borderless_fullscreen"] {
+                assert_eq!(
+                    window_system_warning(id, system),
+                    None,
+                    "{id} on {system:?}"
+                );
+            }
+        }
     }
 }

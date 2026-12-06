@@ -18,6 +18,15 @@
 //!     helper\                 the copy of the old client that applies an update
 //!     update.log              the helper's log
 //! ```
+//!
+//! # Linux
+//!
+//! The Linux archive (`packaging/linux/build-aero.sh`) has the same layout in the folder it
+//! unpacks to (`Aero-Client-<version>-linux-x86_64`, a name an update keeps): `app/mc-client`
+//! beside the marker, and next to `app/` the launcher script `aero-client`, the menu entry's
+//! installer and template, and the readme ([`Platform::root_files`]). The helper's copy is
+//! `update/helper/aero-update-helper`. The marker names the platform (`linux-x86_64`), so a
+//! Linux client never installs the Windows zip and a Windows client never the Linux archive.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -25,11 +34,12 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::error::UpdateError;
+use crate::version::Version;
 
 /// The folder that holds the client inside a portable install.
 pub const APP_DIR: &str = "app";
-/// The client's file name.
-pub const EXE_NAME: &str = "mc-client.exe";
+/// The client's file name (this build's platform: [`Platform::exe_name`]).
+pub const EXE_NAME: &str = Platform::CURRENT.exe_name();
 /// The packaging marker's file name, in `app\`.
 pub const MARKER_FILE: &str = "aero-install.json";
 /// What the player starts, next to `app\`: the windowless starter (`mc-shell`'s
@@ -37,14 +47,107 @@ pub const MARKER_FILE: &str = "aero-install.json";
 pub const LAUNCHER_EXE: &str = "Aero Client.exe";
 /// The older way to start the client, next to `app\` (it starts `app\mc-client.exe` too).
 pub const LAUNCHER_CMD: &str = "Play Aero Client.cmd";
+/// Linux: what the player and the menu entry start, next to `app/`: a script that starts
+/// `app/mc-client`.
+pub const LAUNCHER_SCRIPT: &str = "aero-client";
+/// Linux: the script that adds the menu entry, next to `app/`.
+pub const DESKTOP_ENTRY_INSTALLER: &str = "install-desktop-entry.sh";
+/// Linux: the menu entry's template, next to `app/`.
+pub const DESKTOP_ENTRY_TEMPLATE: &str = "aero-client.desktop";
 /// The updater's folder, next to `app\`.
 pub const UPDATE_DIR: &str = "update";
 /// The marker format this build reads and the packaging script writes.
 pub const MARKER_FORMAT: u32 = 1;
-/// The only platform packaged today.
-pub const PLATFORM: &str = "windows-x64";
+/// This build's platform's name in the marker ([`Platform::name`]).
+pub const PLATFORM: &str = Platform::CURRENT.name();
 /// The largest marker read.
 const MAX_MARKER_BYTES: u64 = 4096;
+
+/// A platform Aero Client is packaged for: the name its marker and its release asset carry, and
+/// the files its package has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Platform {
+    /// The Windows zip (`package-aero-client.ps1`): `Aero Client\app\mc-client.exe`.
+    WindowsX64,
+    /// The Linux archive (`packaging/linux/build-aero.sh`): `app/mc-client` in the archive's
+    /// folder.
+    LinuxX86_64,
+}
+
+impl Platform {
+    /// Every packaged platform.
+    pub const ALL: [Platform; 2] = [Platform::WindowsX64, Platform::LinuxX86_64];
+
+    /// The package this build updates itself from: the Linux archive on Linux, the Windows zip
+    /// everywhere else (only Windows and x86-64 Linux builds look for an install at all:
+    /// [`InstallPaths::detect`]).
+    pub const CURRENT: Platform = if cfg!(target_os = "linux") {
+        Platform::LinuxX86_64
+    } else {
+        Platform::WindowsX64
+    };
+
+    /// Its name in the marker and in the release asset's name: `windows-x64`, `linux-x86_64`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Platform::WindowsX64 => "windows-x64",
+            Platform::LinuxX86_64 => "linux-x86_64",
+        }
+    }
+
+    /// The platform a marker's `platform` names (`None` for any other text).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Platform> {
+        Platform::ALL
+            .into_iter()
+            .find(|platform| platform.name() == name)
+    }
+
+    /// The client's file name in `app`.
+    #[must_use]
+    pub const fn exe_name(self) -> &'static str {
+        match self {
+            Platform::WindowsX64 => "mc-client.exe",
+            Platform::LinuxX86_64 => "mc-client",
+        }
+    }
+
+    /// The file name of the helper's copy of the client, in `update/helper`.
+    #[must_use]
+    pub const fn helper_name(self) -> &'static str {
+        match self {
+            Platform::WindowsX64 => "aero-update-helper.exe",
+            Platform::LinuxX86_64 => "aero-update-helper",
+        }
+    }
+
+    /// The files next to `app` that an update replaces when its release has them: the starter,
+    /// the older `.cmd` and the readme on Windows; the launcher script, the menu entry's
+    /// installer and template, and the readme on Linux.
+    #[must_use]
+    pub const fn root_files(self) -> &'static [&'static str] {
+        match self {
+            Platform::WindowsX64 => &[LAUNCHER_EXE, LAUNCHER_CMD, "README.txt"],
+            Platform::LinuxX86_64 => &[
+                LAUNCHER_SCRIPT,
+                DESKTOP_ENTRY_INSTALLER,
+                DESKTOP_ENTRY_TEMPLATE,
+                "README.txt",
+            ],
+        }
+    }
+
+    /// The release asset's name for `version`: `Aero-Client-0.2.0-windows-x64.zip`,
+    /// `Aero-Client-0.2.0-linux-x86_64.tar.gz`.
+    #[must_use]
+    pub fn asset_name(self, version: &Version) -> String {
+        match self {
+            Platform::WindowsX64 => format!("Aero-Client-{version}-{}.zip", self.name()),
+            Platform::LinuxX86_64 => format!("Aero-Client-{version}-{}.tar.gz", self.name()),
+        }
+    }
+}
 
 /// `app\aero-install.json`: written by the packaging script, so only a packaged portable build
 /// has it.
@@ -60,24 +163,48 @@ pub struct InstallMarker {
     pub product: String,
     /// The packaged version.
     pub version: String,
-    /// [`PLATFORM`].
+    /// [`Platform::name`]: `windows-x64`, `linux-x86_64`.
     pub platform: String,
 }
 
 impl InstallMarker {
-    /// The marker for a package of `version`.
+    /// The marker for a package of `version` for this build's platform.
     #[must_use]
     pub fn new(version: &str) -> InstallMarker {
+        InstallMarker::for_platform(version, Platform::CURRENT)
+    }
+
+    /// The marker for a package of `version` for `platform`.
+    #[must_use]
+    pub fn for_platform(version: &str, platform: Platform) -> InstallMarker {
         InstallMarker {
             format: MARKER_FORMAT,
             product: crate::PRODUCT.to_owned(),
             version: version.to_owned(),
-            platform: PLATFORM.to_owned(),
+            platform: platform.name().to_owned(),
         }
     }
 
-    /// Read and check a marker file: this format, this product, this platform, a version.
+    /// Read and check a marker file: this format, this product, this build's platform, a
+    /// version.
     pub fn read(path: &Path) -> Result<InstallMarker, UpdateError> {
+        InstallMarker::read_for(path, Platform::CURRENT)
+    }
+
+    /// Read and check a marker file of `platform`'s package.
+    pub fn read_for(path: &Path, platform: Platform) -> Result<InstallMarker, UpdateError> {
+        let marker = InstallMarker::read_any(path)?;
+        if marker.platform != platform.name() {
+            return Err(UpdateError::NotPortable(
+                "the install marker is for another product, format or platform".to_owned(),
+            ));
+        }
+        Ok(marker)
+    }
+
+    /// Read and check a marker file of any packaged platform's package: this format, this
+    /// product, a platform of [`Platform::ALL`], a version.
+    pub fn read_any(path: &Path) -> Result<InstallMarker, UpdateError> {
         let bytes = read_small(path, MAX_MARKER_BYTES)
             .map_err(|error| UpdateError::io("reading the install marker", error))?;
         // Windows PowerShell's UTF-8 writers put a byte order mark first.
@@ -86,7 +213,7 @@ impl InstallMarker {
             .map_err(|_| UpdateError::NotPortable("the install marker is malformed".to_owned()))?;
         if marker.format != MARKER_FORMAT
             || marker.product != crate::PRODUCT
-            || marker.platform != PLATFORM
+            || marker.platform_kind().is_none()
             || crate::version::parse_release_tag(&marker.version).is_none()
         {
             return Err(UpdateError::NotPortable(
@@ -94,6 +221,12 @@ impl InstallMarker {
             ));
         }
         Ok(marker)
+    }
+
+    /// The platform it names, if it is a packaged one.
+    #[must_use]
+    pub fn platform_kind(&self) -> Option<Platform> {
+        Platform::from_name(&self.platform)
     }
 
     /// The marker as the packaging script writes it.
@@ -129,19 +262,37 @@ pub struct InstallPaths {
     pub update: PathBuf,
     /// The marker in `app\`.
     pub marker: InstallMarker,
+    /// The platform the marker names: which files the install has.
+    pub platform: Platform,
 }
 
 impl InstallPaths {
-    /// The install this process runs from, if it is a packaged portable one (Windows only).
+    /// The install this process runs from, if it is a packaged portable one of this build's
+    /// platform (Windows, and x86-64 Linux).
     pub fn detect() -> Result<InstallPaths, UpdateError> {
-        if !cfg!(windows) {
+        if !cfg!(any(
+            windows,
+            all(target_os = "linux", target_arch = "x86_64")
+        )) {
             return Err(UpdateError::NotPortable(
-                "only the Windows package updates itself".to_owned(),
+                "only the Windows and Linux packages update themselves".to_owned(),
             ));
         }
         let exe = std::env::current_exe()
             .map_err(|error| UpdateError::io("finding the running client", error))?;
-        InstallPaths::from_exe(&exe)
+        InstallPaths::from_exe(&exe)?.of_this_platform()
+    }
+
+    /// `self` if it is this build's platform's package: a client never updates an install of
+    /// another platform's package.
+    pub fn of_this_platform(self) -> Result<InstallPaths, UpdateError> {
+        if self.platform == Platform::CURRENT {
+            Ok(self)
+        } else {
+            Err(UpdateError::NotPortable(
+                "the install marker is for another platform".to_owned(),
+            ))
+        }
     }
 
     /// The install `exe` belongs to: it must be `<root>\app\<exe>` with the marker beside it.
@@ -164,7 +315,9 @@ impl InstallPaths {
         InstallPaths::at_root(root)
     }
 
-    /// The install in `root`: `root\app\aero-install.json` must exist and be this product's.
+    /// The install in `root`: `root\app\aero-install.json` must exist and be this product's, for
+    /// any packaged platform (which one is [`InstallPaths::platform`]; [`InstallPaths::detect`]
+    /// and the update helper take only their own).
     ///
     /// What else `root` holds doesn't matter: `Aero Client.exe`, `Play Aero
     /// Client.cmd` (an install from before the starter) or neither (a shortcut that starts
@@ -178,28 +331,36 @@ impl InstallPaths {
                 "no install marker (a development build)".to_owned(),
             ));
         }
-        let marker = InstallMarker::read(&marker_path)?;
+        let marker = InstallMarker::read_any(&marker_path)?;
+        let platform = marker.platform_kind().ok_or_else(|| {
+            UpdateError::NotPortable("the install marker names no packaged platform".to_owned())
+        })?;
         Ok(InstallPaths {
             root: root.to_path_buf(),
             app,
             update: root.join(UPDATE_DIR),
             marker,
+            platform,
         })
     }
 
-    /// `app\mc-client.exe`.
+    /// `app\mc-client.exe` (Linux: `app/mc-client`).
     #[must_use]
     pub fn exe(&self) -> PathBuf {
-        self.app.join(EXE_NAME)
+        self.app.join(self.platform.exe_name())
     }
 
-    /// `Aero Client.exe`.
+    /// What the player starts next to `app`: `Aero Client.exe` (Linux: the script
+    /// `aero-client`).
     #[must_use]
     pub fn launcher_exe(&self) -> PathBuf {
-        self.root.join(LAUNCHER_EXE)
+        self.root.join(match self.platform {
+            Platform::WindowsX64 => LAUNCHER_EXE,
+            Platform::LinuxX86_64 => LAUNCHER_SCRIPT,
+        })
     }
 
-    /// `Play Aero Client.cmd`.
+    /// `Play Aero Client.cmd` (Windows installs only).
     #[must_use]
     pub fn launcher_cmd(&self) -> PathBuf {
         self.root.join(LAUNCHER_CMD)
@@ -235,6 +396,14 @@ impl InstallPaths {
         self.staging_dir(version).join(crate::stage::TOP_DIR)
     }
 
+    /// The extracted release's client: `app\mc-client.exe` in [`InstallPaths::staged_root`].
+    #[must_use]
+    pub fn staged_exe(&self, version: &str) -> PathBuf {
+        self.staged_root(version)
+            .join(APP_DIR)
+            .join(self.platform.exe_name())
+    }
+
     /// `update\previous\`.
     #[must_use]
     pub fn previous_dir(&self) -> PathBuf {
@@ -256,7 +425,7 @@ impl InstallPaths {
     /// The helper's copy of the old client.
     #[must_use]
     pub fn helper_exe(&self) -> PathBuf {
-        self.helper_dir().join("aero-update-helper.exe")
+        self.helper_dir().join(self.platform.helper_name())
     }
 
     /// `update\update.log`.
@@ -293,7 +462,7 @@ pub fn portable_install() -> Option<&'static InstallPaths> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::fake_install;
+    use crate::tests::{fake_install, fake_install_for};
 
     #[test]
     fn a_packaged_layout_is_detected_from_its_exe() {
@@ -425,16 +594,131 @@ mod tests {
         }
         std::fs::write(&path, "{not json").unwrap();
         assert!(InstallMarker::read(&path).is_err());
-        // What the packaging script writes (PowerShell's ConvertTo-Json layout), with or
+        // What the Windows packaging script writes (PowerShell's ConvertTo-Json layout), with or
         // without a byte order mark.
         let script = "{\r\n    \"format\":  1,\r\n    \"product\":  \"Aero Client\",\r\n    \
                       \"version\":  \"0.1.0\",\r\n    \"platform\":  \"windows-x64\"\r\n}";
         let with_bom = [b"\xEF\xBB\xBF".as_slice(), script.as_bytes()].concat();
+        let windows = InstallMarker::for_platform("0.1.0", Platform::WindowsX64);
         for bytes in [script.as_bytes().to_vec(), with_bom] {
             std::fs::write(&path, bytes).unwrap();
-            assert_eq!(InstallMarker::read(&path).unwrap(), good);
+            assert_eq!(
+                InstallMarker::read_for(&path, Platform::WindowsX64).unwrap(),
+                windows
+            );
         }
+        // What the Linux packaging script writes (build-aero.sh's printf).
+        std::fs::write(
+            &path,
+            "{\n    \"format\": 1,\n    \"product\": \"Aero Client\",\n    \"version\": \"0.1.0\",\n    \
+             \"platform\": \"linux-x86_64\"\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            InstallMarker::read_for(&path, Platform::LinuxX86_64).unwrap(),
+            InstallMarker::for_platform("0.1.0", Platform::LinuxX86_64)
+        );
         std::fs::write(&path, vec![b' '; 5000]).unwrap();
         assert!(InstallMarker::read(&path).is_err(), "too large");
+    }
+
+    #[test]
+    fn each_platform_names_its_files_and_its_release_asset() {
+        let version = Version::new(0, 2, 0);
+        let windows = Platform::WindowsX64;
+        assert_eq!(windows.name(), "windows-x64");
+        assert_eq!(windows.exe_name(), "mc-client.exe");
+        assert_eq!(windows.helper_name(), "aero-update-helper.exe");
+        assert_eq!(
+            windows.root_files(),
+            ["Aero Client.exe", "Play Aero Client.cmd", "README.txt"]
+        );
+        assert_eq!(
+            windows.asset_name(&version),
+            "Aero-Client-0.2.0-windows-x64.zip"
+        );
+        let linux = Platform::LinuxX86_64;
+        assert_eq!(linux.name(), "linux-x86_64");
+        assert_eq!(linux.exe_name(), "mc-client");
+        assert_eq!(linux.helper_name(), "aero-update-helper");
+        assert_eq!(
+            linux.root_files(),
+            [
+                "aero-client",
+                "install-desktop-entry.sh",
+                "aero-client.desktop",
+                "README.txt"
+            ]
+        );
+        assert_eq!(
+            linux.asset_name(&version),
+            "Aero-Client-0.2.0-linux-x86_64.tar.gz"
+        );
+        for platform in Platform::ALL {
+            assert_eq!(Platform::from_name(platform.name()), Some(platform));
+        }
+        for other in ["", "linux-x64", "Windows-x64", "linux-aarch64", "macos"] {
+            assert_eq!(Platform::from_name(other), None, "{other}");
+        }
+        // This build's own: what its marker says and which asset it downloads.
+        let expected = if cfg!(target_os = "linux") {
+            linux
+        } else {
+            windows
+        };
+        assert_eq!(Platform::CURRENT, expected);
+        assert_eq!(PLATFORM, expected.name());
+        assert_eq!(EXE_NAME, expected.exe_name());
+        assert_eq!(InstallMarker::new("0.1.0").platform, expected.name());
+    }
+
+    #[test]
+    fn a_linux_install_is_found_with_its_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fake_install_for(dir.path(), "0.1.0", Platform::LinuxX86_64);
+        let found = InstallPaths::from_exe(&paths.app.join("mc-client")).unwrap();
+        assert_eq!(found, paths);
+        assert_eq!(found.platform, Platform::LinuxX86_64);
+        assert_eq!(found.exe(), found.app.join("mc-client"));
+        assert_eq!(found.launcher_exe(), found.root.join("aero-client"));
+        assert_eq!(
+            found.helper_exe(),
+            found.update.join("helper").join("aero-update-helper")
+        );
+        assert_eq!(
+            found.staged_exe("0.2.0"),
+            found
+                .update
+                .join("staging")
+                .join("0.2.0")
+                .join("Aero Client")
+                .join("app")
+                .join("mc-client")
+        );
+    }
+
+    /// The platform marker keeps the two packages apart: an install is found whatever its
+    /// platform (so tests and tools can look at either), but only one of this build's own
+    /// platform is this build's to update.
+    #[test]
+    fn an_install_of_another_platforms_package_is_never_this_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        for platform in Platform::ALL {
+            let paths = fake_install_for(&dir.path().join(platform.name()), "0.1.0", platform);
+            let marker = paths.app.join(MARKER_FILE);
+            assert!(InstallMarker::read_any(&marker).is_ok());
+            for other in Platform::ALL {
+                assert_eq!(
+                    InstallMarker::read_for(&marker, other).is_ok(),
+                    other == platform,
+                    "{platform:?} marker read as {other:?}"
+                );
+            }
+            assert_eq!(
+                paths.clone().of_this_platform().is_ok(),
+                platform == Platform::CURRENT,
+                "{platform:?}"
+            );
+        }
     }
 }

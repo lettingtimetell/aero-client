@@ -1745,6 +1745,9 @@ pub struct ContainerScreen {
     pub tooltip_scroll: super::tooltip_scroll::TooltipScroll,
     /// The left edge a 1.7.10 inventory keeps until its next layout (`screen_v5.rs`).
     init_shift_v5: super::v5::InitShiftV5,
+    /// The Aero Client logo for the bottom-right corner ([`super::inventory_logo`]), handed in
+    /// by the client before each draw; `None` (the default) draws none.
+    pub inventory_logo: Option<super::inventory_logo::InventoryLogo>,
 }
 
 impl ContainerScreen {
@@ -1812,6 +1815,7 @@ impl ContainerScreen {
             horse_preview_snapshot: None,
             tooltip_scroll: super::tooltip_scroll::TooltipScroll::default(),
             init_shift_v5: super::v5::InitShiftV5::default(),
+            inventory_logo: None,
         }
     }
 
@@ -3882,6 +3886,12 @@ impl Screen for ContainerScreen {
     ) {
         self.refresh_invalid_enchanting_offers();
         d.gradient_rect(0, 0, ctx.width, ctx.height, WORLD_DIM_TOP, WORLD_DIM_BOTTOM);
+        // The Aero Client logo, over the dimmed world and under everything else here.
+        if let Some(logo) = &self.inventory_logo {
+            let (x_size, y_size) = (self.art.x_size(), self.art.y_size());
+            let panel = [self.gui_left, self.gui_top, x_size, y_size];
+            super::inventory_logo::draw(d, ctx, logo, &[panel]);
+        }
         self.container.set_creative_mode(self.creative);
         // java reads `mc.thePlayer.capabilities.isCreativeMode` afresh at each use site
         // (`GuiEnchantment.drawGuiContainerForegroundLayer`, `GuiRepair.drawGuiContainer-

@@ -2,11 +2,14 @@
 //!
 //! Every step is a rename inside the install folder (one volume), so each is atomic: at any
 //! moment `app\` is either the whole old version or the whole new one. The old `app\` (and the
-//! old root files the release replaces: `Aero Client.exe`, `Play Aero Client.cmd`, `README.txt`)
+//! old root files the release replaces: `Aero Client.exe`, `Play Aero Client.cmd`, `README.txt`;
+//! on Linux `aero-client`, `install-desktop-entry.sh`, `aero-client.desktop`, `README.txt`)
 //! go to `update\previous\`; when a later step fails,
 //! the steps already done are undone in reverse. [`roll_back`] puts `update\previous\` back and
 //! moves the version that failed to `update\failed\`. Renames are retried for a few seconds,
-//! because a virus scanner looking at a new executable briefly holds it open.
+//! because a virus scanner looking at a new executable briefly holds it open. A rename keeps a
+//! file's permissions, so on Linux the client and the scripts stay executable, and the paths
+//! a menu entry holds (`<folder>/aero-client`) name the new version's files.
 //!
 //! The caller guarantees no client runs from `app\` (the helper waits for that).
 
@@ -15,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use crate::error::UpdateError;
 use crate::install::{InstallPaths, APP_DIR};
-use crate::stage::ROOT_FILES;
 
 /// How long a rename is retried while something holds the file open (short in unit tests, which
 /// hold files open on purpose).
@@ -100,7 +102,7 @@ pub fn swap_in(paths: &InstallPaths, staged_root: &Path) -> Result<(), UpdateErr
     let result: Result<(), UpdateError> = (|| {
         moves.rename(&paths.app, &previous.join(APP_DIR), "moving app aside")?;
         moves.rename(&staged_app, &paths.app, "moving the new app in")?;
-        for name in ROOT_FILES {
+        for name in paths.platform.root_files() {
             let new = staged_root.join(name);
             if !new.is_file() {
                 continue;
@@ -119,8 +121,13 @@ pub fn swap_in(paths: &InstallPaths, staged_root: &Path) -> Result<(), UpdateErr
             if moves.undo() {
                 Err(error)
             } else {
+                let previous = if cfg!(windows) {
+                    "update\\previous"
+                } else {
+                    "update/previous"
+                };
                 Err(UpdateError::Apply(format!(
-                    "{error}; undoing it failed too, the old version is in update\\previous"
+                    "{error}; undoing it failed too, the old version is in {previous}"
                 )))
             }
         }
@@ -155,7 +162,7 @@ pub fn roll_back(paths: &InstallPaths) -> Result<(), UpdateError> {
             &paths.app,
             "moving the previous app back",
         )?;
-        for name in ROOT_FILES {
+        for name in paths.platform.root_files() {
             let old = previous.join(name);
             if !old.is_file() {
                 continue;
@@ -205,8 +212,11 @@ pub fn clean_after_update(paths: &InstallPaths) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::install::{EXE_NAME, LAUNCHER_CMD, LAUNCHER_EXE};
-    use crate::tests::{fake_install, fake_staged};
+    use crate::install::{Platform, LAUNCHER_CMD, LAUNCHER_EXE};
+    use crate::tests::{fake_install, fake_install_for, fake_staged};
+
+    /// The Windows client's file name (these tests' installs are the Windows package's).
+    const EXE_NAME: &str = "mc-client.exe";
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
@@ -273,7 +283,7 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let paths = fake_install(other.path(), "0.1.0");
         let staged = fake_staged(&paths, "0.2.0");
-        for name in ROOT_FILES {
+        for name in paths.platform.root_files() {
             std::fs::remove_file(staged.join(name)).unwrap();
         }
         swap_in(&paths, &staged).expect("swapped");
@@ -342,5 +352,77 @@ mod tests {
             "nothing staged"
         );
         assert_eq!(read(&paths.exe()), "exe 0.1.0");
+    }
+
+    /// A Linux install: `app/` and the four root files are swapped and rolled back the same way,
+    /// `game/` stays, and (on Unix) the client and the scripts keep their execute bits, so the
+    /// menu entry's `<folder>/aero-client` starts the new version.
+    #[test]
+    fn a_linux_install_swaps_its_own_root_files_and_keeps_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fake_install_for(dir.path(), "0.1.0", Platform::LinuxX86_64);
+        std::fs::create_dir_all(paths.root.join("game")).unwrap();
+        std::fs::write(paths.root.join("game").join("options.txt"), "mine").unwrap();
+        let staged = fake_staged(&paths, "0.2.0");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in ["app/mc-client", "aero-client", "install-desktop-entry.sh"] {
+                std::fs::set_permissions(staged.join(name), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+        }
+        let launcher = paths.root.join("aero-client");
+
+        swap_in(&paths, &staged).expect("swapped");
+        assert_eq!(read(&paths.exe()), "exe 0.2.0");
+        assert_eq!(paths.exe(), paths.app.join("mc-client"));
+        assert_eq!(read(&launcher), "starter 0.2.0");
+        for name in ["install-desktop-entry.sh", "aero-client.desktop"] {
+            assert_eq!(read(&paths.root.join(name)), format!("{name} 0.2.0"));
+            assert_eq!(
+                read(&paths.previous_dir().join(name)),
+                format!("{name} 0.1.0")
+            );
+        }
+        assert_eq!(read(&paths.root.join("README.txt")), "readme 0.2.0");
+        assert_eq!(
+            read(&paths.previous_dir().join(APP_DIR).join("mc-client")),
+            "exe 0.1.0"
+        );
+        assert_eq!(read(&paths.root.join("game").join("options.txt")), "mine");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [
+                paths.exe(),
+                launcher.clone(),
+                paths.root.join("install-desktop-entry.sh"),
+            ] {
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_ne!(mode & 0o100, 0, "{} is executable", path.display());
+            }
+        }
+
+        roll_back(&paths).expect("rolled back");
+        assert_eq!(read(&paths.exe()), "exe 0.1.0");
+        assert_eq!(read(&launcher), "starter 0.1.0");
+        assert_eq!(
+            read(&paths.root.join("aero-client.desktop")),
+            "aero-client.desktop 0.1.0"
+        );
+        assert_eq!(
+            read(&paths.failed_dir().join(APP_DIR).join("mc-client")),
+            "exe 0.2.0"
+        );
+        assert_eq!(
+            read(&paths.failed_dir().join("aero-client")),
+            "starter 0.2.0"
+        );
+        assert_eq!(read(&paths.root.join("game").join("options.txt")), "mine");
+        assert!(
+            !paths.root.join("Aero Client.exe").exists(),
+            "no Windows file appears in a Linux install"
+        );
     }
 }

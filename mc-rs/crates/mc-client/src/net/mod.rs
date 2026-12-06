@@ -69,9 +69,10 @@ pub struct NetRuntime {
 ///
 /// A plain drop waits for every blocking job to return, and DNS work runs
 /// as blocking jobs: a host lookup (`getaddrinfo`) or a server address's SRV lookup (Windows' DNS
-/// client, `nslookup` elsewhere), for a join or a server list ping. On a network that just dropped
-/// (a sleep and resume, a lost Wi-Fi) those take ten seconds and more to give up, and quitting
-/// then hung the exit for as long. Work still running after the bound is left to the process exit.
+/// client, on Linux a query to the name servers in `/etc/resolv.conf`, `nslookup` elsewhere), for
+/// a join or a server list ping. On a network that just dropped (a sleep and resume, a lost Wi-Fi)
+/// those take ten seconds and more to give up, and quitting then hung the exit for as long. Work
+/// still running after the bound is left to the process exit.
 pub const RUNTIME_SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Drop for NetRuntime {

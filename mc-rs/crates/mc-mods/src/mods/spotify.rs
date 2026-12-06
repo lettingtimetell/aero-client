@@ -7,7 +7,8 @@
 //! two in step).
 //!
 //! * The data source is the `mc-media` crate: the Windows media session, which needs
-//!   no login and works with Spotify Free. The client starts it only while this mod is on.
+//!   no login and works with Spotify Free (on Linux, the MPRIS players on the session D-Bus).
+//!   The client starts it only while this mod is on.
 //! * The widget is `mc-ui/src/modhud/elements/spotify.rs`; the client glue (hub lifecycle, the
 //!   cover texture, clicks and keys) is `mc-client/src/app/mods/w9_spotify.rs`.
 //! * The buttons are clickable while chat is open (a free cursor over an undimmed HUD, where a
@@ -33,7 +34,8 @@ pub mod ids {
     pub const SHOW_COVER: &str = "show_cover";
     /// Draw the progress bar and the times.
     pub const SHOW_PROGRESS: &str = "show_progress";
-    /// `0` Spotify's desktop app only, `1` whatever Windows considers the current player.
+    /// `0` Spotify's desktop app only, `1` whatever Windows considers the current player (on
+    /// Linux, any MPRIS player, one that plays first).
     pub const SOURCE: &str = "source";
     /// Optional play/pause key (LWJGL code, `0` = unbound).
     pub const KEY_PLAY_PAUSE: &str = "key_play_pause";
@@ -98,7 +100,7 @@ static OPTIONS: [OptionDescriptor; 9] = [
         label: "Source",
         kind: OptionKind::Choice { choices: SOURCES },
         default: OptionValue::Choice(0),
-        description: "Spotify only, or whatever Windows shows in its media controls.",
+        description: SOURCE_DESCRIPTION,
     },
     OptionDescriptor {
         id: ids::KEY_PLAY_PAUSE,
@@ -137,12 +139,30 @@ const DESCRIPTION: &str = "The song that's playing, with the cover and progress:
                            from whatever player your media controls show. Open chat to click \
                            play/pause, skip or the volume.";
 
-/// Elsewhere `mc-media` has no player source yet (Windows' media controls only), and the mod says
-/// so rather than show nothing without a word.
-#[cfg(not(windows))]
-const DESCRIPTION: &str = "Windows only for now: on this system it finds no player and shows \
-                           nothing. On Windows: the song that's playing, with the cover and \
-                           progress, from Spotify or your media controls.";
+/// On Linux `mc-media` follows MPRIS players, the source of the desktop's media controls. It shows
+/// a cover only from a file on this computer and never downloads one, so Spotify's (a web
+/// address) stays a placeholder: the text says so.
+#[cfg(target_os = "linux")]
+const DESCRIPTION: &str = "The song that's playing, with the cover and progress: from Spotify, or \
+                           from whatever player your desktop's media controls show. Covers come \
+                           only from files on this computer, so Spotify's (online) show as a \
+                           note. Open chat to click play/pause, skip or the volume.";
+
+/// Elsewhere `mc-media` has no player source (Windows' media controls and Linux's MPRIS only), and
+/// the mod says so rather than show nothing without a word.
+#[cfg(not(any(windows, target_os = "linux")))]
+const DESCRIPTION: &str = "Windows and Linux only for now: on this system it finds no player and \
+                           shows nothing. On Windows and Linux: the song that's playing, with the \
+                           cover and progress, from Spotify or your media controls.";
+
+/// The `source` option's description.
+#[cfg(not(target_os = "linux"))]
+const SOURCE_DESCRIPTION: &str = "Spotify only, or whatever Windows shows in its media controls.";
+
+/// On Linux "any player" is any MPRIS player, the ones the desktop's media controls show.
+#[cfg(target_os = "linux")]
+const SOURCE_DESCRIPTION: &str = "Spotify only, or whatever player your desktop's media controls \
+                                  show.";
 
 /// The catalog entry.
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {

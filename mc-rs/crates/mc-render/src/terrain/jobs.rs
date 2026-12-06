@@ -694,6 +694,14 @@ impl MeshQueue {
         self.settings
     }
 
+    /// Replace only the darkened layers ([`MeshSettings::layer_shade`]), keeping every in-flight
+    /// task. A section outside the old and the new shade's rows
+    /// ([`super::LayerShade::section_rows`]) meshes the same either way, so the caller enqueues
+    /// only the sections of those rows, which also supersedes their in-flight tasks.
+    pub fn set_layer_shade(&mut self, shade: super::LayerShade) {
+        self.settings.layer_shade = shade;
+    }
+
     /// Set whether weighted blockstates choose a deterministic position alternative.
     ///
     /// Disabling this makes future meshes use the baked base candidate, matching vanilla's
@@ -2373,6 +2381,36 @@ mod tests {
         assert_eq!(q.len(), MAX_PENDING);
         assert_eq!(q.deferred_len(), 0);
         assert_eq!(q.in_flight_len(), 1);
+    }
+
+    #[test]
+    fn a_layer_shade_change_keeps_in_flight_tasks_and_a_settings_change_does_not() {
+        let pos = ChunkSectionPos::new(0, 2, 0);
+        let mut q = MeshQueue::new();
+        let revision = next_mesh_revision();
+        q.revisions.insert(pos, revision);
+        q.in_flight.insert(
+            pos,
+            InFlightMeshTask {
+                revision,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let shade = super::super::LayerShade::new(Some(95), None, 128);
+        q.set_layer_shade(shade);
+        assert_eq!(q.settings().layer_shade, shade);
+        assert_eq!(
+            q.settings(),
+            MeshSettings {
+                layer_shade: shade,
+                ..MeshSettings::default()
+            },
+            "nothing else changed"
+        );
+        assert_eq!(q.in_flight_len(), 1, "row 2 is not row 5: its task stands");
+        assert_eq!(q.revision(pos), Some(revision));
+        q.set_settings(MeshSettings::default());
+        assert_eq!(q.in_flight_len(), 0);
     }
 
     #[test]

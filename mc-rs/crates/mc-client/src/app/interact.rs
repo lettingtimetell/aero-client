@@ -7317,6 +7317,17 @@ impl PlayerController {
         DigStep::Abort
     }
 
+    /// Drops the progress of a dig resumed without
+    /// `isHittingBlock` (which [`Self::reset_block_removing`] leaves alone): the damage back to
+    /// zero and the crack cleared. No packet, as vanilla sends no ABORT for such a dig.
+    pub fn drop_resumed_dig(&mut self) {
+        if self.hitting || self.damage <= 0.0 {
+            return;
+        }
+        self.damage = 0.0;
+        self.pending_break_progress = Some((self.current_block, -1));
+    }
+
     /// The position the ABORT of the [`DigStep::Start`], [`DigStep::StartAndDestroy`] or
     /// [`DigStep::Abort`] just returned must carry, if Java's `isHittingBlock` guard sent one.
     /// One-shot: the packet layer drains it while emitting that step.

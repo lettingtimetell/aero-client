@@ -236,14 +236,15 @@ fn load_fixture_from(path: &str) -> Option<Fixture> {
 
 /// A real client on a temp game dir, every packet-relevant mod off.
 ///
-/// Only `modern_keybinds` is on by default among the mods whose ON state is not vanilla (its
-/// re-press after a screen closes is a deliberate Aero feature); the rest are visual or are the
-/// vanilla features themselves (fog, vignette, tall grass, dynamic FOV).
+/// Only `modern_keybinds` and `old_animations` are on by default among the mods whose ON state
+/// changes packets (Modern Keybinds' re-press after a screen closes is a deliberate Aero
+/// feature, and so is 1.7 Animations' "Using items stops mining"); the rest are visual or are
+/// the vanilla features themselves (fog, vignette, tall grass, dynamic FOV).
 fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {

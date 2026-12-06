@@ -266,6 +266,7 @@ mod tests {
     #[test]
     fn snapshot_follows_the_switches_and_is_empty_while_off() {
         let mut settings = mc_mods::ModSettings::default();
+        settings.set_enabled(MOD_ID, false);
         let mut state = M5State::default();
         assert!(state.sync(&settings));
         assert!(!state.sync(&settings), "unchanged generation: no work");
@@ -373,7 +374,8 @@ mod tests {
     }
 
     /// A client on the real assets (`None` = skip without the vanilla jar), in a world with
-    /// stone at `(3, 65, 4)` under the crosshair, blocking with a diamond sword in hotbar slot 0.
+    /// stone at `(3, 65, 4)` under the crosshair, blocking with a diamond sword in hotbar slot 0,
+    /// with 1.7 Animations off (a fresh setup starts it on).
     fn client_blocking_at_stone() -> Option<Fixture> {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = ClientConfig {
@@ -387,6 +389,7 @@ mod tests {
             return None;
         }
         let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+        client.mods.settings.set_enabled(MOD_ID, false);
         let pos = BlockPos::new(3, 65, 4);
         let mut world = mc_render::terrain::fixture::blank_world(1);
         mc_render::terrain::fixture::place(&mut world, pos, "minecraft:stone");

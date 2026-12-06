@@ -50,14 +50,27 @@ const WINDOWED_BINDINGS: [(&str, &str, &str, &str); 1] = [(
 
 /// Files that only other systems compile: the `cfg` that keeps each out of a Windows build is on
 /// its `mod` line, in its parent's file, where this check does not look. `mc-shell`'s `desktop`
-/// starts Linux's dialog programs (`zenity`, `kdialog`) for the packaged start. As (file, parent
+/// starts Linux's dialog programs (`zenity`, `kdialog`) for the packaged start; `mc-video`'s
+/// `ffmpeg` `process` and `writer` start `ffmpeg` for Linux's replay exports. As (file, parent
 /// file, the parent's declaration of it with that `cfg`): a declaration that no longer reads so
 /// fails the test rather than let the file's starts pass unchecked.
-const OTHER_SYSTEMS_ONLY: [(&str, &str, &str); 1] = [(
-    "mc-shell/src/desktop.rs",
-    "mc-shell/src/lib.rs",
-    "#[cfg(target_os = \"linux\")]\nmod desktop;",
-)];
+const OTHER_SYSTEMS_ONLY: [(&str, &str, &str); 3] = [
+    (
+        "mc-shell/src/desktop.rs",
+        "mc-shell/src/lib.rs",
+        "#[cfg(target_os = \"linux\")]\nmod desktop;",
+    ),
+    (
+        "mc-video/src/ffmpeg/process.rs",
+        "mc-video/src/ffmpeg/mod.rs",
+        "#[cfg(target_os = \"linux\")]\nmod process;",
+    ),
+    (
+        "mc-video/src/ffmpeg/writer.rs",
+        "mc-video/src/ffmpeg/mod.rs",
+        "#[cfg(target_os = \"linux\")]\npub(crate) mod writer;",
+    ),
+];
 
 /// How the code starts a program.
 const COMMAND: &str = "Command::new";

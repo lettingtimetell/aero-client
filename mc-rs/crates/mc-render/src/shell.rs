@@ -195,6 +195,12 @@ pub enum DiagnosticClock {
 
 /// What the shell drives. Every method has a default, so a smoke test can implement none of them.
 pub trait ShellApp {
+    /// The window system the window opened on, once, before the GPU context is made. Some
+    /// settings do nothing on some systems (on Wayland no program moves the pointer, and there is
+    /// no exclusive fullscreen); the client's mod menu says so.
+    ///
+    /// Defaults to doing nothing, so an app that never asks behaves exactly as before.
+    fn window_system(&mut self, _system: WindowSystem) {}
     /// While the GPU context is being made, before [`Self::init`]: the backend it is about to
     /// open (its instance and adapters, then the device), again for each one it tries; `None`
     /// when it opens several at once and wgpu chooses ([`Gpu::for_window_choosing`]). For a
@@ -664,6 +670,14 @@ fn newly_reported<T: PartialEq + Copy>(reported: &mut Option<T>, now: T) -> bool
 struct Live {
     window: Arc<Window>,
     gpu: Gpu,
+    /// The window system the window is on ([`WindowSystem::of`]).
+    window_system: WindowSystem,
+    /// Wayland: the locked pointer's position hint is due ([`LockHint`]).
+    lock_hint: LockHint,
+    /// Wayland: a refused pointer lock was logged (once a run; it would be every screen closed).
+    lock_refusal_logged: bool,
+    /// Wayland: the missing exclusive fullscreen was logged (once a run).
+    exclusive_refusal_logged: bool,
     applied_cursor: Option<CursorMode>,
     /// The fullscreen state the window was last set to, so `apply_fullscreen` only calls
     /// `Window::set_fullscreen` when [`ShellApp::wants_fullscreen`] actually changes.
@@ -795,6 +809,13 @@ impl<A: ShellApp> Runner<'_, A> {
         // The size a screen-open re-centres the GUI cursor in; `Resized` keeps it current.
         let inner = window.inner_size();
         self.input.set_window_size(inner.width, inner.height);
+        // Which window system winit picked (one Linux build runs on Wayland and on X11): the
+        // pointer and fullscreen work differently on each.
+        let window_system = WindowSystem::of(&window);
+        tracing::info!(?window_system, "window system");
+        self.input
+            .set_os_pointer_look_available(window_system.moves_pointer());
+        self.app.window_system(window_system);
 
         // The window's icon, at the sizes this screen's scaling wants (re-picked when it changes).
         if let Some(icon) = &self.config.icon {
@@ -895,6 +916,10 @@ impl<A: ShellApp> Runner<'_, A> {
         self.state = Some(Live {
             window,
             gpu,
+            window_system,
+            lock_hint: LockHint::default(),
+            lock_refusal_logged: false,
+            exclusive_refusal_logged: false,
             applied_cursor: None,
             applied_fullscreen: None,
             applied_exclusive: false,
@@ -1075,6 +1100,14 @@ impl<A: ShellApp> Runner<'_, A> {
         // Before the timer and every app hook, exactly where the eager `Resized` handler used to
         // have run by this point (window events are delivered before `RedrawRequested`).
         self.apply_pending_resize();
+        // Raw Mouse Input off: read the pointer and re-centre it now, right after the event
+        // pump, as LWJGL 2's `Display.update` polls the mouse after pumping messages; the ticks
+        // and the frame's look come after this (`poll_pointer_look`).
+        if !self.background_window {
+            if let Some(state) = self.state.as_mut() {
+                poll_pointer_look(state, &mut self.input);
+            }
+        }
         // Before this frame's cap is read (one `bool` test unless it moved).
         self.report_monitor_refresh();
         // One comparison unless a video export starts or ends.
@@ -1196,6 +1229,7 @@ impl<A: ShellApp> Runner<'_, A> {
             self.app.wants_exclusive_fullscreen(),
             state.exclusive_suspended,
         );
+        let exclusive = exclusive_available(state, exclusive);
         apply_fullscreen(state, self.app.wants_fullscreen(), exclusive);
         if (state.applied_fullscreen, state.applied_exclusive) != fullscreen_before {
             self.monitor_dirty = true;
@@ -1637,6 +1671,68 @@ fn frame_cap(settings: &GameSettings) -> Option<u32> {
     settings.framerate_limit()
 }
 
+/// The window system a window is on. The pointer and fullscreen work differently on each, and one
+/// Linux build runs on Wayland and on X11 (winit picks Wayland when the desktop offers it), so only
+/// the window itself can say which applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSystem {
+    /// Windows.
+    Windows,
+    /// A Wayland compositor: most Linux desktops today (KDE Plasma, GNOME and others).
+    Wayland,
+    /// X11, which includes an X11 program on a Wayland desktop (through XWayland).
+    X11,
+    /// macOS.
+    MacOs,
+    /// Anything else winit runs on.
+    Other,
+}
+
+impl WindowSystem {
+    /// The window system `window` is on.
+    #[must_use]
+    pub fn of(window: &Window) -> WindowSystem {
+        use winit::raw_window_handle::HasWindowHandle;
+        match window.window_handle() {
+            Ok(handle) => WindowSystem::from_raw(&handle.as_raw()),
+            Err(_) => WindowSystem::Other,
+        }
+    }
+
+    /// The window system a raw window handle belongs to.
+    #[must_use]
+    pub fn from_raw(handle: &winit::raw_window_handle::RawWindowHandle) -> WindowSystem {
+        use winit::raw_window_handle::RawWindowHandle;
+        match handle {
+            RawWindowHandle::Win32(_) => WindowSystem::Windows,
+            RawWindowHandle::Wayland(_) => WindowSystem::Wayland,
+            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => WindowSystem::X11,
+            RawWindowHandle::AppKit(_) => WindowSystem::MacOs,
+            _ => WindowSystem::Other,
+        }
+    }
+
+    /// Whether a program may move the pointer whenever it likes (`Window::set_cursor_position`).
+    /// Raw Mouse Input off needs that: it warps the pointer back to the window centre after
+    /// every frame with motion. So does a screen's re-centre as the game lets go of the pointer.
+    ///
+    /// Not on Wayland: there winit can only give a locked pointer a position hint, which the
+    /// compositor applies when the lock ends ([`LockHint`]). So on Wayland the game's grab is
+    /// always the lock and the look always reads relative motion, as with Raw Mouse Input on.
+    #[must_use]
+    pub fn moves_pointer(self) -> bool {
+        self != WindowSystem::Wayland
+    }
+
+    /// Whether real (exclusive) fullscreen, a video-mode switch, exists. Not on Wayland: winit
+    /// ignores `Fullscreen::Exclusive` there and leaves the window as it was, so fullscreen is
+    /// always the borderless kind.
+    #[must_use]
+    pub fn has_exclusive_fullscreen(self) -> bool {
+        self != WindowSystem::Wayland
+    }
+}
+
 /// `focused` is the window's focus: An unfocused window never holds the OS
 /// pointer, whatever the game asks for ([`cursor_plan`]).
 fn apply_cursor(state: &mut Live, input: &mut InputState, focused: bool) {
@@ -1668,13 +1764,30 @@ fn apply_cursor(state: &mut Live, input: &mut InputState, focused: bool) {
             }
             // Locked is the mode we want. winit 0.30 implements it on Windows too, as a 1x1
             // `ClipCursor` rect at the pointer (see the Free arm); Confined is the fallback for
-            // backends without it, such as X11.
+            // backends without it, such as X11 ([`grab_fallback`]).
             let grabbed = state
                 .window
                 .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| state.window.set_cursor_grab(CursorGrabMode::Confined));
-            if let Err(e) = grabbed {
-                tracing::warn!(error = %e, "cursor grab unavailable");
+                .or_else(|refused| match grab_fallback(state.window_system) {
+                    Some(mode) => state.window.set_cursor_grab(mode),
+                    None => Err(refused),
+                });
+            match grabbed {
+                // A new lock: on Wayland its position hint goes out with this frame.
+                Ok(()) => state.lock_hint.renew(state.window_system),
+                // A Wayland compositor without pointer constraints refuses every grab: say so
+                // once. The pointer stays hidden over the window and free to leave it; look
+                // still reads relative motion while the pointer is over the window.
+                Err(e) if !state.window_system.moves_pointer() => {
+                    if !std::mem::replace(&mut state.lock_refusal_logged, true) {
+                        tracing::warn!(
+                            error = %e,
+                            "the compositor cannot lock the pointer (no pointer-constraints \
+                             support): in game the pointer can leave the window"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "cursor grab unavailable"),
             }
             state.window.set_cursor_visible(false);
             state.applied_cursor = Some(CursorMode::Grabbed);
@@ -1690,12 +1803,14 @@ fn apply_cursor(state: &mut Live, input: &mut InputState, focused: bool) {
             // pointer (the 2026-11-07 "cursor doesn't go back to the middle" report). Release
             // first on Windows; the cursor is still hidden, so the warp is not seen.
             //
-            // Wayland is the opposite: winit moves only a locked pointer there (the position is
-            // a hint applied on unlock), so the other platforms keep LWJGL's order. X11 and macOS
-            // accept either.
+            // The other platforms keep LWJGL's order; X11 and macOS accept either.
             #[cfg(not(windows))]
             if recentre {
-                warp_to_release_point(&state.window);
+                // Not on Wayland, where no program may move the pointer: the lock's position
+                // hint, set while the lock was held, puts it at the centre ([`LockHint`]).
+                if state.window_system.moves_pointer() {
+                    warp_to_release_point(&state.window);
+                }
             }
             // The focus event already released a grab; should one ever still
             // be applied while unfocused, winit cannot drop its clip, so do it here too.
@@ -1710,6 +1825,26 @@ fn apply_cursor(state: &mut Live, input: &mut InputState, focused: bool) {
             state.window.set_cursor_visible(true);
             state.applied_cursor = Some(CursorMode::Free);
         }
+    }
+    refresh_lock_hint(state);
+}
+
+/// Send the locked pointer's position hint (the release point) when [`LockHint`] has one due:
+/// one `bool` test a frame otherwise, and nothing but on Wayland. Sent while the game holds the
+/// lock, it is committed with this frame and is where the compositor puts the pointer when a
+/// screen opens.
+fn refresh_lock_hint(state: &mut Live) {
+    if !state.lock_hint.take_due(state.applied_cursor) {
+        return;
+    }
+    let size = state.window.inner_size();
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    if let Err(e) = state.window.set_cursor_position(cursor_centre(size)) {
+        // No lock yet: the pointer is outside the window, and winit takes the lock as it enters
+        // (`CursorEntered` asks for the hint again).
+        tracing::debug!(error = %e, "no pointer lock to give a position hint yet");
     }
 }
 
@@ -1759,6 +1894,48 @@ fn cursor_plan(
         },
         CursorMode::Free if applied == Some(CursorMode::Free) && !recentre => CursorPlan::Keep,
         CursorMode::Free => CursorPlan::Free { recentre },
+    }
+}
+
+/// The grab [`apply_cursor`] asks for when the window system refuses `Locked`: `Confined`, which
+/// is what X11 offers (winit 0.30 has no `Locked` there). Not where no program may move the pointer
+/// ([`WindowSystem::moves_pointer`]): a confined pointer that cannot be re-centred stops at the
+/// window's edge, and on Wayland a compositor that refuses the lock has no confinement either
+/// (both are its pointer-constraints protocol).
+fn grab_fallback(system: WindowSystem) -> Option<CursorGrabMode> {
+    system.moves_pointer().then_some(CursorGrabMode::Confined)
+}
+
+/// The locked pointer's position hint, the one way to re-centre the pointer as a screen opens
+/// where no program may move it ([`WindowSystem::moves_pointer`]): on Wayland, winit's
+/// `set_cursor_position` only sets the hint of a locked pointer (`zwp_locked_pointer_v1`), and
+/// the compositor puts the pointer there when the lock ends.
+///
+/// The protocol makes the hint double-buffered state that takes effect with the window's next
+/// commit (a presented frame). KWin keeps it that way, and ends a lock at once when it is
+/// destroyed, at the hint last committed: a hint set just before the unlock (LWJGL's
+/// warp-then-release order, which the shell used to keep there) arrived too late, and the pointer
+/// stayed where the lock had held it, the last spot in the previous screen. (Mutter takes the
+/// hint at once, so either order works there.) So the hint is set while the lock is held: as soon
+/// as it is taken, and again when its target moves (a resize or a scale change) or winit takes a
+/// new lock (it does as the pointer enters the window).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LockHint {
+    due: bool,
+}
+
+impl LockHint {
+    /// A new lock or a new centre: send the hint with the next frame, where the hint is the
+    /// re-centre.
+    fn renew(&mut self, system: WindowSystem) {
+        self.due |= !system.moves_pointer();
+    }
+
+    /// Whether to send the hint now (one is due and the game holds the grab); clears it.
+    fn take_due(&mut self, applied: Option<CursorMode>) -> bool {
+        let send = self.due && applied == Some(CursorMode::Grabbed);
+        self.due &= !send;
+        send
     }
 }
 
@@ -1848,6 +2025,30 @@ mod os_cursor {
         fn GetForegroundWindow() -> *mut c_void;
         /// `BOOL ShowWindow(HWND hWnd, int nCmdShow)`.
         fn ShowWindow(window: *mut c_void, command: i32) -> i32;
+        /// `BOOL GetCursorPos(LPPOINT lpPoint)`.
+        fn GetCursorPos(point: *mut Point) -> i32;
+        /// `BOOL ScreenToClient(HWND hWnd, LPPOINT lpPoint)`.
+        fn ScreenToClient(window: *mut c_void, point: *mut Point) -> i32;
+    }
+
+    /// Win32's `POINT`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    /// Where the pointer is, in `window`'s (an `HWND`) client pixels. Reads only; `None` when
+    /// Windows will not say (another desktop has the input).
+    pub(super) fn pointer_in_client(window: isize) -> Option<(i32, i32)> {
+        let mut point = Point::default();
+        // SAFETY: `point` is a valid, writable `POINT` for both calls; a stale handle only makes
+        // the second fail.
+        let read = unsafe {
+            GetCursorPos(&mut point) != 0 && ScreenToClient(window as *mut c_void, &mut point) != 0
+        };
+        read.then_some((point.x, point.y))
     }
 
     /// `SW_SHOWMINNOACTIVE`: minimised, and no other window is activated by it.
@@ -1912,6 +2113,10 @@ mod os_cursor {
     }
 
     pub(super) fn minimise_without_activating(_window: isize) {}
+
+    pub(super) fn pointer_in_client(_window: isize) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// The window's `HWND`, as an integer.
@@ -2108,7 +2313,7 @@ fn guard_clip(state: &mut Live, input: &mut InputState, focused: bool, now: Inst
             // The look measures motion from the last warp: start again from the centre, not
             // from wherever the clip put a pointer that had got out.
             if plan == ClipPlan::Client && state.applied_os_pointer {
-                recentre_pointer(&state.window, input);
+                recentre_pointer(&mut state.window, input);
             }
         }
         ClipFix::Release => {
@@ -2195,6 +2400,20 @@ fn apply_fullscreen(state: &mut Live, wants: Option<bool>, exclusive: bool) {
 /// unless a focus loss suspended it ([`suspend_exclusive_fullscreen`]).
 fn exclusive_wanted(requested: bool, suspended: bool) -> bool {
     requested && !suspended
+}
+
+/// `wanted` ([`exclusive_wanted`]) where the window system has real fullscreen. Wayland has
+/// none ([`WindowSystem::has_exclusive_fullscreen`]): winit would ignore the request and leave
+/// the window windowed, and the focus-loss suspension would minimise it. Fullscreen is
+/// borderless there instead, and the log says why once.
+fn exclusive_available(state: &mut Live, wanted: bool) -> bool {
+    if !wanted || state.window_system.has_exclusive_fullscreen() {
+        return wanted;
+    }
+    if !std::mem::replace(&mut state.exclusive_refusal_logged, true) {
+        tracing::info!("Wayland has no exclusive fullscreen: fullscreen is borderless");
+    }
+    false
 }
 
 /// Real (exclusive) fullscreen gives the desktop back when the window loses focus (Alt+Tab, the
@@ -2305,9 +2524,10 @@ fn pick_video_mode(
 
 /// Raw Mouse Input off: LWJGL 2's grabbed mouse on Windows. While the game holds
 /// the grab and [`InputState::os_pointer_look`] is on, the pointer is confined to the client
-/// rectangle and hidden by a blank icon, so it can move and report `CursorMoved`, and after a
-/// frame that read motion it is warped back to the centre. With raw input on (the default) this
-/// is one `bool` test per frame.
+/// rectangle and hidden by a blank icon, so it can move and report `CursorMoved`; the poll at
+/// the top of every frame ([`poll_pointer_look`]) warps it back to the centre once it moved.
+/// This takes and leaves the mode. With raw input on (the default) it is one `bool` test per
+/// frame.
 ///
 /// winit clips a grabbed pointer to a single pixel whenever it is hidden (`Locked` always;
 /// `Confined` with `set_cursor_visible(false)` too: winit-0.30.13 `refresh_os_cursor`), which
@@ -2317,7 +2537,6 @@ fn apply_pointer_look(state: &mut Live, input: &mut InputState, focused: bool) {
         return;
     }
     let want = input.os_pointer_look() && state.applied_cursor == Some(CursorMode::Grabbed);
-    let recentre = input.take_pointer_recentre();
     if want != state.applied_os_pointer {
         state.applied_os_pointer = want;
         if want {
@@ -2330,7 +2549,7 @@ fn apply_pointer_look(state: &mut Live, input: &mut InputState, focused: bool) {
                 None => tracing::warn!("no blank cursor; the pointer stays visible in game"),
             }
             state.window.set_cursor_visible(true);
-            recentre_pointer(&state.window, input);
+            recentre_pointer(&mut state.window, input);
         } else {
             state.window.set_cursor(winit::window::CursorIcon::Default);
             if state.applied_cursor == Some(CursorMode::Grabbed) {
@@ -2339,24 +2558,98 @@ fn apply_pointer_look(state: &mut Live, input: &mut InputState, focused: bool) {
                 apply_cursor(state, input, focused);
             }
         }
-    } else if want && recentre {
-        recentre_pointer(&state.window, input);
+    }
+}
+
+/// Raw Mouse Input off, at the top of every frame, right after the event pump: LWJGL 2's
+/// `WindowsMouse.poll`, which `Display.update` runs just after pumping the window's messages.
+/// The pointer's motion since the last poll joins the look delta, and a pointer that moved goes
+/// back to the centre now, before the ticks and the frame's look ([`poll_pointer`]).
+///
+/// The warp used to follow the frame's look read instead, after the ticks and the client's
+/// frame. A warp throws away whatever the pointer did since the last position the game read,
+/// so every frame lost the motion made while the CPU worked on it: a share that grows as the
+/// frame rate drops, which is how the look got slower at low frame rates. As LWJGL 2's, the
+/// warp is skipped while another window is in front (`centerCursor`'s foreground test).
+fn poll_pointer_look(state: &mut Live, input: &mut InputState) {
+    if !state.applied_os_pointer || !window_is_foreground(&state.window) {
+        return;
+    }
+    poll_pointer(&mut state.window, input);
+}
+
+/// What the OS-pointer look needs from a window, so the poll and the warp run the same code on
+/// the live window and on the tests' pointer doubles.
+trait PointerWindow {
+    /// Where the look warps the pointer, in physical client pixels ([`look_centre`]).
+    fn look_centre(&self) -> PhysicalPosition<i32>;
+    /// Where the pointer is now, in physical client pixels, if the window system says.
+    fn pointer(&self) -> Option<(f64, f64)>;
+    /// Move the pointer to `to`; `false` if the window system refused.
+    fn warp(&mut self, to: PhysicalPosition<i32>) -> bool;
+}
+
+/// The live window, as `Live` holds it.
+impl PointerWindow for Arc<Window> {
+    fn look_centre(&self) -> PhysicalPosition<i32> {
+        client_rect(self).map_or_else(
+            || {
+                let size = self.inner_size();
+                PhysicalPosition::new((size.width / 2) as i32, (size.height / 2) as i32)
+            },
+            look_centre,
+        )
+    }
+
+    /// Windows' `GetCursorPos`; nothing elsewhere, where the look reads `CursorMoved` alone.
+    fn pointer(&self) -> Option<(f64, f64)> {
+        let (x, y) = os_cursor::pointer_in_client(window_hwnd(self)?)?;
+        Some((f64::from(x), f64::from(y)))
+    }
+
+    fn warp(&mut self, to: PhysicalPosition<i32>) -> bool {
+        match self.set_cursor_position(to) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "pointer re-centre unavailable");
+                false
+            }
+        }
+    }
+}
+
+/// The poll itself ([`InputState::poll_pointer`]) and, when the pointer moved since the last
+/// one, the warp back to the centre.
+fn poll_pointer(window: &mut impl PointerWindow, input: &mut InputState) {
+    if input.poll_pointer(window.pointer()) {
+        recentre_pointer(window, input);
     }
 }
 
 /// Warp the pointer to the window centre and measure the next OS-pointer delta from there
 /// (LWJGL's `WindowsDisplay.centerCursor`).
-fn recentre_pointer(window: &Window, input: &mut InputState) {
-    let centre = cursor_centre(window.inner_size());
-    match window.set_cursor_position(centre) {
-        Ok(()) => input.pointer_recentred(f64::from(centre.x), f64::from(centre.y)),
-        Err(e) => {
-            // The pointer stayed put: measure from its last known position.
-            let (x, y) = input.cursor();
-            input.pointer_recentred(x, y);
-            tracing::debug!(error = %e, "pointer re-centre unavailable");
-        }
+fn recentre_pointer(window: &mut impl PointerWindow, input: &mut InputState) {
+    let centre = window.look_centre();
+    if window.warp(centre) {
+        input.pointer_recentred(f64::from(centre.x), f64::from(centre.y));
+    } else {
+        // The pointer stayed put: measure from its last known position.
+        let (x, y) = input.cursor();
+        input.pointer_recentred(x, y);
     }
+}
+
+/// The OS-pointer look's centre for a client rectangle on screen, in client pixels, as LWJGL
+/// 2's `WindowsDisplay.centerCursor` computes it: `((left + right) / 2, (top + bottom) / 2)` on
+/// screen, Java's truncating division. For a window at the desktop's origin that is
+/// `(width / 2, height / 2)`, one row below the release point ([`cursor_centre`]) when the
+/// height is even.
+fn look_centre(rect: ClipRect) -> PhysicalPosition<i32> {
+    let middle = |low: i32, high: i32| (i64::from(low) + i64::from(high)) / 2 - i64::from(low);
+    PhysicalPosition::new(
+        i32::try_from(middle(rect.left, rect.right)).unwrap_or(0),
+        i32::try_from(middle(rect.top, rect.bottom)).unwrap_or(0),
+    )
 }
 
 /// Whether [`apply_present`] needs to reconfigure, and for what. The same dedupe as
@@ -3583,12 +3876,29 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
                 }
                 // A fullscreen switch resizes; so does a maximise elsewhere.
                 self.monitor_dirty = true;
+                // Wayland: the pointer lock's position hint aims at the old centre.
+                if let Some(state) = self.state.as_mut() {
+                    state.lock_hint.renew(state.window_system);
+                }
             }
 
             // The window may now be on another monitor.
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.monitor_dirty = true;
                 self.refresh_window_icon();
+                // Wayland: the hint is in the window's logical pixels, which a new scale moves.
+                if let Some(state) = self.state.as_mut() {
+                    state.lock_hint.renew(state.window_system);
+                }
+            }
+
+            // Wayland: winit takes the pointer lock again as the pointer enters the window (a new
+            // lock, without the old one's position hint), or for the first time if the grab was
+            // asked for while the pointer was outside.
+            WindowEvent::CursorEntered { .. } => {
+                if let Some(state) = self.state.as_mut() {
+                    state.lock_hint.renew(state.window_system);
+                }
             }
 
             WindowEvent::Focused(focused) => {
@@ -3948,6 +4258,8 @@ mod tests {
         listener.monitor_refresh_changed(None);
         listener.monitor_size_changed(Some((2560, 1440)));
         listener.monitor_size_changed(None);
+        // So is the window system's.
+        listener.window_system(WindowSystem::Wayland);
         // No background cap: an unfocused or minimized window is paced by
         // the limiter at `effective_frame_cap`, exactly as before.
         assert_eq!(app.background_frame_cap(false), None);
@@ -5414,5 +5726,887 @@ mod tests {
         assert!(presented >= 18, "after the rebuild: {presented} of 20");
         drop(thread);
         drop(gpu);
+    }
+
+    // ---- Wayland: the pointer lock, its position hint, and no exclusive fullscreen ----------
+
+    /// The window system comes from the window's own handle, so one Linux build tells Wayland
+    /// from X11 (winit picks Wayland whenever the desktop offers it).
+    #[test]
+    fn the_window_system_is_read_from_the_window_handle() {
+        use std::num::{NonZeroIsize, NonZeroU32};
+        use std::ptr::NonNull;
+        use winit::raw_window_handle::{
+            AppKitWindowHandle, RawWindowHandle, WaylandWindowHandle, WebWindowHandle,
+            Win32WindowHandle, XcbWindowHandle, XlibWindowHandle,
+        };
+        let some = NonNull::<std::ffi::c_void>::dangling();
+        let one = NonZeroIsize::new(1).expect("non-zero");
+        for (handle, system) in [
+            (
+                RawWindowHandle::Win32(Win32WindowHandle::new(one)),
+                WindowSystem::Windows,
+            ),
+            (
+                RawWindowHandle::Wayland(WaylandWindowHandle::new(some)),
+                WindowSystem::Wayland,
+            ),
+            (
+                RawWindowHandle::Xlib(XlibWindowHandle::new(1)),
+                WindowSystem::X11,
+            ),
+            (
+                RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::MIN)),
+                WindowSystem::X11,
+            ),
+            (
+                RawWindowHandle::AppKit(AppKitWindowHandle::new(some)),
+                WindowSystem::MacOs,
+            ),
+            (
+                RawWindowHandle::Web(WebWindowHandle::new(1)),
+                WindowSystem::Other,
+            ),
+        ] {
+            assert_eq!(WindowSystem::from_raw(&handle), system, "{handle:?}");
+        }
+    }
+
+    /// What each window system lets the game do. Wayland lets no program move the pointer and
+    /// has no video-mode switch; everywhere else stays exactly as before.
+    #[test]
+    fn wayland_moves_no_pointer_and_switches_no_video_mode() {
+        use CursorGrabMode::Confined;
+        use WindowSystem::{MacOs, Other, Wayland, Windows, X11};
+        for (system, moves, exclusive, fallback) in [
+            (Windows, true, true, Some(Confined)),
+            (X11, true, true, Some(Confined)),
+            (MacOs, true, true, Some(Confined)),
+            (Other, true, true, Some(Confined)),
+            (Wayland, false, false, None),
+        ] {
+            assert_eq!(
+                system.moves_pointer(),
+                moves,
+                "{system:?} moves the pointer"
+            );
+            assert_eq!(
+                system.has_exclusive_fullscreen(),
+                exclusive,
+                "{system:?} switches video modes"
+            );
+            assert_eq!(grab_fallback(system), fallback, "{system:?} grab fallback");
+        }
+        // F11 with Borderless Fullscreen off: real fullscreen where it exists, borderless on
+        // Wayland (winit would ignore `Fullscreen::Exclusive` there and leave a window).
+        for (system, kind) in [
+            (Windows, FullscreenKind::Exclusive),
+            (X11, FullscreenKind::Exclusive),
+            (Wayland, FullscreenKind::Borderless),
+        ] {
+            let exclusive = exclusive_wanted(true, false) && system.has_exclusive_fullscreen();
+            assert_eq!(
+                fullscreen_change(Some(false), false, Some(true), exclusive),
+                Some(kind),
+                "{system:?}"
+            );
+        }
+    }
+
+    /// winit 0.30.13's Wayland pointer as the shell meets it, and KWin behind it (the tester's
+    /// compositor, as its `pointerconstraints_v1.cpp`, `surface.cpp` and `pointer_input.cpp`
+    /// have it):
+    /// * `set_cursor_grab` replaces the pointer's constraint (`Locked`, `Confined`, `None`). A
+    ///   lock asked for while the pointer is outside the window is taken when it enters
+    ///   (winit's `pointer_entered`, a new lock object: `WindowEvent::CursorEntered`).
+    /// * `set_cursor_position` is refused unless the pointer is locked (`state.rs`: "cursor
+    ///   position can be set only for locked cursor"); locked, it only sets the pending
+    ///   position hint.
+    /// * The hint is the window's state: a presented frame commits it, and it stays committed
+    ///   from one lock to the next.
+    /// * Destroying a lock ends it at once and puts the pointer at the committed hint, if there
+    ///   is one; else the pointer stays where the lock held it. Dropping a confinement leaves
+    ///   the pointer where it is.
+    /// * Mouse motion always reports relative motion (`DeviceEvent::MouseMotion`); it moves a
+    ///   locked pointer not at all, a confined one up to the window's edge, a free one anywhere.
+    #[derive(Debug)]
+    struct WaylandDouble {
+        size: PhysicalSize<u32>,
+        grab: CursorGrabMode,
+        /// winit's `current_grab_mode` is `Locked`: asked for, and the pointer is inside.
+        locked_now: bool,
+        inside: bool,
+        pointer: (f64, f64),
+        pending_hint: Option<(f64, f64)>,
+        hint: Option<(f64, f64)>,
+        /// Warps refused: each one a "re-centre unavailable" line of the tester's log.
+        refused: u32,
+        confined_ever: bool,
+    }
+
+    impl WaylandDouble {
+        fn new(width: u32, height: u32, pointer: (f64, f64)) -> WaylandDouble {
+            WaylandDouble {
+                size: PhysicalSize::new(width, height),
+                grab: CursorGrabMode::None,
+                locked_now: false,
+                inside: true,
+                pointer,
+                pending_hint: None,
+                hint: None,
+                refused: 0,
+                confined_ever: false,
+            }
+        }
+
+        fn set_cursor_grab(&mut self, mode: CursorGrabMode) -> Result<(), ()> {
+            if self.locked_now && mode != CursorGrabMode::Locked {
+                if let Some(hint) = self.hint {
+                    self.pointer = hint;
+                }
+            }
+            self.grab = mode;
+            self.locked_now = mode == CursorGrabMode::Locked && self.inside;
+            self.confined_ever |= mode == CursorGrabMode::Confined;
+            Ok(())
+        }
+
+        fn set_cursor_position(&mut self, to: PhysicalPosition<i32>) -> Result<(), ()> {
+            if !self.locked_now {
+                self.refused += 1;
+                return Err(());
+            }
+            self.pending_hint = Some((f64::from(to.x), f64::from(to.y)));
+            Ok(())
+        }
+
+        /// The pointer enters the window: winit takes a lock it was asked for, anew.
+        fn enter(&mut self) {
+            self.inside = true;
+            if self.grab == CursorGrabMode::Locked {
+                self.locked_now = true;
+            }
+        }
+
+        fn present(&mut self) {
+            if let Some(hint) = self.pending_hint.take() {
+                self.hint = Some(hint);
+            }
+        }
+
+        /// The player moves the mouse: relative motion, and the pointer's new position if it
+        /// moved.
+        fn mouse(&mut self, input: &mut InputState, dx: f64, dy: f64) {
+            input.on_raw_motion(dx, dy);
+            let (x, y) = (self.pointer.0 + dx, self.pointer.1 + dy);
+            let to = match self.grab {
+                CursorGrabMode::Locked if self.locked_now => return,
+                CursorGrabMode::Confined => (
+                    x.clamp(0.0, f64::from(self.size.width - 1)),
+                    y.clamp(0.0, f64::from(self.size.height - 1)),
+                ),
+                _ => (x, y),
+            };
+            if to != self.pointer {
+                self.pointer = to;
+                input.on_cursor_moved(to.0, to.1);
+            }
+        }
+    }
+
+    /// The shell's cursor state, as `Live` keeps it, driven through the real decisions
+    /// ([`cursor_plan`], [`grab_fallback`], [`WindowSystem::moves_pointer`], [`LockHint`]) in
+    /// the order `apply_cursor` and `apply_pointer_look` take them, against the double.
+    #[derive(Debug)]
+    struct ShellCursor {
+        system: WindowSystem,
+        applied: Option<CursorMode>,
+        os_pointer: bool,
+        lock_hint: LockHint,
+    }
+
+    impl ShellCursor {
+        fn new(system: WindowSystem, input: &mut InputState) -> ShellCursor {
+            // `Runner::start`.
+            input.set_os_pointer_look_available(system.moves_pointer());
+            ShellCursor {
+                system,
+                applied: None,
+                os_pointer: false,
+                lock_hint: LockHint::default(),
+            }
+        }
+
+        /// One frame on a focused window, in `draw`'s order: the OS-pointer look's poll
+        /// (`poll_pointer_look`), the client's frame (it asks for the look source, reads the
+        /// look delta and asks for its cursor mode), `apply_cursor` (ending with its lock-hint
+        /// refresh), `apply_pointer_look`, then the frame is presented. Returns the frame's look
+        /// delta.
+        fn frame(
+            &mut self,
+            window: &mut WaylandDouble,
+            input: &mut InputState,
+            wants: CursorMode,
+            raw_input: bool,
+        ) -> (i32, i32) {
+            if self.os_pointer {
+                poll_pointer(window, input);
+            }
+            input.set_os_pointer_look(!raw_input);
+            let look = input.take_mouse_delta();
+            input.request_cursor(wants);
+            self.apply_cursor(window, input);
+            self.apply_pointer_look(window, input);
+            window.present();
+            look
+        }
+
+        fn apply_cursor(&mut self, window: &mut WaylandDouble, input: &mut InputState) {
+            let centre = cursor_centre(window.size);
+            let recentre = input.take_cursor_recentre();
+            let requested = input.cursor_mode().expect("requested");
+            match cursor_plan(requested, true, self.applied, recentre, false) {
+                CursorPlan::Keep => {}
+                CursorPlan::Grab { .. } => {
+                    let grabbed =
+                        window
+                            .set_cursor_grab(CursorGrabMode::Locked)
+                            .or_else(|refused| match grab_fallback(self.system) {
+                                Some(mode) => window.set_cursor_grab(mode),
+                                None => Err(refused),
+                            });
+                    if grabbed.is_ok() {
+                        self.lock_hint.renew(self.system);
+                    }
+                    self.applied = Some(CursorMode::Grabbed);
+                }
+                CursorPlan::Free { recentre } => {
+                    if recentre && self.system.moves_pointer() {
+                        let _ = window.set_cursor_position(centre);
+                    }
+                    let _ = window.set_cursor_grab(CursorGrabMode::None);
+                    self.applied = Some(CursorMode::Free);
+                }
+            }
+            if self.lock_hint.take_due(self.applied) {
+                let _ = window.set_cursor_position(centre);
+            }
+        }
+
+        fn apply_pointer_look(&mut self, window: &mut WaylandDouble, input: &mut InputState) {
+            if !input.os_pointer_look() && !self.os_pointer {
+                return;
+            }
+            let want = input.os_pointer_look() && self.applied == Some(CursorMode::Grabbed);
+            if want != self.os_pointer {
+                self.os_pointer = want;
+                if want {
+                    let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+                    recentre_pointer(window, input);
+                } else if self.applied == Some(CursorMode::Grabbed) {
+                    self.applied = None;
+                    self.apply_cursor(window, input);
+                }
+            }
+        }
+    }
+
+    /// The double as the OS-pointer look's poll and warp meet it: no `GetCursorPos`, and a warp
+    /// is winit's `set_cursor_position`.
+    impl PointerWindow for WaylandDouble {
+        fn look_centre(&self) -> PhysicalPosition<i32> {
+            look_centre(ClipRect {
+                left: 0,
+                top: 0,
+                right: self.size.width as i32,
+                bottom: self.size.height as i32,
+            })
+        }
+
+        fn pointer(&self) -> Option<(f64, f64)> {
+            None
+        }
+
+        fn warp(&mut self, to: PhysicalPosition<i32>) -> bool {
+            self.set_cursor_position(to).is_ok()
+        }
+    }
+
+    /// What a player saw in the tester's steps, played on the Wayland double with the shell's
+    /// rules for `system`.
+    #[derive(Debug, PartialEq)]
+    struct ReportRun {
+        /// Look counts the game read while the mouse moved right in game.
+        look: i32,
+        /// Where the pointer was as the inventory opened, both times.
+        opened_at: [(f64, f64); 2],
+        refused: u32,
+        confined_ever: bool,
+    }
+
+    /// The tester's steps: the pointer over the title screen, into the world, a turn to the
+    /// right with the mouse, the inventory (E), the pointer moved to a slot in it, the inventory
+    /// closed and opened again.
+    fn play_the_report(system: WindowSystem, raw_input: bool) -> ReportRun {
+        use CursorMode::{Free, Grabbed};
+        let mut input = InputState::new();
+        input.set_window_size(1280, 720);
+        input.on_focus(true);
+        let mut window = WaylandDouble::new(1280, 720, (900.0, 500.0));
+        input.on_cursor_moved(900.0, 500.0);
+        let mut shell = ShellCursor::new(system, &mut input);
+        shell.frame(&mut window, &mut input, Free, raw_input);
+        shell.frame(&mut window, &mut input, Grabbed, raw_input);
+        let mut look = 0;
+        for _ in 0..28 {
+            window.mouse(&mut input, 40.0, 0.0);
+            look += shell.frame(&mut window, &mut input, Grabbed, raw_input).0;
+        }
+        shell.frame(&mut window, &mut input, Free, raw_input);
+        let first = window.pointer;
+        window.mouse(&mut input, 100.0 - first.0, 100.0 - first.1);
+        shell.frame(&mut window, &mut input, Free, raw_input);
+        for _ in 0..3 {
+            shell.frame(&mut window, &mut input, Grabbed, raw_input);
+        }
+        shell.frame(&mut window, &mut input, Free, raw_input);
+        ReportRun {
+            look,
+            opened_at: [first, window.pointer],
+            refused: window.refused,
+            confined_ever: window.confined_ever,
+        }
+    }
+
+    /// The tester's report from KDE Plasma on Wayland ("turning off raw mouse input ... my mouse
+    /// gets stuck in like an invisible force field", "it keeps the mouse in the last spot of your
+    /// inventory instead of recentering"), through the real decisions on the Wayland double.
+    ///
+    /// On Wayland the look always reads relative motion from a locked pointer, so the whole turn
+    /// reaches the game whatever Raw Mouse Input says; no warp is ever tried (each refused one was
+    /// a "re-centre unavailable" line in the tester's log); and the inventory opens with the
+    /// pointer at the centre, because the lock's position hint was committed with a frame while
+    /// the lock was held.
+    ///
+    /// The negative control plays the same steps with the rules the shell used to apply on
+    /// Wayland (those of a system that moves the pointer, X11's) and gets the report back: with
+    /// Raw Mouse Input off the turn stops at the window's edge and every screen opens where the
+    /// pointer was; with it on, the first screen does.
+    #[test]
+    fn wayland_turns_with_the_whole_mouse_and_opens_screens_at_the_centre() {
+        let centre = (640.0, 359.0);
+        assert_eq!(
+            cursor_centre(PhysicalSize::new(1280, 720)),
+            PhysicalPosition::new(640, 359)
+        );
+        for raw_input in [false, true] {
+            let run = play_the_report(WindowSystem::Wayland, raw_input);
+            assert_eq!(
+                run,
+                ReportRun {
+                    look: 28 * 40,
+                    opened_at: [centre, centre],
+                    refused: 0,
+                    confined_ever: false,
+                },
+                "raw input {raw_input}"
+            );
+        }
+
+        // Negative control: the old rules on Wayland.
+        let off = play_the_report(WindowSystem::X11, false);
+        assert!(
+            off.look <= 1279 - 900,
+            "the force field: the confined pointer stopped at the window's edge ({off:?})"
+        );
+        assert!(off.confined_ever);
+        assert!(off.refused > 0, "every warp refused ({off:?})");
+        assert_eq!(
+            off.opened_at,
+            [(1279.0, 500.0), (100.0, 100.0)],
+            "the inventory opened at the edge, then at the last spot"
+        );
+        let on = play_the_report(WindowSystem::X11, true);
+        assert_eq!(on.look, 28 * 40, "raw input on turned fully before too");
+        assert_eq!(
+            on.opened_at,
+            [(900.0, 500.0), centre],
+            "a hint set as the lock ends is committed only after the unlock: the first screen \
+             opened at the last spot, the next one on that late hint"
+        );
+    }
+
+    /// The hint follows the lock: a lock winit takes anew (the pointer entering the window, as
+    /// after Alt-Tab back with the pointer elsewhere) and a new centre (a resize, a scale change)
+    /// send it again; a grab that is not held sends nothing; and nowhere but Wayland is it used.
+    #[test]
+    fn the_lock_hint_is_sent_again_for_a_new_lock_or_a_new_centre() {
+        use CursorMode::{Free, Grabbed};
+        let mut hint = LockHint::default();
+        assert!(
+            !hint.take_due(Some(Grabbed)),
+            "nothing is due before a lock"
+        );
+        hint.renew(WindowSystem::Wayland);
+        assert!(!hint.take_due(Some(Free)), "not while the game has let go");
+        assert!(hint.take_due(Some(Grabbed)));
+        assert!(!hint.take_due(Some(Grabbed)), "once");
+        for system in [
+            WindowSystem::Windows,
+            WindowSystem::X11,
+            WindowSystem::MacOs,
+            WindowSystem::Other,
+        ] {
+            let mut hint = LockHint::default();
+            hint.renew(system);
+            assert!(!hint.take_due(Some(Grabbed)), "{system:?} warps instead");
+        }
+
+        // Back from another window with the pointer outside ours: the lock waits for the
+        // pointer, so the first hint is refused (quietly); winit's new lock as the pointer enters
+        // (`CursorEntered`) gets it, and the screen opens at the centre.
+        let mut input = InputState::new();
+        input.set_window_size(1280, 720);
+        input.on_focus(true);
+        let mut window = WaylandDouble::new(1280, 720, (40.0, 40.0));
+        window.inside = false;
+        let mut shell = ShellCursor::new(WindowSystem::Wayland, &mut input);
+        shell.frame(&mut window, &mut input, Grabbed, true);
+        assert_eq!(window.refused, 1, "no lock to hint yet");
+        window.enter();
+        shell.lock_hint.renew(shell.system); // the `CursorEntered` arm
+        shell.frame(&mut window, &mut input, Grabbed, true);
+        shell.frame(&mut window, &mut input, Free, true);
+        assert_eq!(window.pointer, (640.0, 359.0));
+        assert_eq!(window.refused, 1);
+    }
+
+    /// The wiring the model above stands for: `start` tells the input state whether the
+    /// OS-pointer look can work; the grab falls back only where the system allows; the release
+    /// warp is skipped where no program moves the pointer; a new lock, a resize, a scale change
+    /// and the pointer entering renew the hint, and `apply_cursor` ends by sending a due one;
+    /// real fullscreen goes through the system's check.
+    #[test]
+    fn the_shell_wires_the_wayland_rules() {
+        let source = include_str!("shell.rs");
+        let body = |from: &str, to: &str| {
+            source
+                .split_once(from)
+                .unwrap_or_else(|| panic!("{from}"))
+                .1
+                .split_once(to)
+                .unwrap_or_else(|| panic!("{to}"))
+                .0
+                .to_owned()
+        };
+        let start = body("fn start(&mut self", "fn apply_pending_resize");
+        assert!(start.contains(".set_os_pointer_look_available(window_system.moves_pointer())"));
+        let apply = body("fn apply_cursor(", "\n}");
+        assert!(apply.contains("match grab_fallback(state.window_system)"));
+        assert!(apply.contains("Ok(()) => state.lock_hint.renew(state.window_system)"));
+        assert!(apply.contains("if state.window_system.moves_pointer() {"));
+        assert!(apply.trim_end().ends_with("refresh_lock_hint(state);"));
+        let events = body("fn window_event(", "fn device_event(");
+        for arm in [
+            "WindowEvent::Resized(size) =>",
+            "WindowEvent::ScaleFactorChanged { .. } =>",
+            "WindowEvent::CursorEntered { .. } =>",
+        ] {
+            let rest = events.split_once(arm).unwrap_or_else(|| panic!("{arm}")).1;
+            let end = rest.find("\n\n").unwrap_or(rest.len());
+            assert!(
+                rest[..end].contains("lock_hint.renew("),
+                "{arm} renews the hint"
+            );
+        }
+        let draw = body("fn draw(&mut self)", "fn apply_cursor");
+        assert!(draw.contains("exclusive_available(state, exclusive)"));
+    }
+
+    /// The OS-pointer look's centre is LWJGL 2's (`WindowsDisplay.centerCursor`): the middle of
+    /// the client rectangle on screen by Java's truncating division, in client pixels. Left of
+    /// or above the main monitor the division rounds towards zero, so an odd size puts it one
+    /// pixel right of (or below) where it is on the main monitor.
+    #[test]
+    fn the_look_centre_is_lwjgls_centre_cursor() {
+        let rect = |left: i32, top: i32, width: i32, height: i32| ClipRect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        for (client, centre) in [
+            (rect(0, 0, 1920, 1080), (960, 540)),
+            (rect(0, 0, 1280, 720), (640, 360)),
+            (rect(100, 50, 1281, 721), (640, 360)),
+            (rect(-1920, 0, 1920, 1080), (960, 540)),
+            (rect(-1921, -1081, 1281, 1081), (641, 541)),
+        ] {
+            assert_eq!(
+                look_centre(client),
+                PhysicalPosition::new(centre.0, centre.1),
+                "{client:?}"
+            );
+        }
+        // The release point is a row higher for an even height; only the look warps here.
+        assert_eq!(
+            cursor_centre(PhysicalSize::new(1280, 720)),
+            PhysicalPosition::new(640, 359)
+        );
+    }
+
+    /// A pointer as the OS-pointer look (Raw Mouse Input off) meets it, one hardware report at
+    /// a time. The pointer moves by the report's pixels, confined to the client area, and each
+    /// move posts a move event with the new position (`WM_MOUSEMOVE`), which `coalesce`
+    /// (Windows' rule) merges into a move event still queued. The event pump hands the queue to
+    /// the window, where winit 0.30.13 on Windows drops a move to the position it reported last
+    /// (`dedupe`). A warp (`SetCursorPos`) moves the pointer and posts a move of its own.
+    /// `readable` is Windows' `GetCursorPos`. With `raw` (Raw Mouse Input on) the grab holds the
+    /// pointer still and the counts come as raw input (`WM_INPUT`), every one.
+    #[derive(Debug)]
+    struct DesktopPointer {
+        size: (i32, i32),
+        pointer: (i32, i32),
+        queue: Vec<(i32, i32)>,
+        raw_queue: Vec<(i32, i32)>,
+        coalesce: bool,
+        dedupe: bool,
+        readable: bool,
+        raw: bool,
+        last_reported: Option<(i32, i32)>,
+        warps: u32,
+        /// A report would have taken the pointer past the client area's edge.
+        clipped: bool,
+    }
+
+    impl DesktopPointer {
+        /// A 1920x1080 client area with the pointer at its centre, on Windows (winit's repeat
+        /// filter and `GetCursorPos`) or on a system where the look has the move events alone.
+        fn new(windows: bool, coalesce: bool) -> DesktopPointer {
+            DesktopPointer {
+                size: (1920, 1080),
+                pointer: (960, 540),
+                queue: Vec::new(),
+                raw_queue: Vec::new(),
+                coalesce,
+                dedupe: windows,
+                readable: windows,
+                raw: false,
+                last_reported: None,
+                warps: 0,
+                clipped: false,
+            }
+        }
+
+        /// One hardware report.
+        fn mouse(&mut self, (dx, dy): (i32, i32)) {
+            if self.raw {
+                self.raw_queue.push((dx, dy));
+                return;
+            }
+            let free = (self.pointer.0 + dx, self.pointer.1 + dy);
+            let to = (
+                free.0.clamp(0, self.size.0 - 1),
+                free.1.clamp(0, self.size.1 - 1),
+            );
+            self.clipped |= to != free;
+            self.move_to(to);
+        }
+
+        fn move_to(&mut self, to: (i32, i32)) {
+            if to == self.pointer {
+                return;
+            }
+            self.pointer = to;
+            match self.queue.last_mut() {
+                Some(queued) if self.coalesce => *queued = to,
+                _ => self.queue.push(to),
+            }
+        }
+
+        /// The event pump: every queued event the window gets, in order.
+        fn pump(&mut self, input: &mut InputState) {
+            for (dx, dy) in std::mem::take(&mut self.raw_queue) {
+                input.on_raw_motion(f64::from(dx), f64::from(dy));
+            }
+            for at in std::mem::take(&mut self.queue) {
+                if self.dedupe && self.last_reported == Some(at) {
+                    continue;
+                }
+                self.last_reported = Some(at);
+                input.on_cursor_moved(f64::from(at.0), f64::from(at.1));
+            }
+        }
+    }
+
+    impl PointerWindow for DesktopPointer {
+        fn look_centre(&self) -> PhysicalPosition<i32> {
+            look_centre(ClipRect {
+                left: 0,
+                top: 0,
+                right: self.size.0,
+                bottom: self.size.1,
+            })
+        }
+
+        fn pointer(&self) -> Option<(f64, f64)> {
+            self.readable
+                .then_some((f64::from(self.pointer.0), f64::from(self.pointer.1)))
+        }
+
+        fn warp(&mut self, to: PhysicalPosition<i32>) -> bool {
+            self.warps += 1;
+            self.move_to((to.x, to.y));
+            true
+        }
+    }
+
+    /// Two seconds of hand movement from a 1000 Hz mouse: a turn to the right of three to six
+    /// counts a report, and up and down by up to three, never far enough in a 15 FPS frame to
+    /// reach the edge of a 1920x1080 window from its centre.
+    fn hand_reports() -> Vec<(i32, i32)> {
+        (0..2000)
+            .map(|ms: i32| {
+                let t = f64::from(ms);
+                (
+                    (4.5 + 1.5 * (t / 97.0).sin()).round() as i32,
+                    (3.0 * (t / 53.0).cos()).round() as i32,
+                )
+            })
+            .collect()
+    }
+
+    fn counts(reports: &[(i32, i32)]) -> (i32, i32) {
+        reports
+            .iter()
+            .fold((0, 0), |sum, &(x, y)| (sum.0 + x, sum.1 + y))
+    }
+
+    /// Where the OS-pointer look's warp comes in [`play_frames`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Warp {
+        /// The shell's: in the poll right after the event pump ([`poll_pointer`]).
+        AtPoll,
+        /// The order before: once the client's frame read motion, after the ticks and that
+        /// frame.
+        AfterLookRead,
+    }
+
+    /// One frame of [`play_frames`]: the look's read, and the counts the hand made between the
+    /// previous frame's event pump and this one's.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LookFrame {
+        read: (i32, i32),
+        made: (i32, i32),
+    }
+
+    /// Plays `reports` (report `i` at `i + 0.5` ms) against frames of `1000 / fps` ms that
+    /// start `phase` ms in, in `draw`'s order: the event pump, then the shell's poll
+    /// (`poll_pointer_look`); the ticks and the client's frame take `busy` of the frame, and
+    /// the client's look reads its delta at their end (in the order before, the warp follows
+    /// the read); the rest of the frame renders, presents and waits for the limiter. Three
+    /// frames run past the last report.
+    fn play_frames(
+        reports: &[(i32, i32)],
+        (fps, busy, phase): (f64, f64, f64),
+        warp: Warp,
+        window: &mut DesktopPointer,
+    ) -> Vec<LookFrame> {
+        let mut input = InputState::new();
+        input.set_window_size(window.size.0 as u32, window.size.1 as u32);
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Grabbed);
+        input.set_os_pointer_look(!window.raw);
+        if !window.raw {
+            // `apply_pointer_look` taking the mode.
+            recentre_pointer(window, &mut input);
+        }
+        let frame = 1000.0 / fps;
+        let mut made = 0;
+        let mut move_until = |until: f64, window: &mut DesktopPointer| {
+            while made < reports.len() && made as f64 + 0.5 <= until {
+                window.mouse(reports[made]);
+                made += 1;
+            }
+            made
+        };
+        let mut pumped = 0;
+        let mut frames = Vec::new();
+        let mut start = phase;
+        while start < reports.len() as f64 + 3.0 * frame {
+            let now = move_until(start, window);
+            window.pump(&mut input);
+            if warp == Warp::AtPoll {
+                poll_pointer(window, &mut input);
+            }
+            move_until(start + busy * frame, window);
+            let read = input.take_mouse_delta();
+            if warp == Warp::AfterLookRead && read != (0, 0) {
+                recentre_pointer(window, &mut input);
+            }
+            frames.push(LookFrame {
+                read,
+                made: counts(&reports[pumped..now]),
+            });
+            pumped = now;
+            start += frame;
+        }
+        frames
+    }
+
+    /// "Sensitivity feels tied to FPS at low frames", Raw Mouse Input off: every frame's look
+    /// reads exactly the counts the hand made since the frame before, at 15, 30, 60, 144 and
+    /// 260 FPS, however the reports fall across frame boundaries and however much of each frame
+    /// the ticks and the client's frame take; on Windows (winit's repeat filter,
+    /// `GetCursorPos`) and where the look has the move events alone, merged or not.
+    ///
+    /// The control plays the same frames in the order before, the warp after the frame's look
+    /// read: it loses the counts made while the frame was worked on before the read, so the
+    /// more of a frame the CPU takes, as at low frame rates, the more of the turn is lost.
+    #[test]
+    fn the_os_pointer_look_reads_every_count_at_every_frame_rate() {
+        let reports = hand_reports();
+        let moved = counts(&reports);
+        let travel = reports
+            .iter()
+            .fold((0, 0), |sum, &(x, y)| (sum.0 + x.abs(), sum.1 + y.abs()));
+        assert!(moved.0 > 8_000 && travel.1 > 3_000, "{moved:?} {travel:?}");
+        let mut wrong = Vec::new();
+        let mut control = Vec::new();
+        for windows in [true, false] {
+            for coalesce in [true, false] {
+                for fps in [15.0, 30.0, 60.0, 144.0, 260.0] {
+                    for busy in [0.1, 0.5, 0.9] {
+                        for phase in [0.0, 0.3, 0.8] {
+                            let case = format!(
+                                "windows {windows}, coalesce {coalesce}, {fps} FPS, busy {busy}, \
+                                 phase {phase}"
+                            );
+                            let timing = (fps, busy, phase);
+                            let mut window = DesktopPointer::new(windows, coalesce);
+                            let frames = play_frames(&reports, timing, Warp::AtPoll, &mut window);
+                            let made = frames
+                                .iter()
+                                .fold((0, 0), |sum, f| (sum.0 + f.made.0, sum.1 + f.made.1));
+                            if made != moved {
+                                wrong.push(format!("{case}: the hand made {made:?} of {moved:?}"));
+                            }
+                            if let Some((at, f)) =
+                                frames.iter().enumerate().find(|(_, f)| f.read != f.made)
+                            {
+                                wrong.push(format!(
+                                    "{case}: frame {at} read {:?}, the hand made {:?}",
+                                    f.read, f.made
+                                ));
+                            }
+                            if window.clipped {
+                                wrong.push(format!("{case}: the pointer reached the edge"));
+                            }
+                            let mut window = DesktopPointer::new(windows, coalesce);
+                            let frames =
+                                play_frames(&reports, timing, Warp::AfterLookRead, &mut window);
+                            let read: i32 = frames.iter().map(|f| f.read.0).sum();
+                            control.push((case, busy, f64::from(read) / f64::from(moved.0)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        for (case, busy, share) in control {
+            assert!(
+                share < 1.0 - busy / 2.0,
+                "{case}: the order before read {share:.3} of the turn"
+            );
+        }
+    }
+
+    /// winit 0.30.13 on Windows drops a `WM_MOUSEMOVE` to the position it reported last. After
+    /// a warp to the centre, a frame that moves the pointer as far as the frame before ends
+    /// where that one did, so its move is dropped and its counts wait for a later frame: a
+    /// steady turn of 4 counts a frame read 4, 0, 8, 4, 0, 8. The poll's `GetCursorPos`
+    /// reading gives every frame its own counts.
+    #[test]
+    fn a_steady_turn_reads_steadily_through_winits_repeat_filter() {
+        let reports = vec![(1, 0); 400];
+        let timing = (250.0, 0.5, 0.0);
+        let mut window = DesktopPointer::new(true, true);
+        let frames = play_frames(&reports, timing, Warp::AtPoll, &mut window);
+        let reads: Vec<i32> = frames.iter().map(|f| f.read.0).collect();
+        assert!(frames.iter().all(|f| f.read == f.made), "{reads:?}");
+        assert!(
+            frames[1..=100].iter().all(|f| f.read == (4, 0)),
+            "{reads:?}"
+        );
+
+        // The control: the same frames without the reading.
+        let mut window = DesktopPointer::new(true, true);
+        window.readable = false;
+        let frames = play_frames(&reports, timing, Warp::AtPoll, &mut window);
+        let reads: Vec<i32> = frames.iter().map(|f| f.read.0).collect();
+        assert_eq!(reads[..7], [0, 4, 0, 8, 4, 0, 8], "{reads:?}");
+        assert_eq!(reads.iter().sum::<i32>(), 400, "late, not lost");
+    }
+
+    /// Raw Mouse Input on, the default: the counts come as raw input, and the poll neither
+    /// reads the pointer nor moves it, so every frame reads the counts the hand made, at every
+    /// frame rate, and nothing is ever warped.
+    #[test]
+    fn raw_input_reads_every_count_at_every_frame_rate_and_never_warps() {
+        let reports = hand_reports();
+        for fps in [15.0, 30.0, 60.0, 144.0, 260.0] {
+            for busy in [0.1, 0.5, 0.9] {
+                let mut window = DesktopPointer::new(true, true);
+                window.raw = true;
+                let frames = play_frames(&reports, (fps, busy, 0.3), Warp::AtPoll, &mut window);
+                let made = frames
+                    .iter()
+                    .fold((0, 0), |sum, f| (sum.0 + f.made.0, sum.1 + f.made.1));
+                assert_eq!(made, counts(&reports), "{fps} FPS busy {busy}");
+                assert!(
+                    frames.iter().all(|f| f.read == f.made),
+                    "{fps} FPS busy {busy}"
+                );
+                assert_eq!(window.warps, 0, "{fps} FPS busy {busy}");
+                assert_eq!(window.pointer, (960, 540));
+            }
+        }
+    }
+
+    /// The wiring the frames above stand for: `draw` polls the OS-pointer look right after the
+    /// event pump, before the ticks and the client's frame read the look; `apply_pointer_look`
+    /// warps only as it takes the mode; the poll skips a window that is not in front, as
+    /// LWJGL 2's `centerCursor` does, and reads Windows' `GetCursorPos` through the window.
+    #[test]
+    fn the_shell_polls_the_pointer_before_the_frame_reads_the_look() {
+        let source = include_str!("shell.rs");
+        let body = |from: &str, to: &str| {
+            source
+                .split_once(from)
+                .unwrap_or_else(|| panic!("{from}"))
+                .1
+                .split_once(to)
+                .unwrap_or_else(|| panic!("{to}"))
+                .0
+                .to_owned()
+        };
+        let draw = body("fn draw(&mut self)", "fn apply_cursor");
+        let at = |needle: &str| draw.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let poll = at("poll_pointer_look(state, &mut self.input);");
+        assert!(at("self.apply_pending_resize();") < poll);
+        assert!(poll < at("self.app.before_ticks(&mut self.camera);"));
+        assert!(poll < at("self.app.tick(&mut TickCtx {"));
+        assert!(poll < at("self.app.frame(&mut FrameCtx {"));
+        let apply = body("fn apply_pointer_look(", "\n}\n");
+        assert_eq!(
+            apply.matches("recentre_pointer(").count(),
+            1,
+            "a warp only as the mode is taken"
+        );
+        let poll = body("fn poll_pointer_look(", "\n}\n");
+        assert!(poll.contains("!window_is_foreground(&state.window)"));
+        assert!(poll.contains("poll_pointer(&mut state.window, input);"));
+        let window = body("impl PointerWindow for Arc<Window> {", "\n}\n");
+        assert!(window.contains("os_cursor::pointer_in_client(window_hwnd(self)?)"));
     }
 }

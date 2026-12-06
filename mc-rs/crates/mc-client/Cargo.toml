@@ -125,6 +125,10 @@ dhat-heap = ["dep:dhat"]
 # without it the client keeps its console. Output to a pipe or file still arrives (a started
 # program gets the handles it is given), so tools that read it work either way.
 windowed = []
+# A test build only, never a shipped one: the updater reads releases from a server on 127.0.0.1
+# named by AERO_UPDATE_TEST_API, to test a whole update end to end with a test key
+# (packaging/linux/build-aero.sh --update-test-server, test packages only).
+test-release-server = ["mc-update/test-release-server"]
 
 [dev-dependencies]
 sha1.workspace = true

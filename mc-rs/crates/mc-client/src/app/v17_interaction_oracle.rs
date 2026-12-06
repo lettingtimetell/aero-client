@@ -110,8 +110,9 @@ fn decode_inbound(wire: &[u8]) -> S2CPlay5 {
         .unwrap_or_else(|error| panic!("cannot decode protocol-5 inbound 0x{id:02X}: {error:?}"))
 }
 
-/// A real client on a temp game dir with the mods at their defaults except `modern_keybinds`,
-/// as the 1.8.9 oracles run it, holding a 1.7.10 session already past login.
+/// A real client on a temp game dir with the mods at their defaults except `modern_keybinds`
+/// and `old_animations` (both off), as the 1.8.9 oracles run it, holding a 1.7.10 session
+/// already past login.
 fn client_v17() -> Option<(
     Client,
     tempfile::TempDir,
@@ -121,7 +122,7 @@ fn client_v17() -> Option<(
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {

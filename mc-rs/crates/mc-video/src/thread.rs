@@ -327,6 +327,9 @@ impl Worker {
             }
         };
         drop(ready);
+        // Linux: the writer's waits for ffmpeg end as soon as the export is cancelled.
+        #[cfg(target_os = "linux")]
+        writer.watch_cancel(Arc::clone(&self.cancel));
         let mut audio = audio_config.map(|_| audio.unwrap_or_else(|| Box::new(SilentAudio)));
         let mut pcm = Vec::new();
         // The encoder gets its frames at its own pace (`EncoderPace`).

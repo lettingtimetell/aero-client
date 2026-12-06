@@ -45,6 +45,13 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   recordings of it
 - A mod menu on Right Shift (rebindable) with search, profiles and pins: PvP and HUD mods (FPS,
   keystrokes, zoom, crosshair, hitboxes, nametags, markers and more)
+- Bed Wars mods, off until you switch them on: Build Height shows how many blocks you can still
+  stack before the map's build limit and draws the top layer you can build on darker (the limits
+  of 183 maps are built in; Custom height covers other maps and servers), and Bed Wars Resources
+  adds up the iron, gold, diamonds and emeralds you carry
+- Item Renderer: your resource packs' custom item textures (textures chosen by an item's name,
+  damage, enchantments or other data), held items drawn without the hairline cracks along their
+  edges, and optionally the enchantment glint on heads, chests and banners
 - Optional graphics, each zero-cost when off: TAA/FXAA anti-aliasing, screen-space ambient
   occlusion, anisotropic filtering, per-pixel motion blur, menu blur, volumetric clouds and
   built-in shader effects
@@ -60,6 +67,9 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - Its own Microsoft sign-in (see [Signing in](#signing-in))
 - Tells servers that it is Aero Client: when it joins a server it sends the client brand `Aero`
   where vanilla sends `vanilla`
+- On Hypixel only, while Build Height or Bed Wars Resources needs to know the game and map:
+  answers Hypixel's Mod API greeting (`hypixel:hello`) with one `hypixel:register` message
+  asking for the player's location; never on other servers, in 1.7.10 mode or in replays
 - An update check against this repository's releases for the downloaded client (installed or
   portable); with a signing key compiled in, it downloads, verifies and installs signed updates
 
@@ -70,21 +80,28 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   (some looks and sounds stay 1.8.9's). A few client features are on by default and can each be
   switched off: a lower frame rate in the background, Borderless Fullscreen, Raw Mouse Input and
   Modern Keybinds (the last two change how your input is read), Centered Inventory (the inventory
-  stays centred when potion effects are listed beside it), and three chat settings (chat kept
-  between servers, a 1,000-line history, shadows under chat symbols). A new player also starts
-  with VSync off and Max Framerate at Unlimited, where vanilla starts with VSync on and 120 FPS.
-  Five differences have no switch: the client brand above; chat you type can be up to 256
-  characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10 disconnects you for a
-  longer message); the Aero title screen; the F5 camera passes through cobwebs; and the GUI scale
-  follows your monitor's height, so that a setting looks as it does at 1080p. A new player's
-  server list starts with one entry, Mega Skywars (`megaskywars.com`, a server run by the
-  project's publisher), which can be edited or removed like any other, and the Aero title screen
-  has a Discord button that opens the project's Discord invite in your browser.
+  stays centred when potion effects are listed beside it), Item Renderer (the held item's sealed
+  edges and resource packs' custom item textures), 1.7 Animations (1.7's block-hit, held item
+  positions and poses; its "Using items stops mining" lets go of attack for you when you block,
+  draw a bow, eat or drink while mining, and presses it again afterwards, sending what a player
+  who does that by hand sends), a small "Aero Client" logo in the corner of inventory screens,
+  and three chat settings (chat kept between servers, a 1,000-line history, shadows under chat
+  symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where vanilla
+  starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
+  1.7 Animations included. Six differences have no switch: the client brand above; chat you type
+  can be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10
+  disconnects you for a longer message); the Aero title screen; the F5 camera passes through
+  cobwebs; the GUI scale follows your monitor's height, so that a setting looks as it does at
+  1080p; and the Options screen has no Snooper Settings (the client sends no usage data). A new
+  player's server list starts with one entry, Mega Skywars (`megaskywars.com`, a server run by
+  the project's publisher), which can be edited or removed like any other, and the Aero title
+  screen has a Discord button that opens the project's Discord invite in your browser.
 - **Windows x86_64** is the only platform with releases. The client also builds and runs on
-  x86_64 Linux, so far tried only under WSLg with a software renderer, never on a Linux PC's own
-  graphics card; `mc-rs/packaging/linux/build-aero.sh` packs it, and video export, Now Playing,
-  desktop audio capture and self-update are Windows-only for now. The macOS packaging scripts
-  have never been run.
+  x86_64 Linux, so far tried under WSLg with a software renderer and on one Linux PC;
+  `mc-rs/packaging/linux/build-aero.sh` packs it (`--glibc=2.28` links it for older
+  distributions), with video export through ffmpeg, Now Playing through MPRIS, desktop audio
+  capture through PulseAudio or PipeWire, and self-update, none of them released yet. The macOS
+  packaging scripts have never been run.
 - Releases are built on a maintainer's PC with `package-aero-client.ps1` (a PGO build) and signed
   for the in-client updater; see CONTRIBUTING.md, "Packaging". CI (`.github/workflows/ci.yml`)
   runs only when started by hand; see CONTRIBUTING.md, "CI".
@@ -156,20 +173,20 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-protocol` | Protocol 47 (1.8.9) and protocol 5 (1.7.10) packets, codec, encryption and compression |
 | `mc-version` | The Minecraft version a connection plays: 1.8.9 (the default) or 1.7.10 |
 | `mc-zlib` | Deflate that writes the same bytes as Java's `Deflater` (zlib, built from source) |
-| `mc-assets` | Asset index, resource packs, block models, blockstates, texture atlas |
+| `mc-assets` | Asset index, resource packs, block models, blockstates, texture atlas, custom item textures |
 | `mc-audio` | Positional audio and music |
-| `mc-auth` | Microsoft-account authentication and the server-join handshake |
+| `mc-auth` | Microsoft-account authentication, the server-join handshake, and profile textures read the way vanilla reads them |
 | `mc-data` | Static game tables: blocks, items, entities, biomes, potions |
 | `mc-math` | Vectors, AABBs and bit-exact `MathHelper` arithmetic |
 | `mc-nbt` | NBT read/write with Java `DataInput` semantics |
 | `mc-mods` | Mod framework: catalog, options, settings store, HUD layout |
-| `mc-media` | Now-playing information and media controls from the Windows media session |
+| `mc-media` | Now-playing information and media controls from the Windows media session (on Linux, from MPRIS players over D-Bus) |
 | `mc-discord` | Discord Rich Presence through the local pipe of the Discord app |
 | `mc-replay` | Replay files: the recording container, its writer and reader, clips and the replay library |
-| `mc-video` | Video and audio encoding for replay exports (H.264/H.265 and AAC in MP4) |
+| `mc-video` | Video and audio encoding for replay exports (H.264/H.265 and AAC in MP4; on Linux through ffmpeg) |
 | `mc-parity` | Vanilla parity harness and the session recorder: capture, replay and diff |
-| `mc-update` | Update check, download, verification (SHA-256 and an Ed25519 signature) and staged install of the portable client |
-| `mc-shell` | Windows helpers for the packaged client (dialogs, the SRV lookup through Windows' DNS client), their Linux counterparts, and `aero-start`, the package's `Aero Client.exe` |
+| `mc-update` | Update check, download, verification (SHA-256 and an Ed25519 signature) and staged install of the portable client (and of the Linux archive) |
+| `mc-shell` | Windows helpers for the packaged client (dialogs, the SRV lookup through Windows' DNS client), their Linux counterparts (the SRV lookup asks the name servers in `/etc/resolv.conf`), and `aero-start`, the package's `Aero Client.exe` |
 | `mc-core` | Shared conventions: tracing setup, profiling scopes |
 
 ## Reporting security problems

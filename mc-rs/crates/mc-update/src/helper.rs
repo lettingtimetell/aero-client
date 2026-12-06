@@ -27,6 +27,14 @@
 //!
 //! The helper is the **old** version's code (a copy of the client that was running), so a broken
 //! new version cannot break its own rollback.
+//!
+//! # Linux
+//!
+//! The same steps, with `app/mc-client` and the helper copy `update/helper/aero-update-helper`
+//! (copied with its permissions). The helper starts in a process group of its own, so a Ctrl+C
+//! or a hang-up of the terminal the client was started from never reaches it while it applies an
+//! update. Whether a client still runs from `app/mc-client` is read from `/proc` (Linux lets a
+//! running program's file be opened, renamed and replaced, so the file itself can't tell).
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -37,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::install::{portable_install, InstallPaths, APP_DIR, EXE_NAME};
+use crate::install::{portable_install, InstallPaths};
 use crate::state::{self, Failure, Trial};
 use crate::swap;
 
@@ -207,9 +215,12 @@ pub fn dispatch(args: impl IntoIterator<Item = OsString>) -> Option<u8> {
         }
     }
     // The client passes its own install folder, an absolute path; nothing relative to wherever
-    // this process happens to run.
+    // this process happens to run. It must be this platform's package.
     let root = root.filter(|root| root.is_absolute());
-    let Some(paths) = root.and_then(|root| InstallPaths::at_root(&root).ok()) else {
+    let Some(paths) = root
+        .and_then(|root| InstallPaths::at_root(&root).ok())
+        .and_then(|paths| paths.of_this_platform().ok())
+    else {
         return Some(3);
     };
     let log = Log::open(&paths);
@@ -261,7 +272,7 @@ pub fn apply(paths: &InstallPaths, version: &str, hooks: &dyn Hooks, log: &Log) 
         return not_applied(paths, hooks, log, version, "it is not newer", false);
     }
     let staged_root = paths.staged_root(version);
-    let staged_exe = staged_root.join(APP_DIR).join(EXE_NAME);
+    let staged_exe = paths.staged_exe(version);
     let recorded = state::read(paths)
         .staged
         .filter(|staged| staged.version == version);
@@ -550,17 +561,49 @@ fn end_trial(paths: &InstallPaths, version: &str) {
     }
 }
 
-/// Whether a client process runs from `exe`: Windows refuses to open a running executable for
-/// writing (a sharing violation). Opening it for writing changes nothing.
+/// Whether a client process runs from `exe`. Windows refuses to open a running executable for
+/// writing (a sharing violation); opening it for writing changes nothing. Linux: a process whose
+/// `/proc/<pid>/exe` is that file (the same device and inode; a process that has exited and not
+/// yet been reaped has none). Elsewhere never.
 #[must_use]
 pub fn client_running(exe: &Path) -> bool {
-    if !cfg!(windows) {
+    #[cfg(windows)]
+    {
+        match OpenOptions::new().write(true).open(exe) {
+            Ok(_) => false,
+            Err(error) => error.raw_os_error() == Some(32),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_process_runs(exe)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = exe;
+        false
+    }
+}
+
+/// [`client_running`] on Linux: the processes this user may see in `/proc`, the client among them.
+#[cfg(target_os = "linux")]
+fn linux_process_runs(exe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(file) = std::fs::metadata(exe) else {
         return false;
-    }
-    match OpenOptions::new().write(true).open(exe) {
-        Ok(_) => false,
-        Err(error) => error.raw_os_error() == Some(32),
-    }
+    };
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        let is_process = process
+            .file_name()
+            .to_str()
+            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()));
+        is_process
+            && std::fs::metadata(process.path().join("exe"))
+                .is_ok_and(|running| running.dev() == file.dev() && running.ino() == file.ino())
+    })
 }
 
 #[cfg(windows)]
@@ -576,7 +619,17 @@ fn no_window(command: &mut Command, detached: bool) {
     });
 }
 
-#[cfg(not(windows))]
+/// Unix: the helper (`detached`) gets a process group of its own, so a Ctrl+C or a hang-up of the
+/// terminal the client was started from never reaches it.
+#[cfg(unix)]
+fn no_window(command: &mut Command, detached: bool) {
+    if detached {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn no_window(_command: &mut Command, _detached: bool) {}
 
 /// Run the client at `exe` with [`SELF_TEST_FLAG`]: it must exit 0 within 30 seconds having
@@ -649,7 +702,30 @@ pub(crate) fn spawn_helper(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     no_window(&mut command, true);
-    command.spawn().map(drop)
+    spawn_fresh_copy(&mut command)
+}
+
+/// Start a program file that was just written ([`install_helper`]'s copy). On Linux it can be
+/// "busy" (`ETXTBSY`) for a moment after it was written, while a child process another thread
+/// of the client is starting still holds a copy of the writing handle: tried again for up to a
+/// second.
+fn spawn_fresh_copy(command: &mut Command) -> std::io::Result<()> {
+    const TEXT_FILE_BUSY: i32 = 26;
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if cfg!(target_os = "linux")
+                    && error.raw_os_error() == Some(TEXT_FILE_BUSY)
+                    && tries < 20 =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Copy the running client to the helper's place, replacing an older copy.
@@ -666,7 +742,8 @@ pub(crate) fn install_helper(paths: &InstallPaths) -> Result<(), crate::UpdateEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{fake_install, fake_staged_recorded, FakeHooks};
+    use crate::install::Platform;
+    use crate::tests::{fake_install, fake_install_for, fake_staged_recorded, FakeHooks};
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
@@ -772,8 +849,8 @@ mod tests {
         let new = new_version();
         let dir = tempfile::tempdir().unwrap();
         let paths = fake_install(dir.path(), OLD);
-        let staged = fake_staged_recorded(&paths, &new);
-        std::fs::write(staged.join(APP_DIR).join(EXE_NAME), "tampered").unwrap();
+        fake_staged_recorded(&paths, &new);
+        std::fs::write(paths.staged_exe(&new), "tampered").unwrap();
         let hooks = FakeHooks::new(&paths);
         assert_eq!(
             apply(&paths, &new, &hooks, &Log::none()),
@@ -870,7 +947,7 @@ mod tests {
     #[test]
     fn the_running_test_binary_counts_as_a_running_client() {
         let exe = std::env::current_exe().unwrap();
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             assert!(client_running(&exe), "this test binary is running");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -878,6 +955,113 @@ mod tests {
         std::fs::copy(&exe, &copy).unwrap();
         assert!(!client_running(&copy), "a copy nobody runs");
         assert!(!client_running(&dir.path().join("missing.exe")));
+    }
+
+    /// Linux: a real process started from a file counts while it runs, and no longer once it
+    /// has exited, even before it is reaped. Another file with the same bytes, or the path after
+    /// the running file was moved away (as the swap moves `app`), is not that process's.
+    ///
+    /// The stand-in client is a copy of the system's `sh` waiting in `read`: a program that
+    /// runs under any name and starts nothing (multi-call programs such as uutils' `sleep`
+    /// refuse to run as `mc-client`). Skipped if it doesn't stay up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_process_counts_while_it_runs_from_that_file() {
+        let Ok(shell) = std::fs::canonicalize("/bin/sh") else {
+            eprintln!("skip: no /bin/sh");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let program = app.join("mc-client");
+        std::fs::copy(&shell, &program).unwrap();
+        let copy = dir.path().join("copy");
+        std::fs::copy(&shell, &copy).unwrap();
+        let start = || {
+            let mut command = Command::new(&program);
+            command.args(["-c", "read line"]).stdin(Stdio::piped());
+            for _ in 0..40 {
+                match command.spawn() {
+                    Ok(child) => return child,
+                    // A file just written is busy while another test's child holds it.
+                    Err(error) if error.raw_os_error() == Some(26) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => panic!("start {}: {error}", program.display()),
+                }
+            }
+            panic!("the program stayed busy");
+        };
+        let wait_until_stopped = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while client_running(path) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let mut child = start();
+        std::thread::sleep(Duration::from_millis(200));
+        if child.try_wait().unwrap().is_some() {
+            eprintln!("skip: the system's sh doesn't run under another name");
+            return;
+        }
+        assert!(client_running(&program), "it runs");
+        assert!(!client_running(&copy), "the same bytes in another file");
+        child.kill().unwrap();
+        wait_until_stopped(&program);
+        assert!(!client_running(&program), "exited, not yet reaped");
+        child.wait().unwrap();
+        assert!(!client_running(&program), "exited and reaped");
+
+        // Moved away while it runs, and another program put in its place: the old process is
+        // counted for the file it runs (now elsewhere), not for the path.
+        let mut child = start();
+        let moved = dir.path().join("previous");
+        std::fs::rename(&app, &moved).unwrap();
+        std::fs::create_dir(&app).unwrap();
+        std::fs::copy(&shell, &program).unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the stand-in still runs"
+        );
+        assert!(!client_running(&program), "the new file at the old path");
+        assert!(client_running(&moved.join("mc-client")), "the moved file");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// The helper's command lines act only on this platform's package: an install of the other
+    /// platform's package is refused like a folder that isn't an install, and left as it was.
+    #[test]
+    fn the_helper_refuses_an_install_of_another_platforms_package() {
+        let other = if Platform::CURRENT == Platform::WindowsX64 {
+            Platform::LinuxX86_64
+        } else {
+            Platform::WindowsX64
+        };
+        let new = new_version();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fake_install_for(dir.path(), OLD, other);
+        fake_staged_recorded(&paths, &new);
+        let root = paths.root.to_string_lossy().into_owned();
+        for flag in [APPLY_FLAG, ROLLBACK_FLAG] {
+            let mut args = vec!["x", flag, "--root", root.as_str()];
+            if flag == APPLY_FLAG {
+                args.extend(["--version", new.as_str()]);
+            }
+            assert_eq!(
+                dispatch(args.into_iter().map(OsString::from)),
+                Some(3),
+                "{flag}"
+            );
+        }
+        assert_eq!(read(&paths.exe()), format!("exe {OLD}"));
+        assert!(
+            !paths.log_file().exists(),
+            "nothing written, not even the log"
+        );
+        assert!(state::read(&paths).staged.is_some());
     }
 
     /// The helper starts the client itself: `app\mc-client.exe` by its full

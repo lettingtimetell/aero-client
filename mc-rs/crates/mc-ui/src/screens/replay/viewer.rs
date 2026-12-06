@@ -197,6 +197,9 @@ pub struct ReplayViewerOverlay {
     free_since: Option<Instant>,
     /// This PC can encode H.265 (the export window offers it).
     h265_available: bool,
+    /// Why exporting cannot work on this PC, for the export window
+    /// ([`ExportDialog::set_unavailable`]).
+    export_unavailable: Option<String>,
     /// The replay holds desktop audio (the export window offers it).
     has_desktop: bool,
     /// The Sound menu is open; each channel's `(muted, volume)`.
@@ -244,6 +247,7 @@ impl ReplayViewerOverlay {
             exit_after_export: false,
             free_since: None,
             h265_available: true,
+            export_unavailable: None,
             has_desktop: false,
             sound_menu: false,
             sound: [(false, 1.0); 3],
@@ -255,6 +259,12 @@ impl ReplayViewerOverlay {
     /// Whether this PC can encode H.265 (when it cannot, the export window greys it out).
     pub fn set_h265_available(&mut self, available: bool) {
         self.h265_available = available;
+    }
+
+    /// Why exporting cannot work on this PC (on Linux: no ffmpeg), or `None`: every export window
+    /// opened from now on says it above its buttons.
+    pub fn set_export_unavailable(&mut self, why: Option<String>) {
+        self.export_unavailable = why;
     }
 
     /// Whether the replay holds desktop audio (the export window's switch).
@@ -459,6 +469,7 @@ impl ReplayViewerOverlay {
             now,
         );
         dialog.set_h265_available(self.h265_available);
+        dialog.set_unavailable(self.export_unavailable.clone());
         dialog.set_has_desktop(self.has_desktop);
         dialog.start_now(now);
         self.export = Some(dialog);
@@ -963,6 +974,7 @@ impl ReplayViewerOverlay {
             now,
         );
         dialog.set_h265_available(self.h265_available);
+        dialog.set_unavailable(self.export_unavailable.clone());
         dialog.set_has_desktop(self.has_desktop);
         self.export = Some(dialog);
     }

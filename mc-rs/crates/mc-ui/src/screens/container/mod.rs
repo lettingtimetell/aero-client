@@ -59,6 +59,8 @@ pub mod creative;
 mod creative_oracle;
 pub mod creative_screen;
 pub mod interaction;
+// The Aero Client logo in the bottom-right corner while a container screen is open.
+pub mod inventory_logo;
 pub mod layouts;
 pub mod model;
 pub mod net;

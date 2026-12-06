@@ -1318,8 +1318,9 @@ fn a_button_is_lit_exactly_where_it_is_drawn() {
             screen.draw(&mut d, &mut rig.font, &ctx, mouse, &rig.lang);
             d
         };
-        // "Done" is 200 wide and 20 high, centred, 168 below a sixth of the height.
-        let (left, top) = (res.scaled_width() / 2 - 100, res.scaled_height() / 6 + 168);
+        // "Done" is 200 wide and 20 high, centred, 144 below a sixth of the height (one row above
+        // vanilla's 168: Aero's options screen has no Snooper Settings row).
+        let (left, top) = (res.scaled_width() / 2 - 100, res.scaled_height() / 6 + 144);
         let dark = list((-9, -9));
         let lit = list((left + 100, top + 10));
         assert_ne!(

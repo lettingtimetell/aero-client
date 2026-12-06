@@ -40,13 +40,24 @@
 //!
 //! `verify --pubkey <base64> --dir <folder> --version 0.2.0` checks the three files the way the
 //! client will.
+//!
+//! # The Linux archive
+//!
+//! The same steps sign the Linux archive (`packaging/linux/build-aero.sh`, which runs them itself
+//! when `AERO_UPDATE_SIGN_KEY` names the key): `sign --tar <Aero-Client-0.2.0-linux-x86_64.tar.gz>`
+//! instead of `--zip` checks it the way the Linux client unpacks it, then writes
+//! `Aero-Client-0.2.0-linux-x86_64.tar.gz` with its `.sha256` and `.sig`;
+//! `verify --platform linux-x86_64` checks them. The signature names the asset, so a Windows
+//! signature never passes for the Linux archive, nor the other way round. Attach both
+//! platforms' files to the same release: each client takes only its own.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::Engine as _;
-use mc_update::github::{asset_name, sha256_asset_name, signature_asset_name};
-use mc_update::stage::{stage_release, Limits};
+use mc_update::github::{sha256_asset_name, signature_asset_name};
+use mc_update::install::Platform;
+use mc_update::stage::{stage_release_for, Limits};
 use mc_update::verify::{self, signed_message};
 use mc_update::version::parse_release_tag;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -54,8 +65,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 const USAGE: &str = "usage:
   aero-update-sign keygen --out <private key file>
   aero-update-sign pubkey --key <private key file>
-  aero-update-sign sign (--key <private key file> | --unsigned) --zip <packaged zip> --version <x.y.z> --out <folder>
-  aero-update-sign verify --pubkey <base64> --dir <folder> --version <x.y.z>";
+  aero-update-sign sign (--key <private key file> | --unsigned) (--zip <Windows zip> | --tar <Linux .tar.gz>) --version <x.y.z> --out <folder>
+  aero-update-sign verify --pubkey <base64> --dir <folder> --version <x.y.z> [--platform windows-x64|linux-x86_64]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,9 +180,21 @@ fn release_version(options: &Options) -> Result<String, String> {
     Ok(version.to_string())
 }
 
+/// Whether `a` and `b` are the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn sign(options: &Options) -> Result<(), String> {
     let version = release_version(options)?;
-    let zip = PathBuf::from(options.need("--zip")?);
+    let (platform, archive, what) = match (options.get("--zip"), options.get("--tar")) {
+        (Some(zip), None) => (Platform::WindowsX64, PathBuf::from(zip), "zip"),
+        (None, Some(tar)) => (Platform::LinuxX86_64, PathBuf::from(tar), "archive"),
+        _ => return Err(format!("give exactly one of --zip and --tar\n{USAGE}")),
+    };
     let out = PathBuf::from(options.need("--out")?);
     let key = match (options.get("--key"), options.flag("--unsigned")) {
         (Some(path), false) => Some(load_key(Path::new(path))?),
@@ -179,28 +202,41 @@ fn sign(options: &Options) -> Result<(), String> {
         _ => return Err(format!("give exactly one of --key and --unsigned\n{USAGE}")),
     };
 
-    // The zip must unpack the way the client will unpack it.
+    // The package must unpack the way the client of its platform will unpack it.
     let scratch = std::env::temp_dir().join(format!(
         "aero-update-sign-{}-{}",
         std::process::id(),
         mc_update::now_unix()
     ));
-    let checked = stage_release(&zip, &scratch.join("x"), &version, &Limits::default());
+    let checked = stage_release_for(
+        &archive,
+        &scratch.join("x"),
+        &version,
+        &Limits::default(),
+        platform,
+    );
     let _ = std::fs::remove_dir_all(&scratch);
-    let staged = checked.map_err(|error| format!("the zip is not release {version}: {error}"))?;
+    let staged =
+        checked.map_err(|error| format!("the {what} is not release {version}: {error}"))?;
     println!(
-        "checked: {} files, {} bytes, unpacked as release {version}",
-        staged.files, staged.bytes
+        "checked: {} files, {} bytes, unpacked as release {version} for {}",
+        staged.files,
+        staged.bytes,
+        platform.name()
     );
 
     std::fs::create_dir_all(&out)
         .map_err(|error| format!("creating {}: {error}", out.display()))?;
     let semver = parse_release_tag(&version).ok_or("bad version")?;
-    let name = asset_name(&semver);
+    let name = platform.asset_name(&semver);
     let target = out.join(&name);
-    std::fs::copy(&zip, &target).map_err(|error| format!("copying the zip: {error}"))?;
+    // The packaging script may already have named it so, in that folder: copying a file onto
+    // itself would empty it.
+    if !same_file(&archive, &target) {
+        std::fs::copy(&archive, &target).map_err(|error| format!("copying the {what}: {error}"))?;
+    }
     let sha256 =
-        verify::sha256_file(&target).map_err(|error| format!("hashing the zip: {error}"))?;
+        verify::sha256_file(&target).map_err(|error| format!("hashing the {what}: {error}"))?;
     std::fs::write(
         out.join(sha256_asset_name(&name)),
         format!("{sha256}  {name}\n"),
@@ -227,15 +263,20 @@ fn verify_dir(options: &Options) -> Result<(), String> {
     let version = release_version(options)?;
     let key = verify::parse_public_key(options.need("--pubkey")?).map_err(|e| e.to_string())?;
     let dir = PathBuf::from(options.need("--dir")?);
+    let platform = match options.get("--platform") {
+        None => Platform::WindowsX64,
+        Some(name) => Platform::from_name(name)
+            .ok_or_else(|| format!("{name} is not windows-x64 or linux-x86_64\n{USAGE}"))?,
+    };
     let semver = parse_release_tag(&version).ok_or("bad version")?;
-    let name = asset_name(&semver);
+    let name = platform.asset_name(&semver);
     let sha256 = verify::sha256_file(&dir.join(&name))
         .map_err(|error| format!("reading {name}: {error}"))?;
     let sidecar = std::fs::read(dir.join(sha256_asset_name(&name)))
         .map_err(|error| format!("reading the .sha256: {error}"))?;
     let published = verify::parse_sha256_sidecar(&sidecar, &name).map_err(|e| e.to_string())?;
     if published != sha256 {
-        return Err("the .sha256 does not match the zip".to_owned());
+        return Err(format!("the .sha256 does not match {name}"));
     }
     let signature = std::fs::read(dir.join(signature_asset_name(&name)))
         .map_err(|error| format!("reading the .sig: {error}"))?;

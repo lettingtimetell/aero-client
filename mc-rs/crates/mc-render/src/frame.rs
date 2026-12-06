@@ -1029,6 +1029,20 @@ impl Camera {
             ((f64::from(self.pitch) + f64::from(raw_pitch) * 0.15) as f32).clamp(-90.0, 90.0);
     }
 
+    /// `Entity.setAngles` itself, with vanilla's arguments
+    /// ([`InputState::look_arguments`](crate::input::InputState::look_arguments)): the yaw
+    /// argument times `0.15D` is added to the yaw and the pitch argument times `0.15D`
+    /// subtracted from the pitch, each in `double` from the `float` rotation and narrowed once,
+    /// then the pitch is clamped to ±90 (NaN stays NaN, `-0.0` stays `-0.0`).
+    ///
+    /// java: `Entity.setAngles` (1.8.9 clamps with `MathHelper.clamp_float`, 1.7.10 with two
+    /// `if`s, the same result). [`Camera::turn_mouse`] is the same turn with the pitch argument
+    /// pointing down; it differs only in the sign of a zero pitch.
+    pub fn set_angles(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = (f64::from(self.yaw) + f64::from(yaw) * 0.15) as f32;
+        self.pitch = ((f64::from(self.pitch) - f64::from(pitch) * 0.15) as f32).clamp(-90.0, 90.0);
+    }
+
     /// The FOV actually used for the projection: [`Camera::fov`] × [`Camera::fov_modifier`].
     #[must_use]
     pub fn effective_fov(&self) -> f32 {

@@ -4,8 +4,9 @@
 //! window's picture is composed by `mc_render::export::PreviewCompositor`: the latest exported frame
 //! scaled to fit, and this panel on top. It is small (about 560 x 132 px at 1080p) and redrawn a few
 //! times a second, so a CPU rasteriser is plenty: a rounded dark panel, Segoe UI text (read from
-//! `C:\Windows\Fonts` like the mod menu's) and a progress bar in the menu's accent blue. Without the
-//! fonts the panel still shows the bar.
+//! `C:\Windows\Fonts` like the mod menu's; on Linux the desktop's sans-serif font, which fontconfig
+//! names) and a progress bar in the menu's accent blue. Without the fonts the panel still shows the
+//! bar.
 
 use std::sync::OnceLock;
 
@@ -24,6 +25,11 @@ fn fonts() -> Option<&'static Fonts> {
     static FONTS: OnceLock<Option<Fonts>> = OnceLock::new();
     FONTS
         .get_or_init(|| {
+            // Linux: the desktop's own sans-serif font.
+            #[cfg(target_os = "linux")]
+            if let Some(fonts) = linux_fonts() {
+                return Some(fonts);
+            }
             let dir = std::env::var_os("WINDIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
@@ -41,6 +47,39 @@ fn fonts() -> Option<&'static Fonts> {
             Some(Fonts { regular, semibold })
         })
         .as_ref()
+}
+
+/// Linux: fontconfig's sans-serif font in a regular and a bold weight (`fc-match`, found in the
+/// absolute folders of PATH; every desktop has it), read into memory. `None` without fontconfig
+/// or without a TrueType or OpenType match (the panel then shows its bar alone, as before).
+#[cfg(target_os = "linux")]
+fn linux_fonts() -> Option<Fonts> {
+    let fc_match = std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("fc-match"))
+        .find(|path| path.is_file())?;
+    let find = |pattern: &str| -> Option<Vec<u8>> {
+        let out = std::process::Command::new(&fc_match)
+            .args(["--format=%{file}", pattern])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        let path = std::path::PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+        let kind = path.extension()?.to_str()?.to_ascii_lowercase();
+        matches!(kind.as_str(), "ttf" | "otf" | "ttc")
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+    };
+    let regular = find("sans-serif")?;
+    let semibold = find("sans-serif:weight=semibold")
+        .or_else(|| find("sans-serif:bold"))
+        .unwrap_or_else(|| regular.clone());
+    Some(Fonts {
+        regular: std::borrow::Cow::Owned(regular),
+        semibold: std::borrow::Cow::Owned(semibold),
+    })
 }
 
 /// What the panel says.

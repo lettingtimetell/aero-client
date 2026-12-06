@@ -49,8 +49,17 @@ windows = { version = "0.62", features = [
 ] }
 windows-core = "0.62"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Desktop audio on Linux (`src/desktop/pulse.rs`): libpulse is loaded at run time, so the game
+# needs no sound library to start and a missing one only turns the feature off. 0.8.9 is already
+# in the graph (ash, wgpu-hal); this is a new edge, not a new crate.
+libloading = "0.8"
+
 [dev-dependencies]
 tempfile.workspace = true
+# `examples/desktop_check.rs` prints the capture's log lines with `RUST_LOG` set. Already in the
+# workspace (mc-client and others).
+tracing-subscriber.workspace = true
 # The compression comparison (`examples/compression.rs`: zstd against deflate on real captures;
 # it also inflates the `.mccap` captures it reads).
 flate2.workspace = true

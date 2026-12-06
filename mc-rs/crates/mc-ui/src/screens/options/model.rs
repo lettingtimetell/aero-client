@@ -81,6 +81,21 @@ fn framerate_stop(value: f32) -> usize {
         })
 }
 
+/// The value vanilla's sensitivity slider stores for `percent`, if it can show it.
+///
+/// The slider is 150 GUI pixels wide with 142 of travel and reads whole pixels, so it stores
+/// only `k / 142`: 143 of the 201 percentages, each from exactly one `k` (a pixel is 1.41 %).
+/// The `k` for `percent` is the first whose label, `(int)(k / 142 * 200)`, reaches it.
+// java: GuiOptionSlider.mouseDragged, `(float)(mouseX - (xPosition + 4)) / (float)(width - 8)`
+// (1.8.9 and 1.7.10)
+fn vanilla_sensitivity(percent: i32) -> Option<f32> {
+    if !(0..=200).contains(&percent) {
+        return None;
+    }
+    let value = ((percent * 142 + 199) / 200) as f32 / 142.0;
+    ((value * 200.0) as i32 == percent).then_some(value)
+}
+
 /// Every option this port models.
 ///
 /// The Twitch-stream options (`STREAM_*`) are omitted: the service is dead and §2 lists it as
@@ -559,9 +574,11 @@ impl OptionId {
     /// `denormalizeValue`: a 0..1 slider position back to the option's value.
     ///
     /// A continuous option (vanilla `step` 0) first
-    /// snaps the position to the step its label shows ([`OptionId::display_steps`]), so the
-    /// stored value is exactly the number on the button: "Sensitivity: 87%" stores 0.435, and
-    /// every whole percentage has exactly one value.
+    /// snaps the position to the step its label shows ([`OptionId::display_steps`]), so every
+    /// whole percentage has exactly one value and the button shows it. Sensitivity then stores
+    /// vanilla's own value for a percentage vanilla's slider can show ([`vanilla_sensitivity`]):
+    /// "Sensitivity: 87%" stores 0.43661973 as in vanilla, and 55 %, which vanilla's slider
+    /// skips, stores 0.275.
     #[must_use]
     pub fn denormalize(self, position: f32) -> f32 {
         if self == Self::FramerateLimit {
@@ -577,6 +594,11 @@ impl OptionId {
             if let Some(steps) = self.display_steps() {
                 // (As a float at or just above the step: a truncating label must read it.)
                 position = crate::widget::snap_position(position, steps);
+                if self == Self::Sensitivity {
+                    if let Some(value) = vanilla_sensitivity((position * steps) as i32) {
+                        return value;
+                    }
+                }
             }
         }
         self.snap_to_step_clamp(min + (max - min) * position)
@@ -1152,15 +1174,19 @@ mod tests {
 
     /// "Some sensitivity numbers in options sliders (specific exact percentages) can't be
     /// reached": every whole percentage 0..=200 has a slider position whose stored value shows
-    /// exactly that percentage, and the stored value is `k / 200` (to the float: 53 % is stored
-    /// as 0.26500002, because 0.265's nearest float, 0.26499998, would read as 52 % on the
-    /// truncating label).
+    /// exactly that percentage. The stored value is vanilla's own where vanilla's slider shows
+    /// the percentage (next test), else `k / 200` (to the float, at or just above it: 0.265's
+    /// nearest float, 0.26499998, would read as 52 % on the truncating label).
     #[test]
     fn every_whole_sensitivity_percentage_has_exactly_one_snapped_value() {
         for k in 0..=200 {
             let position = k as f32 / 200.0;
             let value = OptionId::Sensitivity.denormalize(position);
-            assert!((value - k as f32 / 200.0).abs() < 1e-7, "{k}%: {value}");
+            let vanilla = (0..=142)
+                .map(|pixel| pixel as f32 / 142.0)
+                .find(|&v| sensitivity_percent(&sensitivity_label(v)) == k);
+            let want = vanilla.unwrap_or(k as f32 / 200.0);
+            assert!((value - want).abs() < 1e-7, "{k}%: {value}");
             assert_eq!(sensitivity_percent(&sensitivity_label(value)), k, "{k}%");
             // Anywhere within half a step snaps to the same value.
             for nudge in [-0.0024, 0.0024] {
@@ -1221,29 +1247,57 @@ mod tests {
     }
 
     /// Fine adjustment: one arrow press is one label step, so from 0 % every percentage is
-    /// visited in order, at any GUI scale.
+    /// visited in order, at any GUI scale, and back down again. Each press goes through the
+    /// controls screen's `step_slider`, which puts the handle over the stored value as a drag
+    /// does, so a step starts from what the label shows.
     #[test]
     fn arrow_steps_visit_every_sensitivity_percentage_in_order() {
         use crate::widget::Slider;
-        let steps = OptionId::Sensitivity.display_steps().unwrap();
+        let l = lang();
+        let mut settings = GameSettings {
+            mouse_sensitivity: 0.0,
+            ..GameSettings::default()
+        };
         let mut slider = Slider::new(0, 0, 0, "", 0.0, 1.0, 0.0);
+        let mut press = |steps: i32, slider: &mut Slider| {
+            super::super::step_slider(OptionId::Sensitivity, slider, steps, &mut settings, &l);
+            sensitivity_percent(&sensitivity_label(settings.mouse_sensitivity))
+        };
         for k in 1..=200 {
-            slider.step_position(1, steps);
-            let value = OptionId::Sensitivity.denormalize(slider.position());
-            assert_eq!(
-                sensitivity_percent(&sensitivity_label(value)),
-                k,
-                "step {k}"
-            );
+            assert_eq!(press(1, &mut slider), k, "step {k}");
         }
-        slider.step_position(1, steps);
-        assert_eq!(slider.position(), 1.0, "clamped");
-        slider.step_position(-10, steps);
-        assert_eq!(
-            sensitivity_percent(&sensitivity_label(
-                OptionId::Sensitivity.denormalize(slider.position())
-            )),
-            190
-        );
+        assert_eq!(press(1, &mut slider), 200, "clamped");
+        assert_eq!(slider.position(), 1.0);
+        for k in (0..200).rev() {
+            assert_eq!(press(-1, &mut slider), k, "step down to {k}");
+        }
+        for _ in 0..19 {
+            press(10, &mut slider);
+        }
+        assert_eq!(press(-10, &mut slider), 180);
+    }
+
+    /// Vanilla's slider is 150 GUI pixels wide with 142 of travel, and stores `k / 142` for a
+    /// whole pixel `k` (`GuiOptionSlider.mouseDragged`, 1.8.9 and 1.7.10): 143 of the 201
+    /// percentages. A percentage vanilla shows stores vanilla's very value here, so it turns the
+    /// same in both (53 %: 0.26760563; the snapped 0.26500002 turned 1.3 % slower); the 58
+    /// percentages vanilla cannot show keep the snapped value.
+    #[test]
+    fn a_sensitivity_percentage_vanilla_shows_stores_vanillas_value() {
+        let mut vanilla = std::collections::BTreeMap::new();
+        for k in 0..=142 {
+            // java: `(float)(mouseX - (xPosition + 4)) / (float)(width - 8)`.
+            let value = k as f32 / 142.0;
+            vanilla.insert(sensitivity_percent(&sensitivity_label(value)), value);
+        }
+        assert_eq!(vanilla.len(), 143, "one percentage a pixel");
+        assert_eq!(vanilla[&53], 0.267_605_63);
+        for k in 0..=200 {
+            let value = OptionId::Sensitivity.denormalize(k as f32 / 200.0);
+            match vanilla.get(&k) {
+                Some(&want) => assert_eq!(value.to_bits(), want.to_bits(), "{k}%: {value}"),
+                None => assert!((value - k as f32 / 200.0).abs() < 1e-7, "{k}%: {value}"),
+            }
+        }
     }
 }

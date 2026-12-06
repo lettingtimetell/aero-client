@@ -6,6 +6,10 @@
 //! can aim at a maximum file size. Unsafe COM calls live here, not in `mc-client` (which forbids
 //! `unsafe`).
 //!
+//! On Linux the same API runs the `ffmpeg` found on PATH as a separate program and pipes the
+//! frames and the sound into it (`ffmpeg/writer.rs`): NVENC or VA-API when the graphics card has
+//! an encoder, x264/x265 otherwise, AAC audio, the same file afterwards.
+//!
 //! # Pieces
 //!
 //! * [`EncoderConfig`] describes one output file; [`EncoderThread`] encodes it on a worker thread
@@ -42,6 +46,10 @@ pub mod tracks;
 #[cfg(windows)]
 mod mf;
 
+// Linux's writer; its command line and stream format are also built on Windows for their tests.
+#[cfg(any(target_os = "linux", test))]
+mod ffmpeg;
+
 pub use config::{
     AacBitrate, AudioConfig, EncodeSummary, EncoderConfig, EncoderInfo, EncoderPreference,
     FrameRate, GpuAdapter, RateControl, VideoCodec,
@@ -56,8 +64,13 @@ pub use mf::verify;
 #[cfg(windows)]
 pub use mf::writer::Mp4Writer;
 
+#[cfg(target_os = "linux")]
+pub use ffmpeg::probe;
+#[cfg(target_os = "linux")]
+pub use ffmpeg::writer::Mp4Writer;
+
 /// Encoders found on this PC (see [`probe::encoders`]).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub mod probe {
     use crate::VideoCodec;
 
@@ -88,13 +101,13 @@ pub mod probe {
     }
 }
 
-/// The encoder used on the calling thread. Off Windows it cannot be created.
-#[cfg(not(windows))]
+/// The encoder used on the calling thread. Off Windows and Linux it cannot be created.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct Mp4Writer {
     _private: (),
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Mp4Writer {
     /// Always fails: Media Foundation is Windows-only.
     pub fn create(_config: EncoderConfig) -> Result<Self, VideoError> {

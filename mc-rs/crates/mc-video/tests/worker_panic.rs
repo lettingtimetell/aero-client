@@ -5,10 +5,10 @@
 //! turns a panic into an error (`VideoError::WorkerGone`) and the export screen shows it, so the
 //! thread must run contained, and its owner must still get the error.
 //!
-//! Needs Windows Media Foundation with an H.264 encoder; without one the test says so and passes
-//! without checking (as `tests/encode.rs` does). No ffprobe needed.
+//! Needs Windows Media Foundation (on Linux: ffmpeg) with an H.264 encoder; without one the test
+//! says so and passes without checking (as `tests/encode.rs` does). No ffprobe needed.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;

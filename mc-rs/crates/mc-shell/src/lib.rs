@@ -20,9 +20,11 @@
 //! say plainly why it can't.
 //!
 //! Other platforms build the same API. On Linux the messages and the folder picker are the
-//! desktop's dialog programs (`zenity` or `kdialog`, `desktop`) and the standard output and error
-//! are switched with `dup2` (`unix`); without a dialog program a message goes to standard error.
-//! Elsewhere messages go to standard error and everything else answers that it isn't available.
+//! desktop's dialog programs (`zenity` or `kdialog`, `desktop`), the standard output and error
+//! are switched with `dup2` (`unix`), and the SRV records come from a DNS query of the crate's own
+//! to the name servers in `/etc/resolv.conf` (`resolv`); without a dialog program a message goes
+//! to standard error. Elsewhere messages go to standard error and everything else answers that it
+//! isn't available.
 
 pub mod dialog;
 pub mod dns;
@@ -32,6 +34,9 @@ pub mod stdio;
 
 #[cfg(target_os = "linux")]
 mod desktop;
+// Built everywhere for its tests: they run on the loopback alone.
+#[cfg(any(target_os = "linux", test))]
+mod resolv;
 #[cfg(windows)]
 mod sys;
 #[cfg(unix)]

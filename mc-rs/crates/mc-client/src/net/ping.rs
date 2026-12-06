@@ -766,8 +766,10 @@ where
 }
 
 /// One SRV lookup through Windows' own DNS client (`DnsQuery_W`): the resolver every other
-/// program uses, with the network adapters' DNS servers, their retries and the system's cache.
-#[cfg(windows)]
+/// program uses, with the network adapters' DNS servers, their retries and the system's cache. On
+/// Linux, a query to the name servers in `/etc/resolv.conf`, made the way vanilla's Java DNS
+/// client makes it there.
+#[cfg(any(windows, target_os = "linux"))]
 fn system_srv_lookup(query: String) -> Option<(String, u16)> {
     match mc_shell::dns::srv_records(&query) {
         Ok(records) => vanilla_srv_choice(records),
@@ -779,7 +781,7 @@ fn system_srv_lookup(query: String) -> Option<(String, u16)> {
 }
 
 /// One SRV lookup through the `nslookup` program, which asks the system's DNS servers.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn system_srv_lookup(query: String) -> Option<(String, u16)> {
     let output = std::process::Command::new("nslookup")
         .arg("-type=SRV")
@@ -793,20 +795,20 @@ fn system_srv_lookup(query: String) -> Option<(String, u16)> {
 
 /// Vanilla 1.8.9's pick from an SRV answer: `attributes.get("srv").get()`, the first record as the
 /// answer lists it, with neither RFC 2782's priority order nor its weighted choice.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn vanilla_srv_choice(records: Vec<mc_shell::dns::SrvRecord>) -> Option<(String, u16)> {
     let first = records.into_iter().next()?;
     Some((first.target, first.port))
 }
 
 /// An SRV target as JNDI writes it, the text vanilla connects to and puts in the handshake: fully
-/// qualified, so ending in the root's dot (`.` alone for the root itself). Windows' DNS client
-/// leaves the dot off; BIND's `nslookup` prints it.
+/// qualified, so ending in the root's dot (`.` alone for the root itself). Windows' DNS client and
+/// the Linux lookup leave the dot off; BIND's `nslookup` prints it.
 fn jndi_srv_target(target: &str) -> String {
     format!("{}.", target.strip_suffix('.').unwrap_or(target))
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 fn parse_nslookup_srv(output: &str) -> Option<(String, u16)> {
     let lines: Vec<&str> = output.lines().collect();
 

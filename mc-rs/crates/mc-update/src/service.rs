@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::error::UpdateError;
 use crate::github::{self, ReleaseInfo};
 use crate::helper;
-use crate::install::{InstallPaths, APP_DIR, EXE_NAME};
+use crate::install::{InstallPaths, Platform};
 use crate::net::{self, HttpPolicy, Progress};
 use crate::stage::{self, Limits};
 use crate::state::{self, StagedUpdate, UpdateState};
@@ -104,7 +104,7 @@ impl ServiceConfig {
         }
         Ok(ServiceConfig {
             repo: crate::REPO.to_owned(),
-            policy: HttpPolicy::github(),
+            policy: shipped_policy()?,
             public_key: verify::compiled_public_key()?,
             current: version::current(),
             check_interval: crate::CHECK_INTERVAL,
@@ -118,6 +118,21 @@ impl ServiceConfig {
     pub fn can_install(&self) -> bool {
         self.public_key.is_some() || self.allow_unsigned_install
     }
+}
+
+/// Where the shipped configuration fetches from: GitHub ([`HttpPolicy::github`]).
+#[cfg(not(feature = "test-release-server"))]
+#[allow(clippy::unnecessary_wraps)]
+fn shipped_policy() -> Result<HttpPolicy, UpdateError> {
+    Ok(HttpPolicy::github())
+}
+
+/// Where a build with the `test-release-server` feature (never a shipped one) fetches from:
+/// the test release server [`net::TEST_SERVER_ENV`] names, else GitHub like a shipped build. A
+/// value that is not `http://127.0.0.1:<port>` turns the updater off.
+#[cfg(feature = "test-release-server")]
+fn shipped_policy() -> Result<HttpPolicy, UpdateError> {
+    Ok(net::test_server_policy()?.unwrap_or_else(HttpPolicy::github))
 }
 
 struct Shared {
@@ -275,11 +290,7 @@ impl Updater {
         let Status::Ready { version, .. } = self.status() else {
             return Err(UpdateError::Apply("no update is ready".to_owned()));
         };
-        let staged = self
-            .paths
-            .staged_root(&version)
-            .join(APP_DIR)
-            .join(EXE_NAME);
+        let staged = self.paths.staged_exe(&version);
         if !staged.is_file() {
             return Err(UpdateError::Apply("the staged update is gone".to_owned()));
         }
@@ -306,10 +317,11 @@ struct Worker {
 }
 
 /// A release read back from `state.json` is checked again before it is used (the file is in the
-/// install folder, and anyone can edit it): the zip's name must be the one its version gives
-/// (it becomes a file name), and its size within the cap. URLs are checked again when fetched.
-fn saved_release_ok(release: &ReleaseInfo) -> bool {
-    let name = version::parse_release_tag(&release.version).map(|v| github::asset_name(&v));
+/// install folder, and anyone can edit it): the archive's name must be the one its version gives
+/// for the install's `platform` (it becomes a file name), and its size within the cap. URLs are
+/// checked again when fetched.
+fn saved_release_ok(release: &ReleaseInfo, platform: Platform) -> bool {
+    let name = version::parse_release_tag(&release.version).map(|v| platform.asset_name(&v));
     name.as_deref() == Some(release.zip.name.as_str())
         && (1..=github::MAX_ZIP_BYTES).contains(&release.zip.size)
 }
@@ -387,11 +399,7 @@ impl Worker {
                 .and_then(|release| release.notes_url.clone())
         };
         if let Some(staged) = &state.staged {
-            let exe = self
-                .paths
-                .staged_root(&staged.version)
-                .join(APP_DIR)
-                .join(EXE_NAME);
+            let exe = self.paths.staged_exe(&staged.version);
             if self.newer(&staged.version) && state.may_offer(&staged.version) && exe.is_file() {
                 self.shared.set(Status::Ready {
                     version: staged.version.clone(),
@@ -462,11 +470,12 @@ impl Worker {
             return Ok(None);
         };
         let release = github::parse_release(&json)?;
-        github::choose_release(
+        github::choose_release_for(
             &release,
             &self.config.current,
             &policy,
             self.config.public_key.is_some(),
+            self.paths.platform,
         )
     }
 
@@ -476,11 +485,9 @@ impl Worker {
             return;
         }
         let state = state::read(&self.paths);
-        let Some(release) = state
-            .known_release
-            .clone()
-            .filter(|release| self.newer(&release.version) && saved_release_ok(release))
-        else {
+        let Some(release) = state.known_release.clone().filter(|release| {
+            self.newer(&release.version) && saved_release_ok(release, self.paths.platform)
+        }) else {
             return;
         };
         let version = release.version.clone();
@@ -566,7 +573,13 @@ impl Worker {
             .map_err(|error| UpdateError::io("keeping the verified download", error))?;
         let _ = std::fs::remove_dir_all(self.paths.staging_root());
         let dest = self.paths.staging_dir(&release.version);
-        let staged = stage::stage_release(&zip, &dest, &release.version, &Limits::default())?;
+        let staged = stage::stage_release_for(
+            &zip,
+            &dest,
+            &release.version,
+            &Limits::default(),
+            self.paths.platform,
+        )?;
         let _ = std::fs::remove_dir_all(&download_dir);
         tracing::info!(
             version = %release.version,

@@ -49,11 +49,15 @@ pub(crate) mod m9_waypoints;
 pub(crate) mod w3_sky;
 pub(crate) mod w4_fog_vignette;
 pub(crate) mod w5_grass;
+// Build Height and Bed Wars Resources, and the Mod API location they read.
+pub(crate) mod bw_bedwars;
 pub(crate) mod w9_spotify;
 // Discord Rich Presence: the presence's switch, status and exit.
 pub(crate) mod discord_presence;
 // ---- the Aero title screen -----------------------
 pub(crate) mod aero_title;
+// The Aero Client logo in container screens (an Aero Title Screen option).
+pub(crate) mod inventory_logo;
 // ---- One marker per lane ---------
 pub(crate) mod auto_gg;
 pub(crate) mod x2_chat;
@@ -342,6 +346,9 @@ pub struct ModRuntime {
     /// The screen the menu was opened over (`Client::open_mod_menu_over`): closing the menu
     /// returns to it instead of the game.
     menu_return: Option<Box<Ui>>,
+    /// The window system the game's window is on, as the shell reported it
+    /// (`ShellApp::window_system`); `None` before the window opens.
+    pub(crate) window_system: Option<mc_render::WindowSystem>,
 }
 
 impl ModRuntime {
@@ -406,6 +413,7 @@ impl ModRuntime {
             menu_search: String::new(),
             menu_place: None,
             menu_return: None,
+            window_system: None,
         }
     }
 
@@ -713,6 +721,8 @@ impl Client {
         self.m2.fill(data, &self.hud, self.sidebar_cache.as_ref());
         // The Spotify widget (a `bool` while the mod is off)
         self.w9.fill_hud(&mut data.spotify);
+        // Blocks left (from the feet set above), resource totals, in Bed Wars
+        self.bw.publish(data, self.session.as_ref());
     }
 }
 
@@ -974,6 +984,8 @@ impl Client {
                 // next to mc-rs-mods.json.
                 options: Some(&self.settings),
                 game_dir: self.mods.path.parent(),
+                // Notes on the switches the window system makes pointless (Wayland).
+                window_system: self.mods.window_system,
             },
         };
         Some(screen.build(&mut env, list))

@@ -220,6 +220,11 @@ impl Client {
             started.push(clip.to_path_buf());
             return Ok(());
         }
+        // Linux without ffmpeg: say so before the clip is opened for nothing.
+        #[cfg(target_os = "linux")]
+        if let Some(missing) = mc_video::probe::ffmpeg_missing() {
+            return Err(missing);
+        }
         if !self.replay_is_active() {
             self.replay_open(clip)?;
         }

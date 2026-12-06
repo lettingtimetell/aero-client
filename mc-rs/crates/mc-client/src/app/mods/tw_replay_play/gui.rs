@@ -1068,6 +1068,7 @@ pub(super) fn same_screen(a: &ScreenState, b: &ScreenState) -> bool {
 /// A readable name for a screen drawn only as a label.
 fn other_label(name: &str) -> &'static str {
     match name {
+        // "snooper": the Snooper Settings page, in recordings from versions that had it.
         "options" | "video_settings" | "sound_options" | "controls" | "language"
         | "resource_packs" | "chat_options" | "skin_customisation" | "snooper" => "Options",
         "game_over" => "You died!",

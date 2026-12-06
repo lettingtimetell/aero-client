@@ -167,6 +167,17 @@ pub struct HudData {
     /// The title, subtitle and fade alpha this frame, for the `titles` element (X3). Filled only
     /// while `titles` is on; strings are copied only when they changed.
     pub titles: crate::modhud::elements::titles::HudTitles,
+    /// Build Height: the blocks you can still stack up before the build limit, `None` where no
+    /// limit applies (filled only while `build_height` is on).
+    pub build_height_left: Option<i32>,
+    /// The limit is a map's whose height the network's wiki gives differently: the readout marks
+    /// the number with `?`.
+    pub build_height_unsure: bool,
+    /// Bed Wars Resources: iron ingots, gold ingots, diamonds and emeralds carried (filled only
+    /// while `bedwars_resources` is on).
+    pub bedwars_resources: [u32; 4],
+    /// The server reports a Bed Wars game, for Bed Wars Resources' "In Bed Wars".
+    pub in_bedwars: bool,
 }
 
 impl HudData {

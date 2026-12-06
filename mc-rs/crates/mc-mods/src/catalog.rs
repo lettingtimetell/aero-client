@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 68] = [
+pub static ALL: [&ModDescriptor; 70] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -20,6 +20,9 @@ pub static ALL: [&ModDescriptor; 68] = [
     &mods::item_info::DESCRIPTOR,
     &mods::keystrokes::DESCRIPTOR,
     &mods::spotify::DESCRIPTOR,
+    // Bed Wars: the resources you carry, and the build limit.
+    &mods::bedwars_resources::DESCRIPTOR,
+    &mods::build_height::DESCRIPTOR,
     &mods::old_animations::DESCRIPTOR,
     &mods::no_hurt_cam::DESCRIPTOR,
     &mods::hitboxes::DESCRIPTOR,
@@ -148,8 +151,9 @@ mod tests {
     /// `background_fps` changes nothing while the game has the focus: it only lowers the frame
     /// rate while the window is in the background. `held_item_name` is vanilla's item name above
     /// the hotbar, named as a switch. `centered_inventory` keeps the inventory where it is
-    /// without effects; on by default since 1.1.1.
-    const DEFAULT_ON: [&str; 14] = [
+    /// without effects; on by default since 1.1.1. `old_animations` (1.7 Animations) is on out of
+    /// the box at the request of the client's players; a saved settings file keeps its own switch.
+    const DEFAULT_ON: [&str; 15] = [
         "raw_input",
         "borderless_fullscreen",
         "fog",
@@ -165,6 +169,8 @@ mod tests {
         "centered_inventory",
         // Custom item textures on out of the box.
         "item_renderer",
+        // 1.7 Animations on out of the box.
+        "old_animations",
     ];
 
     /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is

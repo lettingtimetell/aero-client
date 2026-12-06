@@ -39,11 +39,16 @@ pub struct MeshSettings {
     ///
     /// [`PackMesh::VANILLA`]: crate::shaderpack::PackMesh::VANILLA
     pub pack: crate::shaderpack::PackMesh,
+    /// The Build Height mod's darkened layers ([`super::layer_shade`]). [`LayerShade::OFF`] (the
+    /// default) is vanilla meshing, byte for byte.
+    ///
+    /// [`LayerShade::OFF`]: super::LayerShade::OFF
+    pub layer_shade: super::LayerShade,
 }
 
 impl Default for MeshSettings {
     /// Vanilla's defaults: fancy graphics on, smooth lighting on, no connected textures, grass
-    /// shown, no shader-pack meshing.
+    /// shown, no shader-pack meshing, no darkened layers.
     fn default() -> Self {
         Self {
             fancy_graphics: true,
@@ -51,6 +56,7 @@ impl Default for MeshSettings {
             connected_textures: super::ctm::CtmMode::Off,
             hide_tall_grass: false,
             pack: crate::shaderpack::PackMesh::VANILLA,
+            layer_shade: super::LayerShade::OFF,
         }
     }
 }

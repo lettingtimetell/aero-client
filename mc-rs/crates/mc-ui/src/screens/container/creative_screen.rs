@@ -313,6 +313,9 @@ pub struct CreativeScreen {
     /// The `scrollable_tooltips` mod's state. Off by default, when the tooltip
     /// draw is exactly vanilla's; the client turns it on with `set_options`.
     pub tooltip_scroll: super::tooltip_scroll::TooltipScroll,
+    /// The Aero Client logo for the bottom-right corner ([`super::inventory_logo`]), handed in
+    /// by the client before each draw; `None` (the default) draws none.
+    pub inventory_logo: Option<super::inventory_logo::InventoryLogo>,
 }
 
 impl CreativeScreen {
@@ -378,6 +381,7 @@ impl CreativeScreen {
             player_preview_snapshot: PlayerPreviewSnapshot::default(),
             preview_age_ticks: 0,
             tooltip_scroll: super::tooltip_scroll::TooltipScroll::default(),
+            inventory_logo: None,
         };
         me.set_tab(restored_tab);
         // Registering CreativeCrafting immediately calls detectAndSendChanges against the
@@ -1855,6 +1859,12 @@ impl Screen for CreativeScreen {
         }
 
         d.gradient_rect(0, 0, ctx.width, ctx.height, WORLD_DIM_TOP, WORLD_DIM_BOTTOM);
+        // The Aero Client logo, over the dimmed world and under everything else here. The tab
+        // rows stand 28 pixels above and below the panel.
+        if let Some(logo) = &self.inventory_logo {
+            let panel = [self.gui_left, self.gui_top - 28, X_SIZE, Y_SIZE + 56];
+            super::inventory_logo::draw(d, ctx, logo, &[panel]);
+        }
 
         // java: every *unselected* tab first, then the panel, then the selected tab last, so the
         // open tab's plate paints over its neighbours' edges.

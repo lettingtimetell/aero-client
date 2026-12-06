@@ -693,7 +693,8 @@ impl Client {
     }
 
     /// The `mouseSensitivity` both mouse-look sites use (the frame's
-    /// `look_delta_raw` and the tick's smooth-camera filter): vanilla's setting, or the zoom's
+    /// `look_arguments` and the tick's smooth-camera filter, `app/mouse_look.rs`): vanilla's
+    /// setting, or the zoom's
     /// vanilla-equivalent one while it is held.
     #[must_use]
     pub(crate) fn look_sensitivity(&self) -> f32 {

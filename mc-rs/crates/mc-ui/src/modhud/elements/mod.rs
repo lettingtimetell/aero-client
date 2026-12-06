@@ -5,6 +5,9 @@
 //! A test in `modhud` fails if the catalog and this list disagree.
 
 pub mod armor_status;
+// Bed Wars: resources carried, blocks left to the build limit.
+pub mod bedwars_resources;
+pub mod build_height;
 pub mod boss_bar;
 pub mod coordinates;
 pub mod cps;
@@ -44,5 +47,7 @@ pub fn registry() -> Vec<Box<dyn HudElement>> {
         Box::<spotify::SpotifyElement>::default(),
         Box::<action_bar::ActionBarElement>::default(),
         Box::<titles::TitlesElement>::default(),
+        Box::<bedwars_resources::BedWarsResourcesElement>::default(),
+        Box::<build_height::BuildHeightElement>::default(),
     ]
 }

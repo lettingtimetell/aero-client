@@ -9,8 +9,11 @@
 //!
 //! Only a packaged portable install: `Aero Client\app\mc-client.exe` next to the marker
 //! `app\aero-install.json` that the packaging script writes ([`install::InstallPaths::detect`]),
-//! started by `Aero Client\Aero Client.exe` or a shortcut. Development
-//! builds and `cargo run` have no marker and never check, download or swap anything.
+//! started by `Aero Client\Aero Client.exe` or a shortcut; on Linux `app/mc-client` in the
+//! unpacked archive's folder, started by its `aero-client` script or the menu entry. Development
+//! builds and `cargo run` have no marker and never check, download or swap anything. The marker
+//! names its platform ([`install::Platform`]), and each platform takes only its own package from
+//! a release: Windows the zip, Linux the `.tar.gz`.
 //!
 //! # The steps
 //!
@@ -26,8 +29,9 @@
 //!    (or a `.sha256` asset), and when this build has a public key compiled in
 //!    (`AERO_UPDATE_PUBKEY`) an Ed25519 signature (`.sig` asset) over the asset's name, version
 //!    and hash must verify. With a key compiled in, the signature is required.
-//! 4. **Stage** ([`stage`]): the zip is extracted into `update\staging\<version>`, refusing
-//!    absolute paths, `..`, drive letters, links, device names and oversized entries.
+//! 4. **Stage** ([`stage`]): the zip (Linux: the `.tar.gz`) is extracted into
+//!    `update\staging\<version>`, refusing absolute paths, `..`, drive letters, links, device
+//!    names and oversized entries.
 //! 5. **Apply on restart** ([`helper`], [`swap`]): the player clicks "Restart to update" on the
 //!    title screen (never with a world loaded). A copy of the running client waits for it to
 //!    exit, runs the new binary's self-test, swaps `app\` by renames (the old one is kept in
@@ -39,10 +43,17 @@
 //!
 //! # Release conventions
 //!
-//! A release is tagged `v<version>` and carries [`github::asset_name`]
-//! (`Aero-Client-<version>-windows-x64.zip`), plus `<asset>.sha256` and, once a signing key
-//! exists, `<asset>.sig`. The `aero-update-sign` tool in this crate (`src/bin/aero-update-sign.rs`)
-//! writes all three from the packaged zip and makes the key pair; its header has the steps.
+//! A release is tagged `v<version>` and carries each platform's [`install::Platform::asset_name`]
+//! (`Aero-Client-<version>-windows-x64.zip`, `Aero-Client-<version>-linux-x86_64.tar.gz`), each
+//! with `<asset>.sha256` and, once a signing key exists, `<asset>.sig`. The `aero-update-sign`
+//! tool in this crate (`src/bin/aero-update-sign.rs`) writes all three from the packaged zip or
+//! archive and makes the key pair; its header has the steps.
+//!
+//! # A test build
+//!
+//! The `test-release-server` feature (never in a shipped build) lets the updater read releases
+//! from a server on `127.0.0.1` named by `AERO_UPDATE_TEST_API` (`net::TEST_SERVER_ENV`), over
+//! plain HTTP, to test a whole update with a test key.
 
 pub mod error;
 pub mod github;
@@ -53,6 +64,7 @@ pub mod service;
 pub mod stage;
 pub mod state;
 pub mod swap;
+mod tarball;
 pub mod verify;
 pub mod version;
 

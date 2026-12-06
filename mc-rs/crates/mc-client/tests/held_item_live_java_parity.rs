@@ -40,6 +40,14 @@ fn a_live_client_holds_its_sword_on_vanillas_pixels() {
         eprintln!("skip: no vanilla jar in this checkout");
         return;
     };
+    // 1.7 Animations, on for a fresh setup, holds the sword in 1.7's place (its "1.7 item
+    // positions"); vanilla 1.8.9's place is what this compares, so the mod is off in the settings
+    // file, as a player who turned it off has it.
+    std::fs::write(
+        dir.path().join(mc_mods::SETTINGS_FILE_NAME),
+        r#"{"format":1,"mods":{"old_animations":{"enabled":false}}}"#,
+    )
+    .expect("mods settings");
     let mut client = Client::new(config, &mut |_, _| {}).expect("start");
     // The user's own options.txt: FOV 90 and view bobbing off. Vanilla's hand ignores the FOV.
     client.settings.fov = 90.0;

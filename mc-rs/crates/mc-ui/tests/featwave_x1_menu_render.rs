@@ -542,6 +542,7 @@ impl McMenu {
                 vanilla_keys: Some(&self.vanilla),
                 options: Some(&self.options),
                 game_dir: Some(&self.game_dir),
+                window_system: None,
             },
         };
         let frame = self.screen.build(&mut env, &mut list);

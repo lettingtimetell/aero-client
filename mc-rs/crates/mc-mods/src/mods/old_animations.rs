@@ -6,10 +6,11 @@
 //!
 //! Every option is visual only, none of them changes a packet, except one: `use_stops_mining`
 //! (it moved here from Modern Keybinds' "Eating stops mining"
-//! and grew to swords and bows). A use press during a dig then sends vanilla's own "let go of
-//! attack" C07 `ABORT_DESTROY_BLOCK` and the right-click's C08s in the same tick, where vanilla
-//! needs two ticks and a released attack button. Its client half is `x4_use_stops_mining` in
-//! `mc-client/src/app/mods/x4_input.rs`. The render maths lives in
+//! and grew to swords and bows). A use press during a dig then lets go of attack for the player:
+//! the C07 `ABORT_DESTROY_BLOCK` of a released button on that tick, the right-click's C08s on the
+//! next, and a fresh attack press (C0A, START) once the use is over, which are the packets of a
+//! 1.8.9 player doing the same by hand, tick for tick. Its client half is `x4_use_stops_mining`
+//! in `mc-client/src/app/mods/x4_input.rs`. The render maths lives in
 //! `mc-render/src/pipeline/old_animations.rs`; the client glue in
 //! `mc-client/src/app/mods/m5_animations.rs`. The option list follows
 
@@ -91,8 +92,9 @@ static OPTIONS: &[OptionDescriptor] = &[
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(true),
         description: "Blocking with a sword, drawing a bow, eating or drinking while you mine \
-                      stops mining at once, as a right-click did in 1.7. Off: let go of attack \
-                      first, as in 1.8.9. Changes packet timing.",
+                      lets go of attack for you, and presses it again when you are done: the \
+                      same packets as doing that by hand. Off: let go of attack yourself, as in \
+                      1.8.9.",
     },
     // MC-70336. The id stays `translucent_held` (ids are settings-file keys), but
     // the text says what 1.7 really did: it drew held items without blending, and its per-texel
@@ -117,7 +119,7 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     category: Category::Pvp,
     description: "The 1.7 block-hit, held item positions, bow and rod poses, and red armor, \
                   all visual. One setting is not: Using items stops mining.",
-    default_enabled: false,
+    default_enabled: true,
     options: OPTIONS,
     hud_elements: &[],
 };
@@ -129,7 +131,7 @@ mod tests {
     #[test]
     fn every_option_is_a_toggle_and_only_old_health_starts_off() {
         assert_eq!(DESCRIPTOR.id, "old_animations");
-        assert!(!DESCRIPTOR.default_enabled);
+        assert!(DESCRIPTOR.default_enabled, "on out of the box");
         for option in DESCRIPTOR.options {
             assert_eq!(option.kind, OptionKind::Toggle, "{}", option.id);
             let expected = option.id != "old_health";

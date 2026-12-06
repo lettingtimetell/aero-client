@@ -178,6 +178,30 @@ pub(crate) fn message(title: &str, text: &str, icon: Icon, buttons: Buttons) -> 
     answer_from_exit(&tool, buttons, status.code())
 }
 
+/// What a message without a dialog program says about the window it would have had.
+pub(crate) fn no_tool_hint(buttons: Buttons) -> &'static str {
+    match buttons {
+        Buttons::Ok => "(Aero Client shows this in a window when zenity or kdialog is installed.)",
+        Buttons::OkCancel | Buttons::YesNo => {
+            "(Aero Client asks this in a window when zenity or kdialog is installed. Without \
+             either, it can't ask and goes on as if you had cancelled.)"
+        }
+    }
+}
+
+/// `text` on the terminal the game was started from, when standard error goes somewhere else
+/// (the packaged start sends it to its log file): there a message without a dialog program would
+/// reach no one. Started from a desktop's menu there is no terminal, and nothing is written.
+pub(crate) fn tell_terminal(text: &str) {
+    use std::io::{IsTerminal as _, Write as _};
+    if std::io::stderr().is_terminal() {
+        return;
+    }
+    if let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = writeln!(terminal, "{text}");
+    }
+}
+
 /// The desktop's folder picker. The outer `None` when there is none (or it failed), the inner
 /// one when the player cancelled.
 pub(crate) fn pick_folder(title: &str) -> Option<Option<PathBuf>> {
@@ -195,6 +219,20 @@ mod tests {
 
     fn strings(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|arg| arg.to_str().unwrap()).collect()
+    }
+
+    /// Without a dialog program the player still learns what would show the message, and that a
+    /// question goes unanswered.
+    #[test]
+    fn a_message_without_a_dialog_program_names_the_programs() {
+        for buttons in [Buttons::Ok, Buttons::OkCancel, Buttons::YesNo] {
+            let hint = no_tool_hint(buttons);
+            assert!(
+                hint.contains("zenity") && hint.contains("kdialog"),
+                "{hint}"
+            );
+            assert_eq!(hint.contains("cancelled"), buttons != Buttons::Ok, "{hint}");
+        }
     }
 
     /// Zenity first, then kdialog, from full folders of `PATH` only.

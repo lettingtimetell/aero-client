@@ -31,8 +31,23 @@ pub const LOGO_STYLE: OptionDescriptor = OptionDescriptor {
         choices: &["Italic", "Light italic", "Gradient", "Underline", "Classic"],
     },
     default: OptionValue::Choice(0),
-    description: "How the Aero Client logo looks on the title and loading screens. Classic is \
-                  the original upright logo with a drop shadow.",
+    description: "How the Aero Client logo looks on the title and loading screens and in \
+                  inventories. Classic is the original upright logo with a drop shadow.",
+};
+
+/// "Logo in inventories": the "Aero Client" logo, small and faint, in the bottom-right corner of
+/// the screen while an inventory, a chest or another container is open, in the "Logo style"
+/// above; left out while a large container would come close to it. On by default. Drawn by
+/// `mc_ui::screens::container::inventory_logo`; client half:
+/// `mc-client/src/app/mods/inventory_logo.rs`.
+pub const INVENTORY_LOGO: OptionDescriptor = OptionDescriptor {
+    id: "inventory_logo",
+    label: "Logo in inventories",
+    kind: OptionKind::Toggle,
+    default: OptionValue::Bool(true),
+    description: "The Aero Client logo, small and faint, in the bottom-right corner while an \
+                  inventory, a chest or another container is open. It stays out of the way of \
+                  large containers in small windows.",
 };
 
 /// "Menu scene": the animated scene behind the title screen.
@@ -78,6 +93,7 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
         // in `RETIRED_OPTION_IDS`)
         MENU_SCENE,
         LOGO_STYLE,
+        INVENTORY_LOGO,
         ACCOUNTS,
         CHECK_FOR_UPDATES,
     ],
@@ -110,17 +126,19 @@ pub const CHECK_FOR_UPDATES: OptionDescriptor = OptionDescriptor {
     description: UPDATES_DESCRIPTION,
 };
 
-/// [`CHECK_FOR_UPDATES`]'s description.
-#[cfg(windows)]
+/// [`CHECK_FOR_UPDATES`]'s description: the Windows package and the Linux archive update
+/// themselves (`mc_update::install`).
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 const UPDATES_DESCRIPTION: &str = "Look for a new Aero Client version on GitHub when the title \
                                    screen opens (at most every 6 hours) and show it at the bottom \
                                    left. Nothing is downloaded unless you click Update.";
 
-/// Elsewhere only the Windows package updates itself (`mc_update::install`), and the option says
-/// so rather than promise a check that never happens.
-#[cfg(not(windows))]
-const UPDATES_DESCRIPTION: &str = "Windows only for now: this version never checks for updates. \
-                                   New versions are on Aero Client's releases page on GitHub.";
+/// Elsewhere no package updates itself, and the option says so rather than promise a check that
+/// never happens.
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+const UPDATES_DESCRIPTION: &str = "Not on this system yet: this version never checks for \
+                                   updates. New versions are on Aero Client's releases page on \
+                                   GitHub.";
 
 #[cfg(test)]
 mod tests {
@@ -142,6 +160,46 @@ mod tests {
             .map(|group| group.title)
             .collect();
         assert_eq!(groups, ["Updates"]);
+    }
+
+    /// "Logo in inventories" is a toggle, on by default, under the Logo heading after the logo's
+    /// style; a settings file from before it existed loads it on, with no warning.
+    #[test]
+    fn the_inventory_logo_is_a_toggle_on_by_default_under_logo() {
+        assert_eq!(INVENTORY_LOGO.kind, OptionKind::Toggle);
+        assert!(DESCRIPTOR.option("inventory_logo").is_some());
+        assert!(
+            ModSettings::new().bool("aero_title", "inventory_logo"),
+            "on by default"
+        );
+        let groups: Vec<_> = crate::menu_rules::groups_for("aero_title")
+            .filter(|group| group.options.contains(&"inventory_logo"))
+            .map(|group| (group.title, group.options))
+            .collect();
+        assert_eq!(groups, [("Logo", &["logo_style", "inventory_logo"][..])]);
+        let old = r#"{"mods":{"aero_title":{"enabled":true,"options":{"logo_style":"Gradient"}}}}"#;
+        let (settings, report) = ModSettings::from_json_str(old);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(settings.bool("aero_title", "inventory_logo"));
+    }
+
+    /// The Windows package and the Linux archive update themselves, so there the option
+    /// describes the check; it never says the updater is Windows only.
+    #[test]
+    fn check_for_updates_describes_the_check_where_packages_update_themselves() {
+        if cfg!(any(
+            windows,
+            all(target_os = "linux", target_arch = "x86_64")
+        )) {
+            assert!(
+                CHECK_FOR_UPDATES
+                    .description
+                    .starts_with("Look for a new Aero Client version on GitHub"),
+                "{}",
+                CHECK_FOR_UPDATES.description
+            );
+        }
+        assert!(!CHECK_FOR_UPDATES.description.contains("Windows only"));
     }
 
     /// The client always tells servers its name, so the one-build "Tell servers you use Aero

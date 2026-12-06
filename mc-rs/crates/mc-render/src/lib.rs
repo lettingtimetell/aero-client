@@ -113,7 +113,9 @@ pub use input::{
 };
 pub use pipeline::{CameraUniform, PhaseList, PhaseOrder, RenderPhase, SceneTextures};
 pub use settings::GameSettings;
-pub use shell::{DebugFlyCamera, FrameCtx, RunSummary, Shell, ShellApp, ShellConfig, TickCtx};
+pub use shell::{
+    DebugFlyCamera, FrameCtx, RunSummary, Shell, ShellApp, ShellConfig, TickCtx, WindowSystem,
+};
 
 use thiserror::Error;
 

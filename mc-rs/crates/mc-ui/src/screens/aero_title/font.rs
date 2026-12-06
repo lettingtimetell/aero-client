@@ -201,6 +201,10 @@ struct TitleBitmap {
     ink_left: f32,
     /// The right edge of the line's ink, relative to the pen origin.
     ink_right: f32,
+    /// The top of the line's ink, relative to the pen origin (negative: above the baseline).
+    ink_top: f32,
+    /// The bottom of the line's ink, relative to the pen origin.
+    ink_bottom: f32,
 }
 
 impl TitleBitmap {
@@ -213,6 +217,81 @@ impl TitleBitmap {
         let total = self.texture_height() as f32;
         let top = (index * (self.height + GAP)) as f32;
         [0.0, top / total, 1.0, (top + self.height as f32) / total]
+    }
+
+    fn placement(&self) -> LinePlacement {
+        LinePlacement {
+            em: self.size_q as f32 / 4.0,
+            size: [self.width as f32, self.height as f32],
+            origin: self.origin,
+            ink: [self.ink_left, self.ink_top, self.ink_right, self.ink_bottom],
+            uv: [self.uv(0), self.uv(1), self.uv(2)],
+        }
+    }
+}
+
+/// A rasterised line's geometry, in pixels relative to its pen origin on the baseline: what a
+/// caller needs to draw the line from a texture it uploaded under a key of its own (the logo in
+/// container screens, `crate::screens::container::inventory_logo`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinePlacement {
+    /// The em size the line was rasterised at.
+    pub em: f32,
+    /// One image's width and height (the texture stacks the three images).
+    pub size: [f32; 2],
+    /// Where an image's top-left corner sits relative to the pen origin.
+    pub origin: [f32; 2],
+    /// The letters' ink: left, top, right and bottom edges.
+    pub ink: [f32; 4],
+    /// The UVs `[u0, v0, u1, v1]` of the sharp image, the shadow blur and the glow blur.
+    pub uv: [[f32; 4]; 3],
+}
+
+impl LinePlacement {
+    /// Draw the line from `texture` with its pen origin at `(x, baseline)`: the shadow, the glow,
+    /// then the text, each on whole pixels so the sharp image maps texel to pixel.
+    pub fn draw(
+        &self,
+        painter: &mut Painter<'_>,
+        texture: &UiTexture,
+        x: f32,
+        baseline: f32,
+        look: TitleLook,
+    ) {
+        let left = (x + self.origin[0]).round();
+        let top = (baseline + self.origin[1]).round();
+        let [w, h] = self.size;
+        let shadow_dy = (look.shadow_offset_em * self.em).round();
+        if look.shadow[3] > 0.0 {
+            painter.textured(
+                texture,
+                Rect::new(left, top + shadow_dy, w, h),
+                self.uv[1],
+                look.shadow,
+            );
+        }
+        if look.glow[3] > 0.0 {
+            painter.textured(texture, Rect::new(left, top, w, h), self.uv[2], look.glow);
+        }
+        painter.textured(texture, Rect::new(left, top, w, h), self.uv[0], look.color);
+    }
+
+    /// The [`LogoStyle::Underline`] accent for a line drawn with its pen origin at
+    /// `(x, baseline)`: a thin line under the first letters, fading out to the right.
+    pub fn draw_underline(&self, painter: &mut Painter<'_>, x: f32, baseline: f32) {
+        let size = self.em;
+        let [ink_left, _, ink_right, _] = self.ink;
+        let left = (x + ink_left).round();
+        let ink = (ink_right - ink_left).max(1.0);
+        let thick = (0.032 * size).max(2.0).round();
+        let rect = Rect::new(
+            left,
+            (baseline + 0.17 * size).round(),
+            (ink * 0.56).round(),
+            thick,
+        );
+        let fill = Fill::css_angle(rect, 90.0, [1.0, 1.0, 1.0, 0.95], [0.62, 0.84, 1.0, 0.0]);
+        painter.round_rect(rect, thick * 0.5, fill);
     }
 }
 
@@ -392,65 +471,32 @@ impl TitleFont {
         self.bitmap.as_ref().map_or(0.0, |b| b.ink_right)
     }
 
+    /// The prepared line's geometry, for drawing it from a texture uploaded under another key;
+    /// `None` before [`TitleFont::prepare`].
+    #[must_use]
+    pub fn placement(&self) -> Option<LinePlacement> {
+        self.bitmap.as_ref().map(TitleBitmap::placement)
+    }
+
     /// Draw the prepared line as the logo, in the current style: [`TitleFont::draw`] with the
     /// style's look, plus the underline accent for [`LogoStyle::Underline`]. The pen origin is at
     /// `(x, baseline)`. Does nothing before [`TitleFont::prepare`].
     pub fn draw_logo(&self, painter: &mut Painter<'_>, x: f32, baseline: f32) {
-        let Some(bitmap) = &self.bitmap else {
+        let Some(line) = self.placement() else {
             return;
         };
-        self.draw(painter, x, baseline, self.look());
+        line.draw(painter, &atlas_key(), x, baseline, self.look());
         if self.style.underline() {
-            let size = bitmap.size_q as f32 / 4.0;
-            let left = (x + bitmap.ink_left).round();
-            let ink = (bitmap.ink_right - bitmap.ink_left).max(1.0);
-            let thick = (0.032 * size).max(2.0).round();
-            let rect = Rect::new(
-                left,
-                (baseline + 0.17 * size).round(),
-                (ink * 0.56).round(),
-                thick,
-            );
-            let fill = Fill::css_angle(rect, 90.0, [1.0, 1.0, 1.0, 0.95], [0.62, 0.84, 1.0, 0.0]);
-            painter.round_rect(rect, thick * 0.5, fill);
+            line.draw_underline(painter, x, baseline);
         }
     }
 
     /// Draw the prepared line with its pen origin at `(x, baseline)`: the shadow, the glow, then
     /// the text. Does nothing before [`TitleFont::prepare`].
     pub fn draw(&self, painter: &mut Painter<'_>, x: f32, baseline: f32, look: TitleLook) {
-        let Some(bitmap) = &self.bitmap else {
-            return;
-        };
-        let size = bitmap.size_q as f32 / 4.0;
-        // Whole pixels, so the sharp image maps texel to pixel.
-        let left = (x + bitmap.origin[0]).round();
-        let top = (baseline + bitmap.origin[1]).round();
-        let (w, h) = (bitmap.width as f32, bitmap.height as f32);
-        let texture = atlas_key();
-        let shadow_dy = (look.shadow_offset_em * size).round();
-        if look.shadow[3] > 0.0 {
-            painter.textured(
-                &texture,
-                Rect::new(left, top + shadow_dy, w, h),
-                bitmap.uv(1),
-                look.shadow,
-            );
+        if let Some(line) = self.placement() {
+            line.draw(painter, &atlas_key(), x, baseline, look);
         }
-        if look.glow[3] > 0.0 {
-            painter.textured(
-                &texture,
-                Rect::new(left, top, w, h),
-                bitmap.uv(2),
-                look.glow,
-            );
-        }
-        painter.textured(
-            &texture,
-            Rect::new(left, top, w, h),
-            bitmap.uv(0),
-            look.color,
-        );
     }
 }
 
@@ -490,6 +536,8 @@ fn rasterise(
     let baseline = pad as f32 + ascent;
     let mut ink_left = f32::INFINITY;
     let mut ink_right = f32::NEG_INFINITY;
+    let mut glyphs_top = f32::INFINITY;
+    let mut glyphs_bottom = f32::NEG_INFINITY;
     for &(id, x) in &glyphs {
         let glyph =
             id.with_scale_and_position(scale, ab_glyph::point(pad as f32 + x, baseline.round()));
@@ -501,6 +549,8 @@ fn rasterise(
             ink_left = bounds.min.x - pad as f32;
         }
         ink_right = ink_right.max(bounds.max.x - pad as f32);
+        glyphs_top = glyphs_top.min(bounds.min.y - baseline);
+        glyphs_bottom = glyphs_bottom.max(bounds.max.y - baseline);
         let (ox, oy) = (bounds.min.x as i64, bounds.min.y as i64);
         outlined.draw(|gx, gy, c| {
             let px = ox + i64::from(gx);
@@ -520,6 +570,11 @@ fn rasterise(
         ink_right
     } else {
         pen
+    };
+    let (glyphs_top, glyphs_bottom) = if glyphs_top.is_finite() {
+        (glyphs_top, glyphs_bottom)
+    } else {
+        (-ascent, 0.0)
     };
     // The sharp image carries the fill: white, or the style's gradient from the ink's top-left
     // to its bottom-right. The blurred ones stay white (the look tints them).
@@ -556,6 +611,8 @@ fn rasterise(
         origin: [-(pad as f32), -(pad as f32 + ascent)],
         ink_left,
         ink_right,
+        ink_top: glyphs_top,
+        ink_bottom: glyphs_bottom,
     }
 }
 
@@ -682,6 +739,40 @@ mod tests {
         for v in list.vertices() {
             assert_eq!(v.pos[0], v.pos[0].round(), "whole pixels: {:?}", v.pos);
         }
+    }
+
+    /// The prepared line's geometry, for drawing it from a texture of another key: the ink box
+    /// (capitals above the baseline, no descenders) lies inside the image, and drawing through
+    /// it under another key puts the same quads where [`TitleFont::draw`] does.
+    #[test]
+    fn the_placement_describes_the_prepared_line() {
+        let mut font = TitleFont::embedded();
+        assert!(font.placement().is_none(), "nothing before prepare");
+        assert!(font.prepare("Aero Client", 40.0));
+        let line = font.placement().expect("prepared");
+        assert_eq!(line.em, 40.0);
+        let [left, top, right, bottom] = line.ink;
+        assert_eq!((left, right), (font.ink_left(), font.ink_right()));
+        let cap = font.cap_height(40.0);
+        assert!(-top > cap - 1.0 && -top < cap * 1.15, "{top} vs {cap}");
+        assert!((-1.0..3.0).contains(&bottom), "no descenders: {bottom}");
+        let ([x0, y0], [w, h]) = (line.origin, line.size);
+        assert!(x0 <= left && right <= x0 + w, "{line:?}");
+        assert!(y0 <= top && bottom <= y0 + h, "{line:?}");
+        let mut own = DrawList::new();
+        font.draw(&mut Painter::new(&mut own), 10.3, 70.6, font.look());
+        let other = UiTexture::Resource(mc_assets::ResourceLocation::new("mcrs", "test/line"));
+        let mut through = DrawList::new();
+        line.draw(
+            &mut Painter::new(&mut through),
+            &other,
+            10.3,
+            70.6,
+            font.look(),
+        );
+        let positions = |list: &DrawList| list.vertices().iter().map(|v| v.pos).collect::<Vec<_>>();
+        assert_eq!(positions(&own), positions(&through));
+        assert!(through.batches().iter().all(|batch| batch.texture == other));
     }
 
     /// The user's ask: the logo without its shadow, in italics, as the new default.

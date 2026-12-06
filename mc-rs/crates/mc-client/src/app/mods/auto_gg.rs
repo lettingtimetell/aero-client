@@ -70,6 +70,12 @@ impl AutoGgState {
         self.last_trigger = None;
         self.summary_host = false;
     }
+
+    /// The selected server's host is `hypixel.net` or one of its subdomains, decided when the
+    /// connection opened. The Bed Wars mods talk to that network only then.
+    pub(crate) fn summary_host(&self) -> bool {
+        self.summary_host
+    }
 }
 
 fn is_summary_host(host: &str) -> bool {

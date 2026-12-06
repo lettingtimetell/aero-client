@@ -1,11 +1,12 @@
 //! Real encodes checked with ffprobe/ffmpeg: frame rates up to 2000 fps, H.264 and H.265, AAC,
 //! frame order, colour, max-size targets, cancel.
 //!
-//! Needs Windows Media Foundation and `ffprobe`/`ffmpeg` on PATH; each test says so and passes
-//! without checking when either is missing. Files go to `MC_VIDEO_SAMPLES_DIR` when set (kept for
-//! inspection), else to a temp folder.
+//! Needs Windows Media Foundation (on Linux: the ffmpeg writer) and `ffprobe`/`ffmpeg` on PATH;
+//! each test says so and passes without checking when either is missing. Files go to
+//! `MC_VIDEO_SAMPLES_DIR` when set (kept for inspection), else to a temp folder. Windows' own
+//! decoders are asked on Windows only.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -244,6 +245,7 @@ fn decoded_indices(path: &Path, width: u32) -> Vec<u64> {
 }
 
 /// When the last of `frames` frames at `fps` starts, in 100 ns units.
+#[cfg(windows)]
 fn config_last_time(fps: u32, frames: u64) -> i64 {
     FrameRate::whole(fps).frame_start_hns(frames.saturating_sub(1))
 }
@@ -291,14 +293,17 @@ fn check_rate_and_count(codec: VideoCodec, fps: u32, width: u32, height: u32, se
         );
     }
     // Windows' own decoders (what the Media Player app uses) decode every frame too.
-    let windows = mc_video::verify::decode_video(&path).expect("Windows decodes the file");
-    assert_eq!(windows.frames, frames, "frames Windows decoded");
-    let last = config_last_time(fps, frames);
-    assert!(
-        (windows.last_time_hns - last).abs() <= 1,
-        "Windows' last frame time {} vs {last}",
-        windows.last_time_hns
-    );
+    #[cfg(windows)]
+    {
+        let windows = mc_video::verify::decode_video(&path).expect("Windows decodes the file");
+        assert_eq!(windows.frames, frames, "frames Windows decoded");
+        let last = config_last_time(fps, frames);
+        assert!(
+            (windows.last_time_hns - last).abs() <= 1,
+            "Windows' last frame time {} vs {last}",
+            windows.last_time_hns
+        );
+    }
     // Every frame decodes, in order, none dropped or duplicated.
     let indices = decoded_indices(&path, width);
     let expected: Vec<u64> = (0..frames).map(|i| i & 0xFFFF).collect();

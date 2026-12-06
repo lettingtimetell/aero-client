@@ -36,6 +36,9 @@ const HINT: f32 = 17.0;
 const CONTROL_H: f32 = 34.0;
 const PANEL_W: f32 = 640.0;
 const PANEL_H: f32 = 176.0;
+/// The room above the buttons for why exporting cannot work here
+/// ([`ExportDialog::set_unavailable`]): two lines.
+const NOTICE_H: f32 = HINT * 2.0 + 10.0;
 /// The frame-rate buttons (the box takes any other number).
 pub const FPS_PRESETS: [u32; 6] = [30, 60, 120, 240, 1000, 2000];
 /// The highest frame rate the box takes.
@@ -289,6 +292,8 @@ pub struct ExportDialog {
     clip: bool,
     /// This PC can encode H.265.
     h265_available: bool,
+    /// Why exporting cannot work on this PC (a missing system piece), shown above the buttons.
+    unavailable: Option<String>,
     /// The fps box's text while it is being typed in.
     fps_text: String,
     /// The file name when its box started taking keys (Esc puts it back).
@@ -338,6 +343,7 @@ impl ExportDialog {
             has_desktop: false,
             clip,
             h265_available: true,
+            unavailable: None,
             name_before: None,
             focus: Focus::None,
             progress: None,
@@ -363,6 +369,19 @@ impl ExportDialog {
         if !available {
             self.settings.h265 = false;
         }
+    }
+
+    /// Why exporting cannot work on this PC (on Linux: no ffmpeg, and how to install it), or
+    /// `None`. The form says it above its buttons. Export stays clickable: the client checks
+    /// again when it starts, so a piece installed meanwhile is found.
+    pub fn set_unavailable(&mut self, why: Option<String>) {
+        self.unavailable = why;
+    }
+
+    /// What [`Self::set_unavailable`] set.
+    #[must_use]
+    pub fn unavailable(&self) -> Option<&str> {
+        self.unavailable.as_deref()
     }
 
     /// Whether the replay holds desktop audio. Without it the switch is greyed out and
@@ -726,7 +745,12 @@ impl ExportDialog {
 
     /// The form's height in design pixels.
     fn form_h(&self) -> f32 {
-        TITLE_H + 14.0 + ROW * 8.0 + HINT * 3.0 + 64.0 + 34.0 + FOOTER_H
+        let notice = if self.unavailable.is_some() {
+            NOTICE_H
+        } else {
+            0.0
+        };
+        TITLE_H + 14.0 + ROW * 8.0 + HINT * 3.0 + 64.0 + 34.0 + FOOTER_H + notice
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1153,6 +1177,16 @@ impl ExportDialog {
 
         // ---- the sum, and the buttons ----
         let footer_top = rect.bottom() - FOOTER_H * s;
+        // Why exporting cannot work here, in the room the form grew by, right above Export.
+        if let Some(why) = self.unavailable.as_deref() {
+            let style = styles::small(s);
+            let lines = wrap_lines(fonts, why, style, rect.w - 2.0 * pad, 2);
+            let mut line_y = footer_top - NOTICE_H * s + 4.0 * s;
+            for line in &lines {
+                fonts.shadowed(painter, line, rect.x + pad, line_y, style, style::DANGER, s);
+                line_y += HINT * s;
+            }
+        }
         painter.rect(
             Rect::new(rect.x + 1.0, footer_top.round(), rect.w - 2.0, 1.0),
             white(0.10),
@@ -1437,4 +1471,42 @@ impl ExportDialog {
             }
         }
     }
+}
+
+/// `text` broken at spaces into lines at most `max_w` wide, `max_lines` at most (the last one
+/// ellipsized when the text goes on).
+fn wrap_lines(
+    fonts: &Fonts<'_>,
+    text: &str,
+    style: TextStyle,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut next = 0;
+    while next < words.len() && lines.len() + 1 < max_lines {
+        let longer = if line.is_empty() {
+            words[next].to_owned()
+        } else {
+            format!("{line} {}", words[next])
+        };
+        if line.is_empty() || fonts.width(&longer, style) <= max_w {
+            line = longer;
+            next += 1;
+        } else {
+            lines.push(std::mem::take(&mut line));
+        }
+    }
+    let rest = words[next..].join(" ");
+    let last = match (line.is_empty(), rest.is_empty()) {
+        (true, _) => rest,
+        (false, true) => line,
+        (false, false) => format!("{line} {rest}"),
+    };
+    if !last.is_empty() {
+        lines.push(fonts.ellipsize(&last, style, max_w));
+    }
+    lines
 }

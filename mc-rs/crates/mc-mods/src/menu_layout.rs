@@ -60,6 +60,10 @@ pub static CATEGORIES: &[MenuCategory] = &[
                 mods: &["keystrokes", "spotify"],
             },
             MenuSection {
+                title: "Bed Wars",
+                mods: &["bedwars_resources", "build_height"],
+            },
+            MenuSection {
                 title: "Vanilla HUD",
                 // Held Item Name (2026-11-28).
                 mods: &[
@@ -115,6 +119,11 @@ pub static CATEGORIES: &[MenuCategory] = &[
             MenuSection {
                 title: "Blocks",
                 mods: &["block_overlay", "connected_textures", "tall_grass"],
+            },
+            MenuSection {
+                // Build Height darkens the blocks at a Bed Wars map's build limit.
+                title: "Also here",
+                mods: &["build_height"],
             },
         ],
     },
@@ -340,6 +349,35 @@ pub static MOD_META: &[ModMeta] = &[
             "skip",
             "track",
             "album",
+        ],
+    ),
+    meta_row(
+        "bedwars_resources",
+        "Your iron, gold, diamonds and emeralds",
+        &[
+            "bedwars",
+            "resource counter",
+            "item counter",
+            "ingots",
+            "currency",
+            "money",
+            "hypixel",
+        ],
+    ),
+    meta_row(
+        "build_height",
+        "Blocks left to the Bed Wars build limit",
+        &[
+            "bedwars",
+            "build height",
+            "height limit",
+            "max height",
+            "build cap",
+            "pillar",
+            "tower",
+            "darken",
+            "top layer",
+            "hypixel",
         ],
     ),
     meta_row(

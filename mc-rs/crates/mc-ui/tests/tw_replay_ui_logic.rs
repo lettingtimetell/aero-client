@@ -16,9 +16,9 @@ use mc_ui::screens::modmenu::text::MenuText;
 use mc_ui::screens::replay::browser::{Tab, ARM_MS, TOOLBAR_H};
 use mc_ui::screens::replay::export::ExportState;
 use mc_ui::screens::replay::{
-    key, BrowserEvent, CameraMode, ExportDialog, ExportProgress, ExportSettings, LibraryView,
-    PlaybackStatus, ReplayBrowserScreen, ReplayEntry, ReplayEnv, ReplayInfo, ReplayViewerOverlay,
-    ViewerEvent,
+    key, BrowserEvent, CameraMode, ExportDialog, ExportEvent, ExportProgress, ExportSettings,
+    LibraryView, PlaybackStatus, ReplayBrowserScreen, ReplayEntry, ReplayEnv, ReplayInfo,
+    ReplayViewerOverlay, ViewerEvent,
 };
 use mc_ui::widget::keys::Modifiers;
 use mc_ui::widget::DrawList;
@@ -826,6 +826,66 @@ fn a_one_click_clip_export_starts_at_once_and_leaves_when_closed() {
     assert_eq!(
         overlay.drain_events().collect::<Vec<_>>(),
         vec![ViewerEvent::Exit]
+    );
+}
+
+/// Linux without ffmpeg: the export window says why it cannot export, in room it grows by above
+/// its buttons, and Export still asks for the export (the client checks again, so an ffmpeg
+/// installed meanwhile works). The viewer hands the reason to every export window it opens.
+#[test]
+fn an_export_window_says_when_exporting_cannot_work_here() {
+    let why = "Video export needs ffmpeg: install the ffmpeg package, then try again. For \
+               example: sudo apt install ffmpeg";
+    let mut env = Env::new();
+    let now = env.at(0);
+    let form = || {
+        ExportDialog::new(
+            ExportSettings::default(),
+            None,
+            10_000_000,
+            (1600, 900),
+            true,
+            false,
+            now,
+        )
+    };
+    let height = |dialog: &mut ExportDialog, env: &mut Env| {
+        let mut list = DrawList::new();
+        let mut glass = GlassFrame::default();
+        dialog.build(&mut env.env(600), &mut list, &mut glass);
+        glass.rects[0].rect[3]
+    };
+    let mut plain = form();
+    let mut blocked = form();
+    blocked.set_unavailable(Some(why.to_owned()));
+    assert_eq!(plain.unavailable(), None);
+    assert_eq!(blocked.unavailable(), Some(why));
+    let (plain_h, blocked_h) = (height(&mut plain, &mut env), height(&mut blocked, &mut env));
+    assert!(blocked_h > plain_h, "{blocked_h} vs {plain_h}");
+    blocked.key(key::ENTER, None, NONE, env.at(700));
+    assert!(
+        blocked
+            .drain_events()
+            .any(|event| matches!(event, ExportEvent::Start(_))),
+        "Export still starts"
+    );
+    let mut overlay = viewer(&mut env);
+    overlay.set_export_unavailable(Some(why.to_owned()));
+    overlay.key(key::E, None, NONE, env.at(700));
+    assert_eq!(
+        overlay
+            .export_dialog()
+            .and_then(|dialog| dialog.unavailable()),
+        Some(why)
+    );
+    // Without a reason (Windows, or Linux with ffmpeg) the form is as before.
+    let mut overlay = viewer(&mut env);
+    overlay.key(key::E, None, NONE, env.at(700));
+    assert_eq!(
+        overlay
+            .export_dialog()
+            .and_then(|dialog| dialog.unavailable()),
+        None
     );
 }
 

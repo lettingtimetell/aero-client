@@ -6,13 +6,24 @@
 //! can be chosen by measurement.
 //!
 //! `cargo run -p mc-video --example calibrate -- <frames.nv12> <width> <height> <fps> [out dir]`
+//!
+//! Runs on Linux too (the ffmpeg writer). `MC_VIDEO_CALIBRATE_ENCODER=software` or `hardware`
+//! keeps to that kind of encoder (Automatic otherwise).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     use std::io::Read;
     use std::process::Command;
 
-    use mc_video::{EncoderConfig, EncoderThread, FrameRate, RateControl, VideoCodec};
+    use mc_video::{
+        EncoderConfig, EncoderPreference, EncoderThread, FrameRate, RateControl, VideoCodec,
+    };
+
+    let preference = match std::env::var("MC_VIDEO_CALIBRATE_ENCODER").as_deref() {
+        Ok("software") => EncoderPreference::SoftwareOnly,
+        Ok("hardware") => EncoderPreference::HardwareOnly,
+        _ => EncoderPreference::Auto,
+    };
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
@@ -44,6 +55,7 @@ fn main() {
         let path = out.join(format!("{name}.mp4"));
         let mut config = EncoderConfig::new(&path, w, h, FrameRate::whole(fps), codec);
         config.rate = rate;
+        config.encoder = preference;
         let mut encoder = EncoderThread::spawn(config, None, 8).expect("encoder");
         for f in &frames {
             let mut buffer = encoder.buffer();
@@ -149,5 +161,5 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {}

@@ -595,7 +595,81 @@ pub static RULES: &[OptionRule] = &[
             &[CROSSHAIR_CROSS, CROSSHAIR_STAR],
         ),
     ),
+    // Build Height: the darkness needs the darkening, the height Custom height,
+    // and the readout's look the readout.
+    dim(
+        BUILD_HEIGHT,
+        crate::mods::build_height::DARKNESS,
+        Cond::On(crate::mods::build_height::DARKEN),
+        "Needs Darken top layer on",
+    ),
+    dim(
+        BUILD_HEIGHT,
+        crate::mods::build_height::BOTTOM_LAYER,
+        Cond::On(crate::mods::build_height::DARKEN),
+        "Needs Darken top layer on",
+    ),
+    dim(
+        BUILD_HEIGHT,
+        crate::mods::build_height::HEIGHT,
+        Cond::On(crate::mods::build_height::MANUAL_HEIGHT),
+        "Needs Custom height on",
+    ),
+    dim(
+        BUILD_HEIGHT,
+        "text_color",
+        Cond::On(crate::mods::build_height::SHOW_COUNT),
+        NEEDS_BLOCKS_LEFT,
+    ),
+    dim(
+        BUILD_HEIGHT,
+        "text_shadow",
+        Cond::On(crate::mods::build_height::SHOW_COUNT),
+        NEEDS_BLOCKS_LEFT,
+    ),
+    dim(
+        BUILD_HEIGHT,
+        "background",
+        Cond::On(crate::mods::build_height::SHOW_COUNT),
+        NEEDS_BLOCKS_LEFT,
+    ),
+    dim(
+        BUILD_HEIGHT,
+        "background_color",
+        Cond::On(crate::mods::build_height::SHOW_COUNT),
+        NEEDS_BLOCKS_LEFT,
+    ),
+    dim(
+        BUILD_HEIGHT,
+        "background_color",
+        Cond::On("background"),
+        NEEDS_BACKGROUND,
+    ),
+    dim(
+        BUILD_HEIGHT,
+        "brackets",
+        Cond::On(crate::mods::build_height::SHOW_COUNT),
+        NEEDS_BLOCKS_LEFT,
+    ),
+    // Bed Wars Resources: one text color is used only without the resource colors.
+    dim(
+        BEDWARS_RESOURCES,
+        "text_color",
+        Cond::Off(crate::mods::bedwars_resources::RESOURCE_COLORS),
+        "Needs Resource colors off",
+    ),
+    dim(
+        BEDWARS_RESOURCES,
+        "background_color",
+        Cond::On("background"),
+        NEEDS_BACKGROUND,
+    ),
 ];
+
+/// The two Bed Wars mods' ids, short for the rows above.
+const BUILD_HEIGHT: &str = crate::mods::build_height::ID;
+const BEDWARS_RESOURCES: &str = crate::mods::bedwars_resources::ID;
+const NEEDS_BLOCKS_LEFT: &str = "Needs Blocks left on";
 
 /// The crosshair styles, short for the rows above.
 const CROSSHAIR_CROSS: usize = crate::mods::crosshair::STYLE_CROSS;
@@ -921,7 +995,7 @@ pub static GROUPS: &[OptionGroup] = &[
     // its place, so it stays the first heading on the mod's page (headings follow this list's
     // order).
     group("aero_title", "Main menu", &["menu_scene"]),
-    group("aero_title", "Logo", &["logo_style"]),
+    group("aero_title", "Logo", &["logo_style", "inventory_logo"]),
     // (the "Main menu" group is at above)
     // Dynamic FOV: the movement sliders under their master Strength, then the other sources.
     group(
@@ -973,6 +1047,24 @@ pub static GROUPS: &[OptionGroup] = &[
     //  Aero Title Screen: "Check for updates" under its own heading, after Main menu and Logo.
     group("aero_title", "Updates", &["check_for_updates"]),
     group("aero_title", "Accounts", &["accounts"]),
+    // Build Height: what is darkened, then the height for unknown maps.
+    group(
+        BUILD_HEIGHT,
+        "Darken",
+        &[
+            crate::mods::build_height::DARKEN,
+            crate::mods::build_height::DARKNESS,
+            crate::mods::build_height::BOTTOM_LAYER,
+        ],
+    ),
+    group(
+        BUILD_HEIGHT,
+        "Custom height",
+        &[
+            crate::mods::build_height::MANUAL_HEIGHT,
+            crate::mods::build_height::HEIGHT,
+        ],
+    ),
 ];
 
 /// Paired rows.
@@ -1564,7 +1656,13 @@ mod tests {
                 "{mod_id}.{option_id}: the mod is never off"
             );
         }
-        for option in ["accounts", "menu_scene", "logo_style", "check_for_updates"] {
+        for option in [
+            "accounts",
+            "menu_scene",
+            "logo_style",
+            "inventory_logo",
+            "check_for_updates",
+        ] {
             assert!(!applies_while_off("aero_title", option), "{option}");
         }
     }

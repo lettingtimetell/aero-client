@@ -30,7 +30,8 @@
 //!   `raw_input` and `borderless_fullscreen`, whose ON state is today's behaviour, and the mods
 //!   named after a vanilla feature (`fog`, `vignette`, `tall_grass`, `dynamic_fov`), whose ON
 //!   state is vanilla. One exception by the user's request: `aero_title`, the custom title
-//!   screen, is always on ([`settings::ALWAYS_ON`]): the player cannot switch it off.
+//!   screen, is always on ([`settings::ALWAYS_ON`]): the player cannot switch it off. The full
+//!   list of mods that start on is `catalog`'s test list `DEFAULT_ON` (1.7 Animations is one).
 //! * **Off means vanilla.** A disabled mod must not change a pixel, a packet or the timing.
 //! * **Hot paths read a snapshot, never the store.** Keep a small typed struct with the values
 //!   you need and refresh it only when [`ModSettings::generation`] changes. See `API.md`.

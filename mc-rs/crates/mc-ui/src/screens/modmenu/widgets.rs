@@ -424,8 +424,70 @@ pub(super) fn draw_icon(painter: &mut Painter<'_>, icon: RowIcon, r: Rect, s: f3
     }
 }
 
-/// An Aero taskbar pill (`.task-app`): translucent, a light border, an inset underline when
-/// hovered.
+/// How a pill is lit ([`draw_pill_body`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PillState {
+    /// A button at rest.
+    Idle,
+    /// Under the pointer (or armed, or its tray open).
+    Hover,
+    /// Shown but not clickable (Edit HUD without a world).
+    Disabled,
+}
+
+/// A pill's colours: smoked Aero glass, dark enough that the white label reads over any scene
+/// and over the HUD the taskbar may sit on, with a gloss on its upper half, a bright rim and a
+/// dark line outside it that keeps the edge visible on bright scenes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PillLook {
+    /// The tint at the top and at the bottom.
+    pub(super) fill: (Rgba, Rgba),
+    /// The gloss over the upper half, at its top and at its foot.
+    pub(super) gloss: (Rgba, Rgba),
+    /// Light rising from the bottom edge (clear but hovered).
+    pub(super) glow: Rgba,
+    /// The bright rim just inside the edge.
+    pub(super) rim: Rgba,
+    /// The dark line just outside the edge.
+    pub(super) outline: Rgba,
+    /// The label's colour.
+    pub(super) label: Rgba,
+}
+
+impl PillState {
+    /// The colours of a pill in this state.
+    pub(super) fn look(self) -> PillLook {
+        match self {
+            PillState::Idle => PillLook {
+                fill: (css(40, 56, 78, 0.74), css(12, 18, 28, 0.84)),
+                gloss: (white(0.26), white(0.05)),
+                glow: css(120, 200, 255, 0.0),
+                rim: white(0.50),
+                outline: black(0.40),
+                label: white(1.0),
+            },
+            PillState::Hover => PillLook {
+                fill: (css(40, 78, 120, 0.82), css(12, 28, 48, 0.90)),
+                gloss: (white(0.26), white(0.05)),
+                glow: css(120, 200, 255, 0.26),
+                rim: white(0.78),
+                outline: black(0.40),
+                label: white(1.0),
+            },
+            PillState::Disabled => PillLook {
+                fill: (css(40, 56, 78, 0.56), css(12, 18, 28, 0.64)),
+                gloss: (white(0.12), white(0.02)),
+                glow: css(120, 200, 255, 0.0),
+                rim: white(0.24),
+                outline: black(0.25),
+                label: white(0.66),
+            },
+        }
+    }
+}
+
+/// An Aero taskbar pill (`.task-app`): smoked glass with a gloss and a light rim, a glow from
+/// below and an inset underline when hovered.
 pub(super) fn draw_pill(
     painter: &mut Painter<'_>,
     env: &mut MenuEnv<'_>,
@@ -434,7 +496,12 @@ pub(super) fn draw_pill(
     hover: bool,
     s: f32,
 ) {
-    draw_pill_body(painter, rect, hover, s);
+    let state = if hover {
+        PillState::Hover
+    } else {
+        PillState::Idle
+    };
+    draw_pill_body(painter, rect, state, s);
     let style = TextStyle::new(12.5 * s).weight(Weight::Semibold);
     let tw = env.text.measure(label, style, env.mc_font);
     let (_, lh) = env.text.metrics(style);
@@ -445,13 +512,15 @@ pub(super) fn draw_pill(
         rect.x + (rect.w - tw) * 0.5,
         rect.y + (rect.h - lh) * 0.5,
         style,
-        white(0.96),
+        state.look().label,
         s,
     );
 }
 
-/// A pill's glass body: the `.task-app` gradient, border and hover underline, no label.
-pub(super) fn draw_pill_body(painter: &mut Painter<'_>, rect: Rect, hover: bool, s: f32) {
+/// A pill's glass body in `state` ([`PillState::look`]): the shadow, the tint, the gloss, the
+/// rim and, hovered, a glow from below and the `.task-app` underline; no label.
+pub(super) fn draw_pill_body(painter: &mut Painter<'_>, rect: Rect, state: PillState, s: f32) {
+    let look = state.look();
     let r = 16.0 * s;
     painter.round_rect_shadow(
         rect,
@@ -462,15 +531,28 @@ pub(super) fn draw_pill_body(painter: &mut Painter<'_>, rect: Rect, hover: bool,
     painter.round_rect(
         rect,
         r,
-        Fill::css_angle(
-            rect,
-            180.0,
-            white(if hover { 0.16 } else { 0.075 }),
-            black(0.13),
-        ),
+        Fill::css_angle(rect, 180.0, look.fill.0, look.fill.1),
     );
-    painter.round_rect_stroke(rect, r, 1.0, 0.5, white(if hover { 0.55 } else { 0.30 }));
-    if hover {
+    if look.glow[3] > 0.0 {
+        let clear = [look.glow[0], look.glow[1], look.glow[2], 0.0];
+        painter.round_rect(rect, r, Fill::css_angle(rect, 180.0, clear, look.glow));
+    }
+    // The gloss: a capsule over the upper half, inset far enough to stay inside the corners.
+    let inset = 3.0 * s;
+    let gloss = Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        rect.w - 2.0 * inset,
+        rect.h * 0.46 - inset,
+    );
+    painter.round_rect(
+        gloss,
+        gloss.h * 0.5,
+        Fill::css_angle(gloss, 180.0, look.gloss.0, look.gloss.1),
+    );
+    painter.round_rect_stroke(rect, r, 1.0, -0.5, look.outline);
+    painter.round_rect_stroke(rect, r, 1.0, 0.5, look.rim);
+    if state == PillState::Hover {
         painter.line(
             rect.x + r,
             rect.bottom() - 2.0,
@@ -521,4 +603,90 @@ pub fn hsva_to_argb([h, s, v, a]: [f32; 4]) -> u32 {
     };
     let byte = |f: f32| ((f + m).clamp(0.0, 1.0) * 255.0).round() as u32;
     ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::layout::{MENU_DIM, NO_WORLD_HINT_COLOR};
+    use super::*;
+
+    /// `src` over the opaque `dst`, blended as the GUI blends: in sRGB values (the surface is
+    /// not an sRGB format).
+    fn over(src: Rgba, dst: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|i| src[i] * src[3] + dst[i] * (1.0 - src[3]))
+    }
+
+    /// `a` to `b` at `t`, colour and alpha, as a gradient interpolates.
+    fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+        [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * t)
+    }
+
+    /// The WCAG relative luminance of an sRGB colour.
+    fn luminance(c: [f32; 3]) -> f32 {
+        let linear = |v: f32| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+    }
+
+    /// The WCAG contrast ratio of two colours.
+    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// The contrast of `text` drawn on a pill in `look` over a grey `backdrop`. Behind the text:
+    /// the tint at its middle, the glow half way up, and the gloss at 60% of its fade. (The
+    /// 12.5 dip label centred in the 38 dip pill has its cap tops about 15 dip down; the gloss
+    /// runs from 3 to 17.5 dip, so it is fainter than that behind every glyph.)
+    fn text_contrast(text: Rgba, look: &PillLook, backdrop: f32) -> f32 {
+        let mut behind = over(mix(look.fill.0, look.fill.1, 0.5), [backdrop; 3]);
+        let [r, g, b, a] = look.glow;
+        behind = over([r, g, b, a * 0.5], behind);
+        behind = over(mix(look.gloss.0, look.gloss.1, 0.6), behind);
+        contrast(over(text, behind), behind)
+    }
+
+    /// The taskbar pills read over any scene (a clear pill's white label vanished over bright
+    /// scenes and over the HUD the taskbar can sit on): an enabled label meets 4.5:1 (WCAG AA)
+    /// over white, over the brightest scene the menu's dim leaves, and over black; a disabled
+    /// label and its reason stay legible (3:1) over the dimmed scene and black, and look
+    /// disabled: fainter than an enabled label, with a fainter rim.
+    #[test]
+    fn pill_labels_read_over_any_scene() {
+        // The glass lights the scene by up to about 11% (caustics and edge light) before the
+        // menu's dim; Color Grading's settings lift the dim, hence white as well.
+        let dimmed = ((1.0 - MENU_DIM) * 1.11).min(1.0);
+        for state in [PillState::Idle, PillState::Hover] {
+            let look = state.look();
+            for backdrop in [1.0, dimmed, 0.0] {
+                let ratio = text_contrast(look.label, &look, backdrop);
+                assert!(ratio >= 4.5, "{state:?} over {backdrop}: {ratio:.2}:1");
+            }
+        }
+        let disabled = PillState::Disabled.look();
+        for backdrop in [dimmed, 0.0] {
+            for (what, text) in [("label", disabled.label), ("reason", NO_WORLD_HINT_COLOR)] {
+                let ratio = text_contrast(text, &disabled, backdrop);
+                assert!(
+                    ratio >= 3.0,
+                    "disabled {what} over {backdrop}: {ratio:.2}:1"
+                );
+            }
+        }
+        let (idle, hover) = (PillState::Idle.look(), PillState::Hover.look());
+        assert!(
+            disabled.label[3] < idle.label[3],
+            "a disabled label is fainter"
+        );
+        assert!(disabled.rim[3] < idle.rim[3], "and so is its rim");
+        assert!(
+            hover.rim[3] > idle.rim[3] && hover.glow[3] > 0.0,
+            "a hovered pill lights up"
+        );
+    }
 }

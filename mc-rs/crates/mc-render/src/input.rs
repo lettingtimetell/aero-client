@@ -676,15 +676,20 @@ pub struct InputState {
     /// A focused grabbed → free transition happened and the shell has not warped the OS pointer
     /// to [`cursor_release_point`] yet. See [`Self::take_cursor_recentre`].
     cursor_recentre: bool,
-    /// Raw Mouse Input is OFF: grabbed look reads OS pointer positions instead of
-    /// raw device counts. See [`Self::set_os_pointer_look`].
+    /// Raw Mouse Input is OFF and the window system can do it: grabbed look reads OS
+    /// pointer positions instead of raw device counts. See [`Self::set_os_pointer_look`].
     os_pointer_look: bool,
+    /// What the client last asked for ([`Self::set_os_pointer_look`]).
+    os_pointer_look_wanted: bool,
+    /// The window system lets the OS-pointer look work ([`Self::set_os_pointer_look_available`]).
+    os_pointer_look_available: bool,
     /// The pointer position the next OS-pointer delta is measured from (LWJGL's
     /// `WindowsMouse.last_x/last_y`); `None` until the first position after a grab or a warp.
     pointer_anchor: Option<(f64, f64)>,
-    /// A frame read non-zero OS-pointer motion, so the shell must warp the pointer back to the
-    /// window centre (LWJGL's `WindowsMouse.poll` calling `centerCursor`).
-    pointer_recentre: bool,
+    /// OS-pointer motion since the shell's last [`Self::poll_pointer`]: a poll that finds any
+    /// warps the pointer back to the window centre (LWJGL's `WindowsMouse.poll` calling
+    /// `centerCursor` while `accum_dx` or `accum_dy` is not zero).
+    pointer_motion: (f64, f64),
 }
 
 impl Default for InputState {
@@ -703,8 +708,10 @@ impl Default for InputState {
             window_size: (0, 0),
             cursor_recentre: false,
             os_pointer_look: false,
+            os_pointer_look_wanted: false,
+            os_pointer_look_available: true,
             pointer_anchor: None,
-            pointer_recentre: false,
+            pointer_motion: (0.0, 0.0),
         }
     }
 }
@@ -794,6 +801,7 @@ impl InputState {
                     // Discard motion accumulated while ungrabbed, or the first grabbed frame
                     // snaps the view by however far the pointer travelled across the desktop.
                     self.mouse_delta = (0.0, 0.0);
+                    self.pointer_motion = (0.0, 0.0);
                     self.cursor_recentre = false;
                 }
                 CursorMode::Free => {
@@ -829,29 +837,71 @@ impl InputState {
     /// no OS acceleration). `true` is vanilla LWJGL 2's Windows path instead: grabbed motion is
     /// the OS pointer's movement between `CursorMoved` positions, so Windows' pointer speed and
     /// "Enhance pointer precision" apply, and the shell warps the pointer back to the centre
-    /// after every frame that read motion.
+    /// whenever its poll at the top of a frame finds motion ([`Self::poll_pointer`]).
     ///
     /// Idempotent; the client calls it every frame. A change drops any pending delta and the
-    /// anchor, so switching never jerks the view.
+    /// anchor, so switching never jerks the view. Without
+    /// [`Self::set_os_pointer_look_available`] the look stays on raw motion whatever this asks.
     pub fn set_os_pointer_look(&mut self, on: bool) {
+        self.os_pointer_look_wanted = on;
+        self.update_os_pointer_look();
+    }
+
+    /// Whether the window system lets the OS-pointer look work at all: it warps the pointer back
+    /// to the centre after every frame with motion, and not every system lets a program move the
+    /// pointer (`WindowSystem::moves_pointer`). The shell says so once, when the window opens.
+    /// While unavailable, grabbed look reads raw motion, as with Raw Mouse Input on.
+    pub fn set_os_pointer_look_available(&mut self, available: bool) {
+        self.os_pointer_look_available = available;
+        self.update_os_pointer_look();
+    }
+
+    /// Apply a change of [`Self::os_pointer_look`]: drop any pending delta and the anchor.
+    fn update_os_pointer_look(&mut self) {
+        let on = self.os_pointer_look_wanted && self.os_pointer_look_available;
         if self.os_pointer_look != on {
             self.os_pointer_look = on;
             self.mouse_delta = (0.0, 0.0);
             self.pointer_anchor = None;
-            self.pointer_recentre = false;
+            self.pointer_motion = (0.0, 0.0);
         }
     }
 
-    /// Whether grabbed look reads the OS pointer ([`Self::set_os_pointer_look`]).
+    /// Whether grabbed look reads the OS pointer: [`Self::set_os_pointer_look`] asked for it and
+    /// the window system allows it ([`Self::set_os_pointer_look_available`]).
     #[must_use]
     pub fn os_pointer_look(&self) -> bool {
         self.os_pointer_look
     }
 
-    /// Whether the shell must warp the pointer back to the centre now, resetting the request.
-    /// Set by [`Self::take_mouse_delta`] when the OS-pointer look path read motion.
-    pub fn take_pointer_recentre(&mut self) -> bool {
-        std::mem::take(&mut self.pointer_recentre)
+    /// The shell's poll of the OS-pointer look, right after it pumps the window's events and
+    /// before the frame's ticks: LWJGL 2's `Display.update`, which pumps the window's messages
+    /// and then runs `WindowsMouse.poll`. Returns whether the pointer moved since the last poll,
+    /// and so must be warped back to the centre now ([`Self::pointer_recentred`]), as
+    /// `WindowsMouse.poll` calls `centerCursor` after a poll with motion.
+    ///
+    /// `position` is where the pointer is now (physical client pixels) where the window system
+    /// can say (Windows' `GetCursorPos`). It joins the look delta as an event's position would,
+    /// so each stretch between two warps ends on the pointer's true position: whatever
+    /// `CursorMoved` events were merged, dropped as repeats or are still queued, the motion read
+    /// up to a warp is exactly the pointer's travel since the warp before it.
+    ///
+    /// Warping here rather than after the frame's look read is what keeps every count: a warp
+    /// throws away the motion made since the last position it read, and between the pump and
+    /// the look read lie the ticks and the frame's own work, a share of the frame that grows
+    /// when the frame rate drops.
+    ///
+    /// Outside the OS-pointer look (raw input, or no grab) this does nothing and returns
+    /// `false`: the position is left to the window's events.
+    pub fn poll_pointer(&mut self, position: Option<(f64, f64)>) -> bool {
+        if !(self.os_pointer_look && self.grabbed()) {
+            self.pointer_motion = (0.0, 0.0);
+            return false;
+        }
+        if let Some((x, y)) = position {
+            self.on_cursor_moved(x, y);
+        }
+        std::mem::take(&mut self.pointer_motion) != (0.0, 0.0)
     }
 
     /// The shell warped the pointer to `(x, y)` (physical pixels): measure the next OS-pointer
@@ -869,10 +919,6 @@ impl InputState {
     /// Take the accumulated raw mouse motion, resetting it. Positive `y` is downwards.
     pub fn take_mouse_delta(&mut self) -> (i32, i32) {
         let (dx, dy) = std::mem::replace(&mut self.mouse_delta, (0.0, 0.0));
-        if self.os_pointer_look && (dx != 0.0 || dy != 0.0) {
-            // java (LWJGL 2): `WindowsMouse.poll` re-centres after a read with motion.
-            self.pointer_recentre = true;
-        }
         (truncated_mouse_count(dx), truncated_mouse_count(dy))
     }
 
@@ -933,13 +979,30 @@ impl InputState {
     /// java: `EntityRenderer.updateCameraAndRender:1097-1106`
     pub fn look_delta_raw(&mut self, sensitivity: f32, invert_y: bool) -> (f32, f32) {
         let (dx, dy) = self.take_mouse_delta();
-        let f = sensitivity * 0.6 + 0.2;
-        let scale = f * f * f * 8.0;
+        let scale = look_scale(sensitivity);
         let yaw = dx as f32 * scale;
         // LWJGL's deltaY points up and winit's points down, so vanilla's negation is already
         // applied by the coordinate system; inverting the setting flips it back.
         let pitch = dy as f32 * scale * if invert_y { -1.0 } else { 1.0 };
         (yaw, pitch)
+    }
+
+    /// Take the mouse counts since the last read as the two `float` arguments vanilla's mouse
+    /// look hands `Entity.setAngles` before the smooth camera and invert-Y: `f2` and `f3`, each
+    /// count times the sensitivity curve, with `f3`'s count pointing up as LWJGL's `deltaY`
+    /// does (winit's points down).
+    ///
+    /// java: `EntityRenderer.updateCameraAndRender` (1.8.9 and 1.7.10): `f = sens * 0.6F +
+    /// 0.2F`, `f1 = f * f * f * 8.0F`, `f2 = (float)deltaX * f1`, `f3 = (float)deltaY * f1`.
+    /// [`Camera::set_angles`](crate::Camera::set_angles) takes these as they are, and every bit
+    /// of the rotation matches vanilla's. [`Self::look_delta_raw`]'s pitch, the downward count
+    /// added instead of the upward one subtracted, is the same number except for the sign of a
+    /// zero, which shows when the pitch itself is `-0.0` (a server can send one).
+    pub fn look_arguments(&mut self, sensitivity: f32) -> (f32, f32) {
+        let (dx, dy) = self.take_mouse_delta();
+        let scale = look_scale(sensitivity);
+        // LWJGL negates the window's downward count as a Java `int`.
+        (dx as f32 * scale, dy.wrapping_neg() as f32 * scale)
     }
 
     /// Convert mouse input to a standalone degree delta.
@@ -1105,8 +1168,11 @@ impl InputState {
         self.cursor = (x, y);
         if self.os_pointer_look && self.grabbed() {
             if let Some((last_x, last_y)) = self.pointer_anchor {
-                self.mouse_delta.0 += x - last_x;
-                self.mouse_delta.1 += y - last_y;
+                let motion = (x - last_x, y - last_y);
+                self.mouse_delta.0 += motion.0;
+                self.mouse_delta.1 += motion.1;
+                self.pointer_motion.0 += motion.0;
+                self.pointer_motion.1 += motion.1;
             }
             self.pointer_anchor = Some((x, y));
         } else {
@@ -1133,6 +1199,7 @@ impl InputState {
         self.scroll = 0.0;
         self.mouse_events.clear();
         self.pointer_anchor = None;
+        self.pointer_motion = (0.0, 0.0);
     }
 
     fn push_mouse_event_with_sequence(&mut self, kind: MouseEventKind, at_ms: u64, sequence: u64) {
@@ -1142,6 +1209,13 @@ impl InputState {
             sequence,
         });
     }
+}
+
+/// The turn per mouse count before `Entity.setAngles`' `0.15D`: `f * f * f * 8.0F` with
+/// `f = sensitivity * 0.6F + 0.2F`, in `float`, evaluated left to right as Java does.
+fn look_scale(sensitivity: f32) -> f32 {
+    let f = sensitivity * 0.6 + 0.2;
+    f * f * f * 8.0
 }
 
 /// Convert one frame's accumulated raw motion to the signed integer count exposed by LWJGL.
@@ -2247,9 +2321,10 @@ mod tests {
         assert_eq!(b.iter().count(), 33);
     }
 
-    /// Raw Mouse Input OFF: grabbed look reads the OS pointer's movement and asks
-    /// the shell for a re-centre after each read with motion. ON, the default, is the raw path
-    /// exactly as before: pointer positions never look and nothing is ever warped.
+    /// Raw Mouse Input OFF: grabbed look reads the OS pointer's movement, and the
+    /// shell's poll at the top of each frame asks for a re-centre when the pointer moved since
+    /// the last poll. ON, the default, is the raw path exactly as before: pointer positions
+    /// never look and nothing is ever warped.
     #[test]
     fn os_pointer_look_reads_pointer_movement_instead_of_raw_motion() {
         let mut input = InputState::new();
@@ -2258,43 +2333,60 @@ mod tests {
         input.on_cursor_moved(100.0, 100.0);
         input.on_cursor_moved(130.0, 90.0);
         input.on_raw_motion(5.0, -2.0);
-        assert_eq!(input.take_mouse_delta(), (5, -2));
         assert!(
-            !input.take_pointer_recentre(),
+            !input.poll_pointer(Some((150.0, 80.0))),
             "the raw path never warps the pointer"
         );
+        assert_eq!(input.take_mouse_delta(), (5, -2), "nor reads it");
+        assert_eq!(input.cursor(), (130.0, 90.0), "nor takes its position");
 
         // OS pointer: raw counts are ignored and movement from the anchor is the delta.
         input.on_raw_motion(1.0, 1.0);
         input.set_os_pointer_look(true);
+        assert!(!input.poll_pointer(None));
         assert_eq!(
             input.take_mouse_delta(),
             (0, 0),
             "switching drops the pending delta"
         );
-        assert!(!input.take_pointer_recentre());
         input.on_raw_motion(40.0, 40.0);
         input.on_cursor_moved(200.0, 150.0); // the first position only sets the anchor
         input.on_cursor_moved(212.0, 141.0);
         input.on_cursor_moved(215.0, 140.0);
-        assert_eq!(input.take_mouse_delta(), (15, -10));
         assert!(
-            input.take_pointer_recentre(),
-            "a read with motion asks for the warp"
+            input.poll_pointer(None),
+            "a poll that finds motion asks for the warp"
         );
-        assert!(!input.take_pointer_recentre(), "once");
-        // The shell warps to the centre; the warp's own echo adds nothing.
+        assert!(!input.poll_pointer(None), "once");
+        // The shell warps to the centre at once; the frame's look reads the motion after it,
+        // and the warp's own echo adds nothing.
         input.pointer_recentred(427.0, 239.0);
+        assert_eq!(input.take_mouse_delta(), (15, -10));
         input.on_cursor_moved(427.0, 239.0);
+        assert!(!input.poll_pointer(None), "no motion, no warp");
         assert_eq!(input.take_mouse_delta(), (0, 0));
-        assert!(!input.take_pointer_recentre(), "no motion, no warp");
         input.on_cursor_moved(420.0, 245.0);
         assert_eq!(input.take_mouse_delta(), (-7, 6));
+
+        // The poll's own reading of the pointer (Windows' `GetCursorPos`) is motion like an
+        // event's: here the pointer went on from the last reported position, and the window's
+        // event for that has not come yet. Its position adds nothing when it does.
+        assert!(input.poll_pointer(Some((425.0, 250.0))));
+        input.pointer_recentred(427.0, 239.0);
+        assert_eq!(input.take_mouse_delta(), (5, 5));
+        assert_eq!(input.cursor(), (425.0, 250.0));
+        input.on_cursor_moved(427.0, 239.0);
+        assert!(!input.poll_pointer(Some((427.0, 239.0))));
+        assert_eq!(input.take_mouse_delta(), (0, 0));
 
         // Ungrabbed (a screen): the pointer only moves the GUI cursor, and the next grab does
         // not measure from a position the pointer had outside it.
         input.request_cursor(CursorMode::Free);
         input.on_cursor_moved(10.0, 10.0);
+        assert!(
+            !input.poll_pointer(Some((12.0, 12.0))),
+            "no poll outside the grab"
+        );
         assert_eq!(input.cursor(), (10.0, 10.0));
         assert_eq!(input.take_mouse_delta(), (0, 0));
         input.request_cursor(CursorMode::Grabbed);
@@ -2310,8 +2402,46 @@ mod tests {
         input.on_cursor_moved(50.0, 50.0);
         input.on_cursor_moved(80.0, 80.0);
         input.on_raw_motion(3.0, 0.0);
+        assert!(!input.poll_pointer(Some((90.0, 90.0))));
         assert_eq!(input.take_mouse_delta(), (3, 0));
-        assert!(!input.take_pointer_recentre());
+    }
+
+    /// Where the window system lets no program move the pointer, the OS-pointer look cannot work
+    /// (it warps after every poll that finds motion), so look stays on raw motion whatever Raw
+    /// Mouse Input says, and the client asking for it every frame changes nothing.
+    #[test]
+    fn without_pointer_warps_look_reads_raw_motion_whatever_the_setting_asks() {
+        let mut input = InputState::new();
+        input.set_os_pointer_look_available(false);
+        input.request_cursor(CursorMode::Grabbed);
+        for _ in 0..3 {
+            // The client's every-frame request (`m3_controls`), Raw Mouse Input off.
+            input.set_os_pointer_look(true);
+            assert!(!input.os_pointer_look());
+            input.on_cursor_moved(100.0, 100.0);
+            input.on_cursor_moved(140.0, 70.0);
+            input.on_raw_motion(6.0, -4.0);
+            assert!(
+                !input.poll_pointer(Some((150.0, 60.0))),
+                "nothing ever asks for a warp"
+            );
+            assert_eq!(
+                input.take_mouse_delta(),
+                (6, -4),
+                "raw counts, kept every frame"
+            );
+        }
+        // The same requests where the pointer can move: the OS-pointer look, as before.
+        let mut input = InputState::new();
+        input.set_os_pointer_look_available(true);
+        input.request_cursor(CursorMode::Grabbed);
+        input.set_os_pointer_look(true);
+        assert!(input.os_pointer_look());
+        // Availability changing under a request takes effect like the request itself.
+        input.set_os_pointer_look_available(false);
+        assert!(!input.os_pointer_look());
+        input.set_os_pointer_look_available(true);
+        assert!(input.os_pointer_look());
     }
 
     /// Re-pressing restores only the held flag: the press counter that

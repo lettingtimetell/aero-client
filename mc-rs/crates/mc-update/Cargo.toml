@@ -21,10 +21,18 @@ tokio                = { workspace = true, features = ["rt", "net", "time"] }
 # Reading the release zip (deflate only), entry by entry: see `stage.rs` for why the crate's own
 # extract helpers are not used.
 zip.workspace        = true
+# Decompressing the Linux release archive (.tar.gz; the tar format itself is read in
+# `tarball.rs`). Already in the lock through the client (CompressedStreamTools' gzip).
+flate2.workspace     = true
 # SHA-256 and Ed25519 verification: the same `ring` rustls already links.
 ring                 = "0.17"
 # Release tags compared by semver precedence.
 semver               = "1"
+
+[features]
+# A test build only, never a shipped one: the updater reads releases from a server on 127.0.0.1
+# named by AERO_UPDATE_TEST_API (`net::TEST_SERVER_ENV`), to test a whole update end to end.
+test-release-server = []
 
 [dev-dependencies]
 tempfile.workspace = true

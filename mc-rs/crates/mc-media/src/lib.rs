@@ -25,17 +25,30 @@
 //! Covers are decoded and shrunk to at most 128x128 on the worker, only when their bytes change.
 //! A panic on the worker is contained: the state goes empty and the game goes on (the client's
 //! panic hook checks [`panic_is_being_contained`]).
+//!
+//! On Linux the same worker runs over MPRIS (`mpris`): the media players on the session D-Bus,
+//! the source desktops show as their media controls, read through this crate's own small D-Bus
+//! client (`dbus`). Covers there come only from local `file://` URLs; web addresses (Spotify
+//! sends one) are never fetched.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod apps;
 mod art;
+// The D-Bus client of the Linux source. Elsewhere it builds for its tests only.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod dbus;
 #[cfg(windows)]
 mod ffi;
 #[cfg(windows)]
 mod gsmtc;
+// The Linux source. Elsewhere it builds for its tests only.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod mpris;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod timeline;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod worker;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +79,8 @@ pub struct AlbumArt {
 /// One snapshot of the track the followed player is on.
 #[derive(Debug, Clone)]
 pub struct NowPlaying {
-    /// The player's app id as Windows reports it (for example `Spotify.exe`).
+    /// The player's app id as Windows reports it (for example `Spotify.exe`); on Linux, its MPRIS
+    /// bus name (for example `org.mpris.MediaPlayer2.spotify`).
     pub source_app: String,
     /// Track title.
     pub title: String,
@@ -82,7 +96,8 @@ pub struct NowPlaying {
     pub duration_ms: Option<u64>,
     /// When `position_ms` was read. Use [`NowPlaying::position_at`] for a smooth progress bar.
     pub sampled_at: Instant,
-    /// The player's own volume in its Windows audio session, `0.0..=1.0`, if it was found.
+    /// The player's own volume in its Windows audio session (on Linux, its MPRIS volume),
+    /// `0.0..=1.0`, if it was found.
     pub volume: Option<f32>,
     /// The cover, if the player provides one. Shared, so cloning a snapshot stays cheap.
     pub art: Option<Arc<AlbumArt>>,
@@ -124,7 +139,7 @@ pub enum MediaCommand {
     Next,
     /// Go to the previous track (or the start of this one, as the player decides).
     Previous,
-    /// Set the player's own audio-session volume, `0.0..=1.0`.
+    /// Set the player's own audio-session volume (on Linux, its MPRIS volume), `0.0..=1.0`.
     SetVolume(f32),
 }
 
@@ -134,7 +149,8 @@ pub enum SourceFilter {
     /// Only Spotify's desktop app.
     #[default]
     Spotify,
-    /// Whatever Windows considers the current media session (browsers, other players).
+    /// Whatever Windows considers the current media session (browsers, other players). On Linux,
+    /// any MPRIS player: one that plays first, Spotify first among equals.
     Any,
 }
 
@@ -185,8 +201,9 @@ impl MediaHub {
     /// Starts following media sessions that match `filter` on a background thread.
     ///
     /// On Windows this spawns the worker (named `mc-media`), which connects to the system media
-    /// sessions on its own; the state stays empty until it has read something. Elsewhere there
-    /// is no source: the state stays empty and commands are dropped.
+    /// sessions on its own; the state stays empty until it has read something. On Linux the
+    /// worker connects to the session D-Bus and follows MPRIS players the same way. Elsewhere
+    /// there is no source: the state stays empty and commands are dropped.
     #[must_use]
     pub fn start(filter: SourceFilter) -> Self {
         let shared = Arc::new(Shared::default());
@@ -202,7 +219,14 @@ impl MediaHub {
             receiver,
             gsmtc::WindowsBackend::new,
         );
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        worker::spawn(
+            Arc::clone(&shared),
+            commands.clone(),
+            receiver,
+            mpris::MprisBackend::new,
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
         drop(receiver);
         Self { shared, commands }
     }

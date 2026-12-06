@@ -115,12 +115,13 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// A vanilla-configured client: the real assets, and the mod that remaps keys off.
+/// A vanilla-configured client: the real assets, and the mods that change packets off (Modern
+/// Keybinds, and 1.7 Animations with its "Using items stops mining").
 fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {

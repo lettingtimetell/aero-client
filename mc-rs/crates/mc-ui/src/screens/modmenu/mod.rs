@@ -136,6 +136,10 @@ pub struct MenuGame<'a> {
     /// The game folder: the Profiles view keeps its profiles in `<game_dir>/mc-rs-mod-profiles`.
     /// `None`: profiles cannot be saved (only "Fresh install" loads).
     pub game_dir: Option<&'a std::path::Path>,
+    /// The window system the game's window is on, for window 3's notes on settings that do
+    /// nothing there (Raw Mouse Input and Borderless Fullscreen on Wayland). `None`: no such
+    /// notes.
+    pub window_system: Option<mc_render::WindowSystem>,
 }
 
 /// What the input methods may change.

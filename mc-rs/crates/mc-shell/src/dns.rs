@@ -3,6 +3,9 @@
 //!
 //! `DnsQuery_W` is the resolver every other program uses: it follows the network adapters' DNS
 //! servers, their retry schedule and the system's cache.
+//!
+//! On Linux the crate asks the name servers in `/etc/resolv.conf` itself, as the Java DNS client
+//! of vanilla 1.8.9's lookup does there (`crate::resolv`).
 
 use std::io;
 
@@ -15,8 +18,10 @@ pub struct SrvRecord {
     pub weight: u16,
     /// The port the service listens on.
     pub port: u16,
-    /// The host the service runs on, as Windows gives it: without a trailing dot, and empty or
-    /// `.` for the root ("not available here").
+    /// The host the service runs on, without a trailing dot: as Windows gives it (empty or `.`
+    /// for the root, "not available here"), and on Linux as Java's client writes it (empty for
+    /// the root; octets above 127 as Latin-1 characters, a `.` or `\` inside a label escaped
+    /// with `\`).
     pub target: String,
 }
 
@@ -27,26 +32,31 @@ pub struct SrvRecord {
 /// # Errors
 ///
 /// The DNS client's status: the name doesn't exist or has no SRV records, no DNS server answered
-/// in time, the name is invalid, or a record is malformed. On other platforms, always
-/// [`io::ErrorKind::Unsupported`].
+/// in time, the name is invalid, or a record is malformed. On Linux an answer without SRV records
+/// is an empty list. On other platforms, always [`io::ErrorKind::Unsupported`].
 pub fn srv_records(name: &str) -> io::Result<Vec<SrvRecord>> {
     #[cfg(windows)]
     {
         crate::sys::srv_records(name)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::resolv::srv_records(name)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = name;
         Err(io::ErrorKind::Unsupported.into())
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
 
     /// Windows refuses a name whose last label is a number before any query is sent, so this
     /// runs the call, its error and the release of its (empty) result without a network.
+    #[cfg(windows)]
     #[test]
     fn an_invalid_name_is_an_error() {
         let error = srv_records("_minecraft._tcp.127.0.0.1").expect_err("not a valid DNS name");
@@ -54,7 +64,7 @@ mod tests {
     }
 
     /// Windows reads the name up to its first NUL, so a name holding one would ask a shorter name
-    /// than the one given (and a server it names might answer).
+    /// than the one given (and a server it names might answer). Linux refuses it the same way.
     #[test]
     fn a_name_with_a_nul_is_refused() {
         let error =
@@ -62,7 +72,8 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error:?}");
     }
 
-    /// A real lookup (DNS only). Run it by hand with a server name that publishes a
+    /// A real lookup (DNS only): on Windows through its DNS client, on Linux through the name
+    /// servers in `/etc/resolv.conf`. Run it by hand with a server name that publishes a
     /// `_minecraft._tcp` SRV record in `MC_SRV_TEST_HOST`: `cargo test -p mc-shell -- --ignored`.
     #[test]
     #[ignore = "asks the network's DNS servers"]

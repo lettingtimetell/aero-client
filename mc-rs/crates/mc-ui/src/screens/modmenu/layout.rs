@@ -9,10 +9,10 @@
 use super::anim;
 use super::glass::{GlassFrame, GlassRect};
 use super::keybinds::key_name;
-use super::paint::{black, white, Fill, Painter, Rect};
+use super::paint::{black, white, Fill, Painter, Rect, Rgba};
 use super::state::{Mode, Pane, Target, View};
 use super::text::{TextStyle, Weight};
-use super::widgets::{draw_pill, draw_pill_body, ms_since, shadowed, PILL_H};
+use super::widgets::{draw_pill, draw_pill_body, ms_since, shadowed, PillState, PILL_H};
 use super::{MenuEnv, ModMenuScreen};
 use crate::widget::DrawList;
 
@@ -32,6 +32,11 @@ pub(super) const BODY_PAD_TOP: f32 = 14.0;
 pub(super) const BODY_PAD_BOTTOM: f32 = 18.0;
 /// The taskbar's "Edit HUD" pill.
 pub(super) const EDIT_W: f32 = 132.0;
+/// What the greyed-out "Edit HUD" pill says after its label while no world is loaded, and in
+/// which colour.
+pub(super) const NO_WORLD_HINT: &str = "join a world";
+/// See [`NO_WORLD_HINT`].
+pub(super) const NO_WORLD_HINT_COLOR: Rgba = white(0.62);
 
 /// glass.js `uDim`.
 pub(super) const MENU_DIM: f32 = 0.35;
@@ -460,7 +465,7 @@ impl ModMenuScreen {
 
     /// The taskbar row at physical `y`: the "Edit HUD" pill (a glass pane), centred under the
     /// windows, and how to close. Skipped when it would not fit on screen. Without a world the
-    /// pill is greyed out and says why on hover.
+    /// pill is greyed out, says "join a world", and says more on hover.
     fn draw_taskbar(
         &mut self,
         painter: &mut Painter<'_>,
@@ -474,7 +479,21 @@ impl ModMenuScreen {
             return;
         }
         let interactive = self.interactive();
-        let edit_w = EDIT_W * s;
+        let label = if self.return_to_hud {
+            "Back to HUD"
+        } else {
+            "Edit HUD"
+        };
+        let label_style = TextStyle::new(12.5 * s).weight(Weight::Semibold);
+        let why_style = TextStyle::new(11.0 * s);
+        let gap = 7.0 * s;
+        let tw = env.text.measure(label, label_style, env.mc_font);
+        let why_w = env.text.measure(NO_WORLD_HINT, why_style, env.mc_font);
+        let edit_w = if self.no_world {
+            (tw + gap + why_w + 40.0 * s).max(EDIT_W * s)
+        } else {
+            EDIT_W * s
+        };
         let edit = Rect::new((env.screen.0 - edit_w) * 0.5, y, edit_w, h);
         glass.rects.push(GlassRect {
             rect: [edit.x, edit.y, edit.w, edit.h],
@@ -482,24 +501,32 @@ impl ModMenuScreen {
             alpha: painter.alpha,
         });
         let hovered = interactive && edit.contains(self.cursor.0, self.cursor.1);
-        let label = if self.return_to_hud {
-            "Back to HUD"
-        } else {
-            "Edit HUD"
-        };
-        let label_style = TextStyle::new(12.5 * s).weight(Weight::Semibold);
         if self.no_world {
-            draw_pill_body(painter, edit, false, s);
-            let tw = env.text.measure(label, label_style, env.mc_font);
-            let (_, lh) = env.text.metrics(label_style);
+            let state = PillState::Disabled;
+            draw_pill_body(painter, edit, state, s);
+            // The label and the reason on one baseline, centred together.
+            let (ascent, lh) = env.text.metrics(label_style);
+            let (why_ascent, _) = env.text.metrics(why_style);
+            let x = edit.x + (edit.w - tw - gap - why_w) * 0.5;
+            let top = edit.y + (edit.h - lh) * 0.5;
             shadowed(
                 painter,
                 env,
                 label,
-                edit.x + (edit.w - tw) * 0.5,
-                edit.y + (edit.h - lh) * 0.5,
+                x,
+                top,
                 label_style,
-                white(0.38),
+                state.look().label,
+                s,
+            );
+            shadowed(
+                painter,
+                env,
+                NO_WORLD_HINT,
+                x + tw + gap,
+                top + ascent - why_ascent,
+                why_style,
+                NO_WORLD_HINT_COLOR,
                 s,
             );
             if hovered {
@@ -514,22 +541,32 @@ impl ModMenuScreen {
                 self.hits.push((edit, Target::EditHud));
             }
         }
-        // How to close and go back, right of the pill.
+        // How to close and go back, right of the pill, on a dark capsule like the HUD editor's
+        // hint bar: the row can sit over the HUD's hearts and food, and over bright scenes.
         let style = TextStyle::new(11.5 * s);
         let (_, lh) = env.text.metrics(style);
         let hint = format!(
             "{} closes  \u{b7}  Esc goes back",
             key_name(env.settings.menu_key())
         );
-        shadowed(
+        let hint_w = env.text.measure(&hint, style, env.mc_font);
+        let bar_h = lh + 12.0 * s;
+        let bar = Rect::new(
+            edit.right() + 12.0 * s,
+            y + (h - bar_h) * 0.5,
+            hint_w + 24.0 * s,
+            bar_h,
+        );
+        painter.round_rect(bar, bar.h * 0.5, Fill::Solid(black(0.45)));
+        painter.round_rect_stroke(bar, bar.h * 0.5, 1.0, 0.5, white(0.18));
+        env.text.draw(
             painter,
-            env,
+            env.mc_font,
             &hint,
-            edit.right() + 18.0 * s,
-            y + (h - lh) * 0.5,
+            bar.x + 12.0 * s,
+            bar.y + 6.0 * s,
             style,
-            white(0.55),
-            s,
+            white(0.85),
         );
     }
 

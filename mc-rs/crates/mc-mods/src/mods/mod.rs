@@ -5,8 +5,11 @@
 pub mod aero_title;
 pub mod armor_status;
 pub mod auto_gg;
+// Bed Wars: the resources you carry, and the build limit.
+pub mod bedwars_resources;
 pub mod block_overlay;
 pub mod borderless_fullscreen;
+pub mod build_height;
 pub mod boss_bar;
 pub mod centered_inventory;
 pub mod chat;

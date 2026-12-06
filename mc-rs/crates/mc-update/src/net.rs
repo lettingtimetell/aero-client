@@ -64,8 +64,8 @@ impl HttpPolicy {
     }
 
     /// Tests only: plain HTTP to `127.0.0.1` (a local mock server, any port) and nothing else.
-    /// Not compiled into the shipped client.
-    #[cfg(test)]
+    /// Not compiled into the shipped client (only into tests and `test-release-server` builds).
+    #[cfg(any(test, feature = "test-release-server"))]
     pub(crate) fn loopback(api_base: &str) -> HttpPolicy {
         HttpPolicy {
             api_base: api_base.trim_end_matches('/').to_owned(),
@@ -141,6 +141,46 @@ fn cut_at_char(text: &mut String, max: usize) {
 
 fn network(error: reqwest::Error) -> UpdateError {
     UpdateError::Network(error.without_url().to_string())
+}
+
+/// The variable a `test-release-server` build reads for its release server:
+/// `http://127.0.0.1:<port>` (a fake `releases/latest` and its files, for testing updates end to
+/// end). The feature is never in a shipped build, so a shipped client never reads it.
+#[cfg(feature = "test-release-server")]
+pub const TEST_SERVER_ENV: &str = "AERO_UPDATE_TEST_API";
+
+/// The test release server's policy ([`HttpPolicy::loopback`]) when [`TEST_SERVER_ENV`] is set:
+/// `Ok(None)` without it, an error when it is anything but `http://127.0.0.1:<port>`.
+#[cfg(feature = "test-release-server")]
+pub fn test_server_policy() -> Result<Option<HttpPolicy>, UpdateError> {
+    test_server_policy_from(std::env::var_os(TEST_SERVER_ENV))
+}
+
+/// [`test_server_policy`] for the variable's `value`.
+#[cfg(feature = "test-release-server")]
+fn test_server_policy_from(
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<HttpPolicy>, UpdateError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let refuse =
+        || UpdateError::RefusedUrl(format!("{TEST_SERVER_ENV} is not http://127.0.0.1:<port>"));
+    let text = value.into_string().map_err(|_| refuse())?;
+    let url = reqwest::Url::parse(&text).map_err(|_| refuse())?;
+    let loopback_only = url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !loopback_only {
+        return Err(refuse());
+    }
+    tracing::warn!(server = %text, "updates come from a test release server (a test build)");
+    Ok(Some(HttpPolicy::loopback(&text)))
 }
 
 /// The HTTP client for one policy: rustls with its bundled roots, [`USER_AGENT`], timeouts, and
@@ -368,6 +408,42 @@ mod tests {
             short_url_text("https://x.example/p?sig=SECRET#f"),
             "https://x.example/p"
         );
+    }
+
+    /// A `test-release-server` build talks to a test server only over plain HTTP on the
+    /// loopback, on an explicit port, and to nothing else.
+    #[cfg(feature = "test-release-server")]
+    #[test]
+    fn a_test_release_server_must_be_plain_http_on_the_loopback() {
+        assert_eq!(
+            test_server_policy_from(None).unwrap(),
+            None,
+            "unset: GitHub"
+        );
+        let policy = test_server_policy_from(Some("http://127.0.0.1:8765".into()))
+            .unwrap()
+            .expect("a test server");
+        assert_eq!(policy.api_base(), "http://127.0.0.1:8765");
+        assert!(policy
+            .check_url("http://127.0.0.1:8765/dl/a.tar.gz")
+            .is_ok());
+        assert!(policy.check_url("https://github.com/o/r").is_err());
+        assert!(policy.check_url("http://localhost:8765/x").is_err());
+        for bad in [
+            "",
+            "github.com",
+            "https://127.0.0.1:8765",
+            "http://localhost:8765",
+            "http://127.0.0.1",
+            "http://127.0.0.1:80",
+            "http://10.0.0.1:8765",
+            "http://[::1]:8765",
+            "http://127.0.0.1:8765/api",
+            "http://user:pass@127.0.0.1:8765",
+            "http://127.0.0.1:8765/?x=1",
+        ] {
+            assert!(test_server_policy_from(Some(bad.into())).is_err(), "{bad}");
+        }
     }
 
     #[test]

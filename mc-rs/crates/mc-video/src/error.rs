@@ -3,7 +3,7 @@
 /// Why an encode failed.
 #[derive(Debug, thiserror::Error)]
 pub enum VideoError {
-    /// Media Foundation (or the requested codec) is not available on this PC.
+    /// Media Foundation (ffmpeg on Linux), or the requested codec, is not available on this PC.
     #[error("video export is not available: {0}")]
     Unavailable(String),
     /// The configuration cannot work.
@@ -17,6 +17,14 @@ pub enum VideoError {
         /// The HRESULT.
         hresult: u32,
         /// The system's text for it.
+        message: String,
+    },
+    /// ffmpeg (the encoder on Linux) failed or stopped.
+    #[error("ffmpeg {context} failed: {message}")]
+    Ffmpeg {
+        /// What was being done.
+        context: &'static str,
+        /// What ffmpeg said last.
         message: String,
     },
     /// A frame of the wrong size was submitted.

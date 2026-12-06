@@ -35,8 +35,9 @@ run from the repository root unless a step says `cd mc-rs`.
   sends `Aero` in the `MC|Brand` message where vanilla sends `vanilla`. And typed chat (the chat
   box, the sleep screen's, macros) is sent up to 256
   characters, always, where vanilla cuts at 100; a server's `run_command` click keeps vanilla's
-  100. Three differences in what it shows are deliberate too: the Aero title screen, an F5 camera
-  that passes through cobwebs, and a GUI scale that follows the monitor's height. In 1.7.10 mode
+  100. Four differences in what it shows are deliberate too: the Aero title screen, an F5 camera
+  that passes through cobwebs, a GUI scale that follows the monitor's height, and an Options
+  screen without Snooper Settings (the client sends no usage data). In 1.7.10 mode
   the same rule goes for vanilla 1.7.10's packets and game logic (cited as `java17:`), and code
   for 1.7.10 must not change what the client does in 1.8.9.
 - **No regressions in ms/frame.** Performance is measured in milliseconds per frame, not FPS. A
@@ -297,6 +298,7 @@ committed, so building and testing need no Java:
 | the panorama tables in `mc-ui`'s `menu_panorama` test | `mc-ui/tests/javaref/gen_panorama_golden.ps1` |
 | `parity/wire/fixtures/*.bin` | `parity/tools/wire_capture.sh` |
 | `mc-rs/crates/mc-nbt/tests/data/java_writeutf.nbt` | a JVM's `DataOutputStream.writeUTF` |
+| `mc-rs/crates/mc-auth/tests/fixtures/textures_payloads.tsv` | the 1.8.9 client's own libraries on Java 8 (its header says which, and how) |
 
 The `generate*.ps1` and `*.sh` scripts are kept as the record of how each data set was made; the
 tests that read the data name them. Running one needs its Java source, which is not published, and
@@ -464,9 +466,12 @@ prerelease (which `latest` skips), breaks those buttons.
 
 `mc-rs/packaging/linux/build-aero.sh` packs the client for x86_64 Linux as
 `Aero-Client-<version>-linux-x86_64.tar.gz`: the packaged start, a launcher (`aero-client`) and a
-script that adds a menu entry for the player. It has been run only under WSL 2, and the archive
-needs the build machine's glibc or newer, so an archive for other people must be built on an older
-distribution. There is no Linux release yet.
+script that adds a menu entry for the player. It has been run only under WSL 2. Without options
+the archive needs the build machine's glibc or newer; `--glibc=2.28` links it against glibc 2.28
+through cargo-zigbuild, so it runs on older distributions too. The Linux client exports videos
+through the ffmpeg on the player's PATH, records desktop audio through libpulse (loaded at run
+time), reads Now Playing from MPRIS players and updates itself like the Windows one. There is no
+Linux release yet.
 
 `mc-rs\packaging\` also holds the earlier generic packaging scripts (`windows\build.ps1`,
 `linux\build.sh`, `macos\build.sh`), which stage the client with a launcher that looks for the
@@ -491,7 +496,10 @@ and the signature, unpacks it into a staging folder and installs it on the next 
 back if the new version fails to start. A client built without a key only tells the player that a
 new version exists. Only a packaged portable install updates itself: `package-aero-client.ps1`
 writes the version marker `app\aero-install.json` into the zip. A copy installed by
-`Aero-Client-Setup.exe` is one too: the installer installs the same folder.
+`Aero-Client-Setup.exe` is one too: the installer installs the same folder. The Linux archive
+updates itself the same way from `Aero-Client-<version>-linux-x86_64.tar.gz` and its `.sha256` and
+`.sig` in the same release (`build-aero.sh` writes the marker with the platform `linux-x86_64`, and
+each platform takes only its own file); no release has carried Linux files so far.
 
 `aero-update-sign` makes the key pair and the release files; its file header
 (`mc-rs/crates/mc-update/src/bin/aero-update-sign.rs`) has every step. In short, from `mc-rs`:

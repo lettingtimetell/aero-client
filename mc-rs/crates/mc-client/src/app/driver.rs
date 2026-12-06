@@ -80,9 +80,7 @@ use mc_ui::screens::options::controls::ControlsScreen;
 use mc_ui::screens::options::language::LanguageScreen;
 use mc_ui::screens::options::packs::ResourcePacksScreen;
 use mc_ui::screens::options::sounds::SoundOptionsScreen;
-use mc_ui::screens::options::{
-    OptionListEvent, OptionListScreen, OptionsPage, OptionsScreen, SnooperScreen,
-};
+use mc_ui::screens::options::{OptionListEvent, OptionListScreen, OptionsPage, OptionsScreen};
 use mc_ui::screens::pause::PauseScreen;
 use mc_ui::screens::sign::{
     CommandBlockAction, CommandBlockTarget, EditSignScreen, SignPreviewKind,
@@ -144,6 +142,10 @@ mod ui_v5;
 // of this module like `mods`, for `Client`'s private fields.
 #[path = "eye_v5.rs"]
 mod eye_v5;
+// Mouse look: each frame's turn and each tick's smooth-camera filter, in both versions. A child of
+// this module like `mods`, for `Client`'s private fields.
+#[path = "mouse_look.rs"]
+mod mouse_look;
 // The replay playback API's types, nameable outside the crate (tools, tests).
 pub use mods::tw_replay_play::{PlaybackStats, ReplayCameraMode, ReplayCameraPose, ReplaySound};
 
@@ -194,6 +196,10 @@ mod tile_crack_tests;
 #[cfg(test)]
 #[path = "tile_mining_tests.rs"]
 mod tile_mining_tests;
+// Click order and dig progress in 1.8.9 mode, against server order rules (test only).
+#[cfg(test)]
+#[path = "click_order_tests.rs"]
+mod click_order_tests;
 // A frame-time harness for mid-game play: a replay watched at real time, with scripted flicks
 // (`MC_REPLAY_BENCH`). A child of this module for `Client`'s fields.
 #[path = "replay_bench.rs"]
@@ -1550,9 +1556,6 @@ pub enum Ui {
     /// java: `GuiOptions`. Reached from `Action::OpenOptions`, which both `GuiMainMenu`'s and
     /// `GuiIngameMenu`'s Options buttons emit.
     Options(Box<OptionsScreen>),
-    /// java: `GuiSnooper`. Reached from `GuiOptions`' Options button 104; the local port keeps
-    /// the page reachable without starting telemetry or making a network request.
-    Snooper(Box<SnooperScreen>),
     /// java: `GuiVideoSettings` and `ScreenChatOptions` — the same `GuiOptionsRowList` screen
     /// twice, differing only in their option array and title key, so one variant holds both. The
     /// [`OptionsPage`] is kept so `go_back` and the F3/crash name can tell them apart.
@@ -1617,7 +1620,6 @@ impl Ui {
             Ui::Achievements(_) => "achievements",
             Ui::Stats(_) => "stats",
             Ui::Options(_) => "options",
-            Ui::Snooper(_) => "snooper",
             Ui::OptionList(OptionsPage::Chat, _) => "chat_options",
             Ui::OptionList(OptionsPage::SkinCustomisation, _) => "skin_customisation",
             Ui::OptionList(_, _) => "video_settings",
@@ -1696,7 +1698,6 @@ impl Ui {
             Ui::ConfirmDeleteServer(_, parent) => parent.shows_world(),
             Ui::ConfirmServerResourcePack(_, parent, _) => parent.shows_world(),
             Ui::ConfirmLeaveServer(_, parent, _) => parent.shows_world(),
-            Ui::Snooper(screen) => screen.in_world,
             // java: `GuiWinGame` paints the scrolling dirt background itself, while
             // `GuiGameOver` is translucent over the live world.
             Ui::GameOver(screen) => !screen.is_win_game(),
@@ -2774,6 +2775,9 @@ pub struct Client {
     /// The Tall Grass switch the mesher and the F5 camera follow.
     /// See `app/mods/w5_grass.rs`.
     pub(crate) w5: mods::w5_grass::W5State,
+    /// Build Height and Bed Wars Resources, and the Mod API location they read. See
+    /// `app/mods/bw_bedwars.rs`.
+    pub(crate) bw: mods::bw_bedwars::BwState,
     /// The per-tick cape chase, Cape Physics and 3D Skins.
     /// See `app/mods/x5_cosmetics.rs`.
     pub(crate) x5: mods::x5_cosmetics::X5State,
@@ -4686,6 +4690,7 @@ impl Client {
             w9: Default::default(),
             discord_presence: Default::default(),
             w5: Default::default(),
+            bw: Default::default(),
             x5: Default::default(),
             w4: Default::default(),
             x4: Default::default(),
@@ -5265,6 +5270,7 @@ impl Client {
             return;
         }
         self.auto_gg_disconnect();
+        self.bw_disconnect();
         self.third_person_obstructed = false;
         self.cancel_server_pings();
         self.active_connect_resolution = None;
@@ -5326,6 +5332,8 @@ impl Client {
 
     fn open_connection(&mut self, host: &str, port: u16) {
         self.auto_gg_connect(host);
+        // (after Auto GG's host test, which it reuses)
+        self.bw_connect();
         self.third_person_obstructed = false;
         let parent = self.connection_parent();
         self.connection_parent = parent;
@@ -5578,6 +5586,9 @@ impl Client {
         let wanted = self.tall_grass_mesh_settings(self.ctm_mesh_settings(wanted));
         // (shader packs' mesher mode; vanilla with every pack off)
         let wanted = self.shader_pack_mesh_settings(wanted);
+        // (Build Height's darkened layers too: the limit is worked out
+        // again only when it changes, so a replay's backward seek would lose them)
+        let wanted = self.bw_mesh_settings(wanted);
         self.mesh_queue.set_settings(wanted);
         self.mesh_queue
             .set_allow_block_alternatives(self.settings.allow_block_alternatives);
@@ -5863,6 +5874,8 @@ impl Client {
         // `ClientEvent::PluginMessage { channel, data }`; JoinGame/Respawn mark a new world).
         // (Markers: a new world clears them; `is_empty` while none is up)
         self.markers_events(&events);
+        // (the Mod API's hello and location: one `bool` off the network)
+        self.bw_events(&events);
         // java: `handleBlockBreakAnim` (`:1331`). Applied over the whole batch here, next to
         // `anchor_scripted_camera`, rather than as a `react` arm: `react` is the screens-and-HUD
         // half of the dispatch and this touches neither.
@@ -5988,6 +6001,10 @@ impl Client {
             }
             ClientEvent::Disconnected(reason) => {
                 self.auto_gg_disconnect();
+                // A kick or a lost connection ends the reported game as the
+                // Disconnect button does: a replay opened next connects nowhere, so nothing else
+                // would forget the location.
+                self.bw_disconnect();
                 self.third_person_obstructed = false;
                 self.shader_visible = false;
                 self.active_shader = None;
@@ -7454,6 +7471,8 @@ impl Client {
     /// Copy `mainInventory[0..9]` out of window 0 and onto the HUD.
     // java: GuiIngame.java:1039 — `player.inventory.mainInventory[index]`
     fn refresh_hotbar(&mut self) {
+        // Every change to window 0 ends here: Bed Wars Resources counts again.
+        self.bw.resources_dirty = true;
         for slot in 0..9usize {
             self.player_hud.hotbar[slot] = self
                 .player_container
@@ -10322,7 +10341,6 @@ impl Client {
                 // java: inherited `GuiScreen.keyTyped` sends Escape to
                 // `displayGuiScreen(null)`, unlike the Done button's parentScreen route.
                 Ui::Options(_)
-                | Ui::Snooper(_)
                 | Ui::OptionList(_, _)
                 | Ui::Controls(_)
                 | Ui::SoundOptions(_)
@@ -10685,9 +10703,6 @@ impl Client {
             Ui::Options(screen) => {
                 screen.mouse_clicked(x, y, button, &mut self.settings, &self.assets.language)
             }
-            Ui::Snooper(screen) => {
-                screen.mouse_clicked(x, y, button, &mut self.settings, &self.assets.language)
-            }
             Ui::OptionList(_, screen) => {
                 screen.mouse_clicked(x, y, button, &mut self.settings, &self.assets.language)
             }
@@ -10806,7 +10821,6 @@ impl Client {
             // java: `GuiSlider.mouseReleased` — `dragging = false`. Without it a slider grabbed
             // once follows the cursor forever.
             Ui::Options(screen) => screen.mouse_released(),
-            Ui::Snooper(screen) => screen.mouse_released(),
             Ui::OptionList(_, screen) => screen.list.mouse_released(),
             Ui::SoundOptions(screen) => screen.mouse_released(),
             Ui::Controls(screen) => screen.mouse_released(),
@@ -10822,7 +10836,7 @@ impl Client {
         // `options.txt` a hundred times across one drag.
         if matches!(
             self.ui,
-            Ui::Options(_) | Ui::Snooper(_) | Ui::OptionList(_, _) | Ui::Controls(_)
+            Ui::Options(_) | Ui::OptionList(_, _) | Ui::Controls(_)
         ) {
             self.save_settings_quietly();
         }
@@ -10852,7 +10866,6 @@ impl Client {
             Ui::Options(screen) => {
                 screen.mouse_dragged(x, &mut self.settings, &self.assets.language)
             }
-            Ui::Snooper(screen) => screen.mouse_dragged(y),
             Ui::OptionList(_, screen) => {
                 screen
                     .list
@@ -11070,7 +11083,6 @@ impl Client {
                     .list
                     .mouse_wheel_at(x, y, delta, &self.settings, &self.assets.language);
             }
-            Ui::Snooper(screen) => screen.mouse_wheel_at(x, y, delta),
             Ui::Controls(screen) => screen.mouse_wheel_at(x, y, delta),
             Ui::Language(screen) => screen.mouse_wheel_at(x, y, delta),
             Ui::ResourcePacks(screen) => screen.mouse_wheel(x, y, delta),
@@ -11293,6 +11305,14 @@ impl Client {
         // — the `C07PacketPlayerDigging(RELEASE_USE_ITEM)` that asks the server to fire the
         // arrow, swallow the food or drink the potion — had no caller anywhere in the crate.
         let use_held = game_input::using_item(keys);
+        let was_using = self.controller.is_using_item();
+        // 1.7 Animations' "Using items stops mining" holding attack
+        // released for the player; a fresh attack press once the use is over.
+        self.x4_let_go_before_clicks(
+            matches!(self.ui, Ui::InGame) && game_input::attacking(keys),
+            use_held,
+            keys,
+        );
         if self.controller.is_using_item() {
             // java: `if (!keyBindUseItem.isKeyDown()) playerController.onStoppedUsingItem(...)`
             if !use_held {
@@ -11307,9 +11327,14 @@ impl Client {
                 self.click_mouse();
             }
             // java: `while (this.gameSettings.keyBindUseItem.isPressed()) this.rightClickMouse();`
+            let mut use_pressed = false;
             while keys.take_pressed(bind::USE_ITEM) {
+                use_pressed = true;
                 self.right_click_mouse();
             }
+            // (runs a use press the dig dropped last tick, if its
+            // button is already up)
+            self.x4_let_go_after_use_presses(use_pressed, use_held);
             while keys.take_pressed(bind::PICK_ITEM) {
                 // java: `runTick:1845` asks `thePlayer.isSpectator()` (tab list), H2.
                 if self.player_is_spectator() {
@@ -11336,6 +11361,8 @@ impl Client {
         // `false` here whenever *any* screen was opened earlier in this same tick. Re-sample the
         // current UI instead of forwarding the held state captured before the transition.
         let attack_held = matches!(self.ui, Ui::InGame) && game_input::attacking(keys);
+        // (a use begun over a dig resumed without a START)
+        self.x4_let_go_after_use_start(was_using);
         self.send_click_block_to_controller(attack_held);
         // A screen a click opened (a written book, say) must not leave this tick's movement
         // input reading the keys that were held when it opened.
@@ -12555,10 +12582,12 @@ impl Client {
         if self.plays_1_7_10() {
             return self.right_click_mouse_v5();
         }
-        // 1.7 Animations' "Using items
-        // stops mining" lets a press that starts blocking, drawing a bow, eating or drinking
-        // cancel the dig first, as releasing attack would (`x4_use_stops_mining`).
-        if self.controller.hitting_block().is_some() && !self.x4_use_stops_mining() {
+        // java: `if (!this.playerController.getIsHittingBlock())`: a press during a dig does
+        // nothing, not even arm `rightClickDelayTimer`. 1.7 Animations' "Using items stops mining" then lets go
+        // of attack for the player when the press would start blocking, drawing a bow, eating or
+        // drinking; the click runs on the next tick (`x4_use_stops_mining`).
+        if self.controller.hitting_block().is_some() {
+            self.x4_use_stops_mining();
             return;
         }
         self.controller.note_right_click();
@@ -14791,7 +14820,10 @@ impl Client {
         }
         let dig_context = self.current_dig_context();
         self.controller.set_dig_context(dig_context);
-        if !left_click {
+        // While "Using items stops mining" lets go of attack for
+        // the player, the dig reads the button as released.
+        let dig_held = left_click && !self.x4_lets_go_of_attack();
+        if !dig_held {
             self.controller.release_attack();
         }
         // 1.7 Animations' packet-free swing at a block while using an item.
@@ -14821,7 +14853,7 @@ impl Client {
         //   `material != air` test, so it does **nothing** — it does not reach
         //   `resetBlockRemoving`, and mc-rs's `ABORT_DESTROY_BLOCK` there is a packet vanilla
         //   never sends.
-        let tick = match (left_click, self.hit) {
+        let tick = match (dig_held, self.hit) {
             (true, HitResult::Block(hit)) => {
                 let Some(session) = &self.session else { return };
                 if session.state().world.block_at(hit.pos).props().is_air() {
@@ -18440,6 +18472,9 @@ impl Client {
         self.drive_custom_item_textures();
         // (Tall Grass: one u64 compare; a toggle re-meshes once)
         self.drive_tall_grass();
+        // (Build Height and Bed Wars Resources: one u64 compare and two `bool`s
+        // while nothing changed; a new limit re-meshes only the section rows it darkens)
+        self.bw_frame();
         self.waypoints_frame(gpu, camera, partial_ticks);
         // (Markers: `is_empty` while none is up)
         self.markers_frame(gpu, camera);
@@ -18614,30 +18649,31 @@ impl Client {
             })
     }
 
-    /// Apply one frame's mouse-look delta to the local player.
+    /// Apply one frame's mouse-look arguments to the local player: vanilla's `setAngles(yaw,
+    /// pitch)`, the pitch argument pointing up ([`InputState::look_arguments`]).
     ///
     /// java: `EntityRenderer.updateCameraAndRender` -> `thePlayer.setAngles(f2, f3 * i)`. The turn
     /// starts from the player's own rotation ([`Client::local_look`]), never from the shell
     /// camera's render orientation; `place_camera` then rebuilds the render pose from the result.
     /// With no predictor, a local view turns the bare camera (menus, loading).
-    fn turn_local_player(&mut self, camera: &mut Camera, dx: f32, dy: f32) {
+    fn turn_local_player(&mut self, camera: &mut Camera, yaw: f32, pitch: f32) {
         let view_is_local = self
             .session
             .as_ref()
             .is_none_or(Session::render_view_is_local);
         if let Some(predictor) = self.session.as_mut().and_then(Session::predictor_mut) {
-            // `Camera::turn_mouse` owns Java's double-precision `setAngles` arithmetic and the
+            // `Camera::set_angles` owns Java's double-precision `setAngles` arithmetic and the
             // pitch clamp; a copy keeps the render camera itself untouched.
             let mut look = Camera {
                 yaw: predictor.state.yaw,
                 pitch: predictor.state.pitch,
                 ..*camera
             };
-            look.turn_mouse(dx, dy);
+            look.set_angles(yaw, pitch);
             predictor.state.yaw = look.yaw;
             predictor.state.pitch = look.pitch;
         } else if view_is_local {
-            camera.turn_mouse(dx, dy);
+            camera.set_angles(yaw, pitch);
         }
     }
 
@@ -22250,6 +22286,9 @@ impl Client {
         if independent_screen {
             list.push_transform(ctx.resolution.transform_to(resolution));
         }
+        // The Aero Client logo of container screens (`mods/inventory_logo.rs`; an enum test on
+        // every other screen).
+        self.inventory_logo_frame(&ctx);
         // A container or a hotbar at a scale that is not whole, in a GUI whose own is.
         let hotbar = self.hud.hotbar_resolution.filter(|_| draw_world_overlay);
         let mixed_scales =
@@ -22446,16 +22485,6 @@ impl Client {
             // `ScaledResolution`. java: `setWorldAndResolution` re-running `initGui`.
             Ui::Options(screen) => {
                 screen.init(&ctx, &self.settings, &self.assets.language);
-                screen.draw(
-                    &mut list,
-                    &mut self.font,
-                    &ctx,
-                    mouse,
-                    &self.assets.language,
-                );
-            }
-            Ui::Snooper(screen) => {
-                screen.init(&ctx, &self.settings, &self.font, &self.assets.language);
                 screen.draw(
                     &mut list,
                     &mut self.font,
@@ -22834,6 +22863,8 @@ impl Client {
             // The Spotify cover and Segoe atlas, before they are resolved below
             // (neither is a pack file); a few `bool`s while the mod is off.
             self.w9.upload_textures(gpu, &mut phase.renderer);
+            // The container screens' Aero Client logo (`mods/inventory_logo.rs`), likewise.
+            self.aero.inventory_logo.upload(gpu, &mut phase.renderer);
             // Any texture a screen asked for that has not been uploaded yet is pulled from the
             // pack stack here — the one place that has both the `Gpu` and the `ResourceManager`.
             let missing = phase
@@ -24154,7 +24185,6 @@ impl Client {
             // `displayGuiScreen(this.parentScreen)`. The chain is kept on the client rather than
             // on the screens — see [`OptionsParent`].
             Ui::Options(_)
-            | Ui::Snooper(_)
             | Ui::OptionList(_, _)
             | Ui::Controls(_)
             | Ui::SoundOptions(_)
@@ -24234,7 +24264,6 @@ impl Client {
                         .with_touchscreen(self.settings.touchscreen),
                 ))
             }
-            OptionsPage::Snooper => Ui::Snooper(Box::new(SnooperScreen::new(in_world))),
             // The wildcard is required because [`OptionsPage`] is `#[non_exhaustive]` and
             // lives in another crate.
             _ => return None,
@@ -24415,6 +24444,9 @@ impl Client {
         let wanted = self.tall_grass_mesh_settings(wanted);
         // (and the shader packs' mesher mode)
         let wanted = self.shader_pack_mesh_settings(wanted);
+        // (Build Height's darkened layers change only through
+        // `bw_apply_shade`, which re-meshes their rows alone; keep them here)
+        let wanted = self.bw_mesh_settings(wanted);
         let allow_alternatives = self.settings.allow_block_alternatives;
         if self.mesh_queue.settings() == wanted
             && self.mesh_queue.allow_block_alternatives() == allow_alternatives
@@ -26950,6 +26982,12 @@ impl mc_render::ShellApp for Client {
         self.tw_play.pointer.set_window_scale(scale_factor);
     }
 
+    // The mod menu notes the switches this window system makes pointless (Raw Mouse Input and
+    // Borderless Fullscreen on Wayland).
+    fn window_system(&mut self, system: mc_render::WindowSystem) {
+        self.mods.window_system = Some(system);
+    }
+
     /// java: has no analogue of its own — this is what closes the `S21e → S10` cross-section
     /// request: raw press/release edges and winit's own
     /// `KeyEvent::text` now reach `RawKeyboard::push` (via [`Client::handle_raw_key`]) in event
@@ -27089,16 +27127,8 @@ impl mc_render::ShellApp for Client {
         Client::tick(self, &input);
         // (recording: the tick record; one `Option` test otherwise)
         self.tw_rb_tick_end();
-        // java: `EntityRenderer.updateRenderer` filters every raw smooth-camera delta collected
-        // by render frames exactly once per game tick, then resets smoothCamPartialTicks to zero.
-        let smooth = self.smooth_camera_on();
-        // 1.7.10 leaves the filters alone while its smooth camera setting is off
-        // (`app/ui_v5.rs`).
-        if self.smooth_camera_kept_v5(smooth) {
-            return;
-        }
-        // The same `mouseSensitivity` as the frame's `look_delta_raw`.
-        self.smooth_camera.tick(self.look_sensitivity(), smooth);
+        // java: `EntityRenderer.updateRenderer`'s smooth-camera filter (`app/mouse_look.rs`).
+        self.smooth_camera_tick();
     }
 
     fn finalize_camera(&mut self, _camera: &mut Camera) {
@@ -27215,28 +27245,9 @@ impl mc_render::ShellApp for Client {
         // of `client.settings`, so reading `ctx.settings` here meant a mouse-sensitivity or
         // invert-mouse change made on `GuiControls` never reached the camera.
         if !wants_cursor && self.diagnostic_progress.is_none() {
-            // Zoom's "sensitivity while zoomed" is a vanilla `mouseSensitivity`
-            // (`look_sensitivity`), never a scale on the finished delta:
-            let (dx, dy) = ctx.input.look_delta_raw(self.look_sensitivity(), false);
-            let smooth = self.smooth_camera_on();
-            // 1.7.10 passes the delta through without touching the filters while its smooth
-            // camera setting is off (`app/ui_v5.rs`).
-            let (dx, dy) = if self.smooth_camera_kept_v5(smooth) {
-                (dx, dy)
-            } else {
-                self.smooth_camera.apply(dx, dy, ctx.partial_ticks, smooth)
-            };
-            // java applies `invertMouse` after the smooth filter, immediately before setAngles.
-            // Keeping the sign out of MouseFilter state matters when the setting changes.
-            let dy = dy
-                * if self.settings.invert_mouse {
-                    -1.0
-                } else {
-                    1.0
-                };
-            // java: `EntityRenderer` calls `thePlayer.setAngles`, even when the render-view
-            // entity is foreign; `place_camera` then derives the render pose below.
-            self.turn_local_player(ctx.camera, dx, dy);
+            // java: `EntityRenderer.updateCameraAndRender`'s mouse look (`app/mouse_look.rs`);
+            // `place_camera` then derives the render pose below.
+            self.mouse_look_frame(ctx.input, ctx.camera, ctx.partial_ticks);
         }
         // Keystrokes reads the live bindings, which only exist here. A `bool` test
         // while the mod is off.
@@ -39097,7 +39108,7 @@ mod tests {
             pitch,
             ..Camera::default()
         };
-        reference.turn_mouse(40.0, -12.0);
+        reference.set_angles(40.0, -12.0);
         client.turn_local_player(&mut camera, 40.0, -12.0);
         client.place_camera(&mut camera, 0.5);
         let state = client
@@ -41803,7 +41814,6 @@ mod tests {
             (OptionsPage::Sound, "sound_options"),
             (OptionsPage::Language, "language"),
             (OptionsPage::ResourcePacks, "resource_packs"),
-            (OptionsPage::Snooper, "snooper"),
             (OptionsPage::SkinCustomisation, "skin_customisation"),
         ] {
             open_options_page(&mut client, page);
@@ -41824,35 +41834,6 @@ mod tests {
         );
 
         // Skin customisation is now included in the reachable-page loop above.
-    }
-
-    /// F-P2-client.gui-18-7: a live multiplayer session keeps the Snooper page over the world
-    /// background, and both Done presses unwind the same pause/options parent chain as vanilla.
-    #[test]
-    fn snooper_is_reachable_from_multiplayer_pause_and_preserves_world_background() {
-        let Some((mut client, _dir)) = offline_client() else {
-            return;
-        };
-        let (session, _to_game, _to_net) = offline_session(mc_world::World::new());
-        client.session = Some(session);
-        client.ui = Ui::Pause(Box::new(PauseScreen::new()));
-
-        client.handle_action(Action::OpenOptions);
-        assert!(matches!(
-            &client.ui,
-            Ui::Options(screen) if screen.in_world
-        ));
-        client.handle_action(Action::OpenOptionsPage(OptionsPage::Snooper));
-        assert!(matches!(
-            &client.ui,
-            Ui::Snooper(screen) if screen.in_world
-        ));
-        assert!(client.ui.shows_world());
-
-        client.handle_action(Action::Back);
-        assert!(matches!(&client.ui, Ui::Options(screen) if screen.in_world));
-        client.handle_action(Action::Back);
-        assert!(matches!(client.ui, Ui::Pause(_)));
     }
 
     /// java: `GuiIngameMenu` button 4 is `new GuiOptions(this, ...)`, so Done comes back to the
@@ -42552,16 +42533,18 @@ mod tests {
         assert!(!client.settings.smooth_camera);
 
         let source = include_str!("driver.rs");
+        let look = include_str!("mouse_look.rs");
         assert!(
-            source.contains("self.smooth_camera.tick("),
+            source.contains("self.smooth_camera_tick();")
+                && look.contains("self.smooth_camera.tick("),
             "the live game-tick owner must advance the smooth filter"
         );
         assert!(
-            source.contains(".look_delta_raw(self.look_sensitivity(), false)"),
+            look.contains(".look_arguments(self.look_sensitivity())"),
             "invert-Y must stay out of the persistent MouseFilter registers"
         );
         assert!(
-            source.contains("dy * if self.settings.invert_mouse"),
+            look.contains("let pitch = pitch * invert;"),
             "the live frame must apply invert-Y after smooth filtering"
         );
     }
@@ -42571,13 +42554,13 @@ mod tests {
         // Java's displayGuiScreen/setIngameFocus boundary preserves an ungrabbed delta but
         // clears it when the next grab happens. Keep the live frame ordering explicit: a GUI
         // frame must not consume the pending delta, and a gameplay frame must request Grabbed
-        // before look_delta_raw can read the reset.
+        // before the mouse look (`mouse_look_frame`) can read the reset.
         let source = include_str!("driver.rs");
         let request = source
             .find("let wants_cursor = self.reconcile_cursor_grab(ctx.input, width, height);")
             .expect("live frame cursor request");
         let look = source
-            .find(".look_delta_raw(self.look_sensitivity(), false)")
+            .find("self.mouse_look_frame(ctx.input, ctx.camera, ctx.partial_ticks);")
             .expect("live frame look sample");
         let guard = source[request..look]
             .find("if !wants_cursor && self.diagnostic_progress.is_none() {")
@@ -43493,7 +43476,6 @@ mod tests {
             Some(OptionsPage::Sound),
             Some(OptionsPage::Language),
             Some(OptionsPage::ResourcePacks),
-            Some(OptionsPage::Snooper),
         ] {
             if let Some(page) = page {
                 open_options_page(&mut client, page);

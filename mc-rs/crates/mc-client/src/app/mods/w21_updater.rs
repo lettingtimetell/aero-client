@@ -1,8 +1,8 @@
 //! The updater on the Aero title screen.
 //!
 //! - Only a packaged portable install updates itself (`mc_update::install::portable_install`:
-//!   `app\aero-install.json` next to the exe). Every development build skips all of this after
-//!   one cached file check.
+//!   `app\aero-install.json` next to the exe): the Windows package, and the Linux archive. Every
+//!   development build skips all of this after one cached file check.
 //! - The "Check for updates" option (Aero Title Screen > Updates, on by default) starts the
 //!   updater thread the first time the Aero title screen draws; it asks GitHub at most once per
 //!   launch and once every 6 hours (`mc_update::service`). Off: no thread, no request, no card.
@@ -242,6 +242,13 @@ fn open_release_page(url: &str) {
             .arg(url)
             .spawn();
         if let Err(error) = spawned {
+            tracing::warn!(%error, "couldn't open the release page");
+        }
+    }
+    // Linux: the desktop's browser, as the other links open there.
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(error) = std::process::Command::new("xdg-open").arg(url).spawn() {
             tracing::warn!(%error, "couldn't open the release page");
         }
     }

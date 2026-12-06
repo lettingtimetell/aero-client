@@ -3,7 +3,7 @@
 //! java: `client/gui/GuiOptions.java`, `GuiVideoSettings.java`, `GuiControls.java`,
 //! `GuiLanguage.java`, `GuiScreenResourcePacks.java`, `GuiScreenOptionsSounds.java`,
 //! `ScreenChatOptions.java`, `GuiOptionsRowList.java`, `GuiOptionButton.java`,
-//! `GuiOptionSlider.java`, `GuiSnooper.java`
+//! `GuiOptionSlider.java` (`GuiSnooper.java`'s page is left out: this client collects nothing)
 //!
 //! [`model`] holds the option table — what an option is called, what it is worth, and what
 //! pressing it does. Everything here is layout on top of that.
@@ -24,7 +24,7 @@ use crate::screen_stack::ScreenCtx;
 use crate::screens::common::{draw_world_background, TITLE_COLOR};
 use crate::screens::Action;
 use crate::widget::draw::DrawList;
-use crate::widget::{draw_centered_string, draw_string, Button, ScrollList, ScrollbarX, Slider};
+use crate::widget::{draw_centered_string, Button, ScrollList, ScrollbarX, Slider};
 
 pub use model::{OptionId, OptionKind};
 
@@ -44,8 +44,6 @@ pub enum OptionsPage {
     Language,
     /// `GuiScreenResourcePacks`
     ResourcePacks,
-    /// `GuiSnooper`
-    Snooper,
     /// `GuiCustomizeSkin`
     SkinCustomisation,
 }
@@ -70,14 +68,13 @@ mod ids {
     pub const VIDEO: i32 = 101;
     pub const LANGUAGE: i32 = 102;
     pub const CHAT: i32 = 103;
-    pub const SNOOPER: i32 = 104;
     pub const RESOURCE_PACKS: i32 = 105;
     pub const SOUNDS: i32 = 106;
     pub const DIFFICULTY: i32 = 108;
     pub const SKIN: i32 = 110;
     /// Vanilla's "Super Secret Settings..." button. It is no longer laid
     /// out: the Super Secret Settings mod (Graphics window) picks a shader from a list instead.
-    /// Kept so the tests can name the empty slot.
+    /// Kept so the tests can check it stays out.
     #[cfg(test)]
     pub const SUPER_SECRET: i32 = 8_675_309;
     pub const DONE: i32 = 200;
@@ -170,9 +167,12 @@ impl OptionsScreen {
         });
         // The stream and Realms buttons are omitted: both are permanently out of scope (§2).
         // So is "Super Secret Settings...": the client's Super Secret
-        // Settings mod picks the shader from a list now, and
-        // its slot right of Skin Customization stays empty like the stream button's.
-        // Every remaining button keeps vanilla's exact slot.
+        // Settings mod picks the shader from a list now.
+        // So is "Snooper Settings...": this client collects and sends nothing, so the page had
+        // nothing to show (`snooperEnabled` is still read and written in options.txt).
+        // Language moves into the slot right of Skin Customization and Resource Packs into
+        // Language's, so the grid is four full rows; Done closes up one row, at vanilla's gap
+        // below the last one.
         let tr = |k: &str| lang.tr(k).to_owned();
         self.buttons = vec![
             Button::sized(
@@ -182,6 +182,14 @@ impl OptionsScreen {
                 150,
                 20,
                 tr("options.skinCustomisation"),
+            ),
+            Button::sized(
+                ids::LANGUAGE,
+                w / 2 + 5,
+                h / 6 + 48 - 6,
+                150,
+                20,
+                tr("options.language"),
             ),
             Button::sized(
                 ids::SOUNDS,
@@ -217,12 +225,12 @@ impl OptionsScreen {
                 tr("options.controls"),
             ),
             Button::sized(
-                ids::LANGUAGE,
+                ids::RESOURCE_PACKS,
                 w / 2 - 155,
                 h / 6 + 120 - 6,
                 150,
                 20,
-                tr("options.language"),
+                tr("options.resourcepack"),
             ),
             Button::sized(
                 ids::CHAT,
@@ -232,23 +240,7 @@ impl OptionsScreen {
                 20,
                 tr("options.chat.title"),
             ),
-            Button::sized(
-                ids::RESOURCE_PACKS,
-                w / 2 - 155,
-                h / 6 + 144 - 6,
-                150,
-                20,
-                tr("options.resourcepack"),
-            ),
-            Button::sized(
-                ids::SNOOPER,
-                w / 2 + 5,
-                h / 6 + 144 - 6,
-                150,
-                20,
-                tr("options.snooper.view"),
-            ),
-            Button::new(ids::DONE, w / 2 - 100, h / 6 + 168, tr("gui.done")),
+            Button::new(ids::DONE, w / 2 - 100, h / 6 + 144, tr("gui.done")),
         ];
     }
 
@@ -277,7 +269,6 @@ impl OptionsScreen {
                     ids::CHAT => Action::OpenOptionsPage(OptionsPage::Chat),
                     ids::LANGUAGE => Action::OpenOptionsPage(OptionsPage::Language),
                     ids::RESOURCE_PACKS => Action::OpenOptionsPage(OptionsPage::ResourcePacks),
-                    ids::SNOOPER => Action::OpenOptionsPage(OptionsPage::Snooper),
                     ids::SKIN => Action::OpenOptionsPage(OptionsPage::SkinCustomisation),
                     ids::ACCOUNTS => {
                         Action::Accounts(crate::screens::accounts::AccountsAction::Open)
@@ -364,236 +355,6 @@ fn difficulty_label(difficulty: ServerDifficultyLevel, lang: &Language) -> Strin
         ServerDifficultyLevel::Hard => "options.difficulty.hard",
     };
     format!("{}: {}", lang.tr("options.difficulty"), lang.tr(key))
-}
-
-/// One locally available value shown by the snooper page.
-///
-/// Vanilla obtains these pairs from `PlayerUsageSnooper`. The port deliberately does not
-/// collect or upload telemetry, so the live client supplies an empty list. Keeping the entry
-/// type here lets deterministic callers (and tests) exercise the exact TreeMap ordering and
-/// value-column trimming without smuggling a network concern into the UI crate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnooperEntry {
-    /// The key shown in the left column.
-    pub key: String,
-    /// The value shown in the right column, before the vanilla width trim.
-    pub value: String,
-}
-
-impl SnooperEntry {
-    /// Build a key/value pair for a local, already-collected value.
-    #[must_use]
-    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            value: value.into(),
-        }
-    }
-}
-
-/// The client-information page opened by `GuiOptions` button 104.
-///
-/// This is intentionally a read-only local view. The vanilla page renders the current client
-/// and (when present) integrated-server snooper maps; this multiplayer client has no telemetry
-/// collector, so [`Self::new`] starts with no rows while still preserving the page's controls,
-/// geometry, and route. [`Self::with_entries`] is useful to an embedding caller that has its own
-/// explicitly consented local values.
-// java: `client/gui/GuiSnooper.java`
-#[derive(Debug)]
-pub struct SnooperScreen {
-    /// Whether the page is over a running world rather than the title/menu background.
-    pub in_world: bool,
-    /// Locally supplied values, in Java `TreeMap` order after construction.
-    pub entries: Vec<SnooperEntry>,
-    /// The scrolling list used by vanilla's inner `GuiSnooper.List`.
-    pub list: ScrollList,
-    /// Wrapped explanation lines (`options.snooper.desc`).
-    pub description: Vec<String>,
-    /// The on/off control (`GuiSnooper` button id 1).
-    pub toggle: Button,
-    /// The Done control (`GuiSnooper` button id 2).
-    pub done: Button,
-    title: String,
-    /// Whether value-list gestures are live. The toggle itself stays enabled when off so it can
-    /// be turned back on; vanilla's button id 1 has that same property.
-    values_enabled: bool,
-}
-
-impl SnooperScreen {
-    /// Build an empty, non-telemetry snooper page.
-    #[must_use]
-    pub fn new(in_world: bool) -> Self {
-        Self::with_entries(in_world, std::iter::empty::<SnooperEntry>())
-    }
-
-    /// Build a page over local values. Keys are sorted by Java's UTF-16 `String` ordering.
-    #[must_use]
-    pub fn with_entries(in_world: bool, entries: impl IntoIterator<Item = SnooperEntry>) -> Self {
-        let mut entries = entries.into_iter().collect::<Vec<_>>();
-        // `TreeMap<String, String>` uses `String.compareTo`, i.e. UTF-16 code units. Rust's
-        // default `str::cmp` is scalar-based and differs for supplementary characters.
-        entries.sort_by(|a, b| a.key.encode_utf16().cmp(b.key.encode_utf16()));
-        // `TreeMap.put` keeps one value per key, with the last insertion winning.
-        let mut unique: Vec<SnooperEntry> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(previous) = unique.last_mut() {
-                if previous.key == entry.key {
-                    *previous = entry;
-                    continue;
-                }
-            }
-            unique.push(entry);
-        }
-        Self {
-            in_world,
-            entries: unique,
-            list: ScrollList::new(0, 0, 80, 0, crate::font::FONT_HEIGHT + 1),
-            description: Vec::new(),
-            toggle: Button::new(1, 0, 0, ""),
-            done: Button::new(2, 0, 0, "Done"),
-            title: String::new(),
-            values_enabled: true,
-        }
-    }
-
-    /// Replace the local values and restore TreeMap order.
-    pub fn set_entries(&mut self, entries: impl IntoIterator<Item = SnooperEntry>) {
-        self.entries = entries.into_iter().collect();
-        self.entries
-            .sort_by(|a, b| a.key.encode_utf16().cmp(b.key.encode_utf16()));
-        let mut unique: Vec<SnooperEntry> = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.drain(..) {
-            if let Some(previous) = unique.last_mut() {
-                if previous.key == entry.key {
-                    *previous = entry;
-                    continue;
-                }
-            }
-            unique.push(entry);
-        }
-        self.entries = unique;
-    }
-
-    /// Whether the value-list controls are enabled for the current setting.
-    #[must_use]
-    pub fn values_enabled(&self) -> bool {
-        self.values_enabled
-    }
-
-    /// Lay out the page and update translated labels.
-    ///
-    /// Vanilla's `initGui` trims each value to `width - 220`, while the two controls are always
-    /// 150×20 at `width / 2 - 152` and `width / 2 + 2`, both at `height - 30`.
-    // java: `GuiSnooper.initGui`
-    pub fn init(
-        &mut self,
-        ctx: &ScreenCtx,
-        settings: &GameSettings,
-        font: &FontRenderer,
-        lang: &Language,
-    ) {
-        let (w, h) = (ctx.width, ctx.height);
-        self.title = lang.tr("options.snooper.title").to_owned();
-        self.description = font.wrap_to_lines(lang.tr("options.snooper.desc"), w - 30);
-        self.list.set_dimensions(w, h, 80, h - 40);
-        self.list.slot_height = font.font_height() + 1;
-        self.list.scrollbar_placement = ScrollbarX::FromRight { inset: 10 };
-        self.list.size = self.entries.len();
-        // There is no telemetry-backed value source in this port. Keep the list visibly inert
-        // while snooping is disabled, but leave button 1 enabled so the player can re-enable it.
-        self.values_enabled = settings.snooper_enabled;
-        self.list.enabled = self.values_enabled;
-        self.toggle = Button::sized(
-            1,
-            w / 2 - 152,
-            h - 30,
-            150,
-            20,
-            OptionId::SnooperEnabled.display_string(settings, lang),
-        );
-        self.done = Button::sized(2, w / 2 + 2, h - 30, 150, 20, lang.tr("gui.done"));
-    }
-
-    /// Handle a click, returning the application intent for the client driver.
-    pub fn mouse_clicked(
-        &mut self,
-        x: i32,
-        y: i32,
-        button: i32,
-        settings: &mut GameSettings,
-        lang: &Language,
-    ) -> Action {
-        if button != 0 {
-            return Action::None;
-        }
-        if self.done.mouse_pressed(x, y) {
-            return Action::Back;
-        }
-        if self.toggle.mouse_pressed(x, y) {
-            OptionId::SnooperEnabled.cycle(settings, 1);
-            self.toggle.text = OptionId::SnooperEnabled.display_string(settings, lang);
-            self.values_enabled = settings.snooper_enabled;
-            self.list.enabled = self.values_enabled;
-            return Action::SaveSettings;
-        }
-        if self.values_enabled {
-            // The rows are informational, just like `GuiSnooper.List.elementClicked`; this call
-            // still claims a press on the list's drag surface so scrollbar movement is reachable.
-            self.list.mouse_pressed(x, y);
-        }
-        Action::None
-    }
-
-    /// Continue a list drag, if values are enabled.
-    pub fn mouse_dragged(&mut self, y: i32) {
-        if self.values_enabled {
-            self.list.mouse_dragged(y);
-        }
-    }
-
-    /// End a list drag.
-    pub fn mouse_released(&mut self) {
-        self.list.mouse_released();
-    }
-
-    /// Scroll only while the pointer is inside the `GuiSlot` viewport and values are enabled.
-    pub fn mouse_wheel_at(&mut self, x: i32, y: i32, delta: f32) {
-        if self.values_enabled {
-            self.list.mouse_wheel_at(x, y, delta);
-        }
-    }
-
-    /// Draw the dirt/world background, rows, title, description, and controls.
-    pub fn draw(
-        &mut self,
-        d: &mut DrawList,
-        font: &mut FontRenderer,
-        ctx: &ScreenCtx,
-        mouse: (i32, i32),
-        lang: &Language,
-    ) {
-        draw_world_background(d, ctx.width, ctx.height, self.in_world);
-        self.list.size = self.entries.len();
-        // java: `GuiSnooper.List.drawBackground` is intentionally empty; the outer
-        // `GuiSnooper.drawScreen` dirt background remains visible behind the rows.
-        for index in self.list.visible_slots() {
-            let y = self.list.slot_rect(index).y;
-            let entry = &self.entries[index];
-            draw_string(d, font, &entry.key, 10, y, TITLE_COLOR);
-            let value = font.trim_to_width(&entry.value, ctx.width - 220);
-            draw_string(d, font, &value, 230, y, TITLE_COLOR);
-        }
-        self.list.draw_overlay(d);
-        draw_centered_string(d, font, &self.title, ctx.width / 2, 8, TITLE_COLOR);
-        let mut y = 22;
-        for line in &self.description {
-            draw_centered_string(d, font, line, ctx.width / 2, y, 8_421_504);
-            y += font.font_height();
-        }
-        self.toggle.draw(d, font, mouse.0, mouse.1);
-        self.done.draw(d, font, mouse.0, mouse.1);
-        let _ = lang; // labels are refreshed by `init`; retain the language in the draw seam.
-    }
 }
 
 /// Vanilla's video-settings option order.
@@ -1465,20 +1226,6 @@ mod tests {
         assert!(s.buttons.iter().all(|button| button.id != ids::DIFFICULTY));
     }
 
-    fn snooper_lang() -> Language {
-        let mut l = lang();
-        l.insert("options.snooper", "Allow Snooper");
-        l.insert("options.snooper.title", "Machine Specs Collection");
-        l.insert(
-            "options.snooper.desc",
-            "Local values are shown below. Telemetry is never uploaded by this client.",
-        );
-        l.insert("options.on", "ON");
-        l.insert("options.off", "OFF");
-        l.insert("gui.done", "Done");
-        l
-    }
-
     #[test]
     fn the_accounts_button_takes_the_stream_buttons_empty_slot_and_opens_the_screen() {
         let mut s = OptionsScreen::new(false);
@@ -1506,47 +1253,78 @@ mod tests {
         );
     }
 
+    /// Under the FOV row, four full rows of two on vanilla's 24-pixel pitch: Language right of
+    /// Skin Customization (the slot Super Secret Settings left empty), Resource Packs in
+    /// Language's old slot, no Snooper Settings, and Done one row higher than vanilla's
+    /// `h / 6 + 168`, at the same 10-pixel gap below the last row.
     #[test]
-    fn the_root_options_buttons_land_on_vanillas_grid() {
+    fn the_root_options_buttons_fill_four_even_rows() {
         let mut s = OptionsScreen::new(false);
         s.init(&ctx(), &GameSettings::default(), &lang());
         let (w, h) = (854, 480);
-        let by = |id: i32| s.buttons.iter().find(|b| b.id == id).expect("button");
+        let at = |id: i32| {
+            let b = s.buttons.iter().find(|b| b.id == id).expect("button");
+            (b.rect.x, b.rect.y, b.rect.width)
+        };
+        let (left, right) = (w / 2 - 155, w / 2 + 5);
         assert_eq!(
             (s.fov.button.rect.x, s.fov.button.rect.y),
-            (w / 2 - 155, h / 6 - 12)
+            (left, h / 6 - 12)
         );
+        let rows = [
+            [ids::SKIN, ids::LANGUAGE],
+            [ids::SOUNDS, ids::ACCOUNTS],
+            [ids::VIDEO, ids::CONTROLS],
+            [ids::RESOURCE_PACKS, ids::CHAT],
+        ];
+        for (row, [l, r]) in rows.into_iter().enumerate() {
+            let y = h / 6 + 42 + 24 * row as i32;
+            assert_eq!(at(l), (left, y, 150), "row {row}, left");
+            assert_eq!(at(r), (right, y, 150), "row {row}, right");
+        }
+        let last_row_bottom = h / 6 + 42 + 24 * 3 + 20;
+        assert_eq!(at(ids::DONE), (w / 2 - 100, h / 6 + 144, 200));
         assert_eq!(
-            (by(ids::VIDEO).rect.x, by(ids::VIDEO).rect.y),
-            (w / 2 - 155, h / 6 + 90)
+            h / 6 + 144 - last_row_bottom,
+            10,
+            "vanilla's gap above Done"
         );
-        // Super Secret Settings moved to the mod menu: its slot, right of
-        // Skin Customization, is empty and no button carries its id.
+        // The grid and Done, nothing else: no Snooper Settings, no Super Secret Settings.
+        let mut laid_out: Vec<i32> = s.buttons.iter().map(|b| b.id).collect();
+        laid_out.sort_unstable();
+        let mut expected: Vec<i32> = rows.iter().flatten().copied().collect();
+        expected.push(ids::DONE);
+        expected.sort_unstable();
+        assert_eq!(laid_out, expected);
         assert!(s.buttons.iter().all(|b| b.id != ids::SUPER_SECRET));
-        assert!(s
+        for (i, a) in s.buttons.iter().enumerate() {
+            for b in &s.buttons[i + 1..] {
+                let apart = a.rect.x + a.rect.width <= b.rect.x
+                    || b.rect.x + b.rect.width <= a.rect.x
+                    || a.rect.y + a.rect.height <= b.rect.y
+                    || b.rect.y + b.rect.height <= a.rect.y;
+                assert!(apart, "buttons {} and {} overlap", a.id, b.id);
+            }
+        }
+    }
+
+    /// Done stays on screen below the grid down to the smallest GUI a window can have (vanilla's
+    /// 320 x 240 GUI pixels), in a world too, where the difficulty row is laid out.
+    #[test]
+    fn done_fits_the_smallest_gui() {
+        let mut s = OptionsScreen::new(true);
+        let small = ScreenCtx::new(ScaledResolution::new(320, 240, 1, false), 0.0);
+        s.init(&small, &GameSettings::default(), &lang());
+        let done = s.buttons.iter().find(|b| b.id == ids::DONE).expect("Done");
+        let lowest_other = s
             .buttons
             .iter()
-            .all(|b| !b.rect.contains(w / 2 + 5 + 75, h / 6 + 42 + 10)));
-        assert_eq!(
-            (by(ids::SKIN).rect.x, by(ids::SKIN).rect.y),
-            (w / 2 - 155, h / 6 + 42)
-        );
-        assert_eq!(
-            (by(ids::CONTROLS).rect.x, by(ids::CONTROLS).rect.y),
-            (w / 2 + 5, h / 6 + 90)
-        );
-        assert_eq!(by(ids::LANGUAGE).rect.y, h / 6 + 114);
-        assert_eq!(by(ids::CHAT).rect.x, w / 2 + 5);
-        assert_eq!(by(ids::RESOURCE_PACKS).rect.y, h / 6 + 138);
-        assert_eq!(
-            (by(ids::SNOOPER).rect.x, by(ids::SNOOPER).rect.y),
-            (w / 2 + 5, h / 6 + 138)
-        );
-        assert_eq!(
-            (by(ids::DONE).rect.x, by(ids::DONE).rect.y),
-            (w / 2 - 100, h / 6 + 168)
-        );
-        assert_eq!(by(ids::DONE).rect.width, 200);
+            .filter(|b| b.id != ids::DONE)
+            .map(|b| b.rect.y + b.rect.height)
+            .max()
+            .expect("grid");
+        assert!(done.rect.y > lowest_other);
+        assert!(done.rect.y + done.rect.height <= 240, "{:?}", done.rect);
     }
 
     #[test]
@@ -1577,12 +1355,25 @@ mod tests {
             Action::OpenOptionsPage(OptionsPage::ResourcePacks)
         );
         assert_eq!(
-            click(&mut s, ids::SNOOPER, &mut settings),
-            Action::OpenOptionsPage(OptionsPage::Snooper)
+            click(&mut s, ids::CHAT, &mut settings),
+            Action::OpenOptionsPage(OptionsPage::Chat)
         );
-        // The old Super Secret Settings slot does nothing now.
+        assert_eq!(
+            click(&mut s, ids::SOUNDS, &mut settings),
+            Action::OpenOptionsPage(OptionsPage::Sound)
+        );
+        assert_eq!(
+            click(&mut s, ids::SKIN, &mut settings),
+            Action::OpenOptionsPage(OptionsPage::SkinCustomisation)
+        );
+        // The old Super Secret Settings slot, right of Skin Customization, is Language's now.
         assert_eq!(
             s.mouse_clicked(854 / 2 + 5 + 75, 480 / 6 + 42 + 10, 0, &mut settings, &l),
+            Action::OpenOptionsPage(OptionsPage::Language)
+        );
+        // Where Snooper Settings was, below Chat Settings and right of Done, there is nothing.
+        assert_eq!(
+            s.mouse_clicked(854 / 2 + 5 + 140, 480 / 6 + 138 + 3, 0, &mut settings, &l),
             Action::None
         );
         assert_eq!(click(&mut s, ids::DONE, &mut settings), Action::Back);
@@ -2234,119 +2025,6 @@ mod tests {
         // 240 - 32 - 32 = 176 px of viewport at a 25 px pitch is 8 rows, i.e. at most 16 of the
         // 16 options plus the Done button — but definitely not all 16 pairs.
         assert!(s.list.rows.len() == 16);
-    }
-
-    #[test]
-    fn snooper_uses_vanillas_geometry_and_java_sorted_value_rows() {
-        let l = snooper_lang();
-        let mut s = SnooperScreen::with_entries(
-            false,
-            [
-                SnooperEntry::new("zeta", "last"),
-                SnooperEntry::new("alpha", "first"),
-                SnooperEntry::new("alpha", "last-alpha"),
-            ],
-        );
-        let settings = GameSettings::default();
-        s.init(&ctx(), &settings, &uniform_font(), &l);
-
-        assert_eq!(
-            s.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
-            ["alpha", "zeta"]
-        );
-        assert_eq!(s.entries[0].value, "last-alpha");
-        assert_eq!(
-            (s.list.top, s.list.bottom, s.list.slot_height),
-            (80, 440, 10)
-        );
-        assert_eq!(s.list.scrollbar_x(), 854 - 10);
-        assert_eq!(
-            (s.toggle.rect.x, s.toggle.rect.y, s.toggle.rect.width),
-            (854 / 2 - 152, 480 - 30, 150)
-        );
-        assert_eq!((s.done.rect.x, s.done.rect.y), (854 / 2 + 2, 480 - 30));
-        assert_eq!(
-            s.list.slot_rect(0).y,
-            84,
-            "GuiSlot starts rows four pixels below top"
-        );
-        assert_eq!(s.list.slot_rect(1).y, 94, "FONT_HEIGHT + 1 pitch");
-    }
-
-    #[test]
-    fn snooper_toggle_is_live_when_off_but_value_controls_are_disabled() {
-        let l = snooper_lang();
-        let mut settings = GameSettings {
-            snooper_enabled: false,
-            ..Default::default()
-        };
-        let mut s = SnooperScreen::with_entries(false, [SnooperEntry::new("key", "value")]);
-        s.init(&ctx(), &settings, &uniform_font(), &l);
-        assert!(!s.values_enabled());
-        assert!(
-            !s.list.enabled,
-            "the telemetry value list is inert while snooping is off"
-        );
-        assert!(
-            s.toggle.enabled,
-            "button 1 must remain usable to re-enable snooping"
-        );
-
-        let before = s.list.amount_scrolled();
-        s.mouse_wheel_at(400, s.list.top, -1.0);
-        assert_eq!(
-            s.list.amount_scrolled(),
-            before,
-            "disabled values do not scroll"
-        );
-
-        let click = (s.toggle.rect.x + 1, s.toggle.rect.y + 1);
-        assert_eq!(
-            s.mouse_clicked(click.0, click.1, 0, &mut settings, &l),
-            Action::SaveSettings
-        );
-        assert!(settings.snooper_enabled);
-        assert!(s.values_enabled());
-        assert!(s.list.enabled);
-        assert!(s.toggle.text.ends_with("ON"));
-    }
-
-    #[test]
-    fn snooper_done_and_viewport_input_return_the_expected_actions() {
-        let l = snooper_lang();
-        let mut entries = Vec::new();
-        for i in 0..64 {
-            entries.push(SnooperEntry::new(
-                format!("key-{i:02}"),
-                format!("value-{i:02}"),
-            ));
-        }
-        let mut s = SnooperScreen::with_entries(false, entries);
-        let settings = GameSettings::default();
-        let short = ScreenCtx::new(ScaledResolution::new(854, 180, 1, false), 0.0);
-        s.init(&short, &settings, &uniform_font(), &l);
-        s.mouse_wheel_at(400, s.list.top - 1, -1.0);
-        assert_eq!(
-            s.list.amount_scrolled(),
-            0.0,
-            "above the list is outside its viewport"
-        );
-        s.mouse_wheel_at(400, s.list.top, -1.0);
-        assert_eq!(
-            s.list.amount_scrolled(),
-            5.0,
-            "GuiSnooper's ten-pixel rows scroll by five"
-        );
-
-        let done = (s.done.rect.x + 1, s.done.rect.y + 1);
-        assert_eq!(
-            s.mouse_clicked(done.0, done.1, 0, &mut GameSettings::default(), &l),
-            Action::Back
-        );
-        assert_eq!(
-            s.mouse_clicked(done.0, done.1, 1, &mut GameSettings::default(), &l),
-            Action::None
-        );
     }
 
 

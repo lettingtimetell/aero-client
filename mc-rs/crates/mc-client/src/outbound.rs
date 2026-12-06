@@ -1571,10 +1571,11 @@ mod tests {
     /// through `EntityRenderer`'s verbatim mouse and `updateRenderer` blocks into the real
     /// `Entity.setAngles` and `MouseFilter`, at the user's sensitivity among others, with the
     /// smooth camera off, on, and toggled (as F8 or the Zoom mod do), inverted or not. This
-    /// composes the live frame path exactly as `Client::frame` does (`look_delta_raw` with no
-    /// invert, the smooth filter, invert, then `turn_mouse` on the predictor's look) and the
-    /// tick's `SmoothCamera::tick`, and requires bit-identical yaw and pitch after every frame:
-    /// anything off vanilla's sensitivity grid or its float/double rounding fails here.
+    /// composes the live frame path exactly as `Client::mouse_look_frame` does
+    /// (`look_arguments`, the smooth filter, invert, then `set_angles` on the predictor's look)
+    /// and the tick's `SmoothCamera::tick`, and requires bit-identical yaw and pitch after every
+    /// frame: anything off vanilla's sensitivity grid or its float/double rounding fails here.
+    /// (`app/mouse_look.rs` replays a wider table through the client itself, in both versions.)
     #[test]
     fn mouse_look_lands_on_vanillas_exact_rotations() {
         use mc_render::input::CursorMode;
@@ -1612,10 +1613,10 @@ mod tests {
                     let partial = f32::from_bits(hex(fields[3]));
                     // LWJGL's deltaY points up; winit's raw motion points down.
                     input.on_raw_motion(f64::from(dx), -f64::from(dy));
-                    let (yaw, pitch) = input.look_delta_raw(*sensitivity, false);
+                    let (yaw, pitch) = input.look_arguments(*sensitivity);
                     let (yaw, pitch) = smooth.apply(yaw, pitch, partial, smooth_on);
                     let pitch = pitch * if *invert { -1.0 } else { 1.0 };
-                    look.turn_mouse(yaw, pitch);
+                    look.set_angles(yaw, pitch);
                     assert_eq!(
                         (look.yaw.to_bits(), look.pitch.to_bits()),
                         (hex(fields[4]), hex(fields[5])),

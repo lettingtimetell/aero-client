@@ -16,7 +16,8 @@
 //!    (motion blur, averaged in linear light), converts to NV12 on the GPU and reads it back
 //!    through a ring of buffers, so the GPU never waits ([`Client::tw_export_after_render`]).
 //! 4. **Encode.** `mc_video::EncoderThread` encodes on its own thread (Media Foundation, the
-//!    GPU's H.264/H.265 encoder when it has one) and pulls the offline audio mix as it goes.
+//!    GPU's H.264/H.265 encoder when it has one; on Linux the `ffmpeg` found on PATH) and pulls
+//!    the offline audio mix as it goes.
 //! 5. **Window.** The window shows the latest frame scaled to fit, with a progress panel
 //!    ([`Client::tw_export_draw_preview`]); Esc cancels.
 //!
@@ -614,13 +615,60 @@ fn quality_for_choice(index: usize) -> u8 {
     }
 }
 
-/// `%USERPROFILE%\Videos\Aero Client`, or `<gameDir>\exports` without a user profile.
+/// `%USERPROFILE%\Videos\Aero Client`, or `<gameDir>\exports` without a user profile. On Linux,
+/// `Aero Client` in the desktop's videos folder ([`linux_videos_folder`]).
 #[must_use]
 pub(crate) fn default_export_folder(game_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(videos) = linux_videos_folder(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        |path| std::fs::read_to_string(path).ok(),
+    ) {
+        return videos.join("Aero Client");
+    }
     match std::env::var_os("USERPROFILE") {
         Some(profile) => PathBuf::from(profile).join("Videos").join("Aero Client"),
         None => game_dir.join("exports"),
     }
+}
+
+/// Linux: the user's videos folder as the desktop names it (`XDG_VIDEOS_DIR` in
+/// `$XDG_CONFIG_HOME/user-dirs.dirs`, `~/.config` without it, which is where `xdg-user-dir`
+/// reads it; translated desktops name it in their language), else `~/Videos`. `None` without a
+/// home folder. `read` reads a file.
+#[cfg(any(target_os = "linux", test))]
+fn linux_videos_folder(
+    home: Option<&std::ffi::OsStr>,
+    config_home: Option<&std::ffi::OsStr>,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Option<PathBuf> {
+    let home = PathBuf::from(home.filter(|home| !home.is_empty())?);
+    let config = config_home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let named = read(&config.join("user-dirs.dirs")).and_then(|text| {
+        text.lines().find_map(|line| {
+            let value = line.trim().strip_prefix("XDG_VIDEOS_DIR=")?;
+            // `"$HOME/Videos"` or `"/an/absolute/path"`, with `\` escaping the next character.
+            let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+            let mut unescaped = String::new();
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                unescaped.push(if c == '\\' { chars.next()? } else { c });
+            }
+            let folder = match unescaped.strip_prefix("$HOME") {
+                Some(rest) => home.join(rest.trim_start_matches('/')),
+                None if unescaped.starts_with('/') => PathBuf::from(unescaped),
+                None => return None,
+            };
+            // A disabled folder is set to the home folder itself.
+            let disabled = folder.components().eq(home.components());
+            (!disabled).then_some(folder)
+        })
+    });
+    Some(named.unwrap_or_else(|| home.join("Videos")))
 }
 
 /// A file name without characters Windows refuses.
@@ -766,7 +814,8 @@ impl Client {
         }
     }
 
-    /// Whether H.265 can be exported on this PC (a GPU encoder or the HEVC Video Extensions).
+    /// Whether H.265 can be exported on this PC (a GPU encoder or the HEVC Video Extensions; on
+    /// Linux, an H.265 encoder in ffmpeg).
     #[must_use]
     pub(crate) fn export_h265_available() -> bool {
         mc_video::probe::codec_support(VideoCodec::H265).is_some()
@@ -816,9 +865,22 @@ impl Client {
         {
             return Err("Choose a size between 16x16 and 7680x4320.".to_owned());
         }
+        // Linux: the export goes through the ffmpeg on PATH; without one, say how to get it.
+        #[cfg(target_os = "linux")]
+        if let Some(missing) = mc_video::probe::ffmpeg_missing() {
+            return Err(missing);
+        }
         if request.codec == VideoCodec::H265 && !Self::export_h265_available() {
+            #[cfg(target_os = "linux")]
+            return Err(
+                "This ffmpeg has no H.265 encoder. Choose H.264, or install an ffmpeg with \
+                 libx265."
+                    .to_owned(),
+            );
+            #[cfg(not(target_os = "linux"))]
             return Err("This PC cannot encode H.265. Choose H.264.".to_owned());
         }
+        #[cfg(not(target_os = "linux"))]
         if !mc_video::probe::media_foundation_available() {
             return Err("Video export needs Windows Media Foundation (on Windows N, install the Media Feature Pack).".to_owned());
         }
@@ -2323,6 +2385,58 @@ mod tests {
         assert_eq!(blur_for_choice(0), 1);
         assert_eq!(blur_for_choice(3), 8);
         assert_eq!(blur_for_choice(5), 32);
+    }
+
+    /// Linux exports go to the desktop's videos folder, under the name the desktop gives it.
+    #[test]
+    fn linux_exports_go_to_the_desktops_videos_folder() {
+        use std::ffi::OsStr;
+        let home = OsStr::new("/home/someone");
+        let base = Path::new("/home/someone");
+        let file = base.join(".config").join("user-dirs.dirs");
+        let dirs = |text: &'static str| {
+            let file = file.clone();
+            move |path: &Path| (path == file.as_path()).then(|| text.to_owned())
+        };
+        // No user-dirs file: ~/Videos.
+        assert_eq!(
+            linux_videos_folder(Some(home), None, |_| None),
+            Some(base.join("Videos"))
+        );
+        // A translated desktop's folder, among comments and other folders.
+        let text = "# written by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Bureau\"\n\
+                    XDG_VIDEOS_DIR=\"$HOME/Vid\u{e9}os\"\n";
+        assert_eq!(
+            linux_videos_folder(Some(home), None, dirs(text)),
+            Some(base.join("Vid\u{e9}os"))
+        );
+        // A folder elsewhere, with escaped characters.
+        assert_eq!(
+            linux_videos_folder(
+                Some(home),
+                None,
+                dirs("XDG_VIDEOS_DIR=\"/data/My \\\"Clips\\\"\"\n")
+            ),
+            Some(PathBuf::from("/data/My \"Clips\""))
+        );
+        // A disabled folder (the home folder itself) or a malformed line: ~/Videos.
+        for broken in ["XDG_VIDEOS_DIR=\"$HOME/\"\n", "XDG_VIDEOS_DIR=Videos\n"] {
+            assert_eq!(
+                linux_videos_folder(Some(home), None, dirs(broken)),
+                Some(base.join("Videos")),
+                "{broken}"
+            );
+        }
+        // A relative XDG_CONFIG_HOME is not used (~/.config is); no home folder: none.
+        assert_eq!(
+            linux_videos_folder(Some(home), Some(OsStr::new("conf")), dirs(text)),
+            Some(base.join("Vid\u{e9}os"))
+        );
+        assert_eq!(linux_videos_folder(None, None, dirs(text)), None);
+        assert_eq!(
+            linux_videos_folder(Some(OsStr::new("")), None, dirs(text)),
+            None
+        );
     }
 
     #[test]

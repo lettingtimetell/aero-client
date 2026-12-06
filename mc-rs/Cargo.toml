@@ -15,7 +15,7 @@ members = ["crates/*"]
 exclude = ["crates/logs", "vendor/wgpu-hal"]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 publish = false           # never published to crates.io
 license = "GPL-3.0-or-later"

@@ -372,6 +372,9 @@ fn mesh_walk_impl<const FAST: bool>(
     let ctm = super::ctm::CtmSection::new(settings.connected_textures);
 
     for y in 0..16i32 {
+        // The Build Height mod's darkened layer: one compare per row, `false` unless the mod
+        // marks this row's Y (`super::layer_shade`).
+        let shade_row = settings.layer_shade.darkens_layer(origin.y + y);
         for z in 0..16i32 {
             for x in 0..16i32 {
                 let bp = origin.add(x, y, z);
@@ -422,6 +425,10 @@ fn mesh_walk_impl<const FAST: bool>(
                     RenderType::Model => {
                         let layer = super::cull_face::render_layer_of(state, settings);
                         let local = [x as f32, y as f32, z as f32];
+                        let buffer = mesh.buffer_mut(layer);
+                        let darken_from = (shade_row
+                            && super::layer_shade::is_darkened_block(state))
+                        .then(|| buffer.vertices().len());
                         render_model::<FAST>(
                             world,
                             state,
@@ -430,8 +437,14 @@ fn mesh_walk_impl<const FAST: bool>(
                             settings,
                             allow_block_alternatives,
                             ctm,
-                            mesh.buffer_mut(layer),
+                            buffer,
                         );
+                        if let Some(from) = darken_from {
+                            super::layer_shade::darken(
+                                &mut buffer.vertices_mut()[from..],
+                                settings.layer_shade.keep,
+                            );
+                        }
                     }
                 });
             }

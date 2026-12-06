@@ -289,14 +289,12 @@ mod tests {
     fn old_item_edges_need_the_mod_and_follow_the_option() {
         let mut settings = mc_mods::ModSettings::default();
         assert!(
-            !old_item_edges(&settings),
-            "1.7 Animations is off by default"
-        );
-        settings.set_enabled("old_animations", true);
-        assert!(
             old_item_edges(&settings),
-            "the option defaults on with the mod"
+            "1.7 Animations and the option both start on"
         );
+        settings.set_enabled("old_animations", false);
+        assert!(!old_item_edges(&settings), "mod off: vanilla's held item");
+        settings.set_enabled("old_animations", true);
         settings.set_bool("old_animations", "translucent_held", false);
         assert!(!old_item_edges(&settings));
     }

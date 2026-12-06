@@ -53,9 +53,10 @@ fn the_old_id_is_retired_and_the_new_option_is_on_in_1_7_animations() {
         .and_then(|descriptor| descriptor.option(NEW.1))
         .expect("1.7 Animations' Using items stops mining");
     assert_eq!(option.default, OptionValue::Bool(true));
-    // 1.7 Animations itself starts off, so the feature is opt-in.
+    // 1.7 Animations starts on (out of the box since players asked for it), so this option is
+    // live in a fresh setup; a saved settings file keeps its own switch.
     let settings = ModSettings::new();
-    assert!(!settings.enabled(NEW.0) && settings.bool(NEW.0, NEW.1));
+    assert!(settings.enabled(NEW.0) && settings.bool(NEW.0, NEW.1));
     // The descriptions no longer claim the mod is only visual.
     let animations = catalog::find(NEW.0).expect("1.7 Animations");
     assert!(

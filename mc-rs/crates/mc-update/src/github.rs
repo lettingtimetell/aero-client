@@ -1,22 +1,26 @@
 //! The release data GitHub returns, and choosing what to offer from it.
 //!
 //! `GET /repos/<owner>/<repo>/releases/latest` returns the newest release that is neither a
-//! draft nor a prerelease; [`choose_release`] checks both flags again anyway, then the tag, the
-//! Windows portable zip ([`asset_name`]), its size and URL, and how it can be verified.
+//! draft nor a prerelease; [`choose_release`] checks both flags again anyway, then the tag, this
+//! platform's package ([`asset_name`]: the Windows portable zip, or the Linux archive), its size
+//! and URL, and how it can be verified. Another platform's package in the same release is never
+//! looked at.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::UpdateError;
+use crate::install::Platform;
 use crate::net::{HttpPolicy, MAX_SIDECAR_BYTES};
 use crate::version::{self, Version};
 
-/// The largest release zip accepted (today's is about 20 MB).
+/// The largest release archive accepted (today's zip is about 20 MB).
 pub const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The Windows portable zip's asset name for `version`: `Aero-Client-0.2.0-windows-x64.zip`.
+/// This build's platform's release asset name for `version` ([`Platform::asset_name`]): on
+/// Windows `Aero-Client-0.2.0-windows-x64.zip`, on Linux `Aero-Client-0.2.0-linux-x86_64.tar.gz`.
 #[must_use]
 pub fn asset_name(version: &Version) -> String {
-    format!("Aero-Client-{version}-windows-x64.zip")
+    Platform::CURRENT.asset_name(version)
 }
 
 /// The checksum asset's name: `<asset>.sha256`.
@@ -107,7 +111,8 @@ pub struct ReleaseInfo {
     pub tag: String,
     /// The release page, if it is on `https://github.com/`.
     pub notes_url: Option<String>,
-    /// The Windows portable zip.
+    /// The platform's package: the Windows portable zip, or the Linux `.tar.gz` (the field keeps
+    /// its name in `state.json`).
     pub zip: AssetRef,
     /// Its SHA-256 from the API's `digest`, when GitHub gave one.
     pub sha256: Option<String>,
@@ -123,15 +128,33 @@ pub fn parse_release(json: &[u8]) -> Result<ApiRelease, UpdateError> {
         .map_err(|_| UpdateError::BadRelease("the release data is not a release".to_owned()))
 }
 
-/// What to offer from `release`: `Ok(None)` when it is not an update for `current` (a draft, a
-/// prerelease, an unusable tag, not newer, or no Windows portable zip attached); an error when it
-/// is newer but cannot be installed safely (an oversized or off-policy asset, a malformed digest,
-/// no way to check its hash, or no signature while `signature_required`).
+/// What to offer from `release` to this build's platform ([`choose_release_for`]).
 pub fn choose_release(
     release: &ApiRelease,
     current: &Version,
     policy: &HttpPolicy,
     signature_required: bool,
+) -> Result<Option<ReleaseInfo>, UpdateError> {
+    choose_release_for(
+        release,
+        current,
+        policy,
+        signature_required,
+        Platform::CURRENT,
+    )
+}
+
+/// What to offer from `release` to an install of `platform`'s package: `Ok(None)` when it is not
+/// an update for `current` (a draft, a prerelease, an unusable tag, not newer, or no package of
+/// `platform` attached: a release with only another platform's is quietly not offered); an error
+/// when it is newer but cannot be installed safely (an oversized or off-policy asset, a malformed
+/// digest, no way to check its hash, or no signature while `signature_required`).
+pub fn choose_release_for(
+    release: &ApiRelease,
+    current: &Version,
+    policy: &HttpPolicy,
+    signature_required: bool,
+    platform: Platform,
 ) -> Result<Option<ReleaseInfo>, UpdateError> {
     if release.draft || release.prerelease {
         return Ok(None);
@@ -142,7 +165,7 @@ pub fn choose_release(
     if !version::is_newer(&version, current) {
         return Ok(None);
     }
-    let name = asset_name(&version);
+    let name = platform.asset_name(&version);
     let Some(zip) = release.assets.iter().find(|asset| asset.name == name) else {
         return Ok(None);
     };
@@ -155,7 +178,7 @@ pub fn choose_release(
     }
     if zip.size == 0 || zip.size > MAX_ZIP_BYTES {
         return Err(UpdateError::Size(format!(
-            "the release zip is {} bytes",
+            "the release archive is {} bytes",
             zip.size
         )));
     }
@@ -190,7 +213,7 @@ pub fn choose_release(
     let signature_asset = sidecar(signature_asset_name(&name))?;
     if sha256.is_none() && sha256_asset.is_none() {
         return Err(UpdateError::BadRelease(
-            "the release zip has no digest and no .sha256 asset".to_owned(),
+            "the release archive has no digest and no .sha256 asset".to_owned(),
         ));
     }
     if signature_required && signature_asset.is_none() {
@@ -256,28 +279,126 @@ mod tests {
         })
     }
 
+    /// What a Windows install is offered.
     fn choose(value: &serde_json::Value, signed: bool) -> Result<Option<ReleaseInfo>, UpdateError> {
+        choose_as(value, signed, Platform::WindowsX64)
+    }
+
+    fn choose_as(
+        value: &serde_json::Value,
+        signed: bool,
+        platform: Platform,
+    ) -> Result<Option<ReleaseInfo>, UpdateError> {
         let release = parse_release(value.to_string().as_bytes()).unwrap();
-        choose_release(
+        choose_release_for(
             &release,
             &Version::new(0, 1, 0),
             &HttpPolicy::github(),
             signed,
+            platform,
         )
     }
 
     #[test]
     fn the_asset_names_follow_the_convention() {
         let version = Version::new(0, 2, 0);
-        assert_eq!(asset_name(&version), "Aero-Client-0.2.0-windows-x64.zip");
+        let windows = Platform::WindowsX64.asset_name(&version);
+        assert_eq!(windows, "Aero-Client-0.2.0-windows-x64.zip");
         assert_eq!(
-            sha256_asset_name(&asset_name(&version)),
+            sha256_asset_name(&windows),
             "Aero-Client-0.2.0-windows-x64.zip.sha256"
         );
         assert_eq!(
-            signature_asset_name(&asset_name(&version)),
+            signature_asset_name(&windows),
             "Aero-Client-0.2.0-windows-x64.zip.sig"
         );
+        let linux = Platform::LinuxX86_64.asset_name(&version);
+        assert_eq!(linux, "Aero-Client-0.2.0-linux-x86_64.tar.gz");
+        assert_eq!(
+            sha256_asset_name(&linux),
+            "Aero-Client-0.2.0-linux-x86_64.tar.gz.sha256"
+        );
+        assert_eq!(
+            signature_asset_name(&linux),
+            "Aero-Client-0.2.0-linux-x86_64.tar.gz.sig"
+        );
+        assert_eq!(asset_name(&version), Platform::CURRENT.asset_name(&version));
+    }
+
+    /// The Linux archive of release 0.2.0 (and its signature), as an extra asset.
+    fn linux_assets() -> serde_json::Value {
+        json!([
+            {
+                "name": "Aero-Client-0.2.0-linux-x86_64.tar.gz",
+                "size": 15_000_000,
+                "browser_download_url": format!("{BASE}/Aero-Client-0.2.0-linux-x86_64.tar.gz"),
+                "digest": format!("sha256:{}", "cd".repeat(32)),
+                "state": "uploaded"
+            },
+            {
+                "name": "Aero-Client-0.2.0-linux-x86_64.tar.gz.sig",
+                "size": 89,
+                "browser_download_url": format!("{BASE}/Aero-Client-0.2.0-linux-x86_64.tar.gz.sig")
+            }
+        ])
+    }
+
+    /// One release can carry both packages: each platform takes its own, and only its own.
+    #[test]
+    fn each_platform_takes_its_own_package_from_a_release() {
+        let both = release(linux_assets());
+        let linux = choose_as(&both, true, Platform::LinuxX86_64)
+            .unwrap()
+            .expect("offered to Linux");
+        assert_eq!(linux.zip.name, "Aero-Client-0.2.0-linux-x86_64.tar.gz");
+        assert_eq!(linux.zip.size, 15_000_000);
+        assert_eq!(linux.sha256.as_deref(), Some("cd".repeat(32).as_str()));
+        assert_eq!(
+            linux.signature_asset.map(|asset| asset.name).as_deref(),
+            Some("Aero-Client-0.2.0-linux-x86_64.tar.gz.sig")
+        );
+        // The Windows zip has no signature here: Windows refuses it, whatever Linux has.
+        assert!(matches!(
+            choose_as(&both, true, Platform::WindowsX64),
+            Err(UpdateError::Signature(_))
+        ));
+        let windows = choose_as(&both, false, Platform::WindowsX64)
+            .unwrap()
+            .expect("offered to Windows");
+        assert_eq!(windows.zip.name, "Aero-Client-0.2.0-windows-x64.zip");
+        // Only the Windows zip: nothing for Linux, quietly (no error).
+        assert_eq!(
+            choose_as(&release(json!([])), true, Platform::LinuxX86_64).unwrap(),
+            None
+        );
+        // Only the Linux archive: nothing for Windows, quietly.
+        let mut linux_only = release(linux_assets());
+        linux_only["assets"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|asset| !asset["name"].as_str().unwrap().contains("windows"));
+        assert_eq!(
+            choose_as(&linux_only, true, Platform::WindowsX64).unwrap(),
+            None
+        );
+        assert!(choose_as(&linux_only, true, Platform::LinuxX86_64)
+            .unwrap()
+            .is_some());
+        // Near misses of the Linux name are other files.
+        for name in [
+            "Aero-Client-0.2.0-linux-x64.tar.gz",
+            "Aero-Client-0.2.0-linux-x86_64.tgz",
+            "Aero-Client-0.2.0-linux-x86_64-test.tar.gz",
+            "Aero-Client-0.2.0-linux-aarch64.tar.gz",
+        ] {
+            let mut renamed = linux_only.clone();
+            renamed["assets"][0]["name"] = json!(name);
+            assert_eq!(
+                choose_as(&renamed, false, Platform::LinuxX86_64).unwrap(),
+                None,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -316,6 +437,9 @@ mod tests {
         assert_eq!(choose(&value, false).unwrap(), None);
         let mut value = release(json!([]));
         value["assets"][0]["name"] = json!("Aero-Client-0.2.0-linux-x64.tar.gz");
+        assert_eq!(choose(&value, false).unwrap(), None);
+        let mut value = release(json!([]));
+        value["assets"][0]["name"] = json!("Aero-Client-0.2.0-linux-x86_64.tar.gz");
         assert_eq!(choose(&value, false).unwrap(), None);
         let mut value = release(json!([]));
         value["assets"][0]["state"] = json!("starter");

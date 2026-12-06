@@ -101,7 +101,6 @@ impl Client {
                 self.show_screen(None);
             }
             Ui::Options(_)
-            | Ui::Snooper(_)
             | Ui::OptionList(..)
             | Ui::Controls(_)
             | Ui::SoundOptions(_)

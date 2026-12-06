@@ -48,7 +48,8 @@ fn precise_x(mouse_x: i32) -> f32 {
 }
 
 /// A slider position (`0..=1`) snapped to the nearest of `divisions` equal steps (item 33):
-/// "Sensitivity: 87%" then stores exactly step 174 of 200.
+/// step 174 of 200 is "Sensitivity: 87%" (the option then stores its value for that number:
+/// vanilla's own, 0.43661973, `OptionId::denormalize`).
 ///
 /// The step is returned as the smallest `f32` at or above `k / divisions`, because that
 /// quotient can round a hair below `k` steps (53 % is 0.265, stored as 0.26499998) and
@@ -344,10 +345,13 @@ impl Slider {
 
     /// Fine adjustment (item 33): move the handle `steps` of `1 / divisions` of the travel
     /// (the option's display step: 200 for sensitivity's 0..200 %), starting from the division
-    /// nearest the handle, clamped to the ends.
+    /// the label shows, clamped to the ends. Labels truncate, so that is the division at or
+    /// below the handle (one a float's error below a division is on it): a handle between two
+    /// divisions, as on vanilla's own sensitivity values (53 % is 0.26760563, 53.5 steps),
+    /// steps to the next number up or down, not past it.
     pub fn step_position(&mut self, steps: i32, divisions: f32) {
         if divisions.is_finite() && divisions >= 1.0 {
-            let at = (self.position * divisions).round() + steps as f32;
+            let at = (self.position * divisions + 1.0e-3).floor() + steps as f32;
             self.position = step_at(at, divisions);
         }
     }

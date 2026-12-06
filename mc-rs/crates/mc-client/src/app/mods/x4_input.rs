@@ -26,8 +26,11 @@
 //!   `EntityRenderer.isDrawBlockOutline`, plus Block Overlay's "Show in adventure mode". Hook:
 //!   In `driver.rs` `selection_box`.
 //! * **Using items stops mining** (formerly "Eating stops mining"). 1.7 Animations'
-//!   `use_stops_mining`:
-//!   [`Client::x4_use_stops_mining`]. Hook: In `driver.rs` `right_click_mouse`.
+//!   `use_stops_mining`: a use press during a dig lets go of attack for the player ([`LetGo`]),
+//!   so the packets are always those of a 1.8.9 player who releases attack, right-clicks on the
+//!   next tick, and presses attack again once the use is over. [`Client::x4_use_stops_mining`]
+//!   starts it. Hooks: In
+//!   `driver.rs` `right_click_mouse`, `handle_game_input` and `send_click_block_to_controller`.
 //!
 //! Elsewhere (not in this file): item 6 renews held-stack identities in the container click
 //! machine (`mc-ui` `container/model.rs`), item 17 draws the torch box
@@ -36,9 +39,11 @@
 //!
 //! # Cost
 //!
-//! In game, one tick costs two `bool` tests (plus one settings-generation compare on the tick
-//! after a screen closed). Per frame, the outline asks for the adventure option (one generation
-//! compare) and, only when the player lacks `allowEdit`, reads the held item's NBT lists.
+//! In game, one tick costs a few `bool` and enum compares (plus one settings-generation compare
+//! on the tick after a screen closed); "Using items stops mining" reads its settings only on a
+//! use press during a dig or a use begun over a resumed dig. Per frame, the outline asks for the
+//! adventure option (one generation compare) and, only when the player lacks `allowEdit`, reads
+//! the held item's NBT lists.
 
 use mc_render::input::keys;
 use mc_render::{InputState, KeyBindings};
@@ -54,10 +59,38 @@ const USE_STOPS_MINING: &str = "use_stops_mining";
 /// The ticks a dig must have damaged its block (attack held for
 /// 150 ms) before a use press may end it. Mining is a held button; a PvP click that lands on a
 /// block starts a dig too, but one released within a tick or two. Block-hitting near blocks
-/// therefore stays exactly vanilla (the press is dropped, as every 1.8.9 client does), and the
-/// one non-vanilla packet timing is limited to real mining. A use held from the start of a dig
-/// still takes over three ticks later, through vanilla's held-button repeat.
+/// therefore stays exactly vanilla (the press is dropped, as every 1.8.9 client does). A use
+/// held from the start of a dig still takes over three ticks later, through vanilla's
+/// held-button repeat.
 const USE_STOPS_MINING_MIN_DIG_TICKS: u32 = 3;
+
+/// "Using items stops mining" letting go of attack for the player.
+///
+/// Vanilla 1.8.9's `Minecraft.rightClickMouse` drops a press while a block is being broken
+/// (`if (!playerController.getIsHittingBlock())`, before `rightClickDelayTimer = 4`), so a 1.8.9
+/// player who wants to eat while mining lets go of attack (`sendClickBlockToController(false)`
+/// sends C07 `ABORT_DESTROY_BLOCK`), right-clicks, and presses attack again afterwards. The
+/// option does those three steps for them, on the ticks they would happen: the dig reads the
+/// button as released while this is not [`LetGo::Off`], and the press that ends it is a real
+/// `clickMouse`. Every packet therefore comes in an order vanilla can send, and a dig never
+/// keeps its progress across a use. A real press or release of attack, or a screen (which lets
+/// go of every button), hands attack back.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LetGo {
+    /// Attack is the player's.
+    #[default]
+    Off,
+    /// This tick dropped a use press that would have started a use: this tick's dig reads attack
+    /// as released, which cancels it. `press`: the dropped click was a press of the use button,
+    /// not the held-button repeat.
+    HeldBack { press: bool },
+    /// The tick after [`Self::HeldBack`]: a dropped press whose button is already up again runs
+    /// now, one tick late, as the press after a release would.
+    Replay { press: bool },
+    /// Attack reads released until the use is over. Then, with attack still held and the
+    /// crosshair on a block, a fresh press starts the dig again from zero.
+    Waiting,
+}
 
 /// The bindings Modern Keybinds re-applies: every one vanilla reads with `isKeyDown()` each tick
 /// (`MovementInputFromOptions.updatePlayerMoveState`, `EntityPlayerSP.onLivingUpdate`'s sprint
@@ -76,9 +109,16 @@ pub(crate) const HELD_BINDINGS: [&str; 9] = [
     keys::SPECTATOR_OUTLINES,
 ];
 
-/// The client state: a settings snapshot plus two latches.
+/// The client state: a settings snapshot plus three latches.
 #[derive(Debug, Default)]
 pub(crate) struct X4State {
+    /// "Using items stops mining" holding attack released ([`LetGo`]).
+    let_go: LetGo,
+    /// Attack was held in game when this tick's clicks began.
+    attack_held: bool,
+    /// Use presses [`LetGo::Replay`] ran.
+    #[cfg(test)]
+    replays: u32,
     /// The settings generation last read; `0` = never (the store starts at 1).
     seen: u64,
     /// `modern_keybinds` is on.
@@ -130,7 +170,7 @@ impl Client {
     /// Modern Keybinds, at the start of `handle_game_input`, right after the
     /// pending screen-open unpress was drained. `had_unpress` says whether one was pending: a
     /// screen that opened *and* closed between two ticks leaves no non-game tick behind, only
-    /// that unpress.
+    /// that unpress. Such a tick also ends [`LetGo`], with Modern Keybinds on or off.
     pub(crate) fn x4_repress_held_keys(
         &mut self,
         had_unpress: bool,
@@ -140,6 +180,10 @@ impl Client {
         let in_game = matches!(self.ui, Ui::InGame);
         if had_unpress || !in_game {
             self.x4.repress_armed = true;
+            // The unpress lets go of attack and drops the presses,
+            // so a screen ends "Using items stops mining"'s let-go too ([`LetGo`]), even one
+            // whose ticks never reach the click section.
+            self.x4.let_go = LetGo::Off;
         }
         if !in_game || !self.x4.repress_armed {
             return;
@@ -244,72 +288,184 @@ impl Client {
 
     /// 1.7 Animations' "Using items stops mining", which extends
     /// Modern Keybinds' earlier "Eating stops mining"to sword
-    /// blocking and bow drawing. Asked
-    /// by `right_click_mouse` only while a block is being broken, where vanilla's
-    /// `if (!playerController.getIsHittingBlock())` drops the click.
+    /// blocking and bow drawing. Asked by `right_click_mouse` only while a block is being broken,
+    /// where vanilla's `if (!playerController.getIsHittingBlock())` drops the click; the click is
+    /// dropped either way, and arms no delay.
     ///
-    /// When 1.7 Animations and the option are on, the dig has run for
+    /// When 1.7 Animations and the option are on, attack is held, the dig has run for
     /// [`USE_STOPS_MINING_MIN_DIG_TICKS`] ticks (a held button, not a PvP click), and the press
-    /// would really start a use ([`crate::app::interact::right_click_starts_use`]: the held item's
-    /// own guard passes, and the click is not taken by the block under the crosshair), the dig
-    /// is cancelled exactly as `PlayerControllerMP.resetBlockRemoving` does when attack is
-    /// released (C07 `ABORT_DESTROY_BLOCK` at `currentBlock` facing down, `isHittingBlock` false,
-    /// the crack cleared) and `true` tells `right_click_mouse` to go on as vanilla's would one
-    /// tick later.
-    /// The packets are therefore the ones of "release attack, then right-click" (targeted C08 at
-    /// the block, untargeted C08), minus the tick between them: no extra swing, C0A, START or STOP.
-    /// The use then holds the dig off through vanilla's own `!isUsingItem()` gate. When it ends
-    /// with attack still held, vanilla's controller carries on as after any reset on the same
-    /// block: `isHittingPosition` ignores `isHittingBlock`, so the dig resumes from zero damage
-    /// without a new START (a fresh attack press sends one), and with `isHittingBlock` false the
-    /// next use press is vanilla's own (no ABORT at all). Anything else returns `false` and
+    /// would really start a use ([`Self::x4_use_would_start`]), the option lets go of attack for
+    /// the player ([`LetGo::HeldBack`]): this tick's `sendClickBlockToController` reads the button
+    /// as released and cancels the dig as vanilla's `resetBlockRemoving` does (C07
+    /// `ABORT_DESTROY_BLOCK` at `currentBlock` facing down, the crack cleared). The next tick's
+    /// click finds no dig and goes through: vanilla's held-button repeat (`rightClickDelayTimer`
+    /// is still 0), or [`LetGo::Replay`] for a press whose button is already up. Anything else
     /// changes nothing. Cost: nothing outside a use press during a dig.
-    pub(crate) fn x4_use_stops_mining(&mut self) -> bool {
+    pub(crate) fn x4_use_stops_mining(&mut self) {
+        if self.x4.let_go != LetGo::Off
+            || !self.x4.attack_held
+            || !self.x4_use_stops_mining_on()
+            || self.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS
+            || !self.x4_use_would_start()
+        {
+            return;
+        }
+        self.x4.let_go = LetGo::HeldBack { press: false };
+    }
+
+    /// 1.7 Animations and its "Using items stops mining" option are on.
+    fn x4_use_stops_mining_on(&self) -> bool {
+        let settings = &self.mods.settings;
+        settings.enabled(OLD_ANIMATIONS) && settings.bool(OLD_ANIMATIONS, USE_STOPS_MINING)
+    }
+
+    /// Whether a right click now would start a use
+    /// ([`crate::app::interact::right_click_starts_use`]: the held item's own guard passes, and
+    /// the click is not taken by the block under the crosshair).
+    fn x4_use_would_start(&self) -> bool {
         use crate::app::interact::{HitResult, UseAim};
         use mc_protocol::play::s2c::GameMode;
-        let settings = &self.mods.settings;
-        if !settings.enabled(OLD_ANIMATIONS)
-            || !settings.bool(OLD_ANIMATIONS, USE_STOPS_MINING)
-            || self.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS
-        {
+        let (Some(held), Some(session)) = (self.held_item(), self.session.as_ref()) else {
             return false;
-        }
-        let starts = {
-            let (Some(held), Some(session)) = (self.held_item(), self.session.as_ref()) else {
-                return false;
-            };
-            let state = session.state();
-            let aim = match self.hit {
-                HitResult::Miss => UseAim::Nothing,
-                HitResult::Entity(_) => UseAim::Entity,
-                // java: `if (material != air)`: an air block goes straight to `sendUseItem`.
-                HitResult::Block(hit) if state.world.block_at(hit.pos).props().is_air() => {
-                    UseAim::Nothing
-                }
-                HitResult::Block(hit) => UseAim::Block {
-                    consumed: crate::app::interact::block_right_click_consumes(
-                        &state.world,
-                        hit.pos,
-                        hit.face,
-                        held,
-                        session
-                            .predictor()
-                            .is_some_and(|predictor| predictor.state.sneaking),
-                        state.local.abilities.allow_edit,
-                        state.local.game_mode == GameMode::Creative,
-                    ),
-                },
-            };
-            // A spectator never digs, and its `sendUseItem` returns false.
-            state.local.game_mode != GameMode::Spectator
-                && crate::app::interact::right_click_starts_use(held, self.use_guards(), aim)
         };
-        if !starts {
-            return false;
+        let state = session.state();
+        let aim = match self.hit {
+            HitResult::Miss => UseAim::Nothing,
+            HitResult::Entity(_) => UseAim::Entity,
+            // java: `if (material != air)`: an air block goes straight to `sendUseItem`.
+            HitResult::Block(hit) if state.world.block_at(hit.pos).props().is_air() => {
+                UseAim::Nothing
+            }
+            HitResult::Block(hit) => UseAim::Block {
+                consumed: crate::app::interact::block_right_click_consumes(
+                    &state.world,
+                    hit.pos,
+                    hit.face,
+                    held,
+                    session
+                        .predictor()
+                        .is_some_and(|predictor| predictor.state.sneaking),
+                    state.local.abilities.allow_edit,
+                    state.local.game_mode == GameMode::Creative,
+                ),
+            },
+        };
+        // A spectator never digs, and its `sendUseItem` returns false.
+        state.local.game_mode != GameMode::Spectator
+            && crate::app::interact::right_click_starts_use(held, self.use_guards(), aim)
+    }
+
+    /// At the start of `runTick`'s click section, before its
+    /// `isUsingItem()` fork: moves [`LetGo`] on by one tick. `attack_held` and `use_held`: the
+    /// bindings are down in game. A wait ends with a real `clickMouse` once the use is over,
+    /// attack is still held and the crosshair is on a block: the press the player would make,
+    /// and never an attack on an entity. One comparison while nothing is held back.
+    pub(crate) fn x4_let_go_before_clicks(
+        &mut self,
+        attack_held: bool,
+        use_held: bool,
+        keys: &KeyBindings,
+    ) {
+        use crate::app::interact::HitResult;
+        self.x4.attack_held = attack_held;
+        let state = self.x4.let_go;
+        if state == LetGo::Off {
+            return;
         }
-        let step = self.controller.reset_block_removing();
-        self.apply_dig_step(step);
-        true
+        // A 1.7.10 session uses and digs at once; one joined mid-wait drops it. A screen opened
+        // this tick let go of every button and dropped their presses (`displayGuiScreen`'s
+        // `KeyBinding.unPressAllKeys`): nothing is held back or owed any more.
+        if self.plays_1_7_10() || !matches!(self.ui, Ui::InGame) {
+            self.x4.let_go = LetGo::Off;
+            return;
+        }
+        let using = self.controller.is_using_item();
+        // A press of attack since the last tick: the player's own `clickMouse` comes next.
+        let attack_pressed = keys
+            .get(keys::ATTACK)
+            .is_some_and(|binding| binding.pending_presses() > 0);
+        let next = match state {
+            LetGo::HeldBack { .. } if attack_held && attack_pressed && !using => LetGo::Off,
+            LetGo::HeldBack { press } => LetGo::Replay { press },
+            // `Replay` ends within its own tick; one left over waits like `Waiting`.
+            LetGo::Off | LetGo::Replay { .. } | LetGo::Waiting => {
+                let on_block = match (self.hit, self.session.as_ref()) {
+                    (HitResult::Block(hit), Some(session)) => {
+                        !session.state().world.block_at(hit.pos).props().is_air()
+                    }
+                    _ => false,
+                };
+                if using {
+                    LetGo::Waiting
+                } else if !attack_held || attack_pressed {
+                    LetGo::Off
+                } else if use_held && self.x4_use_would_start() {
+                    // Vanilla's held-button repeat starts the next use.
+                    LetGo::Waiting
+                } else if on_block {
+                    self.click_mouse();
+                    LetGo::Off
+                } else {
+                    LetGo::Waiting
+                }
+            }
+        };
+        self.x4.let_go = next;
+    }
+
+    /// After the use button's presses, on a tick that began with
+    /// no item in use. `pressed`: the button was pressed this tick; `use_held`: it is down.
+    pub(crate) fn x4_let_go_after_use_presses(&mut self, pressed: bool, use_held: bool) {
+        match self.x4.let_go {
+            LetGo::HeldBack { press: false } if pressed => {
+                self.x4.let_go = LetGo::HeldBack { press: true };
+            }
+            LetGo::Replay { press } => {
+                self.x4.let_go = LetGo::Waiting;
+                // A held button is retried by vanilla's held-button repeat, and a new press has
+                // just run; only a press already let go is owed its click.
+                if press && !pressed && !use_held && !self.controller.is_using_item() {
+                    #[cfg(test)]
+                    {
+                        self.x4.replays += 1;
+                    }
+                    self.right_click_mouse();
+                }
+            }
+            LetGo::Off | LetGo::HeldBack { .. } | LetGo::Waiting => {}
+        }
+    }
+
+    /// Just before `sendClickBlockToController`. Vanilla resumes a
+    /// dig without `isHittingBlock` after any reset on the same block (`isHittingPosition` does
+    /// not ask), and lets a right click through such a dig. A use that began this tick over one
+    /// drops its progress (no packet: `resetBlockRemoving` sends none without `isHittingBlock`)
+    /// and waits for the use to end as [`LetGo::Waiting`]. `was_using`: an item was in use when
+    /// this tick's clicks began.
+    pub(crate) fn x4_let_go_after_use_start(&mut self, was_using: bool) {
+        if was_using
+            || self.x4.let_go != LetGo::Off
+            || !self.controller.is_using_item()
+            || self.controller.hitting_block().is_some()
+            || self.controller.damage() <= 0.0
+            || self.plays_1_7_10()
+            || !self.x4_use_stops_mining_on()
+        {
+            return;
+        }
+        self.controller.drop_resumed_dig();
+        self.x4.let_go = LetGo::Waiting;
+    }
+
+    /// The dig reads attack as released this tick.
+    pub(crate) fn x4_lets_go_of_attack(&self) -> bool {
+        self.x4.let_go != LetGo::Off
+    }
+
+    /// Use presses [`LetGo::Replay`] ran so far.
+    #[cfg(test)]
+    pub(crate) fn x4_replays(&self) -> u32 {
+        self.x4.replays
     }
 }
 
@@ -1719,20 +1875,37 @@ mod tests {
         }
     }
 
+    /// A fresh press of attack after a use: swing, START at [`DIRT`], swing, the dig at one
+    /// tick's damage (from zero).
+    fn assert_fresh_press(client: &Client, sent: &[C2SPlay], what: &str) {
+        assert_eq!(sent.len(), 3, "{what}: {sent:?}");
+        assert!(matches!(sent[0], C2SPlay::Animation(_)), "{what}: {sent:?}");
+        assert_eq!(
+            digging(PlayerDiggingStatus::StartDestroyBlock, sent),
+            [DIRT],
+            "{what}: {sent:?}"
+        );
+        assert!(matches!(sent[2], C2SPlay::Animation(_)), "{what}: {sent:?}");
+        assert_eq!(client.controller.hitting_block(), Some(DIRT), "{what}");
+        let damage = client.controller.damage();
+        assert!(damage > 0.0 && damage < 0.1, "{what}: from zero, {damage}");
+    }
+
     /// B2 end to end through `handle_game_input`, against vanilla. With the option on (its
-    /// default once 1.7 Animations is on), pressing use with steak while mining sends, in that
-    /// one tick, exactly the
-    /// packets vanilla sends across the two ticks of "release attack, then right-click":
-    /// `ABORT_DESTROY_BLOCK` at the dug block, then the targeted and the untargeted C08, and
-    /// nothing else (no C0A swing, no START or STOP). The crack is cleared, eating starts, and
-    /// while it lasts holding attack sends nothing. Letting go of use ends it with
-    /// `RELEASE_USE_ITEM`, and the still-held attack starts the dig again with a fresh START.
+    /// default once 1.7 Animations is on), pressing use with steak while mining sends what
+    /// vanilla sends for "let go of attack, then right-click": on the press tick
+    /// `ABORT_DESTROY_BLOCK` at the dug block and nothing else (the press itself is dropped, as
+    /// vanilla drops any press during a dig), on the next tick the targeted and the untargeted
+    /// C08 (vanilla's held-button repeat). The crack is cleared at once, eating starts on the
+    /// second tick, and while it lasts holding attack sends nothing. Letting go of use ends it
+    /// with `RELEASE_USE_ITEM` alone, and on the next tick the still-held attack starts the dig
+    /// again with a fresh press: swing, START, swing.
     ///
     /// The negative control is the same input with the option off: the use press is dropped and
-    /// the dig goes on (vanilla's `getIsHittingBlock` gate); the ABORT only comes when attack is
-    /// released, and the C08s a tick after that.
+    /// the dig goes on (vanilla's `getIsHittingBlock` gate); letting go of attack by hand then
+    /// sends the option's two ticks, tick for tick.
     #[test]
-    fn eating_stops_mining_in_one_tick_with_vanillas_own_packets() {
+    fn eating_stops_mining_with_vanillas_own_packets() {
         // ---- the option on (the default) ----
         let Some((mut client, mut keys, mut to_net, used, _dir)) =
             mine_then_use(stack(364, 0), 15, None)
@@ -1743,26 +1916,25 @@ mod tests {
             client.mods.settings.bool(OLD_ANIMATIONS, USE_STOPS_MINING),
             "on by default in 1.7 Animations"
         );
-        assert_eq!(
-            digging(PlayerDiggingStatus::AbortDestroyBlock, &used),
-            [DIRT],
-            "{used:?}"
-        );
+        assert_eq!(used.len(), 1, "the ABORT alone: {used:?}");
         assert!(
             matches!(&used[0], C2SPlay::PlayerDigging(dig)
                 if dig.status == PlayerDiggingStatus::AbortDestroyBlock
+                    && dig.position == DIRT
                     && dig.face == mc_math::Facing::Down),
-            "the ABORT comes first, facing down as resetBlockRemoving sends it: {used:?}"
+            "facing down as resetBlockRemoving sends it: {used:?}"
         );
-        assert_eq!(placements(&used), (1, 1), "{used:?}");
-        assert_eq!(used.len(), 3, "nothing else: {used:?}");
         assert_eq!(client.controller.hitting_block(), None);
         assert!(
-            client.controller.is_using_item(),
-            "eating started this tick"
+            !client.controller.is_using_item(),
+            "the press itself is dropped"
         );
         assert_eq!(crack(&client), None, "the crack is gone");
-        let one_tick = used;
+        let eats = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(placements(&eats), (1, 1), "{eats:?}");
+        assert_eq!(eats.len(), 2, "nothing else: {eats:?}");
+        assert!(client.controller.is_using_item(), "eating started");
+        let option_ticks = [used, eats];
 
         // Eating: attack and use held, nothing at all goes out (vanilla's isUsingItem gate).
         for _ in 0..5 {
@@ -1771,24 +1943,18 @@ mod tests {
         }
         assert!(client.controller.is_using_item());
 
-        // Use released, attack held: RELEASE_USE_ITEM, then the dig carries on from zero damage
-        // the way vanilla's own controller does after any reset on the same block:
-        // `isHittingPosition` ignores `isHittingBlock`, so `onPlayerDamageBlock` resumes without
-        // a new START (as after glancing off a block and back), swinging each tick.
+        // Use released, attack held: RELEASE_USE_ITEM alone (the dig still reads attack as
+        // released), then a fresh press of attack starts the dig again from zero.
         keys.set_state(Input::MOUSE_RIGHT, false);
-        let resumed = tick(&mut client, &mut keys, &mut to_net);
+        let released = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(released.len(), 1, "{released:?}");
         assert!(
-            matches!(&resumed[0], C2SPlay::PlayerDigging(dig)
+            matches!(&released[0], C2SPlay::PlayerDigging(dig)
                 if dig.status == PlayerDiggingStatus::ReleaseUseItem),
-            "{resumed:?}"
+            "{released:?}"
         );
-        assert!(
-            matches!(resumed.last(), Some(C2SPlay::Animation(_))),
-            "{resumed:?}"
-        );
-        assert!(digging(PlayerDiggingStatus::AbortDestroyBlock, &resumed).is_empty());
-        assert!(digging(PlayerDiggingStatus::StartDestroyBlock, &resumed).is_empty());
-        assert!(client.controller.damage() > 0.0, "the dig resumed");
+        let pressed = tick(&mut client, &mut keys, &mut to_net);
+        assert_fresh_press(&client, &pressed, "after the meal");
 
         // ---- the negative control: the option off is vanilla ----
         let Some((mut client, mut keys, mut to_net, used, _dir)) =
@@ -1814,14 +1980,14 @@ mod tests {
         assert_eq!(placements(&released), (0, 0), "{released:?}");
         let next = tick(&mut client, &mut keys, &mut to_net);
         assert!(client.controller.is_using_item());
-        let two_ticks: Vec<C2SPlay> = released.into_iter().chain(next).collect();
         assert_eq!(
-            one_tick, two_ticks,
-            "the same packets as vanilla's release-then-right-click, in the same order"
+            option_ticks,
+            [released, next],
+            "the same packets as vanilla's release-then-right-click, tick for tick"
         );
     }
 
-    /// With 1.7 Animations off (its default) the option does nothing, whatever it says, and
+    /// With 1.7 Animations off the option does nothing, whatever it says, and
     /// Modern Keybinds no longer has any say: vanilla drops the press. A sword and steak, with
     /// Modern Keybinds on and off.
     #[test]
@@ -1835,10 +2001,7 @@ mod tests {
             else {
                 return;
             };
-            assert!(
-                !client.mods.settings.enabled(OLD_ANIMATIONS),
-                "off by default"
-            );
+            client.mods.settings.set_enabled(OLD_ANIMATIONS, false);
             assert!(client.mods.settings.bool(OLD_ANIMATIONS, USE_STOPS_MINING));
             client.mods.settings.set_enabled(MODERN_KEYBINDS, modern);
             let mut keys = client.settings.keys.clone();
@@ -1855,7 +2018,7 @@ mod tests {
 
     /// A press that would not start a use leaves the dig alone, exactly as vanilla: steak at
     /// full hunger, a splash potion, a bow without arrows. A golden apple at full hunger, a
-    /// drinkable potion, milk, a sword do stop it.
+    /// drinkable potion, milk, a sword do stop it, and the use starts on the next tick.
     #[test]
     fn only_a_press_that_starts_a_use_stops_the_dig() {
         for (held, food, stops) in [
@@ -1867,7 +2030,7 @@ mod tests {
             (stack(373, 8_193), 20, true),
             (stack(335, 0), 20, true),
         ] {
-            let Some((client, _keys, _to_net, used, _dir)) =
+            let Some((mut client, mut keys, mut to_net, used, _dir)) =
                 mine_then_use(held.clone(), food, None)
             else {
                 return;
@@ -1875,18 +2038,18 @@ mod tests {
             let aborted = !digging(PlayerDiggingStatus::AbortDestroyBlock, &used).is_empty();
             assert_eq!(aborted, stops, "{held:?} at food {food}: {used:?}");
             assert_eq!(client.controller.hitting_block().is_none(), stops);
-            if stops {
-                assert!(client.controller.is_using_item(), "{held:?}");
-                assert_eq!(placements(&used), (1, 1), "{held:?}: {used:?}");
-            } else {
-                assert!(!client.controller.is_using_item(), "{held:?}");
-            }
+            assert_eq!(placements(&used), (0, 0), "{held:?}: dropped, {used:?}");
+            assert!(!client.controller.is_using_item(), "{held:?}");
+            let next = tick(&mut client, &mut keys, &mut to_net);
+            assert_eq!(client.controller.is_using_item(), stops, "{held:?}");
+            let expected = if stops { (1, 1) } else { (0, 0) };
+            assert_eq!(placements(&next), expected, "{held:?}: {next:?}");
         }
     }
 
-    /// When the server finishes the meal (status 9) with both buttons still held, the next tick
-    /// digs again: vanilla's controller resumes the same block (no new START, a swing, damage
-    /// from zero), exactly as it does after any other reset with attack held on that block.
+    /// When the server finishes the meal (status 9) with both buttons still held and the player
+    /// is full, the next tick digs again with a fresh press: swing, START, swing, damage from
+    /// zero.
     #[test]
     fn a_finished_meal_with_attack_held_restarts_the_dig() {
         let Some((mut client, mut keys, mut to_net, used, _dir)) =
@@ -1894,18 +2057,22 @@ mod tests {
         else {
             return;
         };
-        assert_eq!(placements(&used), (1, 1));
+        assert_eq!(
+            digging(PlayerDiggingStatus::AbortDestroyBlock, &used),
+            [DIRT]
+        );
+        let eats = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(placements(&eats), (1, 1), "{eats:?}");
         // Status 9 for the local player (entity 1): `EntityPlayer.onItemUseFinish`.
         client.react(&crate::sync::ClientEvent::EntityStatus {
             network_id: 1,
             opcode: 9,
         });
         assert!(!client.controller.is_using_item(), "the meal is over");
+        assert_eq!(client.player_hud.food, 20, "and the player is full");
         assert_eq!(client.controller.damage(), 0.0);
         let next = tick(&mut client, &mut keys, &mut to_net);
-        assert_eq!(next.len(), 1, "{next:?}");
-        assert!(matches!(next[0], C2SPlay::Animation(_)), "{next:?}");
-        assert!(client.controller.damage() > 0.0, "the dig resumed");
+        assert_fresh_press(&client, &next, "after the meal");
     }
 
 
@@ -1921,18 +2088,17 @@ mod tests {
             .set_slot_contents(9, Some(stack(ARROW, 0)));
     }
 
-    /// Sword blocking and bow drawing, end to end against vanilla, as B2's eating test: in one
-    /// tick exactly ABORT (facing down), the targeted C08 and the untargeted C08, nothing else;
-    /// the crack is gone and the use has started. While it lasts, attack held sends nothing.
-    /// Letting go of use sends RELEASE_USE_ITEM (the bow fires) and the still-held attack
-    /// resumes the dig on the same block without a START, as vanilla's controller does after
-    /// any reset there.
+    /// Sword blocking and bow drawing, end to end against vanilla, as B2's eating test: the
+    /// press tick sends ABORT (facing down) alone and clears the crack; the next tick the
+    /// targeted C08 and the untargeted C08, nothing else, and the use has started. While it
+    /// lasts, attack held sends nothing. Letting go of use sends RELEASE_USE_ITEM alone (the bow
+    /// fires), and the next tick the still-held attack starts the dig again with a fresh press.
     ///
     /// Negative control, the same input with the option off: the press is dropped and the dig
-    /// goes on; vanilla's own "let go of attack, keep use held" then sends the same packets in
-    /// the same order, over two ticks.
+    /// goes on; vanilla's own "let go of attack, keep use held" then sends the same packets on
+    /// the same two ticks.
     #[test]
-    fn blocking_and_drawing_stop_mining_in_one_tick_with_vanillas_own_packets() {
+    fn blocking_and_drawing_stop_mining_with_vanillas_own_packets() {
         for item in [SWORD, BOW] {
             let arm = |client: &mut Client| {
                 if item == BOW {
@@ -1944,41 +2110,43 @@ mod tests {
             else {
                 return;
             };
+            assert_eq!(used.len(), 1, "{item}: the ABORT alone: {used:?}");
             assert!(
                 matches!(&used[0], C2SPlay::PlayerDigging(dig)
                     if dig.status == PlayerDiggingStatus::AbortDestroyBlock
                         && dig.position == DIRT
                         && dig.face == mc_math::Facing::Down),
-                "{item}: the ABORT comes first: {used:?}"
-            );
-            assert_eq!(placements(&used), (1, 1), "{item}: {used:?}");
-            assert_eq!(used.len(), 3, "{item}: nothing else: {used:?}");
-            assert!(
-                matches!(&used[1], C2SPlay::PlayerBlockPlacement(place) if place.position == DIRT),
-                "{item}: then the targeted C08: {used:?}"
+                "{item}: {used:?}"
             );
             assert_eq!(client.controller.hitting_block(), None);
+            assert_eq!(crack(&client), None, "{item}: the crack is gone");
+            let next = tick(&mut client, &mut keys, &mut to_net);
+            assert_eq!(placements(&next), (1, 1), "{item}: {next:?}");
+            assert_eq!(next.len(), 2, "{item}: nothing else: {next:?}");
+            assert!(
+                matches!(&next[0], C2SPlay::PlayerBlockPlacement(place) if place.position == DIRT),
+                "{item}: the targeted C08 first: {next:?}"
+            );
             assert!(client.controller.is_using_item(), "{item}: the use started");
             assert_eq!(
                 client.controller.item_in_use().map(|stack| stack.item_id),
                 Some(item)
             );
-            assert_eq!(crack(&client), None, "{item}: the crack is gone");
-            let one_tick = used;
+            let option_ticks = [used, next];
             for _ in 0..5 {
                 let quiet = tick(&mut client, &mut keys, &mut to_net);
                 assert!(quiet.is_empty(), "{item}: {quiet:?}");
             }
             keys.set_state(Input::MOUSE_RIGHT, false);
-            let resumed = tick(&mut client, &mut keys, &mut to_net);
+            let released = tick(&mut client, &mut keys, &mut to_net);
+            assert_eq!(released.len(), 1, "{item}: {released:?}");
             assert!(
-                matches!(&resumed[0], C2SPlay::PlayerDigging(dig)
+                matches!(&released[0], C2SPlay::PlayerDigging(dig)
                     if dig.status == PlayerDiggingStatus::ReleaseUseItem),
-                "{item}: {resumed:?}"
+                "{item}: {released:?}"
             );
-            assert!(digging(PlayerDiggingStatus::StartDestroyBlock, &resumed).is_empty());
-            assert!(digging(PlayerDiggingStatus::AbortDestroyBlock, &resumed).is_empty());
-            assert!(client.controller.damage() > 0.0, "{item}: the dig resumed");
+            let pressed = tick(&mut client, &mut keys, &mut to_net);
+            assert_fresh_press(&client, &pressed, &format!("{item}: after the use"));
 
             // ---- negative control: the option off is vanilla ----
             let Some((mut client, mut keys, mut to_net, used, _dir)) =
@@ -2001,16 +2169,16 @@ mod tests {
             let released = tick(&mut client, &mut keys, &mut to_net);
             let next = tick(&mut client, &mut keys, &mut to_net);
             assert!(client.controller.is_using_item(), "{item}");
-            let two_ticks: Vec<C2SPlay> = released.into_iter().chain(next).collect();
             assert_eq!(
-                one_tick, two_ticks,
-                "{item}: vanilla's release-then-right-click, packet for packet"
+                option_ticks,
+                [released, next],
+                "{item}: vanilla's release-then-right-click, tick for tick"
             );
         }
     }
 
     /// A bow with no arrow cannot draw, so it leaves the dig alone; give it an arrow and the
-    /// same press stops the dig.
+    /// same press stops the dig, and the bow draws on the next tick.
     #[test]
     fn a_bow_stops_mining_only_with_an_arrow() {
         for arrows in [false, true] {
@@ -2019,22 +2187,24 @@ mod tests {
                     give_arrows(client);
                 }
             };
-            let Some((client, _keys, _to_net, used, _dir)) =
+            let Some((mut client, mut keys, mut to_net, used, _dir)) =
                 mine_then_use_on(stack(BOW, 0), 20, None, block("dirt"), arm)
             else {
                 return;
             };
             let aborted = !digging(PlayerDiggingStatus::AbortDestroyBlock, &used).is_empty();
             assert_eq!(aborted, arrows, "arrows={arrows}: {used:?}");
-            assert_eq!(client.controller.is_using_item(), arrows);
             assert_eq!(client.controller.hitting_block().is_none(), arrows);
+            let _ = tick(&mut client, &mut keys, &mut to_net);
+            assert_eq!(client.controller.is_using_item(), arrows);
         }
     }
 
     /// The BedWars case: a sword at the bed (or chest, fence...) being broken. The block takes
     /// that click (`onBlockActivated` is true on the client), so the use would never start:
     /// the dig is left alone, as in vanilla, and nothing is sent. Sneaking skips the
-    /// activation, so the same press then does block, with the usual one-tick packets.
+    /// activation, so the same press then does block, with the usual packets: ABORT on the press
+    /// tick, the two C08s on the next.
     ///
     /// Negative control: what B2's rule (the held item alone decides) would have done there.
     /// The real right-click after an ABORT is consumed by the bed (a targeted C08 and a swing,
@@ -2065,7 +2235,7 @@ mod tests {
                     .state
                     .sneaking = true;
             };
-            let Some((client, _keys, _to_net, used, _dir)) =
+            let Some((mut client, mut keys, mut to_net, used, _dir)) =
                 mine_then_use_on(stack(SWORD, 0), 20, None, block(name), sneak)
             else {
                 return;
@@ -2075,7 +2245,9 @@ mod tests {
                 [DIRT],
                 "{name}, sneaking: {used:?}"
             );
-            assert_eq!(placements(&used), (1, 1), "{name}, sneaking: {used:?}");
+            assert_eq!(placements(&used), (0, 0), "{name}, sneaking: {used:?}");
+            let next = tick(&mut client, &mut keys, &mut to_net);
+            assert_eq!(placements(&next), (1, 1), "{name}, sneaking: {next:?}");
             assert!(client.controller.is_using_item(), "{name}, sneaking");
         }
 
@@ -2212,7 +2384,7 @@ mod tests {
     /// dropped exactly as vanilla drops it (block-hitting near blocks stays vanilla); a use held
     /// on takes over once the dig is a held one, through vanilla's held-button repeat (a dropped
     /// press never arms `rightClickDelayTimer`). Both buttons pressed together on dirt with a
-    /// sword: three ticks of plain digging, then ABORT and the block in the fourth.
+    /// sword: three ticks of plain digging, the ABORT in the fourth, the block in the fifth.
     #[test]
     fn a_click_length_dig_keeps_vanillas_dropped_press() {
         let Some((mut client, _dir, mut to_net, _to_game)) = mining_client(stack(SWORD, 0), 20)
@@ -2246,7 +2418,10 @@ mod tests {
             [DIRT],
             "{held:?}"
         );
-        assert_eq!(placements(&held), (1, 1), "{held:?}");
+        assert_eq!(placements(&held), (0, 0), "{held:?}");
+        assert!(!client.controller.is_using_item());
+        let blocks = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(placements(&blocks), (1, 1), "{blocks:?}");
         assert!(client.controller.is_using_item());
     }
 

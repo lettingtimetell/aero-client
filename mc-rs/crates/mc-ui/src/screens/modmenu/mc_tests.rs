@@ -36,6 +36,7 @@ struct Harness {
     options: GameSettings,
     game_dir: Option<PathBuf>,
     no_world: bool,
+    window_system: Option<mc_render::WindowSystem>,
 }
 
 impl Harness {
@@ -55,6 +56,7 @@ impl Harness {
             options: GameSettings::default(),
             game_dir: None,
             no_world: false,
+            window_system: None,
         }
     }
 
@@ -78,6 +80,7 @@ impl Harness {
                 vanilla_keys: Some(&self.vanilla),
                 options: Some(&self.options),
                 game_dir: self.game_dir.as_deref(),
+                window_system: self.window_system,
             },
         };
         self.screen.build(&mut env, &mut list);
@@ -557,6 +560,33 @@ fn live_warnings_show_only_while_true() {
         with > without + 10.0,
         "the warning box pushed the rows down: {without} -> {with}"
     );
+}
+
+/// On Wayland, Raw Mouse Input's and Borderless Fullscreen's notes are drawn under their
+/// headers; on other systems, and without a window system (harnesses), nothing extra is.
+#[test]
+fn window_system_notes_draw_on_wayland_only() {
+    use mc_render::WindowSystem::{Wayland, X11};
+    for id in ["raw_input", "borderless_fullscreen"] {
+        let mut h = Harness::new();
+        h.select(id, 1000);
+        let drawn = |h: &mut Harness, system: Option<mc_render::WindowSystem>| {
+            h.window_system = system;
+            h.build(1200).vertices().len()
+        };
+        let none = drawn(&mut h, None);
+        assert_eq!(
+            drawn(&mut h, None),
+            none,
+            "{id}: the same frame draws the same"
+        );
+        assert_eq!(drawn(&mut h, Some(X11)), none, "{id} on X11");
+        let wayland = drawn(&mut h, Some(Wayland));
+        assert!(
+            wayland > none,
+            "{id} on Wayland: {none} -> {wayland} vertices"
+        );
+    }
 }
 
 // ---- Move on screen and the tray ------------------------------------------------------------

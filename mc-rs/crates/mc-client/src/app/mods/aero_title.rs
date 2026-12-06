@@ -345,6 +345,8 @@ pub(crate) struct AeroTitleState {
     /// Tests only: vanilla's title screen instead of this one
     /// ([`Client::vanilla_title_screen_for_tests`]). The game never sets it.
     vanilla_for_tests: bool,
+    /// The logo in container screens, an option of this mod (`inventory_logo.rs`).
+    pub(crate) inventory_logo: super::inventory_logo::InventoryLogoState,
 }
 
 /// The scene, out of the phase list while the title screen is away.
@@ -396,6 +398,7 @@ impl Default for AeroTitleState {
             finish_off: false,
             update: super::w21_updater::UpdateUi::default(),
             vanilla_for_tests: false,
+            inventory_logo: Default::default(),
         }
     }
 }

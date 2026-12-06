@@ -39,6 +39,12 @@
 //! it. The samples arrive on one continuous 24 kHz timeline: when the device delivers nothing
 //! (process loopback can go quiet while nothing plays) the gap is filled with silence, so later
 //! sound lands at the right moment ([`Delivery`]).
+//!
+//! On Linux the same two sources come from the sound server (PulseAudio, or PipeWire through
+//! pipewire-pulse) through `libpulse.so.0`, loaded at run time: each other program's playback
+//! stream is recorded on its own and the streams are mixed on the same kind of timeline, so the
+//! game's own sound is left out here too (`desktop/pulse.rs`, `desktop/streams.rs`). Without
+//! the library or a server, the status says so.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,6 +56,10 @@ use crate::MicFormat;
 
 pub use crate::mic::{decode_record, FRAME_MICROS, FRAME_SAMPLES, RECORD_BYTES, SAMPLE_RATE};
 
+#[cfg(target_os = "linux")]
+mod pulse;
+#[cfg(any(target_os = "linux", test))]
+mod streams;
 #[cfg(windows)]
 mod wasapi;
 
@@ -114,7 +124,8 @@ pub enum DesktopStatus {
     Starting,
     /// Recording.
     Capturing,
-    /// [`DesktopSource::Discord`]: Discord is not running. Recording starts when it does.
+    /// [`DesktopSource::Discord`]: Discord is not running (on Linux: none of its sound streams
+    /// is open). Recording starts when it does.
     WaitingForDiscord,
     /// Desktop audio cannot be recorded here; the reason, for the log and the player.
     Unavailable(String),
@@ -229,7 +240,7 @@ impl Shared {
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -384,11 +395,13 @@ impl DesktopFeeder {
 fn run(source: DesktopSource, shared: &Arc<Shared>) {
     #[cfg(windows)]
     wasapi::run(source, shared);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    pulse::run(source, shared);
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = source;
         shared.set_status(DesktopStatus::Unavailable(
-            "desktop audio recording works on Windows only for now".into(),
+            "desktop audio recording works on Windows and Linux only for now".into(),
         ));
     }
 }

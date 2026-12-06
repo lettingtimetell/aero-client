@@ -431,10 +431,12 @@ impl ModMenuScreen {
                 .hit(painter, r)
                 .is_some_and(|hit| hit.contains(self.cursor.0, self.cursor.1));
         let lit = pin == Some(true);
+        // Greyed out, but still legible over a bright scene: a fainter rim and a dimmer label
+        // than an enabled button's, not a hidden one.
         let fill = if armed {
             css(255, 110, 90, if hover { 0.42 } else { 0.30 })
         } else if !enabled {
-            white(0.04)
+            white(0.05)
         } else if lit {
             white(if hover { 0.30 } else { 0.22 })
         } else {
@@ -446,7 +448,7 @@ impl ModMenuScreen {
         } else if lit {
             white(0.62)
         } else {
-            white(if enabled { 0.30 } else { 0.12 })
+            white(if enabled { 0.30 } else { 0.22 })
         };
         painter.round_rect_stroke(r, 8.0 * s, 1.0, 0.5, border);
         if let Some(on) = pin {
@@ -465,7 +467,7 @@ impl ModMenuScreen {
             r.x + 11.0 * s + icon_w,
             r.y + (h - lh) * 0.5,
             style,
-            white(if enabled { 0.96 } else { 0.40 }),
+            white(if enabled { 0.96 } else { 0.64 }),
             s,
         );
         r
@@ -1376,10 +1378,11 @@ impl ModMenuScreen {
         let hover = enabled
             && r.offset(painter.offset.0, painter.offset.1)
                 .contains(self.cursor.0, self.cursor.1);
+        // Greyed out but legible, as `draw_button`'s.
         let fill = if armed {
             css(255, 110, 90, if hover { 0.42 } else { 0.30 })
         } else if !enabled {
-            white(0.04)
+            white(0.05)
         } else {
             white(if hover { 0.20 } else { 0.10 })
         };
@@ -1387,7 +1390,7 @@ impl ModMenuScreen {
         let border = if armed {
             css(255, 150, 130, 0.8)
         } else {
-            white(if enabled { 0.30 } else { 0.12 })
+            white(if enabled { 0.30 } else { 0.22 })
         };
         painter.round_rect_stroke(r, 7.0 * s, 1.0, 0.5, border);
         shadowed(
@@ -1397,7 +1400,7 @@ impl ModMenuScreen {
             r.x + 9.0 * s,
             r.y + (r.h - lh) * 0.5,
             style,
-            white(if enabled { 0.95 } else { 0.40 }),
+            white(if enabled { 0.95 } else { 0.64 }),
             s,
         );
         r

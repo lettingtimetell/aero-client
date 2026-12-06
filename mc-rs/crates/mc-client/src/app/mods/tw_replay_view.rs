@@ -954,6 +954,9 @@ impl Client {
         overlay.set_export_defaults(self.replay_export_defaults());
         // H.265 needs a GPU encoder or the HEVC Video Extensions (the probe, cached).
         overlay.set_h265_available(Client::export_h265_available());
+        // Linux: without an ffmpeg on PATH the export window says how to install one.
+        #[cfg(target_os = "linux")]
+        overlay.set_export_unavailable(mc_video::probe::ffmpeg_missing());
         // The export window offers desktop audio when the replay has it; the
         // Sound menu starts from the channels' volumes (unmuted).
         overlay.set_has_desktop(meta.has_desktop);

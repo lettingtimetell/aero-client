@@ -73,7 +73,13 @@ pub fn message(title: &str, text: &str, icon: Icon, buttons: Buttons) -> Answer 
         if let Some(answer) = crate::desktop::message(title, text, icon, buttons) {
             return answer;
         }
-        eprintln!("{title}: {}", printed(icon, text));
+        let message = format!(
+            "{title}: {}\n{}",
+            printed(icon, text),
+            crate::desktop::no_tool_hint(buttons)
+        );
+        eprintln!("{message}");
+        crate::desktop::tell_terminal(&message);
         Answer::Cancel
     }
     #[cfg(not(any(windows, target_os = "linux")))]

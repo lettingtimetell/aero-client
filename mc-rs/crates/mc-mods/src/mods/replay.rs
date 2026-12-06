@@ -97,6 +97,24 @@ pub const CHAT_TEXT_CHOICES: &[&str] = &["Everything", "Hide commands", "Nothing
 /// `desktop_source` choices: 0 every program except the game, 1 the Discord app.
 pub const DESKTOP_SOURCE_CHOICES: &[&str] = &["All other programs", "Discord only"];
 
+/// `desktop_audio`'s description, with what the capture needs on this system.
+#[cfg(windows)]
+const DESKTOP_AUDIO_DESCRIPTION: &str = "Records other programs' sound, such as a voice call or \
+                                         music, as its own channel next to the game and your \
+                                         microphone. Off by default: it records other people's \
+                                         voices, so ask them before you share. Needs Windows 10 \
+                                         version 2004 or newer.";
+
+/// Elsewhere (Linux) the sound comes from the sound server through its PulseAudio interface
+/// (`mc_replay::desktop`).
+#[cfg(not(windows))]
+const DESKTOP_AUDIO_DESCRIPTION: &str = "Records other programs' sound, such as a voice call or \
+                                         music, as its own channel next to the game and your \
+                                         microphone. Off by default: it records other people's \
+                                         voices, so ask them before you share. Needs PulseAudio, \
+                                         or PipeWire with its PulseAudio support (pipewire-pulse), \
+                                         which most Linux desktops have.";
+
 /// `clip_max_size` choices; [`CLIP_MAX_SIZE_BYTES`] has the byte limits in the same order.
 pub const CLIP_MAX_SIZE_CHOICES: &[&str] = &[
     "No limit", "8 MB", "10 MB", "25 MB", "50 MB", "100 MB", "500 MB",
@@ -387,10 +405,7 @@ static OPTIONS: &[OptionDescriptor] = &[
         label: "Record desktop audio",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(false),
-        description: "Records other programs' sound, such as a voice call or music, as its own \
-                      channel next to the game and your microphone. Off by default: it records \
-                      other people's voices, so ask them before you share. Needs Windows 10 \
-                      version 2004 or newer.",
+        description: DESKTOP_AUDIO_DESCRIPTION,
     },
     OptionDescriptor {
         id: ids::DESKTOP_SOURCE,

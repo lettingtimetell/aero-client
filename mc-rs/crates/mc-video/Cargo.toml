@@ -1,6 +1,6 @@
 [package]
 name        = "mc-video"
-description = "Video and audio encoding for replay exports (Windows Media Foundation: H.264/H.265 and AAC in MP4)."
+description = "Video and audio encoding for replay exports (Windows Media Foundation, or on Linux the ffmpeg on PATH: H.264/H.265 and AAC in MP4)."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -71,7 +71,8 @@ GOOD TO KNOW
     update never changes your "game" folder. To stop checking, open the mod menu and turn off
     Aero Title Screen > Check for updates.
   - When you join a server, Aero Client tells it its name ("Aero", where the original game says
-    "vanilla").
+    "vanilla"). With Build Height or Bed Wars Resources on (mod menu, HUD > Bed Wars), it also
+    asks Hypixel, and only Hypixel, which game and map you are in.
 
 
 IF SOMETHING GOES WRONG

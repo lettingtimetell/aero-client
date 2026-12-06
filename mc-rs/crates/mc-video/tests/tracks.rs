@@ -1,10 +1,11 @@
 //! Separate audio tracks: a real encode with the mixed track
 //! plus two more, checked with ffprobe/ffmpeg and Windows' own decoder.
 //!
-//! Needs Windows Media Foundation and `ffprobe`/`ffmpeg` on PATH; passes without checking when
-//! either is missing. Files go to `MC_VIDEO_SAMPLES_DIR` when set, else to a temp folder.
+//! Needs Windows Media Foundation (on Linux: the ffmpeg writer) and `ffprobe`/`ffmpeg` on PATH;
+//! passes without checking when either is missing. Files go to `MC_VIDEO_SAMPLES_DIR` when set,
+//! else to a temp folder. Windows' own decoders are asked on Windows only.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -246,13 +247,20 @@ fn separate_tracks_follow_a_normal_mixed_track_that_players_pick() {
         "a player without track choice plays the mix"
     );
 
+    #[cfg(windows)]
+    windows_players_pick_the_mix_copy(&path);
+}
+
+/// Windows' own decoders and players with the file.
+#[cfg(windows)]
+fn windows_players_pick_the_mix_copy(path: &Path) {
     // Windows' own decoders (what the Media Player app uses) still open and decode the file.
-    let windows = mc_video::verify::decode_video(&path).expect("Windows decodes the file");
+    let windows = mc_video::verify::decode_video(path).expect("Windows decodes the file");
     assert_eq!(windows.frames, 60);
     // Media Foundation's source reader (a low-level decoding API) selects the *last* audio
     // stream by default, whatever the headers say (measured: enabled flags, alternate groups,
     // track ids and volumes all ignored); recorded here so a change shows.
-    let reader = windows_default_selection(&path);
+    let reader = windows_default_selection(path);
     eprintln!("Media Foundation source reader default selection: {reader:?}");
     assert_eq!(
         reader,
@@ -261,7 +269,7 @@ fn separate_tracks_follow_a_normal_mixed_track_that_players_pick() {
     );
     // What a Windows player plays: the media playback stack the Media Player app is built on
     // also picks the last audio track, which is the mix's copy.
-    let (tracks, selected) = media_player_selection(&path);
+    let (tracks, selected) = media_player_selection(path);
     eprintln!("Windows media playback: {tracks} audio tracks, track {selected} selected");
     assert_eq!(
         (tracks, selected),
@@ -272,6 +280,7 @@ fn separate_tracks_follow_a_normal_mixed_track_that_players_pick() {
 
 /// The audio tracks Windows' media playback stack (`MediaPlaybackItem`, as in the Media Player
 /// app) sees in `path`, and the one it selects.
+#[cfg(windows)]
 fn media_player_selection(path: &Path) -> (u32, i32) {
     use windows::core::HSTRING;
     use windows::Foundation::Uri;
@@ -302,6 +311,7 @@ fn media_player_selection(path: &Path) -> (u32, i32) {
 }
 
 /// Which streams Windows' Media Foundation selects by default, in file order.
+#[cfg(windows)]
 fn windows_default_selection(path: &Path) -> Vec<bool> {
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::{

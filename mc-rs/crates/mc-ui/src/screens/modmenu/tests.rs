@@ -18,7 +18,7 @@ use super::input::{
     KEY_BACK, KEY_DOWN, KEY_ESCAPE, KEY_LEFT, KEY_RETURN, KEY_RIGHT, KEY_SPACE, KEY_TAB,
     SEARCH_MAX_CHARS,
 };
-use super::layout::{MENU_DIM, SIDE_MARGIN, WINDOW_GAP};
+use super::layout::{EDIT_W, MENU_DIM, SIDE_MARGIN, WINDOW_GAP};
 use super::list::MenuOrder;
 use super::paint::{css, Rect};
 use super::state::{Mode, Pane, Target, View};
@@ -1574,6 +1574,28 @@ fn without_a_world_edit_hud_is_greyed_out() {
     let switch = h.screen.switch_rect(fps).unwrap();
     h.click(switch.center().0, switch.center().1, 0, 1000);
     assert!(h.settings.enabled("fps"), "the rest works");
+}
+
+/// Without a world the greyed-out Edit HUD pill widens to say why ("join a world"), centred on
+/// the same row; with a world it keeps its usual width.
+#[test]
+fn without_a_world_the_edit_hud_pill_says_why() {
+    let s = px_per_dip(SCREEN);
+    let mut h = Harness::new();
+    let (_, glass) = h.build(1000);
+    let with_world = glass.rects[3].rect;
+    assert!((with_world[2] - EDIT_W * s).abs() < 1e-3, "{with_world:?}");
+
+    let mut h = Harness::new();
+    h.no_world = true;
+    let (_, glass) = h.build(1000);
+    let [x, y, w, hh] = glass.rects[3].rect;
+    assert!(w > EDIT_W * s + 20.0 * s, "room for the reason: {w}");
+    assert!(
+        (x + w * 0.5 - SCREEN.0 * 0.5).abs() < 1e-3,
+        "centred: {x} {w}"
+    );
+    assert_eq!((y, hh), (with_world[1], with_world[3]), "the same row");
 }
 
 #[test]
