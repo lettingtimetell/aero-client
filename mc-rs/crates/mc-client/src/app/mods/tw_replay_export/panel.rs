@@ -3,83 +3,45 @@
 //! While an export renders, the frame graph works at the export's resolution offscreen, so the
 //! window's picture is composed by `mc_render::export::PreviewCompositor`: the latest exported frame
 //! scaled to fit, and this panel on top. It is small (about 560 x 132 px at 1080p) and redrawn a few
-//! times a second, so a CPU rasteriser is plenty: a rounded dark panel, Segoe UI text (read from
-//! `C:\Windows\Fonts` like the mod menu's; on Linux the desktop's sans-serif font, which fontconfig
-//! names) and a progress bar in the menu's accent blue. Without the fonts the panel still shows the
-//! bar.
+//! times a second, so a CPU rasteriser is plenty: a rounded dark panel, text in the mod menu's
+//! own faces (Segoe UI from `C:\Windows\Fonts`; elsewhere the system's sans-serif face, see
+//! `mc_ui::screens::modmenu::text::ui_faces`) and a progress bar in the menu's accent blue.
+//! Without the fonts the panel still shows the bar.
 
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 
 /// Accent blue of the Aero mod menu.
 const ACCENT: [u8; 3] = [64, 156, 255];
 
-/// The two Segoe UI weights the panel uses, loaded once per process.
+/// One of the menu's faces and the factor its sizes are drawn at (1 for Segoe UI).
+struct Face {
+    font: FontArc,
+    size_factor: f32,
+}
+
+/// The two weights the panel uses: the mod menu's regular and semibold faces.
 struct Fonts {
-    regular: std::borrow::Cow<'static, [u8]>,
-    semibold: std::borrow::Cow<'static, [u8]>,
+    regular: Face,
+    semibold: Face,
 }
 
 fn fonts() -> Option<&'static Fonts> {
     static FONTS: OnceLock<Option<Fonts>> = OnceLock::new();
     FONTS
         .get_or_init(|| {
-            // Linux: the desktop's own sans-serif font.
-            #[cfg(target_os = "linux")]
-            if let Some(fonts) = linux_fonts() {
-                return Some(fonts);
-            }
-            let dir = std::env::var_os("WINDIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
-                .join("Fonts");
-            // Mapped (the same pages the mod menu maps) when possible, read
-            // into memory as before otherwise.
-            let load = |name: &str| {
-                let path = dir.join(name);
-                mc_render::w21_mb::map_file_for_process(&path)
-                    .map(std::borrow::Cow::Borrowed)
-                    .or_else(|| std::fs::read(path).ok().map(std::borrow::Cow::Owned))
+            let faces = mc_ui::screens::modmenu::text::ui_faces()?;
+            let face = |index: usize| Face {
+                font: faces.fonts[index].clone(),
+                size_factor: faces.size_factor,
             };
-            let regular = load("segoeui.ttf")?;
-            let semibold = load("seguisb.ttf").unwrap_or_else(|| regular.clone());
-            Some(Fonts { regular, semibold })
+            Some(Fonts {
+                regular: face(0),
+                semibold: face(1),
+            })
         })
         .as_ref()
-}
-
-/// Linux: fontconfig's sans-serif font in a regular and a bold weight (`fc-match`, found in the
-/// absolute folders of PATH; every desktop has it), read into memory. `None` without fontconfig
-/// or without a TrueType or OpenType match (the panel then shows its bar alone, as before).
-#[cfg(target_os = "linux")]
-fn linux_fonts() -> Option<Fonts> {
-    let fc_match = std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("fc-match"))
-        .find(|path| path.is_file())?;
-    let find = |pattern: &str| -> Option<Vec<u8>> {
-        let out = std::process::Command::new(&fc_match)
-            .args(["--format=%{file}", pattern])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|out| out.status.success())?;
-        let path = std::path::PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-        let kind = path.extension()?.to_str()?.to_ascii_lowercase();
-        matches!(kind.as_str(), "ttf" | "otf" | "ttc")
-            .then(|| std::fs::read(&path).ok())
-            .flatten()
-    };
-    let regular = find("sans-serif")?;
-    let semibold = find("sans-serif:weight=semibold")
-        .or_else(|| find("sans-serif:bold"))
-        .unwrap_or_else(|| regular.clone());
-    Some(Fonts {
-        regular: std::borrow::Cow::Owned(regular),
-        semibold: std::borrow::Cow::Owned(semibold),
-    })
 }
 
 /// What the panel says.
@@ -156,7 +118,7 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     fn text(
         &mut self,
-        font: &[u8],
+        face: &Face,
         text: &str,
         size: f32,
         x: f32,
@@ -165,9 +127,8 @@ impl Canvas {
         alpha: f32,
         right_aligned: bool,
     ) -> f32 {
-        let Ok(font) = FontRef::try_from_slice(font) else {
-            return 0.0;
-        };
+        let font = &face.font;
+        let size = size * face.size_factor;
         let scale =
             PxScale::from(size * font.height_unscaled() / font.units_per_em().unwrap_or(1.0));
         let scaled = font.as_scaled(scale);

@@ -105,6 +105,10 @@ impl Rig {
         .ok()?;
         let mut phases = PhaseList::new();
         client.install(&gpu, &mut phases, width, height);
+        // The HUD vignette eases by time (vanilla 1.8.9's 1% a frame at 60 FPS), from full
+        // strength: in frames drawn as fast as the GPU goes it would still be easing at the
+        // edges, by an amount that depends on the machine. Nothing here looks at it.
+        client.mod_settings_mut().set_enabled("vignette", false);
         client.connect("replay.invalid", 25565);
         let mut camera = Camera::default();
         camera.set_viewport(width, height);

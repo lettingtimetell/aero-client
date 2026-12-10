@@ -4,19 +4,30 @@
 //!
 //! * the per-group amount and size table on the particle system
 //!   ([`mc_render::particle::ParticleSystem::set_tuning`]), which every spawn path consults
-//!   (`mc_render::particle::tuning`);
+//!   (`mc_render::particle::tuning`), and "Use particle physics" on the same system;
 //! * the extra crit and sharpness emitters of hits you land, on the session
 //!   (`Session::hit_particles`, asked once per attack in `attack_entity_with_knockback`);
 //! * "Hide your potion swirls", applied in `Client::tick` where the local player's swirl
 //!   colour is computed ([`Client::m6_own_swirl_colour`]).
 //!
-//! It also keeps the menu's group picker and its two sliders in step with the hidden per-group
-//! `table` option (see `mc_mods::mods::particles`).
+//! The first applies whether the mod is on or off (the list works from Video Settings without
+//! it); the switch turns on the other two, the PvP extras: crits and sharpness above 100% on
+//! hits you land, "Always show crits", "Always show sharpness" and "Hide your potion swirls".
+//! See "The switch" in `mc_mods::mods::particles`.
 //!
-//! With the mod off, a tick or frame costs one `u64` compare here, the particle system keeps no
-//! table (one `Option` test per spawn attempt), and an attack costs one `bool` test.
+//! It also keeps the menu's group picker and its two sliders in step with the hidden per-group
+//! `table` option (see `mc_mods::mods::particles`), and lists every group under the mod's
+//! settings ("All particles"): its amount as a badge that steps through [`PRESETS`], and a
+//! button that switches it off and back on.
+//!
+//! A tick or frame costs one `u64` compare here. With the list at its defaults the particle
+//! system keeps no table (one `Option` test per spawn attempt, vanilla's own branch), and with
+//! the mod off an attack costs one `bool` test.
+
+use std::fmt::Write as _;
 
 use mc_mods::mods::particles::{self as catalog, GroupPercent, GROUP_COUNT};
+use mc_mods::{ModEvent, RowButton, RowIcon};
 use mc_render::particle::tuning::{GroupTuning, HitConfig, ParticleGroup};
 
 use super::super::Client;
@@ -24,8 +35,18 @@ use super::super::Client;
 /// The settings-file id of the mod.
 const MOD_ID: &str = "particles";
 
-// The menu's table and the particle system's groups are the same seven, in the same order.
+// The menu's table and the particle system's groups are the same ones, in the same order.
 const _: () = assert!(GROUP_COUNT == ParticleGroup::COUNT);
+
+/// The amounts (percent) the "All particles" badge steps through: a left click goes to the next
+/// one up, a right click to the next one down. The Amount slider still sets any 25% step.
+const PRESETS: [u16; 10] = [0, 25, 50, 75, 100, 150, 200, 300, 500, 1000];
+
+/// The heading over the list.
+const LIST_TITLE: &str = "All particles";
+
+/// The one button of a list row: switch the group off, or back on.
+const ACTION_TOGGLE: u8 = 0;
 
 /// What the client last read from the settings and pushed into the particle system.
 #[derive(Debug)]
@@ -44,6 +65,9 @@ pub(crate) struct M6State {
     table: [GroupPercent; GROUP_COUNT],
     /// Reused buffer for writing the `table` option.
     text: String,
+    /// Per group, the amount the list's on/off button switches back to: what the group had when
+    /// it was switched off there (this run only), else its default.
+    restore: [u16; GROUP_COUNT],
 }
 
 impl Default for M6State {
@@ -56,7 +80,42 @@ impl Default for M6State {
             shown_group: None,
             table: catalog::DEFAULT_TABLE,
             text: String::new(),
+            restore: catalog::DEFAULT_TABLE.map(|group| group.amount),
         }
+    }
+}
+
+/// The amount after `amount` in [`PRESETS`] going up (`forward`) or down; the ends stay put.
+fn step_amount(amount: u16, forward: bool) -> u16 {
+    if forward {
+        PRESETS
+            .iter()
+            .copied()
+            .find(|&p| p > amount)
+            .unwrap_or(amount)
+    } else {
+        PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < amount)
+            .unwrap_or(amount)
+    }
+}
+
+/// A list row's badge: the amount, `Off` at zero, and the size when it is not 100%. Crits and
+/// sharpness above 100% are a PvP extra: with `extras_off` (the mod off) the badge says what
+/// shows now and what the switch adds, as `100% (200% with the mod on)`.
+fn write_badge(out: &mut String, group: GroupPercent, extras_off: bool) {
+    if group.amount == 0 {
+        out.push_str("Off");
+    } else if extras_off && group.amount > 100 {
+        let _ = write!(out, "100% ({}% with the mod on)", group.amount);
+    } else {
+        let _ = write!(out, "{}%", group.amount);
+    }
+    if group.size != 100 {
+        let _ = write!(out, ", size {}%", group.size);
     }
 }
 
@@ -74,7 +133,17 @@ fn tuning_groups(table: &[GroupPercent; GROUP_COUNT]) -> [GroupTuning; ParticleG
 }
 
 impl Client {
-    /// The particles mod's hook.
+    /// The particles mod's frame hook: this frame's clicks on the "All
+    /// particles" list (an empty-`Vec` test without any), then [`Client::m6_sync`]. The tick
+    /// hook only syncs, so a click is never acted on twice.
+    pub(crate) fn m6_frame(&mut self) {
+        if !self.mods.events.is_empty() {
+            self.m6_row_events();
+        }
+        self.m6_sync();
+    }
+
+    /// The particles mod's hook and (through [`Client::m6_frame`])
     ///
     /// Off: one `u64` compare. On: that compare plus one small compare, because a reconnect
     /// builds a new session whose hit emitters start at vanilla.
@@ -90,6 +159,13 @@ impl Client {
                 session.hit_particles.set_config(self.m6.hits);
             }
         }
+    }
+
+    /// The particle system was replaced by a copy (a replay seek restored a checkpoint, which
+    /// holds the particles mod's table as it was then): read the settings again at the next
+    /// sync, so the copy gets the current table.
+    pub(crate) fn m6_invalidate(&mut self) {
+        self.m6.seen = 0;
     }
 
     /// The local player's potion-swirl colour for this tick, or `0` (no
@@ -122,14 +198,16 @@ impl Client {
         } else {
             HitConfig::VANILLA
         };
-        // `set_tuning` drops the table again when the values change nothing at the funnel (the
-        // defaults: crits and sharpness above 100% only add emitters per hit).
+        // The list applies with the mod on or off. `set_tuning` keeps no table while the values
+        // change nothing at the funnel (the defaults: crits and sharpness above 100% only add
+        // emitters per hit you land, through `hits` above), so every spawn path stays on
+        // vanilla's own branch.
         self.particles
-            .set_tuning(enabled.then(|| tuning_groups(&self.m6.table)));
-        // "Use particle physics". Collisions stay on (vanilla)
-        // unless the mod is on and the option is off.
+            .set_tuning(Some(tuning_groups(&self.m6.table)));
+        // "Use particle physics" applies with the mod on or off too.
+        // On (the default) is vanilla's collisions.
         self.particles
-            .set_physics(!enabled || settings.bool(MOD_ID, "particle_physics"));
+            .set_physics(settings.bool(MOD_ID, catalog::PHYSICS));
         if let Some(session) = self.session.as_mut() {
             session.hit_particles.set_config(self.m6.hits);
         }
@@ -166,6 +244,104 @@ impl Client {
             self.m6.table[group] = sliders;
             catalog::write_table(&self.m6.table, &mut self.m6.text);
             settings.set_text(MOD_ID, "table", &self.m6.text);
+        }
+    }
+
+    /// Video Settings' "Particle Settings..." button: the mod menu over Video Settings (closing
+    /// it goes back there), at the Particles mod in its home list.
+    pub(crate) fn open_particle_settings(&mut self, now: std::time::Instant) {
+        use mc_ui::screens::modmenu::{MenuPlace, View};
+        let Some(index) = self.mods.settings.index_of(MOD_ID) else {
+            return;
+        };
+        let view = mc_mods::menu_layout::CATEGORIES
+            .iter()
+            .position(|category| category.lists(MOD_ID))
+            .and_then(|i| u8::try_from(i).ok())
+            .map_or(View::AllMods, View::Category);
+        self.mods.menu_place = Some(MenuPlace {
+            view,
+            selected: Some(index),
+        });
+        self.open_mod_menu_over(now);
+    }
+
+    /// The Particles mod's dynamic rows (`fill_menu_rows_at`): the "All particles" list, one
+    /// row per group in menu order (the row key is the group's index), each with its amount as
+    /// a stepping badge and an on/off button. A hidden group's row is greyed out. The list
+    /// applies with the mod on or off; only the crits' and sharpness' amounts above 100% wait
+    /// for the switch, and their badges say so while it is off.
+    pub(crate) fn fill_particle_rows(&mut self, index: usize) {
+        let settings = &self.mods.settings;
+        let table = catalog::parse_table(settings.text(MOD_ID, "table"));
+        let extras_off = !settings.enabled(MOD_ID);
+        let Some(rows) = self.mods.rows.get_mut(index) else {
+            return;
+        };
+        rows.begin();
+        rows.set_title(LIST_TITLE);
+        let hit_groups = [ParticleGroup::Crit.index(), ParticleGroup::Sharp.index()];
+        for (i, (label, group)) in catalog::GROUP_LABELS.iter().zip(table).enumerate() {
+            let row = rows.push(i as u64);
+            row.label.push_str(label);
+            write_badge(&mut row.badge, group, extras_off && hit_groups.contains(&i));
+            row.cycle = true;
+            let icon = if group.amount == 0 {
+                RowIcon::EyeOff
+            } else {
+                RowIcon::Eye
+            };
+            row.buttons = [Some(RowButton::Icon(icon)), None];
+            row.muted = group.amount == 0;
+        }
+    }
+
+    /// This frame's clicks on the "All particles" list: a badge steps the group's amount through
+    /// [`PRESETS`], the button switches the group off or back on. The table is written at once;
+    /// when the group is the one the sliders show, the Amount slider moves with it (else the
+    /// picker binding would write the old slider value back).
+    fn m6_row_events(&mut self) {
+        let mut changed = false;
+        let mut table = catalog::parse_table(self.mods.settings.text(MOD_ID, "table"));
+        for event in self.mods.events_for(MOD_ID) {
+            let (row, amount) = match *event {
+                ModEvent::RowCycle { row, forward, .. } => {
+                    let Some(group) = table.get(row as usize) else {
+                        continue;
+                    };
+                    (row as usize, step_amount(group.amount, forward))
+                }
+                ModEvent::RowAction {
+                    row,
+                    action: ACTION_TOGGLE,
+                    ..
+                } => {
+                    let Some(group) = table.get(row as usize) else {
+                        continue;
+                    };
+                    let row = row as usize;
+                    if group.amount == 0 {
+                        (row, self.m6.restore[row].max(PRESETS[1]))
+                    } else {
+                        self.m6.restore[row] = group.amount;
+                        (row, 0)
+                    }
+                }
+                _ => continue,
+            };
+            table[row].amount = amount;
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        catalog::write_table(&table, &mut self.m6.text);
+        let settings = &mut self.mods.settings;
+        settings.set_text(MOD_ID, "table", &self.m6.text);
+        let picked = settings.choice(MOD_ID, "group").min(GROUP_COUNT - 1);
+        let amount = f32::from(table[picked].amount);
+        if settings.f32(MOD_ID, "amount") != amount {
+            settings.set_f32(MOD_ID, "amount", amount);
         }
     }
 }
@@ -385,10 +561,22 @@ mod tests {
         client.m6_sync();
         assert_eq!(client.mods.settings.generation(), generation);
 
-        // Off again: vanilla everywhere, the per-group values kept for next time.
+        // Off again: the PvP extras stop (vanilla hits, own swirls kept) and the list keeps
+        // applying, with every value kept.
         client.mods.settings.set_enabled(MOD_ID, false);
         client.m6_sync();
-        assert!(client.particles.tuning().is_none());
+        let lava = client
+            .particles
+            .tuning()
+            .expect("the list applies with the mod off")
+            .group(ParticleGroup::Lava);
+        assert_eq!(
+            lava,
+            GroupTuning {
+                amount: 3.0,
+                size: 1.5
+            }
+        );
         assert_eq!(hits(&client), HitConfig::VANILLA);
         assert!(!client
             .session
@@ -409,39 +597,214 @@ mod tests {
             .contains("crit=400/100"));
     }
 
-    /// "Use particle physics" reaches the particle system only while the mod is on;
-    /// the default (on) and the mod off both keep vanilla's collisions.
+    /// "Use particle physics" reaches the particle system with the mod on or off; the
+    /// default (on) keeps vanilla's collisions.
     #[test]
-    fn particle_physics_reaches_the_particle_system_only_with_the_mod_on() {
+    fn particle_physics_applies_with_the_mod_on_or_off() {
         let Some((mut client, _dir)) = headless_client() else {
             return;
         };
-        client.m6_sync();
-        assert!(client.particles.physics(), "mod off: vanilla");
-        client.mods.settings.set_enabled(MOD_ID, true);
         client.m6_sync();
         assert!(client.particles.physics(), "the default is vanilla");
         client
             .mods
             .settings
-            .set_bool(MOD_ID, "particle_physics", false);
+            .set_bool(MOD_ID, catalog::PHYSICS, false);
         client.m6_sync();
-        assert!(!client.particles.physics(), "switched off");
-        client.mods.settings.set_enabled(MOD_ID, false);
-        client.m6_sync();
-        assert!(client.particles.physics(), "mod off again: vanilla");
+        assert!(!client.particles.physics(), "switched off, the mod off");
         client.mods.settings.set_enabled(MOD_ID, true);
         client.m6_sync();
-        assert!(
-            !client.particles.physics(),
-            "the option is kept for next time"
-        );
+        assert!(!client.particles.physics(), "the mod on changes nothing");
+        client.mods.settings.set_enabled(MOD_ID, false);
+        client.m6_sync();
+        assert!(!client.particles.physics(), "nor the mod off again");
         client
             .mods
             .settings
-            .set_bool(MOD_ID, "particle_physics", true);
+            .set_bool(MOD_ID, catalog::PHYSICS, true);
         client.m6_sync();
         assert!(client.particles.physics());
+    }
+
+    /// Picks a group the tests' tables leave alone, so the picker's sliders (which mirror the
+    /// picked group) never write over a table a test sets as text. Synced first: on the first
+    /// read the sliders count as newer than the table.
+    fn pick_lava(client: &mut Client) {
+        client.m6_sync();
+        client
+            .mods
+            .settings
+            .set_choice(MOD_ID, "group", ParticleGroup::Lava.index());
+        client.m6_sync();
+        assert_eq!(
+            client.mods.settings.text(MOD_ID, "table"),
+            catalog::DEFAULT_TABLE_TEXT
+        );
+    }
+
+    /// Every case of the switch and the list: the list (amounts and sizes) applies whether the
+    /// mod is on or off, and the switch adds only the PvP extras: crits and sharpness above
+    /// 100% on hits you land, "Always show sharpness" and "Hide your potion swirls".
+    #[test]
+    fn the_list_applies_with_the_mod_on_or_off_and_the_switch_adds_the_pvp_extras() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        let (session, _channels) = new_session();
+        client.session = Some(session);
+        pick_lava(&mut client);
+        let colour = 0x0012_3456;
+        let changed = "crit=400/100,sharp=200/100,swirl=675/215,splash=100/100,lava=100/100,\
+                       block=100/100,explosion=100/100,rain=0/100";
+        let pvp = HitConfig {
+            crit: 2.0,
+            sharp: 2.0,
+            always_crit: false,
+            always_sharp: true,
+        };
+        for (on, list_changed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("mod on: {on}, list changed: {list_changed}");
+            client.mods.settings.set_enabled(MOD_ID, on);
+            let table = if list_changed {
+                changed
+            } else {
+                catalog::DEFAULT_TABLE_TEXT
+            };
+            client.mods.settings.set_text(MOD_ID, "table", table);
+            client.m6_sync();
+            assert_eq!(client.mods.settings.text(MOD_ID, "table"), table, "{case}");
+
+            // The list, either way.
+            match client.particles.tuning() {
+                None => assert!(!list_changed, "{case}: the changed list must apply"),
+                Some(tuning) => {
+                    assert!(list_changed, "{case}: no table at the defaults");
+                    assert!(tuning.hides(ParticleGroup::Rain), "{case}");
+                    assert_eq!(
+                        tuning.group(ParticleGroup::Swirl),
+                        GroupTuning {
+                            amount: 6.75,
+                            size: 2.15
+                        },
+                        "{case}"
+                    );
+                    assert_eq!(
+                        tuning.group(ParticleGroup::Crit).amount,
+                        1.0,
+                        "{case}: crits above 100% are emitters per hit, not more at the funnel"
+                    );
+                }
+            }
+            // The PvP extras, only with the switch on.
+            let expected_hits = match (on, list_changed) {
+                (false, _) => HitConfig::VANILLA,
+                (true, false) => pvp,
+                (true, true) => HitConfig { crit: 4.0, ..pvp },
+            };
+            assert_eq!(hits(&client), expected_hits, "{case}");
+            let own_swirl = if on { 0 } else { colour };
+            assert_eq!(
+                client.m6_own_swirl_colour(colour),
+                own_swirl,
+                "{case}: Hide your potion swirls"
+            );
+            assert!(client.particles.physics(), "{case}");
+        }
+        // Every group at 100%, crits and sharpness too, with the mod off: no table either.
+        client.mods.settings.set_enabled(MOD_ID, false);
+        client
+            .mods
+            .settings
+            .set_text(MOD_ID, "table", "crit=100/100,sharp=100/100");
+        client.m6_sync();
+        assert!(client.particles.tuning().is_none());
+        assert_eq!(hits(&client), HitConfig::VANILLA);
+    }
+
+    /// One burst of every particle type through the server packet path (an exact one and a
+    /// scattered one each), then eight ticks: what a particle system made, what is left, and its
+    /// next RNG draw.
+    fn every_type_burst(
+        sys: &mut mc_render::particle::ParticleSystem,
+    ) -> (
+        Vec<mc_render::particle::Particle>,
+        Vec<mc_render::particle::Particle>,
+        i64,
+    ) {
+        use mc_math::{DVec3, Vec3};
+        use mc_render::particle::packet::apply;
+        use mc_render::particle::{IconLookup, ParticleIcon, S2APacketParticles};
+        const ICON: ParticleIcon = ParticleIcon {
+            min_u: 0.0,
+            max_u: 0.5,
+            min_v: 0.0,
+            max_v: 0.5,
+        };
+        struct Icons;
+        impl IconLookup for Icons {
+            fn block_icon(&self, _state: mc_data::BlockState) -> Option<ParticleIcon> {
+                Some(ICON)
+            }
+            fn item_icon(&self, _item: i32, _damage: i32) -> Option<ParticleIcon> {
+                Some(ICON)
+            }
+        }
+        let world = mc_world::World::new();
+        // The camera a few blocks away, well inside vanilla's 16-block spawn range.
+        let at = DVec3::new(1.5, 64.0, -2.5);
+        let camera = DVec3::new(-1.0, 65.0, 0.5);
+        for particle_id in 0..42 {
+            for count in [0, 12] {
+                let packet = S2APacketParticles {
+                    particle_id,
+                    long_distance: false,
+                    pos: at,
+                    offset: Vec3::new(0.5, 0.5, 0.5),
+                    speed: 0.1,
+                    count,
+                    args: vec![1, 0],
+                };
+                apply(sys, &world, camera, &packet, &Icons);
+            }
+        }
+        let spawned = sys.particles().to_vec();
+        for _ in 0..8 {
+            sys.tick(&world);
+        }
+        (spawned, sys.particles().to_vec(), sys.rng_mut().next_i64())
+    }
+
+    /// With the mod off and the list at its defaults (or every group at 100%), the particle
+    /// system the client sets up keeps no table, so every spawn path runs vanilla's own branch:
+    /// it makes exactly what an untouched one does, RNG draws included. A changed list does
+    /// change it (the control).
+    #[test]
+    fn with_the_mod_off_and_the_list_at_its_defaults_spawning_is_untouched() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        pick_lava(&mut client);
+        let seed = 0x5EED;
+        let mut reference = mc_render::particle::ParticleSystem::with_seed(seed);
+        let expected = every_type_burst(&mut reference);
+        assert!(expected.0.len() > 100, "the burst must spawn plenty");
+        assert!(!expected.1.is_empty(), "and leave some after the ticks");
+        let configure = |client: &mut Client, table: &str| {
+            client.mods.settings.set_text(MOD_ID, "table", table);
+            client.particles = mc_render::particle::ParticleSystem::with_seed(seed);
+            client.m6_invalidate();
+            client.m6_sync();
+        };
+        for table in [catalog::DEFAULT_TABLE_TEXT, "crit=100/100,sharp=100/100"] {
+            configure(&mut client, table);
+            assert!(!client.mods.settings.enabled(MOD_ID));
+            assert!(client.particles.tuning().is_none(), "{table}");
+            assert!(client.particles.physics(), "{table}");
+            assert_eq!(every_type_burst(&mut client.particles), expected, "{table}");
+        }
+        configure(&mut client, "rain=0/100,smoke=50/100");
+        assert!(client.particles.tuning().is_some());
+        assert_ne!(every_type_burst(&mut client.particles).0, expected.0);
     }
 
     #[test]
@@ -449,6 +812,218 @@ mod tests {
         for (i, group) in ParticleGroup::ALL.iter().enumerate() {
             assert_eq!(catalog::GROUP_KEYS[i], group.key(), "group {i}");
         }
+    }
+
+    /// Push one menu event and run the frame hook, as a click in the open menu does.
+    fn click(client: &mut Client, event: ModEvent) {
+        client.mods.events.push(event);
+        client.m6_frame();
+        client.mods.events.clear();
+    }
+
+    fn table_text(client: &Client) -> String {
+        client.mods.settings.text(MOD_ID, "table").to_owned()
+    }
+
+    /// The "All particles" list: one row per group with its amount; the on/off button and the
+    /// stepping badge write the table, the particle system follows, and the Amount slider of
+    /// the picked group moves with its row.
+    #[test]
+    fn the_all_particles_list_switches_and_steps_every_group() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        client.mods.settings.set_enabled(MOD_ID, true);
+        client.m6_frame();
+        let index = client.mods.settings.index_of(MOD_ID).expect("the mod");
+        client.fill_menu_rows_at(index);
+        let rows = &client.mods.rows[index];
+        assert_eq!(rows.title(), Some(LIST_TITLE));
+        let labels: Vec<&str> = rows.rows().iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, catalog::GROUP_LABELS);
+        assert_eq!(rows.rows()[0].badge, "200%");
+        let rain = ParticleGroup::Rain.index();
+        assert_eq!(rows.rows()[rain].badge, "100%");
+        assert!(!rows.rows()[rain].muted);
+
+        // Off: the table names it, the particle system hides it, the row is greyed out.
+        let toggle = |row: usize| ModEvent::RowAction {
+            mod_id: MOD_ID,
+            row: row as u64,
+            action: ACTION_TOGGLE,
+        };
+        click(&mut client, toggle(rain));
+        assert!(
+            table_text(&client).contains(",rain=0/100,"),
+            "{}",
+            table_text(&client)
+        );
+        assert!(client
+            .particles
+            .tuning()
+            .is_some_and(|tuning| tuning.hides(ParticleGroup::Rain)));
+        client.fill_menu_rows_at(index);
+        let row = &client.mods.rows[index].rows()[rain];
+        assert!(row.muted);
+        assert_eq!(row.badge, "Off");
+        // On again, at what it had: the defaults, so no funnel table and the default text.
+        click(&mut client, toggle(rain));
+        assert!(client.particles.tuning().is_none());
+        assert_eq!(table_text(&client), catalog::DEFAULT_TABLE_TEXT);
+
+        // The badge steps through the presets: up from 100% is 150%, then down to 75%.
+        let lava = ParticleGroup::Lava.index();
+        let step = |forward| ModEvent::RowCycle {
+            mod_id: MOD_ID,
+            row: lava as u64,
+            forward,
+        };
+        click(&mut client, step(true));
+        assert!(table_text(&client).contains("lava=150/100"));
+        click(&mut client, step(false));
+        click(&mut client, step(false));
+        assert!(table_text(&client).contains("lava=75/100"));
+        // The ends stay put.
+        assert_eq!(step_amount(1000, true), 1000);
+        assert_eq!(step_amount(0, false), 0);
+        assert_eq!(step_amount(125, true), 150);
+        assert_eq!(step_amount(125, false), 100);
+
+        // Crits are the picked group: their Amount slider follows the list, and the picker
+        // binding keeps the row.
+        click(&mut client, toggle(ParticleGroup::Crit.index()));
+        assert_eq!(client.mods.settings.f32(MOD_ID, "amount"), 0.0);
+        client.m6_sync();
+        assert!(table_text(&client).starts_with("crit=0/100,"));
+        click(&mut client, toggle(ParticleGroup::Crit.index()));
+        assert_eq!(client.mods.settings.f32(MOD_ID, "amount"), 200.0);
+        assert!(table_text(&client).starts_with("crit=200/100,"));
+        // A row key past the groups is ignored.
+        let before = client.mods.settings.generation();
+        click(&mut client, toggle(GROUP_COUNT));
+        assert_eq!(client.mods.settings.generation(), before);
+    }
+
+    /// The list works with the mod off: its clicks reach the particle system all the same. The
+    /// crits' and sharpness' badges say what waits for the switch (their amounts above 100%,
+    /// which are emitters per hit you land).
+    #[test]
+    fn the_list_works_with_the_mod_off_and_says_what_waits_for_the_switch() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        client.m6_frame();
+        assert!(!client.mods.settings.enabled(MOD_ID), "off by default");
+        let index = client.mods.settings.index_of(MOD_ID).expect("the mod");
+        let badges = |client: &mut Client| -> Vec<String> {
+            client.fill_menu_rows_at(index);
+            let rows = client.mods.rows[index].rows();
+            rows.iter().map(|row| row.badge.clone()).collect()
+        };
+        let (crit, sharp) = (ParticleGroup::Crit.index(), ParticleGroup::Sharp.index());
+        let rain = ParticleGroup::Rain.index();
+        let off = badges(&mut client);
+        assert_eq!(off[crit], "100% (200% with the mod on)");
+        assert_eq!(off[sharp], "100% (200% with the mod on)");
+        assert_eq!(off[rain], "100%");
+
+        // Rain switched off from the list, the mod still off: hidden.
+        click(
+            &mut client,
+            ModEvent::RowAction {
+                mod_id: MOD_ID,
+                row: rain as u64,
+                action: ACTION_TOGGLE,
+            },
+        );
+        assert!(client
+            .particles
+            .tuning()
+            .is_some_and(|tuning| tuning.hides(ParticleGroup::Rain)));
+        assert_eq!(badges(&mut client)[rain], "Off");
+
+        // Crits stepped down: the badge shows what applies.
+        let step_down = ModEvent::RowCycle {
+            mod_id: MOD_ID,
+            row: crit as u64,
+            forward: false,
+        };
+        click(&mut client, step_down);
+        assert_eq!(badges(&mut client)[crit], "100% (150% with the mod on)");
+        click(&mut client, step_down);
+        assert_eq!(badges(&mut client)[crit], "100%");
+        click(&mut client, step_down);
+        assert_eq!(badges(&mut client)[crit], "75%");
+        let tuning = client.particles.tuning().expect("a table");
+        assert_eq!(tuning.group(ParticleGroup::Crit).amount, 0.75);
+        assert_eq!(client.m6.hits, HitConfig::VANILLA, "the PvP extras wait");
+
+        // With the mod on the badges show the amounts as they are.
+        client.mods.settings.set_enabled(MOD_ID, true);
+        client.m6_sync();
+        let on = badges(&mut client);
+        assert_eq!(on[sharp], "200%");
+        assert_eq!(on[crit], "75%");
+        assert_eq!(on[rain], "Off");
+    }
+
+    /// A replay seek installs a copy of the particle system from its checkpoint, with the table
+    /// of that time; after `m6_invalidate` the next sync puts the current one back.
+    #[test]
+    fn a_replaced_particle_system_gets_the_current_table_back() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        client.mods.settings.set_enabled(MOD_ID, true);
+        client.m6_sync();
+        let rain = ParticleGroup::Rain.index();
+        click(
+            &mut client,
+            ModEvent::RowAction {
+                mod_id: MOD_ID,
+                row: rain as u64,
+                action: ACTION_TOGGLE,
+            },
+        );
+        let hides_rain = |client: &Client| {
+            client
+                .particles
+                .tuning()
+                .is_some_and(|tuning| tuning.hides(ParticleGroup::Rain))
+        };
+        assert!(hides_rain(&client));
+        // A copy taken before rain was switched off.
+        client.particles = mc_render::particle::ParticleSystem::with_seed(3);
+        client.m6_sync();
+        assert!(!hides_rain(&client), "nothing changed in the settings");
+        client.m6_invalidate();
+        client.m6_sync();
+        assert!(hides_rain(&client));
+    }
+
+    /// Video Settings' "Particle Settings..." opens the mod menu at the Particles mod, over
+    /// Video Settings; closing the menu goes back there.
+    #[test]
+    fn particle_settings_open_the_menu_at_particles_over_video_settings() {
+        use crate::app::driver::Ui;
+        use mc_ui::screens::options::{OptionListScreen, OptionsPage};
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        let video = OptionListScreen::video(false).with_particle_settings();
+        client.ui = Ui::OptionList(OptionsPage::Video, Box::new(video));
+        let t0 = std::time::Instant::now();
+        client.open_particle_settings(t0);
+        let Ui::ModMenu(menu) = &client.ui else {
+            panic!("the mod menu: {}", client.ui.name());
+        };
+        assert_eq!(menu.place().selected, client.mods.settings.index_of(MOD_ID));
+        client.close_mod_menu(t0 + std::time::Duration::from_secs(1));
+        assert!(
+            matches!(client.ui, Ui::OptionList(OptionsPage::Video, _)),
+            "back to Video Settings: {}",
+            client.ui.name()
+        );
     }
 
     #[test]

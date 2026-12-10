@@ -7,10 +7,11 @@
 //! Scales vanilla's `EntityRenderer.setupViewBobbing` on the world camera and the held item alike:
 //! the walk bob's amplitude (`cameraYaw`) and the tilt from moving up and down (`cameraPitch`) are
 //! multiplied by `strength / 100`. Off, or on at 100 %, is vanilla's bob bit for bit (the client
-//! does not even recompute it); 0 % is no bob at all. Vanilla's own "View Bobbing" switch in Video
-//! Settings still decides whether the view bobs at all. A mod rather than a row in Video Settings:
-//! that screen is vanilla's, and `options.txt` is shared with vanilla, which drops keys it does not
-//! know. Client half: `mc-client/src/app/mods/m3_controls.rs`.
+//! does not even recompute it); 0 % is no bob at all. Video Settings' "View Bobbing" still decides
+//! what bobs: ON the camera and the held item, Hand Only the held item alone, OFF nothing
+//! (`mc_render::settings::ViewBobbing`). A mod rather than a row in Video Settings: that screen is
+//! vanilla's, and `options.txt` is shared with vanilla, which drops keys it does not know. Client
+//! half: `mc-client/src/app/mods/m3_controls.rs`.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -26,7 +27,8 @@ static OPTIONS: [OptionDescriptor; 1] = [OptionDescriptor {
         decimals: 0,
     },
     default: OptionValue::Float(100.0),
-    description: "100% is vanilla, 0% no bob at all. View Bobbing must be on in Video Settings.",
+    description: "100% is vanilla, 0% no bob at all. View Bobbing in Video Settings must be ON or \
+                  Hand Only.",
 }];
 
 /// The catalog entry.

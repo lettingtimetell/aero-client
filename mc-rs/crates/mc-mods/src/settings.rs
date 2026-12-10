@@ -1535,6 +1535,67 @@ impl ModSettings {
         // it pins Item Renderer, while "Shiny potions" has never been saved; the old entry stays
         // an unknown mod and the old pin an unknown pin.
         self.carry_over_shiny_pots(mods, report);
+        // The Particles mod's list and particle physics work with the mod off now: what a file
+        // saved them as while they waited for the switch never showed.
+        self.reset_particle_list_saved_off(mods, report);
+    }
+
+    /// The Particles half of [`Self::apply_json`]'s carry-overs. The mod's list (every group's
+    /// amount and size, the picker and its sliders) and "Use particle physics" apply with the
+    /// mod off now, where they used to wait for its switch. A file saved before that, without
+    /// [`crate::mods::particles::LIST_ALWAYS`], with the mod off, holds values that never
+    /// showed: they go back to their defaults, so nothing appears that was not there before.
+    /// A file saved with the mod on keeps them (they showed), and so does every file saved since:
+    /// each save writes the marker, so a change made later with the mod off is kept.
+    fn reset_particle_list_saved_off(
+        &mut self,
+        mods: &Map<String, Value>,
+        report: &mut LoadReport,
+    ) {
+        use crate::mods::particles::{
+            list_is_default, DESCRIPTOR, LIST_ALWAYS, LIST_OPTIONS, PHYSICS,
+        };
+        let Some(entry) = mods.get(DESCRIPTOR.id) else {
+            return;
+        };
+        let saved_since = entry
+            .get("options")
+            .and_then(Value::as_object)
+            .is_some_and(|options| options.contains_key(LIST_ALWAYS));
+        let Some(index) = self.index_of(DESCRIPTOR.id) else {
+            return;
+        };
+        if saved_since || self.mods[index].enabled {
+            return;
+        }
+        let id = DESCRIPTOR.id;
+        let list = !list_is_default(
+            self.text(id, "table"),
+            self.choice(id, "group"),
+            self.f32(id, "amount"),
+            self.f32(id, "size"),
+        );
+        let physics = !self.bool(id, PHYSICS);
+        let reset: Vec<&str> = LIST_OPTIONS
+            .iter()
+            .filter(|_| list)
+            .chain(std::iter::once(&PHYSICS).filter(|_| physics))
+            .copied()
+            .collect();
+        if reset.is_empty() {
+            return;
+        }
+        let descriptor = self.catalog[index];
+        for option_id in &reset {
+            if let Some(o) = descriptor.option_index(option_id) {
+                self.mods[index].values[o] = descriptor.options[o].default.clone();
+            }
+        }
+        report.migrated.push(format!(
+            "{id}: saved off by a build where its list waited for the switch; {} back to the \
+             defaults, as they never showed",
+            reset.join(", ")
+        ));
     }
 
     /// The Shiny Pots half of [`Self::apply_json`]'s carry-overs: see

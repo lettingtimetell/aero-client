@@ -16,6 +16,10 @@
 //! from the last world reset ([`Writer::keyframe`]) on, bounded in size. This is the session
 //! buffer behind clips ([`Writer::save_clip`]) and behind a recording started in the middle of a
 //! world ([`Writer::create_with_prelude`]).
+//!
+//! **Saved states** ([`Writer::create_with_states`]): the worker also hands
+//! every record it stores to a [`StateSaver`] on a thread of its own (`crate::states`), and
+//! [`Writer::tick`] appends the states it returns.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -28,6 +32,7 @@ use std::time::{Duration, Instant};
 use crate::format::{
     self, BlockHeader, IndexEntry, CODEC_STORED, CODEC_ZSTD, FLAG_KEYFRAME, FLAG_PREFIX,
 };
+use crate::states::{Feed, Returned, StateFeed, StateSaver, MAX_PENDING_BYTES};
 use crate::{Record, ReplayError, ReplayKind, ReplayMeta, ReplayTime, StreamId};
 
 /// The most a record adds besides its payload: a 10-byte time varint, 2 tag bytes and a 10-byte
@@ -78,6 +83,8 @@ pub struct WriterStats {
     pub ready: bool,
     /// The worker hit an error (the message is in [`Writer::error`]); records are dropped.
     pub failed: bool,
+    /// Saved states appended so far ([`Writer::create_with_states`]).
+    pub states: u64,
 }
 
 /// The block being filled on the game thread.
@@ -301,6 +308,10 @@ pub struct Writer {
     records: u64,
     finished: bool,
     path: Option<PathBuf>,
+    /// The states the saver returns, appended by [`Writer::tick`]
+    /// (`None` without a saver, and once it stopped).
+    states: Option<Returned>,
+    states_pushed: u64,
 }
 
 impl Writer {
@@ -320,16 +331,51 @@ impl Writer {
         meta: &ReplayMeta,
         options: WriterOptions,
     ) -> Result<Writer, ReplayError> {
-        let sink = Sink::File(Box::new(FileSink {
-            file: None,
-            path: path.into(),
-            offset: 0,
-            entries: Vec::new(),
-            meta: meta.clone(),
-            last_sync: Instant::now(),
-            last_time: 0,
-        }));
-        Ok(Writer::spawn(sink, options))
+        let sink = Sink::File(Box::new(FileSink::new(path.into(), meta.clone())));
+        Ok(Writer::spawn(sink, options, None, None))
+    }
+
+    /// Like [`Writer::create`] (or [`Writer::create_with_prelude`], with
+    /// `prelude`: the state prefix and the memory writer's snapshot), and the file gets saved
+    /// states: the worker hands every record it stores, the prelude's included, to `saver` on a
+    /// thread of its own, and [`Writer::tick`] appends the records it returns (see
+    /// `crate::states`). A saver that panics or falls behind stops the states, never the
+    /// recording.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::create`].
+    pub fn create_with_states(
+        path: impl Into<PathBuf>,
+        meta: &ReplayMeta,
+        options: WriterOptions,
+        prelude: Option<(Vec<Record>, Snapshot)>,
+        saver: Box<dyn StateSaver>,
+    ) -> Result<Writer, ReplayError> {
+        Writer::create_with_states_capped(path, meta, options, prelude, saver, MAX_PENDING_BYTES)
+    }
+
+    /// [`Writer::create_with_states`] with the state thread's backlog capped at `max_pending`
+    /// bytes (tests reach the cap with it).
+    fn create_with_states_capped(
+        path: impl Into<PathBuf>,
+        meta: &ReplayMeta,
+        options: WriterOptions,
+        prelude: Option<(Vec<Record>, Snapshot)>,
+        saver: Box<dyn StateSaver>,
+        max_pending: usize,
+    ) -> Result<Writer, ReplayError> {
+        let sink = Sink::File(Box::new(FileSink::new(path.into(), meta.clone())));
+        let prelude = prelude.map(|(prefix, snapshot)| Prelude {
+            prefix,
+            blocks: snapshot.rx,
+        });
+        Ok(Writer::spawn(
+            sink,
+            options,
+            prelude,
+            Some((saver, max_pending)),
+        ))
     }
 
     /// The path a file writer writes (`None` for a memory writer).
@@ -380,10 +426,19 @@ impl Writer {
                 armed: false,
             }),
             options,
+            None,
+            None,
         )
     }
 
-    fn spawn(sink: Sink, options: WriterOptions) -> Writer {
+    /// Start the worker on `sink`; `prelude` is its first job. With a saver (and its backlog
+    /// cap), a file gets saved states.
+    fn spawn(
+        sink: Sink,
+        options: WriterOptions,
+        prelude: Option<Prelude>,
+        saver: Option<(Box<dyn StateSaver>, usize)>,
+    ) -> Writer {
         let path = match &sink {
             Sink::File(file) => Some(file.path.clone()),
             Sink::Memory(_) => None,
@@ -392,6 +447,18 @@ impl Writer {
         let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
         let shared = Arc::new(Shared::default());
         let worker_shared = Arc::clone(&shared);
+        // Only files hold states (a memory writer's blocks are cut into
+        // clips, which start from a state of their own).
+        let (feed, states) = match saver {
+            Some((saver, max_pending)) if matches!(sink, Sink::File(_)) => {
+                StateFeed::start(saver, max_pending)
+                    .map_or((None, None), |(feed, states)| (Some(feed), Some(states)))
+            }
+            _ => (None, None),
+        };
+        if let Some(prelude) = prelude {
+            let _ = tx.send(Job::Prelude(prelude));
+        }
         // A panic in the worker is this recording's failure ("Recording
         // failed"), not the game's crash; without this the recorder never learnt of it.
         let thread = std::thread::Builder::new()
@@ -399,7 +466,7 @@ impl Writer {
             .spawn(move || {
                 crate::contained::run_helper(
                     "replay writer",
-                    || worker(sink, &rx, &pool_tx, &worker_shared, options),
+                    || worker(sink, &rx, &pool_tx, &worker_shared, options, feed),
                     |message| worker_shared.fail(message),
                 );
             });
@@ -423,6 +490,8 @@ impl Writer {
             records: 0,
             finished: false,
             path,
+            states,
+            states_pushed: 0,
         }
     }
 
@@ -472,8 +541,14 @@ impl Writer {
 
     /// Once per frame: seals the open block once it has been open for
     /// [`WriterOptions::block_interval`]. One comparison on most frames.
+    ///
+    /// With saved states, it first appends the states the saver returned
+    /// since the last call (one channel check on most frames; a state is a `memcpy`).
     #[inline]
     pub fn tick(&mut self, now: Instant) {
+        if self.states.is_some() {
+            self.append_states();
+        }
         if self.block.records == 0 {
             return;
         }
@@ -489,6 +564,36 @@ impl Writer {
     /// Seal the open block now (it reaches the file or the memory store shortly after).
     pub fn flush(&mut self) {
         self.seal();
+    }
+
+    /// Append the states the saver returned, at the last record's time.
+    /// Not while the state prefix is being written or a world reset's record is next (it must
+    /// open its keyframe block): those come and go within one call of the recorder, so the
+    /// states wait for the next frame.
+    fn append_states(&mut self) {
+        if self.prefix_mode || self.next_flags != 0 {
+            return;
+        }
+        let Some(states) = self.states.take() else {
+            return;
+        };
+        let mut running = true;
+        loop {
+            match states.try_recv() {
+                Ok((stream, payload)) => {
+                    self.push(self.last_time, stream, &payload);
+                    self.states_pushed += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    running = false;
+                    break;
+                }
+            }
+        }
+        if running {
+            self.states = Some(states);
+        }
     }
 
     fn seal(&mut self) {
@@ -533,6 +638,7 @@ impl Writer {
             overflowed: self.shared.overflowed.load(Ordering::Relaxed),
             ready: self.shared.ready.load(Ordering::Relaxed),
             failed: self.shared.failed.load(Ordering::Relaxed),
+            states: self.states_pushed,
         }
     }
 
@@ -828,6 +934,7 @@ fn worker(
     pool: &mpsc::Sender<Vec<u8>>,
     shared: &Shared,
     options: WriterOptions,
+    mut states: Option<StateFeed>,
 ) {
     let mut packer = Packer::new(options.level);
     // A file writer creates its file first, here rather than on the caller's (game) thread.
@@ -845,8 +952,19 @@ fn worker(
             Job::Block(sealed) => {
                 if !shared.failed.load(Ordering::Relaxed) {
                     let stored = store_block(&mut sink, &mut packer, &sealed, shared, options);
-                    if let Err(error) = stored {
-                        shared.fail(error.to_string());
+                    match stored {
+                        // What was stored, as it was stored (a copy: the
+                        // buffer goes back to the game thread now).
+                        Ok(()) if states.is_some() => feed_states(
+                            &mut states,
+                            Feed::Raw {
+                                raw: sealed.raw.clone(),
+                                first_time: sealed.first_time,
+                                records: sealed.records,
+                            },
+                        ),
+                        Ok(()) => {}
+                        Err(error) => shared.fail(error.to_string()),
                     }
                 }
                 let mut raw = sealed.raw;
@@ -854,7 +972,9 @@ fn worker(
                 let _ = pool.send(raw);
             }
             Job::Prelude(prelude) => {
-                if let Err(error) = write_prelude(&mut sink, &mut packer, prelude, shared) {
+                if let Err(error) =
+                    write_prelude(&mut sink, &mut packer, prelude, shared, &mut states)
+                {
                     shared.fail(error.to_string());
                 }
             }
@@ -1037,12 +1157,20 @@ fn write_prelude(
     packer: &mut Packer,
     prelude: Prelude,
     shared: &Shared,
+    states: &mut Option<StateFeed>,
 ) -> Result<(), ReplayError> {
     let Sink::File(file) = sink else {
         return Ok(());
     };
     if let Some((header, payload)) = prefix_block(packer, &prelude.prefix) {
         append_block(file, &header, &payload)?;
+        // The prefix block holds these records, at time 0.
+        let records = prelude
+            .prefix
+            .into_iter()
+            .map(|record| Record { time: 0, ..record })
+            .collect();
+        feed_states(states, Feed::Records(records));
     }
     // The memory writer answers as soon as it has stored what was pushed before the request.
     let blocks = prelude
@@ -1053,9 +1181,21 @@ fn write_prelude(
         for block in &blocks {
             append_block(file, &retimed(&block.header, base), &block.payload)?;
         }
+        // The same blocks (shared, not copied), read as retimed.
+        feed_states(states, Feed::Stored { blocks, base });
     }
     shared.stored_bytes.store(file.offset, Ordering::Relaxed);
     Ok(())
+}
+
+/// Hand what was just stored to the state thread, if the file has saved
+/// states; once the states stop, they stay off for this file.
+fn feed_states(states: &mut Option<StateFeed>, feed: Feed) {
+    if let Some(feed_to) = states.as_ref() {
+        if !feed_to.send(feed) {
+            *states = None;
+        }
+    }
 }
 
 fn write_clip(
@@ -1491,5 +1631,72 @@ mod worker_panic_tests {
             .finish(ReplayMeta::default())
             .wait(Duration::from_secs(10));
         assert!(finished.is_err(), "{finished:?}");
+    }
+}
+
+#[cfg(test)]
+mod saved_state_tests {
+    use super::*;
+    use crate::RecordRef;
+
+    /// Counts the records it sees, slowly.
+    struct Slow(Arc<AtomicU64>);
+
+    impl StateSaver for Slow {
+        fn record(&mut self, _: u64, _: RecordRef<'_>) -> Option<(StreamId, Vec<u8>)> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(20));
+            Some((StreamId::Client(9), vec![0; 8]))
+        }
+    }
+
+    /// A saver that falls further behind than its backlog cap stops the
+    /// states: the worker hands it nothing more and the game thread appends nothing more, while
+    /// every record pushed still reaches the file.
+    #[test]
+    fn a_saver_too_far_behind_stops_the_states_not_the_recording() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("behind.aeroreplay");
+        let seen = Arc::new(AtomicU64::new(0));
+        let options = WriterOptions {
+            level: 1,
+            block_bytes: 4096,
+            block_interval: Duration::from_secs(3600),
+            sync_interval: None,
+        };
+        let mut writer = Writer::create_with_states_capped(
+            &path,
+            &ReplayMeta::default(),
+            options,
+            None,
+            Box::new(Slow(Arc::clone(&seen))),
+            16 << 10,
+        )
+        .expect("writer");
+        for i in 0..400u64 {
+            writer.push(i * 1_000, StreamId::Packet, &[7; 200]);
+        }
+        writer.flush();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer.states.is_some() && Instant::now() < deadline {
+            writer.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(writer.states.is_none(), "the states stopped");
+        let saw = seen.load(Ordering::Relaxed);
+        assert!(saw < 400, "the saver was cut off ({saw} records)");
+        let states = writer.stats().states;
+        assert!(!writer.failed());
+        writer
+            .finish(ReplayMeta::default())
+            .wait(Duration::from_secs(10))
+            .expect("finished");
+        let reader = crate::Reader::open(&path).expect("open");
+        let store = crate::RecordStore::read_all(&reader).expect("records");
+        assert_eq!(
+            store.len() as u64,
+            400 + states,
+            "every record pushed is there"
+        );
     }
 }

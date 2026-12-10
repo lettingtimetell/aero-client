@@ -54,9 +54,50 @@ fn ts_shade(n: vec3<f32>) -> f32 {
     return 0.6;
 }
 
+// The sky along `d`: vanilla-looking blues above the horizon, darker below it.
+fn ts_sky(d: vec3<f32>) -> vec3<f32> {
+    let up = clamp(d.y, 0.0, 1.0);
+    let sky = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(0.47, 0.65, 1.0), smoothstep(0.0, 0.4, up));
+    let below = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(0.16, 0.18, 0.3), smoothstep(0.0, 0.3, -d.y));
+    return select(below, sky, d.y >= 0.0);
+}
+
 @fragment
 fn fs_scene(@builtin(position) pos: vec4<f32>) -> SceneOut {
-    let d = normalize(ts_view_to_world(vg_view_position(pos.xy, 1.0)));
+    return ts_world(pos.xy, false);
+}
+
+// The same world drawn the way a frame draws it, in two parts: the sky first (at the sky's
+// order), then the ground over it (at the terrain's), optionally with a dark slab flying high
+// up in the sky ahead.
+@fragment
+fn fs_sky(@builtin(position) pos: vec4<f32>) -> SceneOut {
+    var out: SceneOut;
+    out.colour = vec4<f32>(ts_sky(normalize(ts_view_to_world(vg_view_position(pos.xy, 1.0)))), 1.0);
+    out.depth = 1.0;
+    return out;
+}
+
+@fragment
+fn fs_ground(@builtin(position) pos: vec4<f32>) -> SceneOut {
+    let out = ts_world(pos.xy, false);
+    if (out.depth >= 1.0) {
+        discard;
+    }
+    return out;
+}
+
+@fragment
+fn fs_ground_flying(@builtin(position) pos: vec4<f32>) -> SceneOut {
+    let out = ts_world(pos.xy, true);
+    if (out.depth >= 1.0) {
+        discard;
+    }
+    return out;
+}
+
+fn ts_world(pos: vec2<f32>, flying: bool) -> SceneOut {
+    let d = normalize(ts_view_to_world(vg_view_position(pos, 1.0)));
     // The eye is at the origin; the grass top is 1.62 below it.
     let o = vec3<f32>(0.0, 0.0, 0.0);
     var t = 1.0e9;
@@ -123,12 +164,20 @@ fn fs_scene(@builtin(position) pos: vec4<f32>) -> SceneOut {
             colour = vec3<f32>(0.55, 0.55, 0.55);
         }
     }
+    // Something dark flying high up ahead: 6 x 2 x 6 blocks, 11 above the eye.
+    if (flying) {
+        let lo = vec3<f32>(-3.0, 11.0, -12.0);
+        let hi = vec3<f32>(3.0, 13.0, -6.0);
+        let hit = ts_box(o, d, lo, hi);
+        if (hit.x <= hit.y && hit.x > 0.0 && hit.x < t) {
+            t = hit.x;
+            n = ts_box_normal(o + d * t, lo, hi);
+            colour = vec3<f32>(0.12, 0.12, 0.14);
+        }
+    }
     var out: SceneOut;
     if (t > 1.0e8) {
-        let up = clamp(d.y, 0.0, 1.0);
-        let sky = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(0.47, 0.65, 1.0), smoothstep(0.0, 0.4, up));
-        let below = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(0.16, 0.18, 0.3), smoothstep(0.0, 0.3, -d.y));
-        out.colour = vec4<f32>(select(below, sky, d.y >= 0.0), 1.0);
+        out.colour = vec4<f32>(ts_sky(d), 1.0);
         out.depth = 1.0;
         return out;
     }

@@ -18,9 +18,12 @@
 //! # The steps
 //!
 //! 1. **Check** ([`github`], [`net`]): `GET https://api.github.com/repos/<REPO>/releases/latest`
-//!    in the background, at most once per launch and once per [`CHECK_INTERVAL`], with no
-//!    credentials and a User-Agent naming the client only. Drafts and prereleases are skipped;
-//!    the tag (`v0.2.0`) must be a newer version than this build's ([`version`]).
+//!    in the background, with no credentials and a User-Agent naming the client only: when the
+//!    title screen first shows each launch, again when it shows once that check is
+//!    [`CHECK_INTERVAL`] old (both only while the player leaves automatic checks on), and when
+//!    the player clicks "Check now"; none at all for [`CHECK_INTERVAL`] after GitHub answers
+//!    that the address asks too often ([`service`]). Drafts and prereleases are skipped; the tag
+//!    (`v0.2.0`) must be a newer version than this build's ([`version`]).
 //! 2. **Download** ([`net`]), only when the player clicks Update, which only a build with a
 //!    signing key offers (without one the client announces the release and links its page):
 //!    HTTPS only, redirects only to GitHub's own hosts, and the asset's size in the release data
@@ -92,7 +95,9 @@ pub const REPO: &str = match option_env!("AERO_UPDATE_REPO") {
     None => DEFAULT_REPO,
 };
 
-/// The least time between two release checks, across launches.
+/// How old a launch's last release check must be before its title screen checks again, and how
+/// long a rate limit from GitHub holds off every check. A new launch checks whatever the age of
+/// the last check.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Seconds since the Unix epoch now (0 if the clock is before it).

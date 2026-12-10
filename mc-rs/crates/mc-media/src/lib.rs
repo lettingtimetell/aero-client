@@ -28,8 +28,10 @@
 //!
 //! On Linux the same worker runs over MPRIS (`mpris`): the media players on the session D-Bus,
 //! the source desktops show as their media controls, read through this crate's own small D-Bus
-//! client (`dbus`). Covers there come only from local `file://` URLs; web addresses (Spotify
-//! sends one) are never fetched.
+//! client (`dbus`). Covers there come from local `file://` URLs, or, while
+//! [`MediaHub::set_web_covers`] allows it, are downloaded from the `https://` address a player
+//! gives (`mpris::web_cover` has the limits). Windows' media session hands over the picture
+//! itself, so nothing is downloaded there.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod apps;
@@ -51,7 +53,7 @@ mod timeline;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod worker;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
@@ -169,6 +171,8 @@ struct Shared {
     generation: AtomicU64,
     state: Mutex<MediaState>,
     filter: Mutex<SourceFilter>,
+    /// Covers given only as a web address may be downloaded (Linux). Off until the hub is told.
+    web_covers: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -220,12 +224,15 @@ impl MediaHub {
             gsmtc::WindowsBackend::new,
         );
         #[cfg(target_os = "linux")]
-        worker::spawn(
-            Arc::clone(&shared),
-            commands.clone(),
-            receiver,
-            mpris::MprisBackend::new,
-        );
+        {
+            let web_covers = Arc::clone(&shared.web_covers);
+            worker::spawn(
+                Arc::clone(&shared),
+                commands.clone(),
+                receiver,
+                move |waker| mpris::MprisBackend::new(waker, web_covers),
+            );
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         drop(receiver);
         Self { shared, commands }
@@ -273,6 +280,16 @@ impl MediaHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = filter;
         let _ = self.commands.send(Msg::Wake);
+    }
+
+    /// Whether a cover that a player gives only as a web address is downloaded (`false` until
+    /// this is called). Only Linux's players give such addresses; the limits are in
+    /// `mpris::web_cover`. Turning it off drops the covers downloaded. The worker picks it up
+    /// within about 50 ms.
+    pub fn set_web_covers(&self, on: bool) {
+        if self.shared.web_covers.swap(on, Ordering::AcqRel) != on {
+            let _ = self.commands.send(Msg::Wake);
+        }
     }
 
     /// The latest state: a short lock and an `Arc` clone.
@@ -329,6 +346,12 @@ impl FakeControl {
             .filter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the hub was last told to download web covers.
+    #[must_use]
+    pub fn web_covers(&self) -> bool {
+        self.shared.web_covers.load(Ordering::Acquire)
     }
 
     /// Every command sent since the last call, oldest first.
@@ -388,6 +411,11 @@ mod tests {
         );
         hub.set_filter(SourceFilter::Any);
         assert_eq!(control.filter(), SourceFilter::Any);
+        assert!(!control.web_covers(), "off until the hub is told");
+        hub.set_web_covers(true);
+        assert!(control.web_covers());
+        hub.set_web_covers(false);
+        assert!(!control.web_covers());
     }
 
     #[test]

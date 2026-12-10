@@ -2011,6 +2011,169 @@ mod tests {
         );
     }
 
+    /// The S1C a server's `EntityTrackerEntry` sends right behind a hologram stand's S0E:
+    /// invisible (index 0 bit 5), a shown custom name, and `stand_flags` (index 10: bit 0 small,
+    /// bit 4 marker).
+    fn hologram_stand_metadata(entity_id: i32, stand_flags: i8) -> S2CPlay {
+        S2CPlay::EntityMetadata(s2c::EntityMetadata {
+            entity_id,
+            metadata: vec![
+                mc_protocol::MetadataEntry {
+                    index: 0,
+                    value: mc_protocol::MetadataValue::Byte(0x20),
+                },
+                mc_protocol::MetadataEntry {
+                    index: 2,
+                    value: mc_protocol::MetadataValue::String("Hologram".into()),
+                },
+                mc_protocol::MetadataEntry {
+                    index: 3,
+                    value: mc_protocol::MetadataValue::Byte(1),
+                },
+                mc_protocol::MetadataEntry {
+                    index: 10,
+                    value: mc_protocol::MetadataValue::Byte(stand_flags),
+                },
+            ],
+        })
+    }
+
+    fn set_flags(entity_id: i32, flags: i8) -> S2CPlay {
+        S2CPlay::EntityMetadata(s2c::EntityMetadata {
+            entity_id,
+            metadata: vec![mc_protocol::MetadataEntry {
+                index: 0,
+                value: mc_protocol::MetadataValue::Byte(flags),
+            }],
+        })
+    }
+
+    fn drawn_invisible(state: &ClientState, entity_id: i32) -> bool {
+        state
+            .entities
+            .get(entity_id)
+            .expect("spawned")
+            .render_params(0.0)
+            .entity
+            .invisible
+    }
+
+    /// java: a 1.8.9 server sends a stand's S0E (object type 78) and its S1C in one flush, and the
+    /// client applies both in one frame's `Minecraft.scheduledTasks` drain, before that frame's
+    /// ticks. `RendererLivingEntity.renderModel` asks `isInvisible()` and `doRender` asks
+    /// `isChild()` (a stand's `isSmall()`) off the `DataWatcher` on every frame, so no frame
+    /// shows the body of an invisible stand, marker or not, even before its first tick.
+    #[test]
+    fn invisible_and_marker_stands_draw_no_body_before_their_first_tick() {
+        let mut state = ClientState::new();
+        drain(&mut state, join());
+        state.world.load_empty_chunk(ChunkPos::new(0, 0));
+        // Invisible; invisible marker; invisible small marker.
+        for (id, flags) in [(40, 0x00), (41, 0x10), (42, 0x11)] {
+            drain(&mut state, spawn_object(id, 78, 0, None));
+            drain(&mut state, hologram_stand_metadata(id, flags));
+            assert!(
+                drawn_invisible(&state, id),
+                "stand {id}: no body in a frame before the first tick"
+            );
+            let params = state.entities.get(id).unwrap().render_params(0.0);
+            assert_eq!(params.entity.child, flags & 1 != 0, "stand {id}: small");
+        }
+    }
+
+    /// The same live read for a mob whose watcher rides in its S0F, and for one that turns
+    /// invisible (and visible again) long after its spawn: the frame after the packet already
+    /// follows it, whether or not a tick ran in between.
+    #[test]
+    fn invisibility_reaches_the_frame_at_its_packet_not_at_the_next_tick() {
+        let mut state = ClientState::new();
+        drain(&mut state, join());
+        state.world.load_empty_chunk(ChunkPos::new(0, 0));
+        drain(
+            &mut state,
+            S2CPlay::SpawnMob(s2c::SpawnMob {
+                entity_id: 50,
+                entity_type: 54, // EntityList id: zombie.
+                x: 0,
+                y: 32 * 64,
+                z: 0,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                head_yaw: Angle(0),
+                velocity_x: 0,
+                velocity_y: 0,
+                velocity_z: 0,
+                metadata: vec![mc_protocol::MetadataEntry {
+                    index: 0,
+                    value: mc_protocol::MetadataValue::Byte(0x20),
+                }],
+            }),
+        );
+        assert!(drawn_invisible(&state, 50), "S0F watcher, before any tick");
+
+        spawn_remote_zombie(&mut state, 51);
+        state.entities.tick_interpolation(&mut state.world);
+        assert!(!drawn_invisible(&state, 51));
+        drain(&mut state, set_flags(51, 0x20));
+        assert!(
+            drawn_invisible(&state, 51),
+            "turned invisible: hidden at once"
+        );
+        drain(&mut state, set_flags(51, 0x00));
+        assert!(!drawn_invisible(&state, 51), "visible again at once");
+    }
+
+    /// What does wait for the tick: `EntityArmorStand.onUpdate` copies the six pose rotations off
+    /// the watcher into the fields `ModelArmorStand` reads, so a new pose shows from the next
+    /// tick (the constructor's pose until the first one), while the arms and base-plate flags,
+    /// which `setRotationAngles` reads off the watcher, show from the packet.
+    #[test]
+    fn a_stands_flags_follow_the_packet_and_its_pose_the_tick() {
+        use mc_render::entity::models::object::ArmorStandPose;
+
+        let mut state = ClientState::new();
+        drain(&mut state, join());
+        state.world.load_empty_chunk(ChunkPos::new(0, 0));
+        drain(&mut state, spawn_object(60, 78, 0, None));
+        drain(
+            &mut state,
+            S2CPlay::EntityMetadata(s2c::EntityMetadata {
+                entity_id: 60,
+                metadata: vec![
+                    mc_protocol::MetadataEntry {
+                        index: 10,
+                        value: mc_protocol::MetadataValue::Byte(0x04 | 0x08),
+                    },
+                    mc_protocol::MetadataEntry {
+                        index: 11,
+                        value: mc_protocol::MetadataValue::Rotations(30.0, 0.0, 0.0),
+                    },
+                ],
+            }),
+        );
+        let pose = |state: &ClientState| {
+            state
+                .entities
+                .get(60)
+                .unwrap()
+                .render_params(0.0)
+                .entity
+                .armor_stand
+                .expect("an armour stand's pose")
+        };
+        let before = pose(&state);
+        assert!(before.show_arms && before.no_base_plate, "flags: live");
+        assert_eq!(
+            before.head,
+            ArmorStandPose::default().head,
+            "pose: the constructor's until onUpdate"
+        );
+        state.entities.tick_interpolation(&mut state.world);
+        let after = pose(&state);
+        assert!(after.show_arms && after.no_base_plate);
+        assert_eq!(after.head, [30.0, 0.0, 0.0], "pose: copied by the tick");
+    }
+
     /// F-P1-entity-06-6: remote potion state is an entity-generation concern, so S1D must mutate
     /// the resolved entity while its packet is dispatched. A later S13 and same-id S0F in the
     /// same network batch must construct a clean swing-duration owner.

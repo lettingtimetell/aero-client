@@ -119,8 +119,9 @@ pub struct ParticleSystem {
     /// Reused per-tick buffer for particles spawned by other particles' `onUpdate`.
     spawn_scratch: Vec<Particle>,
     /// The particles mod's per-group amount/size table. `None`
-    /// while the mod is off or changes nothing at the funnel: every spawn path then runs its
-    /// unchanged vanilla branch after this one `Option` test. See [`super::tuning`].
+    /// while it changes nothing at the funnel (its defaults, with the mod on or off): every spawn
+    /// path then runs its unchanged vanilla branch after this one `Option` test. See
+    /// [`super::tuning`].
     tuning: Option<Box<ParticleTuning>>,
     /// The particles mod's "Use particle physics". `true` is
     /// vanilla: particles collide with blocks. `false` moves every particle the way vanilla moves
@@ -224,6 +225,32 @@ impl ParticleSystem {
         Some(self.tuning.as_deref_mut()?.tune(group, burst))
     }
 
+    /// Whether the particles mod hides `group` (amount `0`): a spawn path may then skip all of
+    /// that group's work. One `Option` test without a table.
+    #[must_use]
+    pub fn hides(&self, group: Option<ParticleGroup>) -> bool {
+        match (self.tuning.as_deref(), group) {
+            (Some(tuning), Some(group)) => tuning.hides(group),
+            _ => false,
+        }
+    }
+
+    /// Add a particle of `group` that was built before the particles mod saw it (a firework
+    /// rocket's own sparks and flash: their construction draws from the rocket's random
+    /// stream, which also picks its sounds, so it always runs). Without a table this is
+    /// [`Self::spawn`]; with one, the group thins and sizes it ([`ParticleTuning::keep_built`]).
+    /// Returns whether it was added.
+    pub fn spawn_built(&mut self, world: &World, group: ParticleGroup, mut p: Particle) -> bool {
+        if let Some(tuning) = self.tuning.as_deref_mut() {
+            let Some(size) = tuning.keep_built(group) else {
+                return false;
+            };
+            tuning::scale_render(&mut p, size);
+        }
+        self.spawn(world, p);
+        true
+    }
+
     /// The particles mod's half of one gated spawn attempt: `tuned.copies` particles, each a
     /// fresh `make` from this system's RNG with its render size scaled
     /// ([`tuning::scale_render`]), added through [`Self::spawn_deferred`] so the cap holds. The
@@ -258,7 +285,20 @@ impl ParticleSystem {
         particle_id: i32,
         make: impl FnMut(&mut JavaRandom) -> Option<Particle>,
     ) -> bool {
-        let added = self.spawn_attempt_deferred(world, particle_id, 1, make);
+        let group = ParticleGroup::of_particle_id(particle_id);
+        self.spawn_attempt_as(world, particle_id, group, make)
+    }
+
+    /// [`Self::spawn_attempt`] tuned as `group` rather than as the type's own group (an
+    /// entity's `EXPLOSION_NORMAL` poof is [`ParticleGroup::Poof`]).
+    pub fn spawn_attempt_as(
+        &mut self,
+        world: &World,
+        particle_id: i32,
+        group: Option<ParticleGroup>,
+        make: impl FnMut(&mut JavaRandom) -> Option<Particle>,
+    ) -> bool {
+        let added = self.spawn_attempt_deferred_as(world, particle_id, group, 1, make);
         self.flush_evictions();
         added
     }
@@ -271,10 +311,23 @@ impl ParticleSystem {
         world: &World,
         particle_id: i32,
         burst: usize,
+        make: impl FnMut(&mut JavaRandom) -> Option<Particle>,
+    ) -> bool {
+        let group = ParticleGroup::of_particle_id(particle_id);
+        self.spawn_attempt_deferred_as(world, particle_id, group, burst, make)
+    }
+
+    /// [`Self::spawn_attempt_deferred`] tuned as `group` (see [`Self::spawn_attempt_as`]).
+    pub fn spawn_attempt_deferred_as(
+        &mut self,
+        world: &World,
+        particle_id: i32,
+        group: Option<ParticleGroup>,
+        burst: usize,
         mut make: impl FnMut(&mut JavaRandom) -> Option<Particle>,
     ) -> bool {
         if let Some(tuning) = self.tuning.as_deref_mut() {
-            let tuned = tuning.tune_id(particle_id, burst);
+            let tuned = tuning.tune_id_as(particle_id, group, burst);
             return self.spawn_tuned_deferred(world, tuned, make) > 0;
         }
         let Some(particle) = make(&mut self.rng) else {

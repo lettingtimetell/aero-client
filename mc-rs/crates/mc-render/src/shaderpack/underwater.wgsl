@@ -9,9 +9,10 @@
 //     its view ray through the water and sums the caustic light pattern extruded along the
 //     refracted sun direction (`rg` = shaft light, the texel's distance for the bilateral
 //     upsample).
-//   * `fs_composite`: full resolution, reads the frame so far (`scene_tex`) and the depth buffer,
-//     and writes the underwater look: caustics on surfaces facing the light, depth darkening,
-//     per-channel absorption and in-scatter, the far fade, the water-surface sky, the shafts.
+//   * `fs_composite`: full resolution, reads the frame so far (`scene_tex`), the sky as drawn
+//     before any terrain (`sky_tex`) and the depth buffer, and writes the underwater look:
+//     caustics on surfaces facing the light, depth darkening, per-channel absorption and
+//     in-scatter, the far fade, the water-surface sky, the shafts.
 //
 // Everything happens in linear light: the frame is display-encoded 8-bit (the surface's byte
 // domain), decoded with a 2.2 power and encoded back at the end. Positions are camera-relative
@@ -53,6 +54,8 @@ struct UwParams {
     // xy = the eye relative to the occlusion map's corner (blocks), z = the eye's height,
     // w = 1 when the map is in use.
     occl: vec4<f32>,
+    // x = 1 when `sky_tex` holds this frame's sky as drawn before any terrain.
+    window: vec4<f32>,
 };
 
 @group(1) @binding(0) var<uniform> uw: UwParams;
@@ -63,6 +66,9 @@ struct UwParams {
 @group(1) @binding(5) var shaft_tex: texture_2d<f32>;
 // Per block column around the player: one above the highest block that keeps sunlight out.
 @group(1) @binding(6) var occlusion_tex: texture_2d<u32>;
+// The sky as drawn before any terrain (when `window.x` is 1), for the window in the water
+// surface: whatever stands in front of the sky now leaves no hole in it.
+@group(1) @binding(7) var sky_tex: texture_2d<f32>;
 
 const UW_OCCL_SIZE: i32 = 192;
 
@@ -137,7 +143,8 @@ fn uw_wave_gradient(p: vec2<f32>, t: f32) -> vec2<f32> {
 }
 
 // What the sky looks like through the water surface, along the air-side direction `r`: the real
-// frame where that direction is on screen (and still sky there), vanilla's colours otherwise.
+// sky where that direction is on screen, vanilla's colours otherwise. The real sky is the copy
+// taken before any terrain when there is one; without it, the frame where it is still sky.
 fn uw_sky_through(r: vec3<f32>) -> vec3<f32> {
     let h = clamp(r.y, 0.0, 1.0);
     var col = mix(uw.horizon.rgb, uw.sky.rgb, smoothstep(0.0, 0.5, h));
@@ -149,11 +156,17 @@ fn uw_sky_through(r: vec3<f32>) -> vec3<f32> {
         let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         let border = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
         if (border > 0.0) {
-            let size = vec2<i32>(camera.screen.xy);
-            let px = clamp(vec2<i32>(uv * camera.screen.xy), vec2<i32>(0), size - vec2<i32>(1));
-            if (textureLoad(depth_tex, px, 0) >= 1.0) {
-                let scene = uw_to_linear(textureSampleLevel(scene_tex, lin_samp, uv, 0.0).rgb);
-                col = mix(col, scene, smoothstep(0.0, 0.05, border));
+            let edge = smoothstep(0.0, 0.05, border);
+            if (uw.window.x > 0.5) {
+                let sky = uw_to_linear(textureSampleLevel(sky_tex, lin_samp, uv, 0.0).rgb);
+                col = mix(col, sky, edge);
+            } else {
+                let last = vec2<i32>(camera.screen.xy) - vec2<i32>(1);
+                let px = clamp(vec2<i32>(uv * camera.screen.xy), vec2<i32>(0), last);
+                if (textureLoad(depth_tex, px, 0) >= 1.0) {
+                    let scene = uw_to_linear(textureSampleLevel(scene_tex, lin_samp, uv, 0.0).rgb);
+                    col = mix(col, scene, edge);
+                }
             }
         }
     }
@@ -367,18 +380,71 @@ fn uw_caustics(rel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rd: f32) -> f32 {
     return mix(1.0, c, w);
 }
 
+// The refraction wobble's read of the frame at `p` (pixels) for a pixel at depth `d`: bilinear
+// over the four nearest texels, keeping only geometry no nearer than the pixel, so a foreground
+// edge never smears into what lies behind it and the frame's own sky (vanilla's, which this pass
+// replaces) is never read. `a` is the weight kept: at least a quarter whenever the texel under
+// `p` is kept, as it is one of the four.
+fn uw_wobble_read(p: vec2<f32>, d: f32) -> vec4<f32> {
+    let f = p - 0.5;
+    let base = floor(f);
+    let fr = f - base;
+    let last = vec2<i32>(camera.screen.xy) - vec2<i32>(1);
+    var sum = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let o = vec2<i32>(k & 1, k >> 1u);
+        let q = clamp(vec2<i32>(base) + o, vec2<i32>(0), last);
+        let qd = textureLoad(depth_tex, q, 0);
+        if (qd >= d && qd < 1.0) {
+            let w = select(1.0 - fr.x, fr.x, o.x == 1) * select(1.0 - fr.y, fr.y, o.y == 1);
+            sum = sum + textureLoad(scene_tex, q, 0).rgb * w;
+            wsum = wsum + w;
+        }
+    }
+    return vec4<f32>(sum, wsum);
+}
+
 @fragment
 fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(pos.xy);
     let d = textureLoad(depth_tex, px, 0);
-    let sky = d >= 1.0;
-    let scene = textureLoad(scene_tex, px, 0);
+    var sky = d >= 1.0;
+    var scene = textureLoad(scene_tex, px, 0);
+    // Where a sky pixel looks the sky up: its own centre, unless the wobble moved it.
+    var at = pos.xy;
+    var base = scene.rgb;
+
+    // Refraction wobble (off by default): show the frame a few pixels away, but never something
+    // nearer, so foreground edges do not smear into the background. Where that lands on the sky
+    // the pixel shows the pack's sky from there, as the sky pixel itself does: the frame's own sky
+    // is vanilla's, which this pass replaces everywhere.
+    if (!sky && uw.flags.y > 0.0) {
+        let q = pos.xy / camera.screen.y * 7.0;
+        let ph = uw.caustic.z * UW_TAU;
+        let off = vec2<f32>(
+            sin(q.y * 1.7 + ph * 3.0 + sin(q.x * 1.3 + ph * 2.0)),
+            cos(q.x * 1.9 - ph * 2.0 + sin(q.y * 1.1 - ph * 3.0))
+        ) * uw.flags.y * camera.screen.y / 1080.0;
+        let size = vec2<i32>(camera.screen.xy) - vec2<i32>(1);
+        let p = pos.xy + off;
+        let tp = clamp(vec2<i32>(p), vec2<i32>(0), size);
+        let td = textureLoad(depth_tex, tp, 0);
+        if (td >= 1.0) {
+            sky = true;
+            at = vec2<f32>(tp) + 0.5;
+            scene = vec4<f32>(textureLoad(scene_tex, tp, 0).rgb, scene.a);
+        } else if (td >= d) {
+            let read = uw_wobble_read(p, d);
+            base = read.rgb / max(read.a, 1e-4);
+        }
+    }
 
     var colour: vec3<f32>;
     var v: vec3<f32>;
     var rd: f32;
     if (sky) {
-        let rel = uw_view_to_world(vg_view_position(pos.xy, 1.0));
+        let rel = uw_view_to_world(vg_view_position(at, 1.0));
         v = normalize(rel);
         rd = UW_SKY_DIST;
         if (uw.sky.a > 0.5) {
@@ -393,25 +459,6 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let rel = uw_view_to_world(center);
         rd = length(rel);
         v = rel / max(rd, 1e-4);
-
-        // Refraction wobble (off by default): read the frame a few pixels away, but never from
-        // something nearer, so foreground edges do not smear into the background.
-        var base = scene.rgb;
-        if (uw.flags.y > 0.0) {
-            let q = pos.xy / camera.screen.y * 7.0;
-            let ph = uw.caustic.z * UW_TAU;
-            let off = vec2<f32>(
-                sin(q.y * 1.7 + ph * 3.0 + sin(q.x * 1.3 + ph * 2.0)),
-                cos(q.x * 1.9 - ph * 2.0 + sin(q.y * 1.1 - ph * 3.0))
-            ) * uw.flags.y * camera.screen.y / 1080.0;
-            let size = vec2<i32>(camera.screen.xy) - vec2<i32>(1);
-            let tp = clamp(vec2<i32>(pos.xy + off), vec2<i32>(0), size);
-            let td = textureLoad(depth_tex, tp, 0);
-            if (td >= d) {
-                base = textureSampleLevel(scene_tex, lin_samp, (pos.xy + off) / camera.screen.xy, 0.0)
-                    .rgb;
-            }
-        }
         colour = uw_to_linear(base);
 
         // The normal (four depth loads) only where caustics can show: in range and lit.

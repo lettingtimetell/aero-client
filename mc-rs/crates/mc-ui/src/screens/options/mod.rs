@@ -420,6 +420,9 @@ pub const CHAT_REFRESH_OPTIONS: [OptionId; 5] = [
 pub enum OptionListEvent {
     /// Re-wrap the complete received chat backlog and reset its scroll position.
     RefreshChat,
+    /// Video Settings' "Particle Settings..." button was pressed: open the settings for each
+    /// kind of particle ([`OptionListScreen::with_particle_settings`]).
+    OpenParticleSettings,
 }
 
 /// One control on the two-column option list: either a slider or a cycling button.
@@ -564,7 +567,10 @@ impl OptionList {
 
     /// Lay the rows out for a screen size.
     pub fn init(&mut self, ctx: &ScreenCtx, settings: &GameSettings, lang: &Language) {
-        if let Some(status) = &self.graphics_api {
+        if let Some(status) = &mut self.graphics_api {
+            // Fullscreen and VSync change on this screen (and F11 anywhere): Auto's choice for
+            // the next start follows them.
+            status.refresh_screen_mode(settings);
             self.graphics_api_tooltip = graphics_api::tooltip(settings.graphics_api, status);
         }
         let (w, h) = (ctx.width, ctx.height);
@@ -821,6 +827,9 @@ impl OptionList {
     }
 }
 
+/// The label of Video Settings' button for the per-particle settings.
+const PARTICLE_SETTINGS: &str = "Particle Settings...";
+
 /// The shared host for video's scrolling [`OptionList`] and chat's fixed two-column grid.
 #[derive(Debug)]
 pub struct OptionListScreen {
@@ -838,6 +847,8 @@ pub struct OptionListScreen {
     fixed_done_y_offset: i32,
     /// Video Settings' Restart now, while the Graphics API takes a restart to apply.
     restart: RestartRow,
+    /// Video Settings' "Particle Settings..." beside Done, when the host offers that page.
+    particle_settings: Option<Button>,
 }
 
 /// Video Settings' bottom row while the Graphics API option takes a restart to apply: Done and
@@ -886,6 +897,7 @@ impl OptionListScreen {
             done: Button::new(200, 0, 0, "Done"),
             fixed_done_y_offset: 120,
             restart: RestartRow::new(),
+            particle_settings: None,
         }
     }
 
@@ -902,6 +914,7 @@ impl OptionListScreen {
             done: Button::new(200, 0, 0, "Done"),
             fixed_done_y_offset: 96,
             restart: RestartRow::new(),
+            particle_settings: None,
         }
     }
 
@@ -915,7 +928,18 @@ impl OptionListScreen {
             done: Button::new(200, 0, 0, "Done"),
             fixed_done_y_offset: 120,
             restart: RestartRow::new(),
+            particle_settings: None,
         }
+    }
+
+    /// Video Settings with "Particle Settings..." beside Done, on the bottom row (the two
+    /// 150-wide buttons of vanilla's two-button rows). A press is
+    /// [`OptionListEvent::OpenParticleSettings`] for the host. While a Graphics API restart
+    /// question holds the bottom row, the button is hidden.
+    #[must_use]
+    pub fn with_particle_settings(mut self) -> Self {
+        self.particle_settings = Some(Button::sized(203, 0, 0, 150, 20, PARTICLE_SETTINGS));
+        self
     }
 
     /// Video Settings with the Graphics API option below vanilla's rows (Windows; see
@@ -954,12 +978,9 @@ impl OptionListScreen {
             return Some("Leave and restart Aero Client?".to_owned());
         }
         let status = self.list.graphics_api.as_ref()?;
-        status.restart_needed(settings.graphics_api).then(|| {
-            format!(
-                "Restart to apply the Graphics API ({})",
-                status.runs_on(settings.graphics_api).label()
-            )
-        })
+        status
+            .restart_needed(settings.graphics_api)
+            .then(|| graphics_api::restart_notice(settings.graphics_api, status))
     }
 
     /// Drain host-owned side effects in the order the UI produced them.
@@ -992,6 +1013,15 @@ impl OptionListScreen {
             self.restart.confirming = false;
         }
         self.restart.notice = self.restart_notice(settings);
+        if let Some(particles) = self.particle_settings.as_mut() {
+            let (left, right) = (ctx.width / 2 - 155, ctx.width / 2 + 5);
+            *particles = Button::sized(203, left, done_y, 150, 20, PARTICLE_SETTINGS);
+            particles.visible = !self.restart.shown;
+            if particles.visible {
+                let done = lang.tr("gui.done").to_owned();
+                self.done = Button::sized(200, right, done_y, 150, 20, done);
+            }
+        }
         if !self.restart.shown {
             return;
         }
@@ -1044,6 +1074,14 @@ impl OptionListScreen {
         if self.done.mouse_pressed(x, y) {
             return Action::Back;
         }
+        if self
+            .particle_settings
+            .as_ref()
+            .is_some_and(|button| button.mouse_pressed(x, y))
+        {
+            self.list.events.push(OptionListEvent::OpenParticleSettings);
+            return Action::None;
+        }
         match self.list.mouse_clicked(x, y, settings, lang) {
             // A GUI-scale or unicode-font change invalidates every laid-out screen.
             Some(OptionId::GuiScale | OptionId::ForceUnicodeFont) => Action::Relayout,
@@ -1079,6 +1117,9 @@ impl OptionListScreen {
         lang: &Language,
     ) {
         draw_world_background(d, ctx.width, ctx.height, self.in_world);
+        // Over a running game the rows scroll over the world, as the Options screen's buttons
+        // sit over it, instead of over dirt.
+        self.list.list.see_through = self.in_world;
         self.list.draw(d, font, mouse);
         draw_centered_string(
             d,
@@ -1093,6 +1134,9 @@ impl OptionListScreen {
             draw_centered_string(d, font, notice, ctx.width / 2, 18, NOTICE_COLOR);
         }
         self.done.draw(d, font, mouse.0, mouse.1);
+        if let Some(particles) = self.particle_settings.as_mut() {
+            particles.draw(d, font, mouse.0, mouse.1);
+        }
         if self.restart.shown {
             self.restart.restart.draw(d, font, mouse.0, mouse.1);
             self.restart.cancel.draw(d, font, mouse.0, mouse.1);
@@ -1913,6 +1957,44 @@ mod tests {
         assert_eq!(settings.gui_scale, 1);
     }
 
+    /// Video Settings' View Bobbing button: each press saves and moves ON, OFF, Hand Only and
+    /// round again, the button's label following.
+    #[test]
+    fn the_view_bobbing_button_goes_on_off_hand_only() {
+        use mc_render::settings::ViewBobbing;
+        let mut s = OptionListScreen::video(false);
+        let mut settings = GameSettings::default();
+        let mut l = lang();
+        l.insert("options.viewBobbing", "View Bobbing");
+        l.insert("options.on", "ON");
+        l.insert("options.off", "OFF");
+        s.init(&ctx(), &settings, &l);
+        let idx = VIDEO_OPTIONS
+            .iter()
+            .position(|o| *o == OptionId::ViewBobbing)
+            .unwrap();
+        let button = |s: &OptionListScreen| {
+            let OptionRow::Button(_, b) = &s.list.rows[idx] else {
+                panic!("View Bobbing is a button")
+            };
+            b.clone()
+        };
+        let (x, y) = (button(&s).rect.x + 1, button(&s).rect.y + 1);
+        assert_eq!(button(&s).text, "View Bobbing: ON");
+        for (mode, label) in [
+            (ViewBobbing::Off, "View Bobbing: OFF"),
+            (ViewBobbing::HandOnly, "View Bobbing: Hand Only"),
+            (ViewBobbing::On, "View Bobbing: ON"),
+        ] {
+            assert_eq!(
+                s.mouse_clicked(x, y, 0, &mut settings, &l),
+                Action::SaveSettings
+            );
+            assert_eq!(settings.view_bobbing_mode(), mode);
+            assert_eq!(button(&s).text, label);
+        }
+    }
+
     /// java: `GuiVideoSettings.actionPerformed` id 200 is `saveOptions()` **then**
     /// `displayGuiScreen(parentGuiScreen)` — the screen leaves. Every value change on the way
     /// there has already asked for a save of its own.
@@ -2027,6 +2109,42 @@ mod tests {
         assert!(s.list.rows.len() == 16);
     }
 
+    /// Over a world the rows scroll over the game, as the Options screen's buttons sit over it:
+    /// no dirt anywhere, and a row scrolled half out of the viewport is cut at its edge instead
+    /// of being hidden under a band. At the title screen the dirt stays.
+    #[test]
+    fn over_a_world_the_rows_are_see_through_and_cut_at_the_viewport() {
+        use crate::widget::test_support::{dirt_batches, vertices_above};
+        let settings = GameSettings::default();
+        let l = lang();
+        let short = ScreenCtx::new(ScaledResolution::new(854, 240, 1, false), 0.0);
+        let mut font = uniform_font();
+
+        let mut title = OptionListScreen::video(false);
+        title.init(&short, &settings, &l);
+        let mut d = DrawList::new();
+        title.draw(&mut d, &mut font, &short, (0, 0), &l);
+        assert!(dirt_batches(&d) > 0, "the title screen keeps its dirt");
+
+        let mut s = OptionListScreen::video(true);
+        s.init(&short, &settings, &l);
+        let mut unscrolled = DrawList::new();
+        s.draw(&mut unscrolled, &mut font, &short, (0, 0), &l);
+        // Half a row: the first row now straddles the viewport's top.
+        s.list.mouse_wheel(-1.0, &settings, &l);
+        assert_eq!(s.list.list.scroll_pixels(), 12);
+        let mut d = DrawList::new();
+        s.draw(&mut d, &mut font, &short, (0, 0), &l);
+        assert_eq!(dirt_batches(&d), 0, "no dirt over the world");
+        assert_eq!(d.clip_y(), None, "the cut ends with the list");
+        let top = s.list.list.top;
+        assert_eq!(
+            vertices_above(&d, top),
+            vertices_above(&unscrolled, top),
+            "nothing of the rows above the viewport"
+        );
+    }
+
 
     /// Left/Right step the options screen's FOV slider one degree (Shift: ten) and ask for a
     /// save; other keys do nothing.
@@ -2097,18 +2215,88 @@ mod tests {
 
     // ---- the Graphics API option (Video Settings, Windows) ----------------------------------
 
-    /// A session on Vulkan, on an NVIDIA GPU (Auto is Vulkan there, and recommended).
+    /// A session on Vulkan, on an NVIDIA GPU, started in a window (Auto is Vulkan there, and
+    /// recommended).
     fn vulkan_session() -> graphics_api::GraphicsApiStatus {
-        let recommended =
-            mc_render::context::recommended_api(mc_render::context::NVIDIA_VENDOR_ID, true);
+        use mc_render::context::{recommended_api, AutoByStart, NVIDIA_VENDOR_ID};
         graphics_api::GraphicsApiStatus {
             active: wgpu::Backend::Vulkan,
             adapter: "Test GPU".to_owned(),
-            auto_choice: mc_render::context::BackendOverride::Vulkan,
-            recommended,
+            auto_by_start: AutoByStart::for_vendor(NVIDIA_VENDOR_ID, true),
+            recommended: recommended_api(NVIDIA_VENDOR_ID, true),
             env: None,
             fell_back_from: None,
+            borderless_without_vsync: false,
+            exclusive_fullscreen: false,
+            now_borderless_without_vsync: false,
         }
+    }
+
+    /// The row of `option`'s button.
+    fn option_button(s: &OptionListScreen, option: OptionId) -> Button {
+        s.list
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                OptionRow::Button(id, button) if *id == option => Some(button.clone()),
+                _ => None,
+            })
+            .expect("the option's row")
+    }
+
+    /// No question pops up for Fullscreen (F11) or VSync, but on NVIDIA with Auto Video Settings
+    /// follows them: in borderless fullscreen without VSync a session on Vulkan is offered Restart
+    /// now, with why; VSync on, or a window again, takes it back.
+    #[test]
+    fn fullscreen_and_vsync_move_autos_choice_and_the_restart_row_follows() {
+        let mut settings = GameSettings::default();
+        let mut s = OptionListScreen::video(false).with_graphics_api(vulkan_session());
+        s.init(&ctx(), &settings, &lang());
+        assert!(!s.restart.shown);
+
+        let fullscreen = option_button(&s, OptionId::Fullscreen);
+        assert_eq!(
+            click(&mut s, &fullscreen, &mut settings),
+            Action::SaveSettings
+        );
+        assert!(settings.fullscreen);
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(
+            graphics_api_button(&s).text,
+            "Graphics API: Auto (DirectX 12)"
+        );
+        assert!(s.restart.shown);
+        assert_eq!(
+            s.restart_notice(&settings).as_deref(),
+            Some("Borderless fullscreen is quicker on DirectX 12: restart to switch")
+        );
+        assert_eq!(s.restart.restart.text, "Restart now");
+
+        let vsync = option_button(&s, OptionId::Vsync);
+        click(&mut s, &vsync, &mut settings);
+        assert!(settings.enable_vsync);
+        s.init(&ctx(), &settings, &lang());
+        assert_eq!(graphics_api_button(&s).text, "Graphics API: Auto (Vulkan)");
+        assert!(!s.restart.shown, "with VSync Auto keeps Vulkan");
+
+        let vsync = option_button(&s, OptionId::Vsync);
+        click(&mut s, &vsync, &mut settings);
+        s.init(&ctx(), &settings, &lang());
+        assert!(s.restart.shown);
+        let fullscreen = option_button(&s, OptionId::Fullscreen);
+        click(&mut s, &fullscreen, &mut settings);
+        s.init(&ctx(), &settings, &lang());
+        assert!(!settings.fullscreen);
+        assert!(!s.restart.shown, "a window again: Vulkan");
+        assert!(s.restart_notice(&settings).is_none());
+
+        // Real fullscreen (Borderless Fullscreen off when the screen opened): Vulkan too.
+        let mut exclusive = vulkan_session();
+        exclusive.exclusive_fullscreen = true;
+        let mut s = OptionListScreen::video(false).with_graphics_api(exclusive);
+        settings.fullscreen = true;
+        s.init(&ctx(), &settings, &lang());
+        assert!(!s.restart.shown);
     }
 
     /// The Graphics API row's button.
@@ -2141,6 +2329,42 @@ mod tests {
         assert_eq!(button.text, "Graphics API: Auto (Vulkan)");
         assert!(s.restart_notice(&settings).is_none());
         assert_eq!(s.done.rect.width, 200, "vanilla's Done while nothing waits");
+    }
+
+    /// "Particle Settings..." shares the bottom row with Done, as vanilla's two-button rows do;
+    /// a press asks the host to open the particle settings. While a Graphics API restart
+    /// question holds that row, the button is hidden and a click there is Done's.
+    #[test]
+    fn particle_settings_share_the_bottom_row_with_done() {
+        let mut settings = GameSettings::default();
+        let mut s = OptionListScreen::video(false)
+            .with_graphics_api(vulkan_session())
+            .with_particle_settings();
+        s.init(&ctx(), &settings, &lang());
+        let particles = s.particle_settings.clone().expect("the button");
+        assert!(particles.visible);
+        assert_eq!(particles.text, "Particle Settings...");
+        assert_eq!(
+            (particles.rect.x, particles.rect.width),
+            (854 / 2 - 155, 150)
+        );
+        assert_eq!((s.done.rect.x, s.done.rect.width), (854 / 2 + 5, 150));
+        assert_eq!(particles.rect.y, s.done.rect.y);
+        assert_eq!(click(&mut s, &particles, &mut settings), Action::None);
+        assert_eq!(s.take_events(), vec![OptionListEvent::OpenParticleSettings]);
+
+        // A Graphics API change (Auto, then Vulkan, which runs, then DirectX 12): Done and
+        // Restart now take the row.
+        for _ in 0..2 {
+            let api = graphics_api_button(&s);
+            assert_eq!(click(&mut s, &api, &mut settings), Action::SaveSettings);
+            s.init(&ctx(), &settings, &lang());
+        }
+        assert!(s.restart.shown);
+        let hidden = s.particle_settings.clone().expect("the button");
+        assert!(!hidden.visible);
+        assert_eq!(click(&mut s, &hidden, &mut settings), Action::Back);
+        assert!(s.take_events().is_empty());
     }
 
     /// Choosing another API than the session's offers Restart now beside Done, with "Restart to

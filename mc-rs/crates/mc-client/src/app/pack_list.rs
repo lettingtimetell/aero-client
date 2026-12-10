@@ -907,6 +907,32 @@ mod tests {
         );
     }
 
+    /// A `pack.mcmeta` saved by a Windows editor (a UTF-8 byte order mark, CRLF line ends, raw
+    /// section signs), in a folder whose name has formatting codes and in a zip: vanilla's
+    /// lenient Gson reads both, so both are listed with their description.
+    #[test]
+    fn packs_whose_metadata_starts_with_a_byte_order_mark_are_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config(dir.path());
+        let metadata = "\u{feff}{\r\n  \"pack\": {\r\n    \"pack_format\": 1,\r\n    \"description\": \"\u{a7}7Bom \u{a7}fpack\"\r\n  }\r\n}\r\n";
+        let folder = "\u{a7}9\u{a7}lBom \u{a7}b\u{a7}l1k";
+        let zip = "\u{a7}5Bom zip.zip";
+        let packs = &config.resource_pack_dir;
+        folder_pack(&packs.join(folder), metadata, None);
+        zip_pack(&packs.join(zip), &[("pack.mcmeta", metadata.as_bytes())]);
+        let list = ready_list(&config);
+        let rows = list.entries(|_| false);
+        for name in [folder, zip] {
+            let row = rows
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("{name:?} is listed: {rows:?}"));
+            assert_eq!(row.description, "\u{a7}7Bom \u{a7}fpack\u{a7}r");
+            assert_eq!(row.pack_format, Some(1));
+            assert!(row.compatible);
+        }
+    }
+
     /// A second visit with nothing changed reads nothing and is ready at once; a changed zip, an
     /// edited folder pack's metadata, a new pack and a removed one are all noticed, and only the
     /// changed ones are read again.

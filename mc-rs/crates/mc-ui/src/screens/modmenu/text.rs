@@ -1,6 +1,7 @@
 //! The menu's text: Segoe UI from `C:\Windows\Fonts`, rasterised with `ab_glyph` into a glyph
 //! atlas at the exact pixel size each style needs, or the Minecraft font when the TTFs are
-//! missing.
+//! missing. Other systems use a sans-serif face of their own (`system_font`), drawn at
+//! a size that keeps Segoe UI's widths.
 //!
 //! Glyphs are rasterised on first use and cached by `(weight, size, glyph)`; the atlas is
 //! re-uploaded only when it gained glyphs ([`MenuText::take_upload`]). The font files are read
@@ -91,15 +92,41 @@ impl TextStyle {
     }
 }
 
-type Faces = Option<Arc<[FontArc; 3]>>;
+/// The menu's TrueType faces: Segoe UI on Windows, the system's sans-serif face elsewhere
+/// (`system_font`).
+pub struct UiFaces {
+    /// Regular, semibold and bold, in [`Weight`] order.
+    pub fonts: [FontArc; 3],
+    /// Every size is drawn this many times as large: exactly 1 for Segoe UI, below 1 for a face
+    /// wider than it, so that text keeps the widths the menus were laid out with.
+    pub size_factor: f32,
+}
+
+impl std::fmt::Debug for UiFaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiFaces")
+            .field("size_factor", &self.size_factor)
+            .finish_non_exhaustive()
+    }
+}
+
+type Faces = Option<Arc<UiFaces>>;
 
 static FACES: OnceLock<Faces> = OnceLock::new();
 
+#[cfg(windows)]
 fn fonts_dir() -> std::path::PathBuf {
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     std::path::PathBuf::from(windir).join("Fonts")
 }
 
+#[cfg(not(windows))]
+fn load_faces() -> Faces {
+    let (fonts, size_factor) = super::system_font::load_system_faces()?;
+    Some(Arc::new(UiFaces { fonts, size_factor }))
+}
+
+#[cfg(windows)]
 fn load_faces() -> Faces {
     let dir = fonts_dir();
     let read = |name: &str| {
@@ -118,14 +145,24 @@ fn load_faces() -> Faces {
     let regular = read("segoeui.ttf")?;
     let semibold = read("seguisb.ttf").unwrap_or_else(|| regular.clone());
     let bold = read("segoeuib.ttf").unwrap_or_else(|| semibold.clone());
-    Some(Arc::new([regular, semibold, bold]))
+    Some(Arc::new(UiFaces {
+        fonts: [regular, semibold, bold],
+        size_factor: 1.0,
+    }))
 }
 
 fn faces() -> Faces {
     FACES.get_or_init(load_faces).clone()
 }
 
-/// Read the Segoe UI files on a background thread so the first menu open is instant.
+/// The menu's TrueType faces, read once per process (`None`: the menus use the Minecraft font).
+/// For other CPU-drawn text that should look like the menus' (the video export's panel).
+#[must_use]
+pub fn ui_faces() -> Option<Arc<UiFaces>> {
+    faces()
+}
+
+/// Read the menu's font files on a background thread so the first menu open is instant.
 pub fn prewarm() {
     if FACES.get().is_none() {
         let _ = std::thread::Builder::new()
@@ -181,13 +218,14 @@ impl Default for MenuText {
 }
 
 impl MenuText {
-    /// Segoe UI if the system has it, else the Minecraft font.
+    /// Segoe UI if the system has it (elsewhere its own sans-serif face), else the Minecraft
+    /// font.
     #[must_use]
     pub fn load() -> MenuText {
         MenuText::with_faces(faces())
     }
 
-    /// Always the Minecraft font (tests, and machines without Segoe UI).
+    /// Always the Minecraft font (tests, and machines without a usable face).
     #[must_use]
     pub fn minecraft_only() -> MenuText {
         MenuText::with_faces(None)
@@ -205,7 +243,8 @@ impl MenuText {
         }
     }
 
-    /// Whether Segoe UI is in use.
+    /// Whether a TrueType face is in use: Segoe UI, or the system's own sans-serif face where
+    /// there is no Segoe UI. `false`: the Minecraft font.
     #[must_use]
     pub fn is_segoe(&self) -> bool {
         self.faces.is_some()
@@ -220,7 +259,7 @@ impl MenuText {
         let Some(faces) = &self.faces else {
             return true;
         };
-        let face = &faces[Weight::Regular.index()];
+        let face = &faces.fonts[Weight::Regular.index()];
         text.chars()
             .all(|c| c.is_whitespace() || c.is_control() || face.glyph_id(c).0 != 0)
     }
@@ -253,8 +292,8 @@ impl MenuText {
     pub fn metrics(&self, style: TextStyle) -> (f32, f32) {
         match &self.faces {
             Some(faces) => {
-                let font = &faces[style.weight.index()];
-                let scaled = font.as_scaled(Self::scale_for(font, style.size));
+                let font = &faces.fonts[style.weight.index()];
+                let scaled = font.as_scaled(Self::scale_for(font, style.size * faces.size_factor));
                 (scaled.ascent(), scaled.ascent() - scaled.descent())
             }
             None => {
@@ -280,8 +319,8 @@ impl MenuText {
                 mc.string_width(text) as f32 * k + tracking
             };
         };
-        let font = &faces[style.weight.index()];
-        let scaled = font.as_scaled(Self::scale_for(font, style.size));
+        let font = &faces.fonts[style.weight.index()];
+        let scaled = font.as_scaled(Self::scale_for(font, style.size * faces.size_factor));
         let mut width = 0.0;
         let mut previous: Option<GlyphId> = None;
         for c in text.chars() {
@@ -435,8 +474,8 @@ impl MenuText {
         let Some(faces) = self.faces.clone() else {
             return draw_minecraft(painter, mc, text, x, top, style, color);
         };
-        let font = &faces[style.weight.index()];
-        let scaled = font.as_scaled(Self::scale_for(font, style.size));
+        let font = &faces.fonts[style.weight.index()];
+        let scaled = font.as_scaled(Self::scale_for(font, style.size * faces.size_factor));
         let baseline = (top + scaled.ascent()).round();
         let texture = atlas_key();
         let mut pen = x;
@@ -451,7 +490,7 @@ impl MenuText {
             if let Some(p) = previous {
                 pen += scaled.kern(p, id);
             }
-            if let Some(slot) = self.glyph(font, style.weight, style.size, id) {
+            if let Some(slot) = self.glyph(font, style.weight, style.size * faces.size_factor, id) {
                 if slot.size[0] > 0.0 {
                     let gx = pen.round() + slot.offset[0];
                     let gy = baseline + slot.offset[1];

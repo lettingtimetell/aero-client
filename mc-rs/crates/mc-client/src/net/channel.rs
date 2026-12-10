@@ -228,6 +228,15 @@ pub enum ToNet {
     SendV5(C2SPlay5),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: while `Some`, every packet [`NetHandle::send`] queues on this thread is also
+    /// copied here. A watched replay sends nothing, so this is how a test sees what a re-run
+    /// tick would have sent.
+    pub(crate) static SENT_TAP: std::cell::RefCell<Option<Vec<C2SPlay>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where a handle's inbound messages come from.
 ///
 /// Two producers satisfy the same contract from the game loop's side. [`Inbound::Live`] is the
@@ -491,6 +500,12 @@ impl NetHandle {
     /// [`ClientError::NotConnected`] once the task has exited. Note that this is *not* an
     /// acknowledgement of delivery: the packet is queued, not yet on the wire.
     pub fn send(&self, packet: C2SPlay) -> Result<(), ClientError> {
+        #[cfg(test)]
+        SENT_TAP.with(|tap| {
+            if let Some(tap) = tap.borrow_mut().as_mut() {
+                tap.push(packet.clone());
+            }
+        });
         self.outbound
             .send(ToNet::Send(packet))
             .map_err(|_| ClientError::NotConnected)

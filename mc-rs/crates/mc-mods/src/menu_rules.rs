@@ -664,6 +664,11 @@ pub static RULES: &[OptionRule] = &[
         Cond::On("background"),
         NEEDS_BACKGROUND,
     ),
+    // Particles: the list and particle physics work with the mod off; its switch
+    // turns on the PvP extras, so these three wait for it.
+    dim("particles", "always_crit", Cond::ModOn, NEEDS_MOD_ON),
+    dim("particles", "always_sharp", Cond::ModOn, NEEDS_MOD_ON),
+    dim("particles", "hide_own_swirls", Cond::ModOn, NEEDS_MOD_ON),
 ];
 
 /// The two Bed Wars mods' ids, short for the rows above.
@@ -1031,6 +1036,13 @@ pub static GROUPS: &[OptionGroup] = &[
             "export_tracks",
         ],
     ),
+    // Particles: what its switch turns on, under a heading of its own (the rest
+    // of its settings work with the mod off).
+    group(
+        "particles",
+        "PvP extras",
+        &["always_crit", "always_sharp", "hide_own_swirls"],
+    ),
     // Particles: "Use particle physics"under its own heading, Performance: skipping
     // particle collisions is a performance switch.
     group("particles", "Performance", &["particle_physics"]),
@@ -1044,7 +1056,8 @@ pub static GROUPS: &[OptionGroup] = &[
             crate::mods::chat::UNICODE_SYMBOLS,
         ],
     ),
-    //  Aero Title Screen: "Check for updates" under its own heading, after Main menu and Logo.
+    //  Aero Title Screen: "Check automatically" under its own heading, after Main menu and Logo
+    // (its "Check now" button is a row of the client's, at the end of the section).
     group("aero_title", "Updates", &["check_for_updates"]),
     group("aero_title", "Accounts", &["accounts"]),
     // Build Height: what is darkened, then the height for unknown maps.
@@ -1104,6 +1117,13 @@ pub static ALWAYS_APPLY: &[(&str, &str)] = &[
     // listed too; the mod is always on now, `settings::ALWAYS_ON`, so none of its settings waits
     // for it.)
     ("fog", crate::mods::fog::CLEAR_LIQUIDS),
+    // Particles: the list of particles (the picker, its sliders and the table
+    // behind the "All particles" rows) and particle physics; the switch adds the PvP extras.
+    ("particles", "group"),
+    ("particles", "amount"),
+    ("particles", "size"),
+    ("particles", "table"),
+    ("particles", crate::mods::particles::PHYSICS),
 ];
 
 /// Whether option `option_id` of `mod_id` works while the mod is off ([`ALWAYS_APPLY`]).
@@ -1112,6 +1132,43 @@ pub fn applies_while_off(mod_id: &str, option_id: &str) -> bool {
     ALWAYS_APPLY
         .iter()
         .any(|(m, o)| *m == mod_id && *o == option_id)
+}
+
+/// A mod's own note for the settings window while it is off, as `(mod id, note)`, in place of
+/// the one [`off_note`] works out: for a mod whose switch does something the generic note
+/// would get wrong.
+pub static OFF_NOTES: &[(&str, &str)] = &[
+    // Most of the Particles settings work with the mod off.
+    (
+        "particles",
+        "Off: the amounts, sizes and particle physics still apply. Turning it on adds the PvP \
+         extras below, and crits and sharpness above 100% on hits you land.",
+    ),
+];
+
+/// The note under a switched-off mod's description in the settings window, about which of its
+/// settings wait for the switch: its own from [`OFF_NOTES`], or one worked out from
+/// [`ALWAYS_APPLY`]. `None` when it has no visible setting, or every one works with the mod off.
+#[must_use]
+pub fn off_note(descriptor: &ModDescriptor) -> Option<&'static str> {
+    if let Some((_, note)) = OFF_NOTES.iter().find(|(id, _)| *id == descriptor.id) {
+        return Some(note);
+    }
+    let (count, while_off) = descriptor
+        .options
+        .iter()
+        .filter(|option| option.kind.is_visible())
+        .fold((0, 0), |(count, while_off), option| {
+            let always = applies_while_off(descriptor.id, option.id);
+            (count + 1, while_off + usize::from(always))
+        });
+    match (count, while_off) {
+        (1.., 0) => Some("Off: these settings apply when you turn it on."),
+        (count, while_off) if while_off < count => {
+            Some("Off: most of these settings apply only when you turn it on.")
+        }
+        _ => None,
+    }
 }
 
 /// The rules about one mod's settings.
@@ -1175,6 +1232,7 @@ const NEEDS_STATUS_TEXT: &str = "Needs Show status text on";
 const NEEDS_SCOREBOARD: &str = "Needs Hide scoreboard off";
 const NEEDS_BOSS_BAR: &str = "Needs Hide boss bar off";
 const NEEDS_TITLES: &str = "Needs Hide titles off";
+const NEEDS_MOD_ON: &str = "Needs the mod on";
 
 // ---- what a setting looks like right now -------------------------------------------------------
 
@@ -1757,10 +1815,98 @@ mod tests {
                 edits: vec![index("amount"), index("size")],
             }
         );
+        // Then what the switch turns on, under its own heading, and particle physics.
+        let blocks: Vec<(Heading, &[LayoutRow])> = particles
+            .blocks
+            .iter()
+            .map(|block| (block.heading, block.rows.as_slice()))
+            .collect();
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!(blocks[0].0, Heading::Top);
+        assert_eq!(blocks[0].1.len(), 1, "only the tabs on top");
         assert_eq!(
-            particles.blocks[0].rows[1],
-            LayoutRow::Option(index("always_crit"))
+            blocks[1],
+            (
+                Heading::Named("PvP extras"),
+                &[
+                    LayoutRow::Option(index("always_crit")),
+                    LayoutRow::Option(index("always_sharp")),
+                    LayoutRow::Option(index("hide_own_swirls")),
+                ][..]
+            )
         );
+        assert_eq!(
+            blocks[2],
+            (
+                Heading::Named("Performance"),
+                &[LayoutRow::Option(index(crate::mods::particles::PHYSICS))][..]
+            )
+        );
+    }
+
+    /// Particles: the list and particle physics work with the mod off, so the window never says
+    /// they wait for it. What the switch turns on (the PvP extras) sits under its own heading
+    /// and is dimmed while the mod is off, and the note says plainly what the switch adds.
+    #[test]
+    fn particles_say_what_their_switch_adds() {
+        use crate::mods::particles::PHYSICS;
+        let d = descriptor("particles");
+        let extras = ["always_crit", "always_sharp", "hide_own_swirls"];
+        let list = ["group", "amount", "size", PHYSICS];
+        for id in list.iter().chain(&["table"]) {
+            assert!(applies_while_off("particles", id), "{id}");
+        }
+        let mut settings = ModSettings::new();
+        assert!(!settings.enabled("particles"), "off by default");
+        let state = |s: &ModSettings, o: &str| option_state_by_id(s, "particles", o);
+        let mut reason = String::new();
+        for id in extras {
+            assert!(!applies_while_off("particles", id), "{id}");
+            let OptionState::Dimmed(rule) = state(&settings, id) else {
+                panic!("{id}: dimmed while the mod is off");
+            };
+            rule.reason(d, &mut reason);
+            assert_eq!(reason, "Needs the mod on", "{id}");
+        }
+        for id in list {
+            assert_eq!(state(&settings, id), OptionState::Shown, "{id}");
+        }
+        let note = off_note(d).expect("a note while the mod is off");
+        assert!(!note.contains("when you turn it on"), "{note}");
+        for says in [
+            "amounts, sizes and particle physics still apply",
+            "PvP extras",
+            "crits and sharpness above 100% on hits you land",
+        ] {
+            assert!(note.contains(says), "{note:?} lacks {says:?}");
+        }
+        settings.set_enabled("particles", true);
+        for id in extras.iter().chain(&list) {
+            assert_eq!(
+                state(&settings, id),
+                OptionState::Shown,
+                "{id} with the mod on"
+            );
+        }
+        // The other mods keep the notes their settings give them.
+        assert_eq!(
+            off_note(descriptor("chat")),
+            Some("Off: most of these settings apply only when you turn it on.")
+        );
+        assert_eq!(
+            off_note(descriptor("fps")),
+            Some("Off: these settings apply when you turn it on.")
+        );
+        // The descriptions agree: only the crits' and sharpness' extra emitters need the mod.
+        let amount = d.option("amount").expect("amount").description;
+        assert!(
+            amount.contains(
+                "Crits and sharpness above 100% are extra emitters on hits you land, with the \
+                 mod on."
+            ),
+            "{amount}"
+        );
+        assert!(!d.description.contains("turn it on"), "{}", d.description);
     }
 
     #[test]

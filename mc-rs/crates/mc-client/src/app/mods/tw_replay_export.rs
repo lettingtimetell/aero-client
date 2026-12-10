@@ -1661,7 +1661,8 @@ impl Client {
                 advance(harness, None);
                 if offset > 0 {
                     let base = self.replay_view_range().0;
-                    self.replay_seek(base + offset);
+                    // Pictures of what playing from the start shows.
+                    self.replay_seek_exact(base + offset);
                 }
             }
             1 if frames >= 120 && settled => {

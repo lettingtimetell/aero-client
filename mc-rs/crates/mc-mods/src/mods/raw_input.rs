@@ -4,15 +4,19 @@
 //! `category` line must name the mod's home in `crate::menu_layout`, which decides where the
 //! menu lists it (a test keeps the two in step).
 //!
-//! **ON by default**: ON is exactly what mc-rs always did (`WM_INPUT` device counts through winit's
-//! `DeviceEvent::MouseMotion`). OFF switches the look to vanilla LWJGL 2's path: OS pointer
-//! positions, re-centred right after the event pump whenever the pointer moved
+//! **OFF by default**: OFF is vanilla LWJGL 2's
+//! path, OS pointer positions re-centred right after the event pump whenever the pointer moved
 //! (`mc_render`'s `poll_pointer_look`), so Windows' pointer speed and "Enhance pointer
-//! precision" apply. ON ignores both by design, which no vanilla setting does: the
-//! description says so. The switch reaches the shell through
+//! precision" apply as in vanilla 1.8.9 and 1.7.10. ON reads the device counts instead
+//! (`WM_INPUT` through winit's `DeviceEvent::MouseMotion`) and ignores both, which no vanilla
+//! setting does: the description says so.
+//!
+//! Earlier builds started ON. Every save writes every mod's switch, so a saved settings file
+//! keeps the one it holds; only a first start, or a file without this entry, takes OFF
+//! (`tests/raw_input_default.rs`). The switch reaches the shell through
 //! `mc_render::InputState::set_os_pointer_look` (`m3_controls.rs`). On Wayland, which lets no
-//! program move the pointer, OFF cannot work and the look stays on the device counts
-//! (`mc_render::WindowSystem::moves_pointer`); the mod menu says so there.
+//! program move the pointer, OFF cannot work and the look stays on the device counts whatever
+//! the switch says (`mc_render::WindowSystem::moves_pointer`); the mod menu says so there.
 
 use crate::category::Category;
 use crate::descriptor::ModDescriptor;
@@ -37,7 +41,7 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     name: "Raw Mouse Input",
     category: Category::Controls,
     description: DESCRIPTION,
-    default_enabled: true,
+    default_enabled: false,
     options: &[],
     hud_elements: &[],
 };

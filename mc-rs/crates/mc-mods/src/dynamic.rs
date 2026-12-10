@@ -112,12 +112,26 @@ pub struct DynamicRow {
 pub struct DynamicRows {
     rows: Vec<DynamicRow>,
     len: usize,
+    title: Option<&'static str>,
 }
 
 impl DynamicRows {
-    /// Start this frame's rows (keeps every row's allocations for reuse).
+    /// Start this frame's rows (keeps every row's allocations for reuse). Clears the title.
     pub fn begin(&mut self) {
         self.len = 0;
+        self.title = None;
+    }
+
+    /// A heading the menu draws above this frame's rows (a list of its own, not part of the
+    /// settings group above it).
+    pub fn set_title(&mut self, title: &'static str) {
+        self.title = Some(title);
+    }
+
+    /// This frame's heading, if any.
+    #[must_use]
+    pub fn title(&self) -> Option<&'static str> {
+        self.title
     }
 
     /// Append a row and return it, reset to defaults with `key` set. Reuses an old row's
@@ -181,6 +195,12 @@ mod tests {
         assert_eq!(rows.rows()[0].label.as_ptr(), label_ptr, "same allocation");
         assert_eq!(rows.rows().len(), 1);
         assert_eq!(rows.rows()[0].key, 9);
+
+        // A title lasts for the frame it was set in.
+        rows.set_title("All particles");
+        assert_eq!(rows.title(), Some("All particles"));
+        rows.begin();
+        assert_eq!(rows.title(), None);
     }
 
     #[test]

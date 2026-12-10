@@ -206,7 +206,7 @@ mod tests {
         );
         let vignette = atmosphere
             + driver[atmosphere..]
-                .find("phase.set_vignette_brightness(vignette_brightness);")
+                .find("phase.set_vignette_brightness_at(vignette_brightness, vignette_clock_ms);")
                 .unwrap();
         let vignette_hook = driver.find("self.mod_vignette(phase);").unwrap();
         assert!(vignette < vignette_hook);

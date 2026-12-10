@@ -41,6 +41,13 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Whether `bytes` start like a cover [`decode_cover`] reads: a JPEG or a PNG.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub(crate) fn is_cover_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(JPEG_SIGNATURE) || bytes.starts_with(PNG_SIGNATURE)
+}
+
 /// Decodes a JPEG or PNG cover (recognised by its signature, not by a declared content type) and
 /// shrinks it to fit `MAX_SIDE`. `None` for anything else, for corrupt data, and for oversized
 /// images. Never panics on bad input.

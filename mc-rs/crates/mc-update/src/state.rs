@@ -25,6 +25,10 @@ static STATE_LOCK: Mutex<()> = Mutex::new(());
 pub struct UpdateState {
     /// When GitHub was last asked (Unix seconds).
     pub last_check_unix: Option<u64>,
+    /// When GitHub last answered that this address asks too often (Unix seconds): no check,
+    /// automatic or asked for, until the check interval has passed since. The next answer
+    /// clears it.
+    pub rate_limited_unix: Option<u64>,
     /// The newest release the last check found (newer than the build that checked).
     pub known_release: Option<ReleaseInfo>,
     /// The version the player said "Later" to: not offered again.
@@ -178,6 +182,7 @@ mod tests {
         assert_eq!(UpdateState::load(&path), UpdateState::default(), "none yet");
         let state = UpdateState {
             last_check_unix: Some(1_800_000_000),
+            rate_limited_unix: Some(1_800_000_000),
             dismissed_version: Some("0.2.0".to_owned()),
             bad_versions: vec!["0.1.5".to_owned()],
             staged: Some(StagedUpdate {
@@ -212,5 +217,7 @@ mod tests {
         // Unknown fields from a newer build are ignored, known ones kept.
         std::fs::write(&path, br#"{"last_check_unix": 5, "from_the_future": true}"#).unwrap();
         assert_eq!(UpdateState::load(&path).last_check_unix, Some(5));
+        // A file from before the rate limit had its own field loads without one.
+        assert_eq!(UpdateState::load(&path).rate_limited_unix, None);
     }
 }

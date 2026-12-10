@@ -357,8 +357,8 @@ fn skywars_pictures() {
     let Some(mut rig) = Rig::new(WIDTH, HEIGHT) else {
         return;
     };
-    // Vanilla's HUD vignette eases 1% toward its target on every rendered frame, so two frames
-    // of one pose never match at the edges; the Vignette mod off removes it (the pack never
+    // The HUD vignette eases toward its target by time (vanilla's 1% a frame at 60 FPS), so two
+    // frames of one pose never match at the edges; the Vignette mod off removes it (the pack never
     // touches it either way). What still differs is the glint, which follows the wall clock.
     rig.settings(|s| s.set_enabled("vignette", false));
     for _ in 0..SETTLE_TICKS {

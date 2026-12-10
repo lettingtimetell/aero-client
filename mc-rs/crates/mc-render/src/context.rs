@@ -317,6 +317,23 @@ pub struct ApiRecommendation {
     /// The API [`BackendOverride::Auto`] picks for the vendor's GPUs, and the one the option
     /// marks as recommended. Never [`BackendOverride::Auto`].
     pub api: BackendOverride,
+    /// The same for a game that starts in borderless fullscreen without vsync, where the API
+    /// decides whether frames go straight to the screen or through the desktop compositor
+    /// ([`Self::for_start`]). Never [`BackendOverride::Auto`].
+    pub borderless_api: BackendOverride,
+}
+
+impl ApiRecommendation {
+    /// The recommended API for a start in borderless fullscreen without vsync
+    /// (`borderless_without_vsync`, [`GraphicsApiReport::borderless_without_vsync`]) or not.
+    #[must_use]
+    pub fn for_start(self, borderless_without_vsync: bool) -> BackendOverride {
+        if borderless_without_vsync {
+            self.borderless_api
+        } else {
+            self.api
+        }
+    }
 }
 
 /// Which graphics API each GPU vendor gets on Windows: what [`BackendOverride::Auto`] picks for
@@ -330,20 +347,42 @@ pub struct ApiRecommendation {
 ///   is wider in a window, where Vulkan on Windows waits on the CPU after every swap-chain
 ///   acquire. On an integrated Radeon, SkyWars at 720p took 1.44 ms per frame on Vulkan and
 ///   1.04 ms on DirectX 12. DirectX 12 needs the vendored wgpu-hal fix
-///   (`vendor/wgpu-hal/AERO-PATCH.md`): without it every resize shrinks the frame queue. Costs
-///   about a second more at startup, because DirectX 12 compiles every shader with FXC.
-/// * **NVIDIA: Vulkan**, the client's default since before the option existed; provisional,
-///   until Vulkan and DirectX 12 are measured side by side on NVIDIA cards.
+///   (`vendor/wgpu-hal/AERO-PATCH.md`): without it every resize shrinks the frame queue. The
+///   first start costs about a second more, because DirectX 12 compiles every shader with FXC;
+///   later starts load the compiled shaders from disk (the second patch in the same file; not
+///   measured on AMD).
+/// * **NVIDIA: Vulkan, and DirectX 12 for a start in borderless fullscreen without vsync.**
+///   Measured from Windows' presentation events on an RTX 5070 Ti at 1920x1080, 360 Hz (SkyWars
+///   replay, frame latency 2; input to photon = an input at a random moment to the screen, mean):
+///   * Borderless fullscreen, vsync off: Vulkan goes through the desktop compositor ("Composed:
+///     Copy with GPU GDI"), 6.0 ms frame to screen and 7.4-7.5 ms input to photon, unless the
+///     driver's per-program "Vulkan/OpenGL present method" is "Prefer layered on DXGI
+///     Swapchain". DirectX 12 goes straight to the screen ("Hardware: Independent Flip") with no
+///     driver setting: 0.43 ms and 0.81 ms (0.69 ms at frame latency 1).
+///   * Real fullscreen (Borderless Fullscreen off): Vulkan "Hardware: Legacy Flip", 0.76-0.85
+///     ms; DirectX 12 "Hardware: Independent Flip", 0.96 ms.
+///   * Vsync on: both through the hardware compositor's independent flip, Vulkan 6.7 ms and
+///     DirectX 12 9.2 ms input to photon; frame latency 1 changes neither.
+///   * Ms per frame (p50) about 0.24 on Vulkan and 0.33 on DirectX 12 at 1700-2500 fps. With
+///     heavier frames (0.8-1.1 ms, a 1920x1080 window, shaders off and the Classic shader pack)
+///     DirectX 12's mean was 13-18% lower and its p99 the same.
+///   * Startup: DirectX 12 compiles every shader with FXC. The first start costs about 0.6 s
+///     more to the title screen than Vulkan, and frames of 0.5-1 s (2.3 s in an earlier
+///     measurement) when a world first draws. Later starts load the compiled shaders from disk
+///     (`vendor/wgpu-hal/AERO-PATCH.md`, second patch): 1.10 s to the title screen against
+///     Vulkan's 0.97 s, and no world-entry frame over 0.11 s.
 pub const API_RECOMMENDATIONS: [ApiRecommendation; 2] = [
     ApiRecommendation {
         vendor: AMD_VENDOR_ID,
         gpu_name: "AMD Radeon",
         api: BackendOverride::Dx12,
+        borderless_api: BackendOverride::Dx12,
     },
     ApiRecommendation {
         vendor: NVIDIA_VENDOR_ID,
         gpu_name: "NVIDIA GeForce",
         api: BackendOverride::Vulkan,
+        borderless_api: BackendOverride::Dx12,
     },
 ];
 
@@ -361,20 +400,78 @@ pub fn recommended_api(vendor: u32, windows: bool) -> Option<ApiRecommendation> 
 }
 
 /// Whether [`BackendOverride::Auto`] swaps an adapter it found on `backend` for the same GPU
-/// under DirectX 12: a GPU whose vendor is recommended DirectX 12 (every AMD GPU, integrated
-/// ones too), on Windows. Every other GPU keeps the earlier choice.
+/// under DirectX 12: a GPU whose vendor is recommended DirectX 12 for this start (every AMD GPU,
+/// integrated ones too; an NVIDIA GPU for a start in borderless fullscreen without vsync,
+/// `borderless_without_vsync`), on Windows. Every other GPU keeps the earlier choice.
 #[must_use]
-pub fn auto_prefers_dx12(backend: wgpu::Backend, vendor: u32, windows: bool) -> bool {
+pub fn auto_prefers_dx12(
+    backend: wgpu::Backend,
+    vendor: u32,
+    windows: bool,
+    borderless_without_vsync: bool,
+) -> bool {
     backend != wgpu::Backend::Dx12
-        && recommended_api(vendor, windows).is_some_and(|entry| entry.api == BackendOverride::Dx12)
+        && recommended_api(vendor, windows)
+            .is_some_and(|entry| entry.for_start(borderless_without_vsync) == BackendOverride::Dx12)
 }
 
-/// What [`BackendOverride::Auto`] picks for a GPU from `vendor`: the vendor's recommendation, or
-/// Vulkan, the earlier policy's first choice. (Without a Vulkan driver Auto takes what wgpu
-/// finds instead; a context built with Auto reports what it really got.)
+/// What [`BackendOverride::Auto`] picks for a GPU from `vendor` for this start
+/// (`borderless_without_vsync`): the vendor's recommendation, or Vulkan, the earlier policy's
+/// first choice. (Without a Vulkan driver Auto takes what wgpu finds instead; a context built
+/// with Auto reports what it really got.)
 #[must_use]
-pub fn auto_api_for(vendor: u32, windows: bool) -> BackendOverride {
-    recommended_api(vendor, windows).map_or(BackendOverride::Vulkan, |entry| entry.api)
+pub fn auto_api_for(vendor: u32, windows: bool, borderless_without_vsync: bool) -> BackendOverride {
+    recommended_api(vendor, windows).map_or(BackendOverride::Vulkan, |entry| {
+        entry.for_start(borderless_without_vsync)
+    })
+}
+
+/// What [`BackendOverride::Auto`] runs on with one GPU on this PC, for each kind of start that
+/// [`ApiRecommendation::for_start`] tells apart. The API is chosen once, when the game starts, so
+/// a change of screen mode during a session changes the API only from the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoByStart {
+    /// A start in borderless fullscreen without vsync.
+    pub borderless_without_vsync: BackendOverride,
+    /// Any other start: in a window, in real fullscreen, or with vsync.
+    pub otherwise: BackendOverride,
+}
+
+impl AutoByStart {
+    /// The vendor table's choices for a GPU from `vendor` ([`auto_api_for`]).
+    #[must_use]
+    pub fn for_vendor(vendor: u32, windows: bool) -> Self {
+        Self {
+            borderless_without_vsync: auto_api_for(vendor, windows, true),
+            otherwise: auto_api_for(vendor, windows, false),
+        }
+    }
+
+    /// `api` for every start.
+    #[must_use]
+    pub const fn always(api: BackendOverride) -> Self {
+        Self {
+            borderless_without_vsync: api,
+            otherwise: api,
+        }
+    }
+
+    /// What Auto runs on for a start in borderless fullscreen without vsync
+    /// (`borderless_without_vsync`) or not.
+    #[must_use]
+    pub fn for_start(self, borderless_without_vsync: bool) -> BackendOverride {
+        if borderless_without_vsync {
+            self.borderless_without_vsync
+        } else {
+            self.otherwise
+        }
+    }
+
+    /// Whether the screen mode decides the API (NVIDIA on Windows).
+    #[must_use]
+    pub fn follows_screen_mode(self) -> bool {
+        self.borderless_without_vsync != self.otherwise
+    }
 }
 
 /// The API asked for that a context did not get: `requested` when it names an API other than
@@ -399,6 +496,9 @@ pub struct GraphicsApiReport {
     /// The API asked for (`env`, else `setting`) when it could not start on this PC (no
     /// adapter, device or surface) and another one runs instead ([`fallback_from`]).
     pub fell_back_from: Option<BackendOverride>,
+    /// The game started in borderless fullscreen without vsync, which Auto goes by
+    /// ([`ApiRecommendation::for_start`]).
+    pub borderless_without_vsync: bool,
 }
 
 impl GraphicsApiReport {
@@ -561,6 +661,18 @@ impl AcquiredFrame {
     pub(crate) fn into_surface_texture(self) -> Option<wgpu::SurfaceTexture> {
         self.surface_texture
     }
+}
+
+/// Where DirectX 12 keeps the shaders it compiles, so that later starts load them instead of
+/// compiling them again (`vendor/wgpu-hal/AERO-PATCH.md`); `None`, the default, keeps none. For
+/// the shaders compiled after the call: call it before the GPU context is made. Vulkan is not
+/// affected (its shaders go to the driver as SPIR-V, and the driver keeps its own cache), and off
+/// Windows this does nothing.
+pub fn set_dx12_shader_cache_dir(dir: Option<std::path::PathBuf>) {
+    #[cfg(windows)]
+    wgpu::hal::dx12::set_shader_cache_dir(dir);
+    #[cfg(not(windows))]
+    drop(dir);
 }
 
 /// A wgpu instance that opens only `backends`.
@@ -803,6 +915,8 @@ fn candidate_steps(requested: BackendOverride, low_power: bool) -> Vec<Candidate
 struct WindowCandidates<'w> {
     window: &'w Arc<winit::window::Window>,
     requested: BackendOverride,
+    /// The game starts in borderless fullscreen without vsync ([`auto_prefers_dx12`]).
+    borderless_without_vsync: bool,
     power_preference: wgpu::PowerPreference,
     steps: std::collections::VecDeque<CandidateStep>,
     ready: std::collections::VecDeque<WindowAdapter>,
@@ -846,6 +960,7 @@ impl<'w> WindowCandidates<'w> {
     fn new(
         window: &'w Arc<winit::window::Window>,
         requested: BackendOverride,
+        borderless_without_vsync: bool,
         power_preference: wgpu::PowerPreference,
         low_power: bool,
         opening: &'w mut dyn FnMut(Option<wgpu::Backend>),
@@ -853,6 +968,7 @@ impl<'w> WindowCandidates<'w> {
         Self {
             window,
             requested,
+            borderless_without_vsync,
             power_preference,
             steps: candidate_steps(requested, low_power).into(),
             ready: std::collections::VecDeque::new(),
@@ -929,7 +1045,12 @@ impl<'w> WindowCandidates<'w> {
     fn queue(&mut self, found: WindowAdapter) {
         if self.requested == BackendOverride::Auto {
             let info = found.2.get_info();
-            if auto_prefers_dx12(info.backend, info.vendor, cfg!(windows)) {
+            if auto_prefers_dx12(
+                info.backend,
+                info.vendor,
+                cfg!(windows),
+                self.borderless_without_vsync,
+            ) {
                 let gpu = FoundGpu::of(&info);
                 drop(found);
                 (self.opening)(Some(wgpu::Backend::Dx12));
@@ -937,6 +1058,7 @@ impl<'w> WindowCandidates<'w> {
                     Some(twin) => {
                         tracing::info!(
                             adapter = %info.name,
+                            borderless_without_vsync = self.borderless_without_vsync,
                             "auto: DirectX 12 for this GPU (its vendor's recommendation)"
                         );
                         self.ready.push_back(twin);
@@ -1066,6 +1188,9 @@ pub struct Gpu {
     zero_area: bool,
     /// See [`FAILED_RECONFIGURE_BACKOFF`]. `None` once an acquire succeeds.
     reconfigure_backoff_until: Option<std::time::Instant>,
+    /// How often the swap chain was out of date or lost, and when last
+    /// ([`Gpu::swap_chain_outdated`]).
+    swap_chain_outdated: (u32, Option<std::time::Instant>),
     /// Video export: while `Some`, every frame
     /// renders into `offscreen` at this size instead of the window, and `config.width`/`height`
     /// say so; the swap chain stays at `window_size`. `None` (always, outside an export) is the
@@ -1090,6 +1215,12 @@ pub struct Gpu {
     /// How the graphics API was chosen ([`Gpu::graphics_api`]); the defaults for a headless
     /// context.
     graphics_api: GraphicsApiReport,
+}
+
+/// Counts an out-of-date or lost swap chain and remembers when.
+fn note_outdated(outdated: &mut (u32, Option<std::time::Instant>)) {
+    outdated.0 = outdated.0.saturating_add(1);
+    outdated.1 = Some(std::time::Instant::now());
 }
 
 /// Whether [`Gpu::write_camera`] stages the camera uniform through the
@@ -1143,7 +1274,14 @@ impl Gpu {
         opts: GpuOptions,
         present: PresentPreference,
     ) -> Result<Self, RenderError> {
-        Self::for_window_choosing(window, opts, present, BackendOverride::Auto, &mut |_| {})
+        Self::for_window_choosing(
+            window,
+            opts,
+            present,
+            BackendOverride::Auto,
+            false,
+            &mut |_| {},
+        )
     }
 
     /// [`Gpu::for_window_with`], plus the Graphics API option (`graphicsApi`), which
@@ -1159,6 +1297,9 @@ impl Gpu {
     /// A crash inside a graphics driver ends the process without a word; a record kept from these
     /// calls still names the API it happened in (the client's Graphics API start check).
     ///
+    /// `borderless_without_vsync`: the game starts in borderless fullscreen without vsync, which
+    /// Auto goes by ([`ApiRecommendation::for_start`]).
+    ///
     /// # Errors
     /// The same as [`Gpu::for_window`], once nothing at all could start.
     pub fn for_window_choosing(
@@ -1166,6 +1307,7 @@ impl Gpu {
         opts: GpuOptions,
         present: PresentPreference,
         setting: BackendOverride,
+        borderless_without_vsync: bool,
         opening: &mut dyn FnMut(Option<wgpu::Backend>),
     ) -> Result<Self, RenderError> {
         let size = window.inner_size();
@@ -1190,6 +1332,7 @@ impl Gpu {
         let mut candidates = WindowCandidates::new(
             &window,
             requested,
+            borderless_without_vsync,
             power_preference,
             opts.low_power,
             opening,
@@ -1226,6 +1369,7 @@ impl Gpu {
             setting,
             env,
             fell_back_from: fallback_from(requested, active),
+            borderless_without_vsync,
         };
         if let Some(wanted) = report.fell_back_from {
             tracing::warn!(
@@ -1594,6 +1738,7 @@ impl Gpu {
             camera_bind_group,
             zero_area: false,
             reconfigure_backoff_until: None,
+            swap_chain_outdated: (0, None),
             offscreen_marks: std::sync::Mutex::new(std::collections::VecDeque::new()),
             frame_clear: std::sync::Mutex::new(FrameClear::default()),
             frame_clear_armed: std::sync::atomic::AtomicBool::new(false),
@@ -2273,6 +2418,12 @@ impl Gpu {
         if matches!(
             acquired,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost
+        ) {
+            note_outdated(&mut self.swap_chain_outdated);
+        }
+        if matches!(
+            acquired,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost
         ) && reconfigure_allowed(
             self.zero_area,
             self.reconfigure_backoff_until,
@@ -2309,6 +2460,13 @@ impl Gpu {
         }
     }
 
+    /// How often an acquire found the swap chain out of date or lost (the window or the
+    /// compositor changed it), and when it last did: for a device-loss report.
+    #[must_use]
+    pub fn swap_chain_outdated(&self) -> (u32, Option<std::time::Instant>) {
+        self.swap_chain_outdated
+    }
+
     /// The window surface, for the pipelined present thread. `None` for a headless context.
     pub(crate) fn shared_surface(&self) -> Option<Arc<wgpu::Surface<'static>>> {
         self.surface.clone()
@@ -2342,6 +2500,7 @@ impl Gpu {
         let Some(surface) = &self.surface else {
             return;
         };
+        note_outdated(&mut self.swap_chain_outdated);
         let now = std::time::Instant::now();
         if reconfigure_allowed(self.zero_area, self.reconfigure_backoff_until, now) {
             surface.configure(&self.device, &self.surface_config());
@@ -3083,16 +3242,24 @@ mod tests {
         assert_eq!(backend_label(wgpu::Backend::Dx12), "DirectX 12");
     }
 
-    /// The vendor table: AMD gets DirectX 12, NVIDIA Vulkan, and nobody gets anything off
-    /// Windows. Intel and the rest have no entry.
+    /// The vendor table: AMD gets DirectX 12, NVIDIA Vulkan, and DirectX 12 for a start in
+    /// borderless fullscreen without vsync; nobody gets anything off Windows. Intel and the rest
+    /// have no entry.
     #[test]
     fn the_vendor_table_recommends_dx12_for_amd_and_vulkan_for_nvidia_on_windows() {
         const INTEL: u32 = 0x8086;
         let amd = recommended_api(AMD_VENDOR_ID, true).expect("AMD has an entry");
         assert_eq!(amd.api, BackendOverride::Dx12);
+        assert_eq!(amd.for_start(true), BackendOverride::Dx12);
         assert_eq!(amd.gpu_name, "AMD Radeon");
         let nvidia = recommended_api(NVIDIA_VENDOR_ID, true).expect("NVIDIA has an entry");
         assert_eq!(nvidia.api, BackendOverride::Vulkan);
+        assert_eq!(nvidia.for_start(false), BackendOverride::Vulkan);
+        assert_eq!(
+            nvidia.for_start(true),
+            BackendOverride::Dx12,
+            "borderless without vsync: Vulkan goes through the compositor there"
+        );
         assert_eq!(recommended_api(INTEL, true), None);
         assert_eq!(recommended_api(0, true), None);
         assert_eq!(recommended_api(AMD_VENDOR_ID, false), None, "off Windows");
@@ -3101,45 +3268,111 @@ mod tests {
             recommended_api(0x0001_1002, true).map(|entry| entry.api),
             Some(BackendOverride::Dx12)
         );
-        assert!(API_RECOMMENDATIONS
-            .iter()
-            .all(|entry| entry.api != BackendOverride::Auto));
-        assert_eq!(auto_api_for(AMD_VENDOR_ID, true), BackendOverride::Dx12);
+        assert!(API_RECOMMENDATIONS.iter().all(|entry| {
+            entry.api != BackendOverride::Auto && entry.borderless_api != BackendOverride::Auto
+        }));
+        for borderless_without_vsync in [false, true] {
+            assert_eq!(
+                auto_api_for(AMD_VENDOR_ID, true, borderless_without_vsync),
+                BackendOverride::Dx12
+            );
+            assert_eq!(
+                auto_api_for(INTEL, true, borderless_without_vsync),
+                BackendOverride::Vulkan
+            );
+            assert_eq!(
+                auto_api_for(AMD_VENDOR_ID, false, borderless_without_vsync),
+                BackendOverride::Vulkan
+            );
+            assert_eq!(
+                auto_api_for(NVIDIA_VENDOR_ID, false, borderless_without_vsync),
+                BackendOverride::Vulkan,
+                "off Windows"
+            );
+        }
         assert_eq!(
-            auto_api_for(NVIDIA_VENDOR_ID, true),
+            auto_api_for(NVIDIA_VENDOR_ID, true, false),
             BackendOverride::Vulkan
         );
-        assert_eq!(auto_api_for(INTEL, true), BackendOverride::Vulkan);
-        assert_eq!(auto_api_for(AMD_VENDOR_ID, false), BackendOverride::Vulkan);
+        assert_eq!(
+            auto_api_for(NVIDIA_VENDOR_ID, true, true),
+            BackendOverride::Dx12
+        );
+    }
+
+    /// Auto's choices by start: only NVIDIA on Windows changes API with the screen mode.
+    #[test]
+    fn auto_by_start_follows_the_screen_mode_only_on_nvidia_on_windows() {
+        const INTEL: u32 = 0x8086;
+        let nvidia = AutoByStart::for_vendor(NVIDIA_VENDOR_ID, true);
+        assert_eq!(nvidia.for_start(true), BackendOverride::Dx12);
+        assert_eq!(nvidia.for_start(false), BackendOverride::Vulkan);
+        assert!(nvidia.follows_screen_mode());
+        for (vendor, windows, api) in [
+            (AMD_VENDOR_ID, true, BackendOverride::Dx12),
+            (INTEL, true, BackendOverride::Vulkan),
+            (NVIDIA_VENDOR_ID, false, BackendOverride::Vulkan),
+            (AMD_VENDOR_ID, false, BackendOverride::Vulkan),
+        ] {
+            let auto = AutoByStart::for_vendor(vendor, windows);
+            assert_eq!(
+                auto,
+                AutoByStart::always(api),
+                "{vendor:#x} windows={windows}"
+            );
+            assert!(!auto.follows_screen_mode());
+        }
     }
 
     /// Auto swaps the API it found a GPU on for DirectX 12 on every AMD GPU on Windows,
-    /// integrated ones too, and only there.
+    /// integrated ones too, and on an NVIDIA GPU for a start in borderless fullscreen without
+    /// vsync; nowhere else.
     #[test]
     fn auto_prefers_dx12_for_every_amd_gpu_on_windows_and_nothing_else() {
         use wgpu::Backend;
         const INTEL: u32 = 0x8086;
-        assert!(auto_prefers_dx12(Backend::Vulkan, AMD_VENDOR_ID, true));
+        for borderless in [false, true] {
+            assert!(auto_prefers_dx12(
+                Backend::Vulkan,
+                AMD_VENDOR_ID,
+                true,
+                borderless
+            ));
+            assert!(
+                auto_prefers_dx12(Backend::Gl, AMD_VENDOR_ID, true, borderless),
+                "an AMD GPU found only on OpenGL is tried on DirectX 12 too"
+            );
+            assert!(
+                !auto_prefers_dx12(Backend::Dx12, AMD_VENDOR_ID, true, borderless),
+                "already on DirectX 12"
+            );
+            assert!(
+                !auto_prefers_dx12(Backend::Vulkan, AMD_VENDOR_ID, false, borderless),
+                "off Windows: Vulkan"
+            );
+            assert!(
+                !auto_prefers_dx12(Backend::Vulkan, NVIDIA_VENDOR_ID, false, borderless),
+                "off Windows: Vulkan"
+            );
+            assert!(
+                !auto_prefers_dx12(Backend::Vulkan, INTEL, true, borderless),
+                "Intel has no recommendation: unchanged"
+            );
+        }
         assert!(
-            auto_prefers_dx12(Backend::Gl, AMD_VENDOR_ID, true),
-            "an AMD GPU found only on OpenGL is tried on DirectX 12 too"
+            !auto_prefers_dx12(Backend::Vulkan, NVIDIA_VENDOR_ID, true, false),
+            "NVIDIA keeps Vulkan in a window, real fullscreen or with vsync"
         );
         assert!(
-            !auto_prefers_dx12(Backend::Dx12, AMD_VENDOR_ID, true),
-            "already on DirectX 12"
+            auto_prefers_dx12(Backend::Vulkan, NVIDIA_VENDOR_ID, true, true),
+            "NVIDIA in borderless fullscreen without vsync: DirectX 12"
         );
-        assert!(
-            !auto_prefers_dx12(Backend::Vulkan, AMD_VENDOR_ID, false),
-            "off Windows: Vulkan"
-        );
-        assert!(
-            !auto_prefers_dx12(Backend::Vulkan, NVIDIA_VENDOR_ID, true),
-            "NVIDIA keeps Vulkan"
-        );
-        assert!(
-            !auto_prefers_dx12(Backend::Vulkan, INTEL, true),
-            "Intel has no recommendation: unchanged"
-        );
+        assert!(!auto_prefers_dx12(
+            Backend::Dx12,
+            NVIDIA_VENDOR_ID,
+            true,
+            true
+        ));
     }
 
     /// Where a window's context looks, in order: an explicit API, then the other one, then
@@ -3300,6 +3533,7 @@ mod tests {
             setting: BackendOverride::Dx12,
             env: Some(BackendOverride::Vulkan),
             fell_back_from: None,
+            borderless_without_vsync: false,
         };
         assert_eq!(
             report.requested(),

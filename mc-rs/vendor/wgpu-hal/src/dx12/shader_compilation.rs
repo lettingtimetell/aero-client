@@ -22,6 +22,8 @@ pub(super) struct CompilerFxc {
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
+    // Aero Client patch (shader cache on disk): the DLL's version, which the bytecode depends on.
+    version: (u32, u32),
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
@@ -62,6 +64,7 @@ impl CompilerContainer {
 
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
+            version: (major, minor), // Aero Client patch (shader cache on disk)
             compiler,
             _dxc: dxc,
         }))
@@ -101,6 +104,31 @@ impl CompilerContainer {
             | CompilerContainer::StaticDxc(CompilerStaticDxc {
                 max_shader_model, ..
             }) => Some(max_shader_model.clone()),
+        }
+    }
+
+    /// Aero Client patch (shader cache on disk): the compiler and everything [`Self::compile`]
+    /// passes it besides the source, entry point and target, which the bytecode depends on.
+    pub(super) fn cache_tag(&self, device: &super::Device) -> String {
+        let caps = &device.shared.private_caps;
+        let debug = caps.instance_flags.contains(wgt::InstanceFlags::DEBUG);
+        let dxc_args = |kind: &str| {
+            format!(
+                "{kind} debug={} no_debug_info={} 16bit={}",
+                debug,
+                caps.workarounds.avoid_shader_debug_info,
+                device
+                    .features
+                    .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16)
+            )
+        };
+        match self {
+            CompilerContainer::Fxc(..) => format!("fxc flags={:#x}", fxc_flags(device)),
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc {
+                version: (major, minor),
+                ..
+            }) => dxc_args(&format!("dxc {major}.{minor}")),
+            CompilerContainer::StaticDxc(..) => dxc_args("static dxc"),
         }
     }
 
@@ -219,6 +247,21 @@ impl FxcLib {
     }
 }
 
+/// Aero Client patch (shader cache on disk): the flags [`compile_fxc`] gives FXC (moved out of
+/// it unchanged).
+fn fxc_flags(device: &super::Device) -> u32 {
+    let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
+    if device
+        .shared
+        .private_caps
+        .instance_flags
+        .contains(wgt::InstanceFlags::DEBUG)
+    {
+        compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
+    }
+    compile_flags
+}
+
 fn compile_fxc(
     device: &super::Device,
     source: &str,
@@ -229,15 +272,8 @@ fn compile_fxc(
     fxc: &FxcLib,
 ) -> Result<super::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_fxc");
-    let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
-    if device
-        .shared
-        .private_caps
-        .instance_flags
-        .contains(wgt::InstanceFlags::DEBUG)
-    {
-        compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
-    }
+    // Aero Client patch (shader cache on disk): the flags in one place, for the cache's key too.
+    let compile_flags = fxc_flags(device);
 
     let mut shader_data = None;
     let mut error = None;

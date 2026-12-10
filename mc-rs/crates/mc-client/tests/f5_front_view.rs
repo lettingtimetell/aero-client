@@ -43,6 +43,14 @@ fn front_view_holds_still_across_real_shell_frames_and_follows_the_mouse() {
         eprintln!("skip: no vanilla jar in this checkout");
         return;
     };
+    // The mouse turn below is device counts (`on_raw_motion`), which mouse look reads with Raw
+    // Mouse Input on, as a player who switched it on has it in the settings file. Off, its
+    // default since 1.1.3, look follows the OS pointer instead.
+    std::fs::write(
+        dir.path().join(mc_mods::SETTINGS_FILE_NAME),
+        r#"{"format":1,"mods":{"raw_input":{"enabled":true}}}"#,
+    )
+    .expect("mods settings");
     let mut client = Client::new(config, &mut |_, _| {}).expect("start");
     let mut phases = PhaseList::new();
     client.install(&gpu, &mut phases, WIDTH, HEIGHT);

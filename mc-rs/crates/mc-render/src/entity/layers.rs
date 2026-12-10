@@ -236,6 +236,16 @@ pub enum LayerBlend {
     /// the layer pass. Spider/enderman eyes still render for an invisible entity, but they must
     /// not leave the invisible body's silhouette in the depth buffer.
     AdditiveNoDepthWrite,
+    /// [`Self::Additive`] replayed at the body's exact depth: `LayerEnderDragonEyes`.
+    ///
+    /// java: the layer sets `depthFunc(514)` (`GL_EQUAL`) beside `blendFunc(1, 1)` and
+    /// `disableAlpha()`, so the glow lands only on the body's own drawn fragments. The dragon's
+    /// wing membranes are cut out of their quads by the body's alpha test; at `GL_LEQUAL` this
+    /// alpha-test-free replay of the same quads filled every cut-out texel back into the depth
+    /// buffer (black, so unseen), and whatever reads depth afterwards (fog, particles, water,
+    /// the shader packs' skies) then found solid wings there. The depth mask stays on, as the
+    /// layer never touches it, but under `GL_EQUAL` it can only rewrite the value already there.
+    DragonEyes,
     /// Straight alpha with depth writes off — contact shadows and translucent held blocks.
     ///
     /// java: the entity pass's `alphaFunc(GL_GREATER, 0.1)` tests the *combined* fragment alpha
@@ -484,11 +494,12 @@ impl LayerKind {
             // `LayerCreeperCharge`'s, right down to the `color(0.5, 0.5, 0.5, 1.0)` grey and the
             // `disableLighting()` on either side of it. The wither's shield glows; it does not
             // fade.
-            Self::CreeperCharge
-            | Self::EndermanEyes
-            | Self::SpiderEyes
-            | Self::WitherAura
-            | Self::DragonEyes => LayerBlend::Additive,
+            Self::CreeperCharge | Self::EndermanEyes | Self::SpiderEyes | Self::WitherAura => {
+                LayerBlend::Additive
+            }
+            // java: `LayerEnderDragonEyes` is the same blend, but at `depthFunc(514)`
+            // (`GL_EQUAL`): see [`LayerBlend::DragonEyes`].
+            Self::DragonEyes => LayerBlend::DragonEyes,
             // java: `LayerSlimeGel:26` — `blendFunc(770, 771)`, GL_SRC_ALPHA /
             // GL_ONE_MINUS_SRC_ALPHA, and **no** `depthMask(false)`:
             // `RendererLivingEntity.doRender` (`:174`) sets `depthMask(true)` right before
@@ -511,20 +522,18 @@ impl LayerKind {
 
     /// Select the entity-state-dependent blend used by the live layer submission.
     ///
-    /// java: every additive layer turns depth writes off for an invisible entity — the eyes
-    /// layers, `LayerCreeperCharge.doRenderLayer` (`depthMask(!flag)`, `flag = isInvisible()`)
-    /// and `LayerWitherAura.doRenderLayer` (`depthMask(!isInvisible())`). This mattered once
-    /// invisible bodies replay their layers (19-0 U2; phase 5a review S1).
+    /// java: the other additive layers turn depth writes off for an invisible entity — the
+    /// spider and enderman eyes, `LayerCreeperCharge.doRenderLayer` (`depthMask(!flag)`,
+    /// `flag = isInvisible()`) and `LayerWitherAura.doRenderLayer` (`depthMask(!isInvisible())`).
+    /// This mattered once invisible bodies replay their layers (19-0 U2; phase 5a review S1).
+    /// `LayerEnderDragonEyes` never touches the depth mask, visible or not: its `GL_EQUAL` test
+    /// keeps the glow on whatever the body drew.
     #[must_use]
     pub fn blend_for(self, invisible: bool) -> LayerBlend {
         if invisible
             && matches!(
                 self,
-                Self::EndermanEyes
-                    | Self::SpiderEyes
-                    | Self::DragonEyes
-                    | Self::CreeperCharge
-                    | Self::WitherAura
+                Self::EndermanEyes | Self::SpiderEyes | Self::CreeperCharge | Self::WitherAura
             )
         {
             LayerBlend::AdditiveNoDepthWrite
@@ -1151,6 +1160,7 @@ mod tests {
             LayerBlend::OpaqueUnlit,
             LayerBlend::Additive,
             LayerBlend::AdditiveNoDepthWrite,
+            LayerBlend::DragonEyes,
             LayerBlend::Translucent,
             LayerBlend::MapTranslucentDepthWrite,
             LayerBlend::Glint,
@@ -1261,6 +1271,8 @@ mod tests {
         ] {
             assert_eq!(k.blend(), LayerBlend::Additive, "{k:?}");
         }
+        // java: `LayerEnderDragonEyes` adds `depthFunc(514)` to the same `blendFunc(1, 1)`.
+        assert_eq!(LayerKind::DragonEyes.blend(), LayerBlend::DragonEyes);
         assert_eq!(LayerKind::Saddle.blend(), LayerBlend::Opaque);
         assert_eq!(LayerKind::SheepWool.blend(), LayerBlend::Opaque);
         // java: `LayerSlimeGel:26` — `blendFunc(770, 771)` with the depth mask left on. The one
@@ -1277,7 +1289,6 @@ mod tests {
         for layer in [
             LayerKind::EndermanEyes,
             LayerKind::SpiderEyes,
-            LayerKind::DragonEyes,
             LayerKind::CreeperCharge,
             LayerKind::WitherAura,
         ] {
@@ -1286,6 +1297,15 @@ mod tests {
                 layer.blend_for(true),
                 LayerBlend::AdditiveNoDepthWrite,
                 "{layer:?}"
+            );
+        }
+        // java: `LayerEnderDragonEyes` sets `depthFunc(514)` and leaves the depth mask alone,
+        // visible or not.
+        for invisible in [false, true] {
+            assert_eq!(
+                LayerKind::DragonEyes.blend_for(invisible),
+                LayerBlend::DragonEyes,
+                "invisible {invisible}"
             );
         }
         assert_eq!(

@@ -12,7 +12,7 @@
 //!
 //! | | 1.7.10 | here |
 //! |---|---|---|
-//! | Socket | `IP_TOS` 24 and `TCP_NODELAY` off, each set in a `try` that ignores a refusal (`NetworkManager.provideLanClient`, `:239-262`) | the same, through tokio's `TcpSocket` |
+//! | Socket | `IP_TOS` 24 and `TCP_NODELAY` false (Nagle's algorithm on), each set in a `try` that ignores a refusal (`NetworkManager.provideLanClient`, `:239-262`) | `IP_TOS` 24, then `TCP_NODELAY` true (Nagle's algorithm off), each refusal ignored, through tokio's `TcpSocket`. Nagle off is a deliberate change from vanilla 1.7.10, the same as 1.8.9 mode (see `configure_socket`) |
 //! | Read timeout | `ReadTimeoutHandler(20)` (`:262`) | [`READ_TIMEOUT_V5`] |
 //! | Compression | none: no codec exists, login `0x03` and play `0x46` are unknown ids | never enabled |
 //! | Handled on the network thread | only `hasPriority()` packets: `S00 KeepAlive` and `S40 Disconnect` (`channelRead0`, `:103-116`) | the same; nothing else bypasses the queue |
@@ -189,10 +189,11 @@ async fn connect_and_login(
     Ok((conn, activity_rx))
 }
 
-/// Resolve once and connect to the first IPv4 address, as 1.8.9's `open_connection`, with
-/// 1.7.10's socket options. java17: `NetworkManager.provideLanClient`
+/// Resolve once and connect to the first IPv4 address, as 1.8.9's `open_connection`, with the
+/// socket options of [`configure_socket`]. java17: `NetworkManager.provideLanClient`
 /// (`network/NetworkManager.java:239-262`) sets `IP_TOS` 24, then `TCP_NODELAY` false, each in
-/// a `try` that ignores a refusal; then connects.
+/// a `try` that ignores a refusal; then connects. Here `TCP_NODELAY` is true (Nagle's algorithm
+/// off): a deliberate change from vanilla 1.7.10, which turned Nagle on.
 async fn open_connection(opts: &ConnectOptions) -> Result<tokio::net::TcpStream, OpenError> {
     let addresses = tokio::net::lookup_host((opts.host.as_str(), opts.port))
         .await
@@ -207,13 +208,20 @@ async fn open_connection(opts: &ConnectOptions) -> Result<tokio::net::TcpStream,
     socket.connect(resolved).await.map_err(connect_error)
 }
 
-/// 1.7.10's socket options, in its order, each refusal ignored: `IP_TOS` 24, then `TCP_NODELAY`
-/// false (Nagle's algorithm on).
+/// The 1.7.10 connection's socket options, in 1.7.10's order, each refusal ignored: `IP_TOS` 24,
+/// then `TCP_NODELAY` true (Nagle's algorithm off).
+///
+/// Nagle off is a deliberate change from vanilla 1.7.10, which sets `TCP_NODELAY` false
+/// (`network/NetworkManager.java:255`), so Nagle's algorithm is on there. With Nagle on, a small
+/// packet waits while an earlier one is unacknowledged, up to one round trip: for example an
+/// attack right after the swing of the same tick. 1.8.9 mode (`Connection::connect`) and vanilla
+/// 1.8.9 (`NetworkManager.java:372`) set it true. Only when the bytes leave changes; what the
+/// packets hold and their order don't.
 fn configure_socket(socket: &tokio::net::TcpSocket) {
     if let Err(error) = socket.set_tos_v4(IP_TOS_V5) {
         tracing::debug!(%error, "IP_TOS refused");
     }
-    if let Err(error) = socket.set_nodelay(false) {
+    if let Err(error) = socket.set_nodelay(true) {
         tracing::debug!(%error, "TCP_NODELAY refused");
     }
 }
@@ -878,16 +886,16 @@ mod tests {
         assert_eq!(task.await.expect("pump"), DisconnectReason::ClosedByClient);
     }
 
-    /// 1.7.10's socket options, read back from a socket first set the other way (Nagle off,
-    /// type of service 0), so the test fails if either call is lost: Nagle's algorithm on and
-    /// IP_TOS 24. Then a connected 1.7.10 stream keeps Nagle on; a 1.8.9 one has it off.
+    /// The 1.7.10 socket options, read back from a socket first set the other way (Nagle on,
+    /// type of service 0), so the test fails if either call is lost: IP_TOS 24 and Nagle's
+    /// algorithm off. Then a connected 1.7.10 stream has Nagle off, like the 1.8.9 control.
     #[tokio::test]
     async fn the_1_7_10_socket_options_are_set() {
         let socket = tokio::net::TcpSocket::new_v4().expect("socket");
-        socket.set_nodelay(true).expect("nodelay on");
+        socket.set_nodelay(false).expect("Nagle on");
         socket.set_tos_v4(0).expect("type of service 0");
         configure_socket(&socket);
-        assert!(!socket.nodelay().expect("nodelay"));
+        assert!(socket.nodelay().expect("nodelay"), "Nagle off");
         assert_eq!(socket.tos_v4().expect("type of service"), 24);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -898,7 +906,7 @@ mod tests {
         let opts =
             ConnectOptions::offline("127.0.0.1", port, "Tester").with_version(GameVersion::V1_7_10);
         let stream = open_connection(&opts).await.expect("connects");
-        assert!(!stream.nodelay().expect("nodelay"));
+        assert!(stream.nodelay().expect("nodelay"), "1.7.10: Nagle off");
         drop(accept.await);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

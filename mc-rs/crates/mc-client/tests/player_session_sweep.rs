@@ -2249,9 +2249,10 @@ fn every_mod_on_and_off() {
                 rig.pump(4);
                 continue;
             }
-            // The vanilla vignette eases toward the light level by 1% a frame: after a mod that
-            // changed the light it is still easing several hundred frames later. It rests off in
-            // the still pass (its own sweep still runs) so that easing is not read as a leftover.
+            // The vanilla vignette eases toward the light level by time (1% a frame at 60 FPS):
+            // after a mod that changed the light it can still be easing seconds later. It rests
+            // off in the still pass (its own sweep still runs) so that easing is not read as a
+            // leftover.
             let rest = (pass == "still" && id == "vignette").then_some(false);
             sweep_mod(&mut rig, descriptor, pass, rest);
             if let Some(before) = before {

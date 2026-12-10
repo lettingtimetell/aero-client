@@ -12,8 +12,10 @@
 //!   (`xesam:title`, `xesam:artist`, `xesam:album`, `mpris:length`), the position, the volume and
 //!   the `Can*` flags. Signals (`PropertiesChanged`, `Seeked`, `NameOwnerChanged`) only wake the
 //!   worker sooner.
-//! * **The cover** is `mpris:artUrl` when it is a local `file://` URL, read from that file. Web
-//!   addresses (Spotify sends one) are never fetched: the widget shows its placeholder.
+//! * **The cover** is `mpris:artUrl`: a local `file://` URL is read from that file, and an
+//!   `https://` address (some players give only that) is downloaded by `web_cover` while the hub
+//!   allows it ([`crate::MediaHub::set_web_covers`]). Anything else leaves the widget's
+//!   placeholder.
 //! * **The volume** is the player's own MPRIS volume.
 
 use std::time::Instant;
@@ -285,7 +287,7 @@ pub(crate) fn signal_effect(message: &Message) -> Option<Effect> {
 }
 
 /// The local path of a cover URL: a `file:` URL with no host, an empty one or `localhost`,
-/// percent-decoded. `None` for anything else (web addresses are never fetched), for a relative
+/// percent-decoded. `None` for anything else (web addresses are `web_cover`'s), for a relative
 /// path and for a broken escape.
 pub(crate) fn local_art_path(url: &str) -> Option<Vec<u8>> {
     let url = url.trim();
@@ -339,6 +341,8 @@ pub(crate) use backend::MprisBackend;
 
 #[cfg(target_os = "linux")]
 mod backend;
+
+pub(crate) mod web_cover;
 
 #[cfg(test)]
 mod tests {

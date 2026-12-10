@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "mc-assets"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "image",
  "mc-core",
@@ -1786,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "mc-audio"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "kira",
  "lewton",
@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "mc-auth"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "mc-client"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "mc-core"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "foldhash",
  "tracing",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "mc-data"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "mc-core",
  "serde_json",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "mc-discord"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "mc-core",
  "serde_json",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "mc-math"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "glam",
  "mc-core",
@@ -1913,11 +1913,13 @@ dependencies = [
 
 [[package]]
 name = "mc-media"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "image",
  "libc",
+ "reqwest",
  "tempfile",
+ "tokio",
  "tracing",
  "windows",
  "windows-future",
@@ -1926,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mods"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "mc-core",
  "mc-version",
@@ -1935,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "mc-nbt"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "flate2",
  "mc-core",
@@ -1948,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "mc-parity"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "flate2",
  "image",
@@ -1973,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "mc-physics"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "mc-core",
  "mc-data",
@@ -1985,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "mc-protocol"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aes",
  "bytes",
@@ -2008,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "mc-render"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2035,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "mc-replay"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "cpal",
@@ -2056,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "mc-shell"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "libc",
  "tempfile",
@@ -2065,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "mc-ui"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -2095,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "mc-update"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "base64",
  "flate2",
@@ -2114,11 +2116,11 @@ dependencies = [
 
 [[package]]
 name = "mc-version"
-version = "1.1.2"
+version = "1.1.3"
 
 [[package]]
 name = "mc-video"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "mc-core",
  "mc-render",
@@ -2131,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "mc-world"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "flate2",
  "hecs",
@@ -2147,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "mc-zlib"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "flate2",
  "libz-sys",

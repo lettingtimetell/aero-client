@@ -6,6 +6,10 @@
 //! list all come from. The parts worth porting exactly are the scroll clamp, the
 //! screen-coordinate → slot-index mapping, and the scrollbar thumb geometry; the artwork is a
 //! tiled dirt background plus two gradient fades, which [`ScrollList::draw_frame`] reproduces.
+//! Over a running game the options screens make their lists [`see_through`]: no dirt, and the
+//! entries cut at the viewport's edges instead.
+//!
+//! [`see_through`]: ScrollList::see_through
 //!
 //! Entry *contents* are the caller's business: this type owns the viewport and the scroll
 //! state, and hands back the rectangle each visible entry should draw into.
@@ -115,6 +119,10 @@ pub struct ScrollList {
     pub scrollbar_placement: ScrollbarX,
     /// A disabled list still draws but does not scroll on drag.
     pub enabled: bool,
+    /// Draw no dirt: the entries scroll over whatever the screen drew behind the list (the
+    /// in-world gradient, over a running game) and are cut at the viewport's edges instead of
+    /// being hidden under the two opaque bands. Off by default, which is `GuiSlot`'s own look.
+    pub see_through: bool,
     amount_scrolled: f32,
     initial_click_y: i32,
     scroll_multiplier: f32,
@@ -141,6 +149,7 @@ impl ScrollList {
             list_width: DEFAULT_LIST_WIDTH,
             scrollbar_placement: ScrollbarX::default(),
             enabled: true,
+            see_through: false,
             amount_scrolled: 0.0,
             initial_click_y: -2,
             scroll_multiplier: 1.0,
@@ -444,9 +453,16 @@ impl ScrollList {
     ///
     /// Call this, then draw entries into each [`slot_rect`](Self::slot_rect) returned by
     /// [`visible_slots`](Self::visible_slots), then call [`draw_overlay`](Self::draw_overlay).
+    ///
+    /// A [`see_through`](Self::see_through) list draws nothing here: it starts cutting what is
+    /// drawn to the viewport ([`DrawList::push_clip_y`]), and `draw_overlay` stops it.
     // java: GuiSlot.java:222 (drawScreen) — the `drawContainerBackground` half
     pub fn draw_background(&mut self, d: &mut DrawList) {
         self.clamp_scroll();
+        if self.see_through {
+            d.push_clip_y(self.top as f32, self.bottom as f32);
+            return;
+        }
         let dirt = UiTexture::gui(OPTIONS_BACKGROUND);
         // The background scrolls with the content, tinted 0x202020.
         d.tiled(
@@ -465,29 +481,36 @@ impl ScrollList {
 
     /// The second half of vanilla's `drawScreen`: the bands that clip entries at the viewport
     /// seams, the two gradient fades, and the scrollbar. Draw entries before this.
+    ///
+    /// A [`see_through`](Self::see_through) list stops cutting entries instead of drawing the
+    /// bands; the fades and the scrollbar are the same.
     // java: GuiSlot.java:222 (drawScreen) — everything after the slot loop
     pub fn draw_overlay(&mut self, d: &mut DrawList) {
-        let dirt = UiTexture::gui(OPTIONS_BACKGROUND);
-        // Bands above and below the viewport hide entries that scrolled out.
-        d.tiled(
-            &dirt,
-            Rect::new(self.left, 0, self.width, self.top),
-            32.0,
-            0.0,
-            0xFF40_4040,
-        );
-        d.tiled(
-            &dirt,
-            Rect::new(
-                self.left,
-                self.bottom,
-                self.width,
-                self.height - self.bottom,
-            ),
-            32.0,
-            0.0,
-            0xFF40_4040,
-        );
+        if self.see_through {
+            d.pop_clip_y();
+        } else {
+            let dirt = UiTexture::gui(OPTIONS_BACKGROUND);
+            // Bands above and below the viewport hide entries that scrolled out.
+            d.tiled(
+                &dirt,
+                Rect::new(self.left, 0, self.width, self.top),
+                32.0,
+                0.0,
+                0xFF40_4040,
+            );
+            d.tiled(
+                &dirt,
+                Rect::new(
+                    self.left,
+                    self.bottom,
+                    self.width,
+                    self.height - self.bottom,
+                ),
+                32.0,
+                0.0,
+                0xFF40_4040,
+            );
+        }
         // Four-pixel gradient fades at both seams.
         d.gradient_rect(
             self.left,
@@ -1066,5 +1089,65 @@ mod tests {
         let mut short = list(1);
         short.draw_frame(&mut empty);
         assert_eq!(empty.vertices().len(), 5 * 6, "no scrollbar");
+    }
+
+    /// Draw `l` the way a screen does, with one entry that sticks out of the viewport at each
+    /// end and one wholly above it.
+    fn draw_with_entries(l: &mut ScrollList) -> DrawList {
+        let mut d = DrawList::new();
+        l.draw_background(&mut d);
+        d.rect(10, l.top - 10, 20, l.top + 10, 0xFFFF_FFFF);
+        d.rect(30, l.bottom - 10, 40, l.bottom + 10, 0xFFFF_FFFF);
+        d.rect(50, l.top - 30, 60, l.top - 20, 0xFFFF_FFFF);
+        l.draw_overlay(&mut d);
+        d
+    }
+
+    #[test]
+    fn a_see_through_list_draws_no_dirt_and_cuts_its_entries_at_the_viewport() {
+        let mut l = list(100);
+        l.see_through = true;
+        let d = draw_with_entries(&mut l);
+        assert!(
+            d.batches()
+                .iter()
+                .all(|b| b.texture != UiTexture::gui(OPTIONS_BACKGROUND)),
+            "no dirt anywhere"
+        );
+        assert_eq!(d.clip_y(), None, "the overlay ends the cut");
+        // The two entries across the edges are cut to them, the one above is gone; then the two
+        // fades and the three scrollbar rectangles, as over dirt.
+        assert_eq!(d.vertices().len(), (2 + 2 + 3) * 6);
+        let ys: Vec<f32> = d.vertices()[..12].iter().map(|v| v.pos[1]).collect();
+        let (top, bottom) = (l.top as f32, l.bottom as f32);
+        assert_eq!(
+            ys,
+            [top, top + 10.0, top, top + 10.0, top + 10.0, top]
+                .into_iter()
+                .chain([
+                    bottom - 10.0,
+                    bottom,
+                    bottom - 10.0,
+                    bottom,
+                    bottom,
+                    bottom - 10.0
+                ])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_opaque_list_still_hides_its_entries_under_the_dirt() {
+        let mut l = list(100);
+        let d = draw_with_entries(&mut l);
+        let dirt = UiTexture::gui(OPTIONS_BACKGROUND);
+        assert_eq!(
+            d.batches().iter().filter(|b| b.texture == dirt).count(),
+            2,
+            "the background, then the bands"
+        );
+        // Background, the three entries whole, the two bands, the fades and the bar.
+        assert_eq!(d.vertices().len(), (1 + 3 + 2 + 2 + 3) * 6);
+        assert_eq!(d.clip_y(), None);
     }
 }

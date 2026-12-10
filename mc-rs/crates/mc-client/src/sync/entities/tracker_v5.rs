@@ -650,6 +650,8 @@ impl EntityTracker {
             merge_registered_metadata(tracked.kind, &mut metadata, std::slice::from_ref(entry));
             tracked.status_sound_slime_size = Watched::new(tracked.kind, &metadata).slime_size();
         }
+        // java17's renderers read the watcher live too (`RendererLivingEntity.renderModel`).
+        self.refresh_live_watched_facts(world, network_id);
         true
     }
 

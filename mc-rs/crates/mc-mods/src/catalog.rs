@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 70] = [
+pub static ALL: [&ModDescriptor; 71] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -61,6 +61,8 @@ pub static ALL: [&ModDescriptor; 70] = [
     &mods::modern_keybinds::DESCRIPTOR,
     &mods::chat_macros::DESCRIPTOR,
     &mods::raw_input::DESCRIPTOR,
+    // Next to Raw Mouse Input.
+    &mods::aim_delay_fix::DESCRIPTOR,
     &mods::borderless_fullscreen::DESCRIPTOR,
     // Replay.
     &mods::replay::DESCRIPTOR,
@@ -139,9 +141,11 @@ mod tests {
         }
     }
 
-    /// These are ON by default because ON is vanilla or the established behaviour (raw mouse
-    /// motion, F11 borderless, and the vanilla features named as switches: fog, the vignette, tall
-    /// grass, and dynamic FOV, once called "No Dynamic FOV").
+    /// These are ON by default because ON is vanilla or the established behaviour (F11
+    /// borderless, and the vanilla features named as switches: fog, the vignette, tall grass, and
+    /// dynamic FOV, once called "No Dynamic FOV"). `raw_input` (Raw Mouse Input) left the list:
+    /// off, mouse look follows the Windows pointer as vanilla's does, and a saved settings file
+    /// keeps its own switch.
     /// The Aero title screen is the one non-vanilla mod that defaults on: it is the client's title
     /// screen, always on (`settings::ALWAYS_ON`).
     /// Every other mod defaults off.
@@ -153,8 +157,9 @@ mod tests {
     /// the hotbar, named as a switch. `centered_inventory` keeps the inventory where it is
     /// without effects; on by default since 1.1.1. `old_animations` (1.7 Animations) is on out of
     /// the box at the request of the client's players; a saved settings file keeps its own switch.
+    /// `aim_delay_fix` (Aim Delay Fix) is on by default since 1.1.3: off is vanilla 1.8.9's aim,
+    /// which trails a fast turn by a tick; a saved off is kept.
     const DEFAULT_ON: [&str; 15] = [
-        "raw_input",
         "borderless_fullscreen",
         "fog",
         "vignette",
@@ -171,6 +176,8 @@ mod tests {
         "item_renderer",
         // 1.7 Animations on out of the box.
         "old_animations",
+        // Aim Delay Fix on out of the box.
+        "aim_delay_fix",
     ];
 
     /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is

@@ -93,12 +93,7 @@ pub const NO_VERTEX_LIGHT: u32 = u32::MAX;
 /// opaque draw from inheriting the layer's temporary state.
 #[must_use]
 pub fn layer_combined_light(texture: &str, blend: LayerBlend, combined_light: u32) -> u32 {
-    if texture == DRAGON_EYES_TEXTURE
-        && matches!(
-            blend,
-            LayerBlend::Additive | LayerBlend::AdditiveNoDepthWrite
-        )
-    {
+    if texture == DRAGON_EYES_TEXTURE && blend == LayerBlend::DragonEyes {
         DRAGON_EYES_COMBINED_LIGHT
     } else {
         combined_light
@@ -1549,6 +1544,19 @@ fn additive_pipeline_spec(depth_write: bool) -> EntityPipelineSpec {
     }
 }
 
+/// `LayerEnderDragonEyes`: the additive state at `depthFunc(514)` (`GL_EQUAL`).
+///
+/// The layer replays the body's own vertices, so `GL_EQUAL` passes exactly on the fragments the
+/// body kept and fails on the texels its alpha test cut out of the wing membranes. The depth
+/// mask stays on (the layer never touches it), which under `GL_EQUAL` rewrites only the value
+/// already there.
+fn dragon_eyes_pipeline_spec() -> EntityPipelineSpec {
+    EntityPipelineSpec {
+        depth_compare: wgpu::CompareFunction::Equal,
+        ..additive_pipeline_spec(true)
+    }
+}
+
 /// `RenderTNTPrimed.doRender`'s second-pass fixed-function state.
 ///
 /// java: `blendFunc(770, 772)`, i.e. `GL_SRC_ALPHA, GL_DST_ALPHA` (772 is `GL_DST_ALPHA`, not
@@ -1690,6 +1698,7 @@ const fn pipeline_index(blend: LayerBlend) -> usize {
         LayerBlend::DroppedItemGlint => 21,
         LayerBlend::OpaqueUnlitCulled => 22,
         LayerBlend::Ghost => 23,
+        LayerBlend::DragonEyes => 24,
     }
 }
 
@@ -1700,7 +1709,7 @@ pub struct EntityPhase {
     /// One pipeline per [`LayerBlend`], indexed by [`pipeline_index`]. Vanilla expresses
     /// these as `GlStateManager` calls around one draw; wgpu bakes blend and depth-write state
     /// into the pipeline, so the state combinations have to be enumerated up front.
-    pipelines: [wgpu::RenderPipeline; 24],
+    pipelines: [wgpu::RenderPipeline; 25],
     texture_layout: wgpu::BindGroupLayout,
     lightmap_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -2146,6 +2155,16 @@ impl EntityPhase {
                         spec.depth_compare,
                     )
                 }
+                // java: `LayerEnderDragonEyes:26` adds `depthFunc(514)` to the same blend.
+                LayerBlend::DragonEyes => {
+                    let spec = dragon_eyes_pipeline_spec();
+                    (
+                        spec.fragment_entry,
+                        spec.blend,
+                        spec.depth_write,
+                        spec.depth_compare,
+                    )
+                }
                 // java: `blendFunc(770, 771)` — GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA — with
                 // `depthMask(false)`: `Render.renderShadow`. `LayerSlimeGel` keeps depth writes
                 // on and uses `TranslucentDepthWrite` below. Both test the combined alpha.
@@ -2390,6 +2409,7 @@ impl EntityPhase {
             make_pipeline(LayerBlend::DroppedItemGlint),
             make_pipeline(LayerBlend::OpaqueUnlitCulled),
             make_pipeline(LayerBlend::Ghost),
+            make_pipeline(LayerBlend::DragonEyes),
         ];
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("mc-render entity sampler"),
@@ -4159,18 +4179,16 @@ mod tests {
         let dark_world = 0;
         let ordinary_world = 7 << 20 | 5 << 4;
 
-        assert_eq!(
-            layer_combined_light(DRAGON_EYES_TEXTURE, LayerBlend::Additive, dark_world,),
-            DRAGON_EYES_COMBINED_LIGHT
-        );
-        assert_eq!(
-            layer_combined_light(
-                DRAGON_EYES_TEXTURE,
-                LayerBlend::AdditiveNoDepthWrite,
-                ordinary_world,
-            ),
-            DRAGON_EYES_COMBINED_LIGHT
-        );
+        for invisible in [false, true] {
+            let blend = crate::entity::LayerKind::DragonEyes.blend_for(invisible);
+            for world in [dark_world, ordinary_world] {
+                assert_eq!(
+                    layer_combined_light(DRAGON_EYES_TEXTURE, blend, world),
+                    DRAGON_EYES_COMBINED_LIGHT,
+                    "invisible {invisible}, world {world:#x}"
+                );
+            }
+        }
         assert_eq!(DRAGON_EYES_COMBINED_LIGHT, 61_680);
         assert_eq!(entity_lightmap_brightness(DRAGON_EYES_COMBINED_LIGHT), 1.0);
         assert_eq!(entity_lightmap_brightness(dark_world), 0.05);
@@ -4202,10 +4220,18 @@ mod tests {
             layer_combined_light(DRAGON_EYES_TEXTURE, LayerBlend::Opaque, dark_world),
             dark_world
         );
+        // The other glowing layers' states never pick up the dragon's override either.
+        for blend in [LayerBlend::Additive, LayerBlend::AdditiveNoDepthWrite] {
+            assert_eq!(
+                layer_combined_light(DRAGON_EYES_TEXTURE, blend, dark_world),
+                dark_world,
+                "{blend:?}"
+            );
+        }
     }
 
-    /// `LayerEnderDragonEyes` keeps GL_ONE/GL_ONE and toggles only the depth-write policy for an
-    /// invisible entity. Both descriptors remain LEQUAL-tested, with no depth bias or accidental
+    /// `LayerEnderDragonEyes` keeps GL_ONE/GL_ONE at `depthFunc(514)` (`GL_EQUAL`) with the depth
+    /// mask on, for a visible and an invisible dragon alike, with no depth bias or accidental
     /// ordinary alpha blend introduced by the full-bright lightmap override.
     #[test]
     fn dragon_eye_light_override_preserves_additive_blend_and_depth_descriptors() {
@@ -4214,18 +4240,27 @@ mod tests {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
+        for invisible in [false, true] {
+            let blend = crate::entity::LayerKind::DragonEyes.blend_for(invisible);
+            assert_eq!(blend, LayerBlend::DragonEyes, "invisible {invisible}");
+            let spec = dragon_eyes_pipeline_spec();
+            let state = spec.blend.expect("dragon eyes enable additive blending");
+            assert_eq!(spec.fragment_entry, "fs_unlit");
+            assert_eq!(state.color, expected);
+            assert_eq!(state.alpha, expected);
+            assert!(spec.depth_write);
+            assert_eq!(spec.depth_compare, wgpu::CompareFunction::Equal);
+            assert_eq!(spec.depth_bias, wgpu::DepthBiasState::default());
+            assert_eq!(entity_cull_mode(blend), None);
+            assert_eq!(pipeline_index(blend), 24);
+        }
+        // The other glowing layers keep the ordinary LEQUAL test.
         for (blend, depth_write) in [
             (LayerBlend::Additive, true),
             (LayerBlend::AdditiveNoDepthWrite, false),
         ] {
             let spec = additive_pipeline_spec(depth_write);
-            let state = spec.blend.expect("dragon eyes enable additive blending");
-            assert_eq!(spec.fragment_entry, "fs_unlit");
-            assert_eq!(state.color, expected);
-            assert_eq!(state.alpha, expected);
-            assert_eq!(spec.depth_write, depth_write);
             assert_eq!(spec.depth_compare, wgpu::CompareFunction::LessEqual);
-            assert_eq!(spec.depth_bias, wgpu::DepthBiasState::default());
             assert_eq!(pipeline_index(blend), if depth_write { 2 } else { 3 });
         }
         assert_ne!(

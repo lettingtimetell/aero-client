@@ -241,6 +241,11 @@ impl ModMenuScreen {
         let dyn_rows = env.rows.get(m).map_or(&[][..], DynamicRows::rows);
         if !dyn_rows.is_empty() {
             y += 8.0 * s;
+            // A titled list gets a heading of its own, so it does not read as part of the
+            // settings group above it.
+            if let Some(title) = env.rows.get(m).and_then(DynamicRows::title) {
+                y = self.draw_heading(painter, env, &area, y, title, None, false, 0);
+            }
             for row in dyn_rows {
                 y = self.draw_dynamic_row(
                     painter,
@@ -310,21 +315,11 @@ impl ModMenuScreen {
             );
         }
         // Settings that work with the mod off (`menu_rules::ALWAYS_APPLY`) must not be said to
-        // wait for it.
-        let (count, while_off) = descriptor
-            .options
-            .iter()
-            .filter(|option| option.kind.is_visible())
-            .fold((0, 0), |(count, while_off), option| {
-                let always = menu_rules::applies_while_off(descriptor.id, option.id);
-                (count + 1, while_off + usize::from(always))
-            });
-        let off_note = match (enabled, count, while_off) {
-            (false, 1.., 0) => Some("Off: these settings apply when you turn it on."),
-            (false, count, while_off) if while_off < count => {
-                Some("Off: most of these settings apply only when you turn it on.")
-            }
-            _ => None,
+        // wait for it (`menu_rules::off_note`).
+        let off_note = if enabled {
+            None
+        } else {
+            menu_rules::off_note(descriptor)
         };
         if let Some(off_note) = off_note {
             y += 4.0 * s;

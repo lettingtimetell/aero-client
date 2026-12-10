@@ -38,6 +38,9 @@ pub(crate) mod gui;
 // The recorded mouse pointer, the desktop's standard arrow
 #[cfg(test)]
 mod nw_checks;
+// What the clicks in a window of a real replay did (test-only, ignored).
+#[cfg(test)]
+mod click_probe;
 pub(crate) mod pointer;
 // The recorded inventory against the live one
 #[cfg(test)]
@@ -46,6 +49,8 @@ mod rin_checks;
 pub(crate) mod checkpoint;
 // Clips that start from a saved state
 pub(crate) mod clip_state;
+// Full recordings carry saved states, so a seek starts near its target
+pub(crate) mod saved_state;
 // Replay QA fixes: the world border's clock.
 mod nw_rq;
 // Replays recorded on a 1.7.10 connection (protocol 5).
@@ -348,6 +353,20 @@ pub(crate) struct Playback {
     /// The recorded player's clicks, FPS, Toggle Sprint status and hits,
     /// indexed by replay time (`mhud.rs`): no seek or restore has to carry them.
     hud: mhud::ReplayHud,
+    /// The file's saved states, and whether the world was built from
+    /// one (`saved_state.rs`).
+    pub(crate) saved: saved_state::SavedStates,
+}
+
+/// How a seek may reach its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekHow {
+    /// The viewer's: it may start from a saved state, which leaves the world approximate until
+    /// a seek starts again from the first record or an exact checkpoint.
+    Viewer,
+    /// The exporter's, the tests' and a replay's opening: only from the first record or an
+    /// exact checkpoint, so the world is the one playing from the start reaches.
+    Exact,
 }
 
 /// A seek in progress.
@@ -449,6 +468,26 @@ enum Work {
     Nothing,
 }
 
+impl Work {
+    /// What a client record of `kind` asks for (`sounds`: whether recorded sounds play): the
+    /// advance loop's records and a saved state's own items.
+    fn client(kind: u8, payload: &[u8], sounds: bool) -> Work {
+        match kind {
+            KIND_SOUND if sounds => SoundRecord::decode(payload).map_or(Work::Nothing, Work::Sound),
+            KIND_SESSION => SessionRecord::decode(payload).map_or(Work::Nothing, Work::Session),
+            KIND_EVENT => EventRecord::decode(payload).map_or(Work::Nothing, Work::Event),
+            KIND_FRAME => Work::Frame,
+            clip_state::KIND_STATE => {
+                clip_state::StateOp::decode(payload).map_or(Work::Nothing, Work::State)
+            }
+            gui::KIND_INVENTORY | gui::KIND_SCREEN => {
+                gui::GuiRecord::decode(kind, payload).map_or(Work::Nothing, Work::Gui)
+            }
+            _ => Work::Nothing,
+        }
+    }
+}
+
 /// Whether a replay opened from a file leaves its large packet payloads in the
 /// file's compressed blocks (chunk data is about four fifths of a recording's record bytes and
 /// compresses about tenfold) and reads each back when it is applied.
@@ -527,6 +566,7 @@ impl Playback {
     fn new(meta: ReplayMeta, records: RecordStore, restore: Restore) -> Self {
         let (clock, tick_times) = index_records(&records);
         let hud = mhud::ReplayHud::index(&records);
+        let saved = saved_state::SavedStates::index(&meta, &records);
         let last_record = records.last().map_or(0, |record| record.time);
         let (start, end) = meta.window();
         let end = if end == 0 || end > last_record.max(meta.duration) {
@@ -564,6 +604,7 @@ impl Playback {
             state_clock: None,
             rc: checkpoint::Checkpoints::for_span(end.saturating_sub(start)),
             hud,
+            saved,
         }
     }
 
@@ -1409,58 +1450,14 @@ impl Client {
                             .map_err(|error| error.to_string())
                             .and_then(decode_packet),
                     ),
-                    StreamId::Client(KIND_SOUND) if sounds => {
-                        SoundRecord::decode(record.payload).map_or(Work::Nothing, Work::Sound)
-                    }
-                    StreamId::Client(KIND_SESSION) => {
-                        SessionRecord::decode(record.payload).map_or(Work::Nothing, Work::Session)
-                    }
-                    StreamId::Client(KIND_EVENT) => {
-                        EventRecord::decode(record.payload).map_or(Work::Nothing, Work::Event)
-                    }
-                    StreamId::Client(KIND_FRAME) => Work::Frame,
-                    StreamId::Client(clip_state::KIND_STATE) => {
-                        clip_state::StateOp::decode(record.payload)
-                            .map_or(Work::Nothing, Work::State)
-                    }
-                    StreamId::Client(kind @ (gui::KIND_INVENTORY | gui::KIND_SCREEN)) => {
-                        gui::GuiRecord::decode(kind, record.payload)
-                            .map_or(Work::Nothing, Work::Gui)
-                    }
+                    // A saved state (`saved_state.rs`) asks for nothing
+                    // here: only a seek starts from one.
+                    StreamId::Client(kind) => Work::client(kind, record.payload, sounds),
                     _ => Work::Nothing,
                 };
                 playback.cursor += 1;
                 self.nw_rq_replay_clock(record_time);
-                match work {
-                    Work::Packet(decoded) => self.tw_rb_apply_packet(decoded),
-                    Work::PacketV5(decoded) => self.tw_rb_apply_packet_v5(decoded),
-                    Work::Sound(sound) => self.tw_rb_play_sound(record_time, &sound),
-                    // Stream order: the packets pushed before this record are applied first (a
-                    // session record's reseed must land after the JoinGame's, as recorded).
-                    Work::Session(session) => {
-                        self.tw_rb_flush_packets();
-                        self.tw_rb_apply_session(&session);
-                    }
-                    Work::Event(event) => {
-                        self.tw_rb_flush_packets();
-                        self.tw_rb_apply_event(&event);
-                    }
-                    Work::Frame => {
-                        self.tw_rb_flush_packets();
-                        self.tw_rb_observe_recorded_frame(record_time);
-                    }
-                    // After the packets before it, as recorded.
-                    Work::Gui(record) => {
-                        self.tw_rb_flush_packets();
-                        self.nw_rb_apply_gui(record);
-                    }
-                    // After the packets before it, as recorded.
-                    Work::State(op) => {
-                        self.tw_rb_flush_packets();
-                        self.cs_apply_state(op);
-                    }
-                    Work::Nothing => {}
-                }
+                self.tw_rb_do_work(work, record_time);
             }
             checked += 1;
             if let Some(deadline) = deadline {
@@ -1481,6 +1478,41 @@ impl Client {
             self.nw_rq_replay_clock(time);
         }
         reached
+    }
+
+    /// Do what one record asks, in stream order (`record_time`: its time). The advance loop's
+    /// records and a saved state's items (`saved_state.rs`) go through here.
+    fn tw_rb_do_work(&mut self, work: Work, record_time: ReplayTime) {
+        match work {
+            Work::Packet(decoded) => self.tw_rb_apply_packet(decoded),
+            Work::PacketV5(decoded) => self.tw_rb_apply_packet_v5(decoded),
+            Work::Sound(sound) => self.tw_rb_play_sound(record_time, &sound),
+            // Stream order: the packets pushed before this record are applied first (a session
+            // record's reseed must land after the JoinGame's, as recorded).
+            Work::Session(session) => {
+                self.tw_rb_flush_packets();
+                self.tw_rb_apply_session(&session);
+            }
+            Work::Event(event) => {
+                self.tw_rb_flush_packets();
+                self.tw_rb_apply_event(&event);
+            }
+            Work::Frame => {
+                self.tw_rb_flush_packets();
+                self.tw_rb_observe_recorded_frame(record_time);
+            }
+            // After the packets before it, as recorded.
+            Work::Gui(record) => {
+                self.tw_rb_flush_packets();
+                self.nw_rb_apply_gui(record);
+            }
+            // After the packets before it, as recorded.
+            Work::State(op) => {
+                self.tw_rb_flush_packets();
+                self.cs_apply_state(op);
+            }
+            Work::Nothing => {}
+        }
     }
 
     fn tw_rb_apply_packet(&mut self, decoded: Result<S2CPlay, String>) {
@@ -1775,6 +1807,15 @@ impl Client {
 
     /// Throw the replay's world away and start again from the first record (a backward seek).
     fn tw_rb_rebuild(&mut self) {
+        self.tw_rb_reset_world();
+        if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+            playback.stats.rebuilds += 1;
+        }
+    }
+
+    /// Throw the replay's world away and put playback before its first record: what a rebuild
+    /// applies the records to, and what a saved state is applied to (`saved_state.rs`).
+    fn tw_rb_reset_world(&mut self) {
         self.unload_world();
         // Tick counters and texture animations as at the replay's start.
         self.tw_rc_replay_start();
@@ -1789,8 +1830,9 @@ impl Client {
             playback.running_tick = None;
             playback.last_keys = None;
             playback.keys = KeyBindings::vanilla();
-            playback.stats.rebuilds += 1;
             playback.state_clock = None;
+            // Applied from the first record, the world is exact.
+            playback.saved.approximate = false;
         }
         // The recorded screen starts afresh with the world, and so does the
         // hearts' damage flash (its counter would otherwise sit ahead of the replayed ticks).
@@ -1801,16 +1843,22 @@ impl Client {
     }
 
     /// Start a seek to `target` (clamped to the file). Backward seeks rebuild from the start.
-    fn tw_rb_begin_seek(&mut self, target: ReplayTime) {
+    fn tw_rb_begin_seek(&mut self, target: ReplayTime, how: SeekHow) {
         let Some(playback) = self.tw_play.playback.as_deref_mut() else {
             return;
         };
         let target = target.min(playback.view.1);
         let backward =
             target < playback.time || playback.target_ticks(target) < playback.applied_ticks;
+        // An exact seek never goes on from a world a saved state built:
+        // it starts again from an exact checkpoint or the first record.
+        let restart = backward || (how == SeekHow::Exact && playback.saved.approximate);
+        // A viewer's seek may start from a saved state much nearer the
+        // target than where it would start otherwise.
+        let jumped = how == SeekHow::Viewer && self.tw_rpl_jump_for_seek(target, backward);
         // A checkpoint at or before the target replaces the rebuild from the
         // start (and skips most of a long forward seek).
-        if !self.tw_rc_restore_for_seek(target, backward) && backward {
+        if !jumped && !self.tw_rc_restore_for_seek(target, restart) && restart {
             self.tw_rb_rebuild();
         }
         let Some(playback) = self.tw_play.playback.as_deref_mut() else {
@@ -1948,7 +1996,7 @@ impl Client {
         // Tick counters and texture animations as at the replay's start.
         self.tw_rc_replay_start();
         // The state prefix (a clip's lead-in, a recording started mid-world) is applied at once.
-        self.tw_rb_begin_seek(start);
+        self.tw_rb_begin_seek(start, SeekHow::Exact);
         Ok(())
     }
 
@@ -2031,7 +2079,7 @@ impl Client {
         };
         if playback.time >= playback.view.1 {
             let start = playback.view.0;
-            self.tw_rb_begin_seek(start);
+            self.tw_rb_begin_seek(start, SeekHow::Viewer);
         }
         if let Some(playback) = self.tw_play.playback.as_deref_mut() {
             playback.playing = true;
@@ -2064,12 +2112,31 @@ impl Client {
     /// Seek anywhere in the file (clamped to the visible window). Forward seeks fast-apply the
     /// records in between; backward seeks rebuild the world from the start. Long seeks finish
     /// over several frames: [`Self::replay_seek_progress`] reports how far along they are.
+    /// A seek far from where the world is may start from one of the file's
+    /// saved states (see [`Self::replay_seek_exact`] for one that never does).
     pub fn replay_seek(&mut self, time: ReplayTime) {
         let Some(playback) = self.tw_play.playback.as_deref() else {
             return;
         };
         let time = time.clamp(playback.view.0, playback.view.1);
-        self.tw_rb_begin_seek(time);
+        self.tw_rb_begin_seek(time, SeekHow::Viewer);
+    }
+
+    /// [`Self::replay_seek`] that reaches the world playing from the start reaches: it never
+    /// starts from a saved state, and goes back to an exact start first if the world was built
+    /// from one. Measurements use it.
+    pub fn replay_seek_exact(&mut self, time: ReplayTime) {
+        let Some(playback) = self.tw_play.playback.as_deref() else {
+            return;
+        };
+        let time = time.clamp(playback.view.0, playback.view.1);
+        self.tw_rb_begin_seek(time, SeekHow::Exact);
+    }
+
+    /// Finish the running seek now (blocking), for tools and tests that time or check what a
+    /// viewer's seek reaches.
+    pub fn replay_finish_seek(&mut self) {
+        self.tw_rb_finish_seek();
     }
 
     /// `Some(0.0..=1.0)` while a seek is still running, `None` otherwise.
@@ -2162,12 +2229,14 @@ impl Client {
     /// For the exporter: put the world, the ticks and the camera exactly at `time`, pausing
     /// playback. Returns the partial tick to render with (also what `Client::frame` will use).
     /// Backward times rebuild the world first, so any order of times gives the same frames.
+    /// Never through a saved state: the frames are the ones playing from
+    /// the start shows.
     pub fn replay_render_at(&mut self, time: ReplayTime) -> f32 {
         let Some(playback) = self.tw_play.playback.as_deref_mut() else {
             return 0.0;
         };
         playback.playing = false;
-        self.tw_rb_begin_seek(time);
+        self.tw_rb_begin_seek(time, SeekHow::Exact);
         self.tw_rb_finish_seek();
         self.tw_play
             .playback

@@ -2269,9 +2269,10 @@ fn read_user_pack_metadata(path: &Path) -> Result<Option<mc_assets::PackMetadata
     parse_user_pack_metadata(&bytes)
 }
 
-/// [`read_user_pack_metadata`]'s verdict on `pack.mcmeta` bytes already read.
+/// [`read_user_pack_metadata`]'s verdict on `pack.mcmeta` bytes already read, which are read as
+/// vanilla's lenient Gson reads them (a byte order mark, comments; see `mc_assets::pack_json`).
 fn parse_user_pack_metadata(bytes: &[u8]) -> Result<Option<mc_assets::PackMetadata>, ClientError> {
-    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+    let root: serde_json::Value = mc_assets::pack_json::parse(bytes).map_err(|error| {
         ClientError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid pack.mcmeta: {error}"),
@@ -3562,6 +3563,41 @@ mod tests {
             data.description,
             "\u{a7}cInvalid pack.mcmeta (or missing 'pack' section)"
         );
+    }
+
+    /// A selected folder pack whose name has formatting codes and whose `pack.mcmeta` was saved
+    /// by a Windows editor (a UTF-8 byte order mark, CRLF line ends, raw section signs). Vanilla's
+    /// lenient Gson reads it, so the pack keeps its row and joins the stack.
+    #[test]
+    fn a_pack_whose_metadata_starts_with_a_byte_order_mark_lists_and_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "\u{a7}9\u{a7}lBom \u{a7}b\u{a7}l1k";
+        let pack = dir.path().join(name);
+        std::fs::create_dir(&pack).expect("folder");
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            b"\xEF\xBB\xBF{\r\n  \"pack\": {\r\n    \"pack_format\": 1,\r\n    \"description\": \"\xC2\xA77Bom \xC2\xA7fpack\"\r\n  }\r\n}\r\n",
+        )
+        .expect("metadata");
+        let data = load_user_resource_pack_ui(&pack).expect("vanilla lists it");
+        assert_eq!(data.pack_format, Some(1));
+        assert_eq!(data.description, "\u{a7}7Bom \u{a7}fpack\u{a7}r");
+
+        let config = ClientConfig {
+            resource_pack_dir: dir.path().to_path_buf(),
+            assets_dir: dir.path().join("no-default-assets"),
+            version_jar: None,
+            ..ClientConfig::default()
+        };
+        let mut settings = GameSettings {
+            resource_packs: vec![name.to_owned()],
+            ..GameSettings::default()
+        };
+        evict_unconfirmed_incompatible_user_packs(&config, &mut settings);
+        assert_eq!(settings.resource_packs, [name]);
+        let packs = build_pack_stack(&config, &settings);
+        let names: Vec<_> = packs.iter().map(|pack| pack.name()).collect();
+        assert_eq!(names, [name], "vanilla loads the pack it lists");
     }
 
     /// A folder pack's `pack.mcmeta` is read up to the same 1 MiB cap as

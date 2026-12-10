@@ -311,5 +311,6 @@ mod tests {
         );
         assert!(!casts(LayerBlend::Glint));
         assert!(!casts(LayerBlend::Additive));
+        assert!(!casts(LayerBlend::DragonEyes));
     }
 }

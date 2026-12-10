@@ -27,7 +27,7 @@ use mc_auth::{AuthError, DeviceCodePrompt};
 
 use crate::font::FontRenderer;
 use crate::screen_stack::ScreenCtx;
-use crate::screens::common::{draw_dirt_background, LABEL_COLOR, TITLE_COLOR};
+use crate::screens::common::{draw_world_background, LABEL_COLOR, TITLE_COLOR};
 use crate::screens::login::{LoginScreen, LoginState};
 use crate::screens::Action;
 use crate::widget::draw::{DrawList, UiTexture};
@@ -575,7 +575,7 @@ impl AccountsScreen {
             }
             Mode::Confirm { name, .. } => {
                 let question = text_with(lang, "aero.accounts.removeQuestion", "Remove %s?", name);
-                draw_dirt_background(d, ctx.width, ctx.height, 0.0);
+                draw_world_background(d, ctx.width, ctx.height, self.world_loaded);
                 draw_centered_string(
                     d,
                     font,
@@ -601,8 +601,11 @@ impl AccountsScreen {
             }
             Mode::List => {}
         }
-        draw_dirt_background(d, ctx.width, ctx.height, 0.0);
+        // Over a running game the screen is drawn over the world, its list see-through, like the
+        // Options screen it is opened from.
+        draw_world_background(d, ctx.width, ctx.height, self.world_loaded);
         self.list.size = self.rows.len();
+        self.list.see_through = self.world_loaded;
         self.list.draw_background(d);
         for index in self.list.visible_slots() {
             let rect = self.list.slot_rect(index);

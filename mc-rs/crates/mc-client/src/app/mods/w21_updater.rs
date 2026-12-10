@@ -3,9 +3,16 @@
 //! - Only a packaged portable install updates itself (`mc_update::install::portable_install`:
 //!   `app\aero-install.json` next to the exe): the Windows package, and the Linux archive. Every
 //!   development build skips all of this after one cached file check.
-//! - The "Check for updates" option (Aero Title Screen > Updates, on by default) starts the
-//!   updater thread the first time the Aero title screen draws; it asks GitHub at most once per
-//!   launch and once every 6 hours (`mc_update::service`). Off: no thread, no request, no card.
+//! - "Check automatically" (Aero Title Screen > Updates, on by default; its id is
+//!   `check_for_updates`) starts the updater thread the first time the Aero title screen draws,
+//!   and the title screen sends the automatic check each time it shows
+//!   ([`UpdateUi::title_shown`]): GitHub is asked once each launch, and again once that check is
+//!   6 hours old (`mc_update::service`). Off: no thread, no request, no card, until the player
+//!   clicks "Check now". Turned off while the thread runs, it stops the automatic checks only (a
+//!   download the player started goes on).
+//! - The "Check for updates" row at the end of the mod menu's Aero Title Screen section says how
+//!   the last check went, and its "Check now" asks GitHub at once, with automatic checks on or
+//!   off ([`Client::fill_update_row`], [`Client::update_menu_frame`]).
 //!   On vanilla's title screen (shown to tests only) nothing is checked or shown.
 //! - The card (`mc_ui::screens::aero_title::update_notice`, bottom left) shows what the updater
 //!   says, and its buttons call back here: Update downloads (only a build with an update
@@ -14,23 +21,39 @@
 //! - Per title-screen frame: one atomic load (the updater's generation), two more while a
 //!   download runs; the view is rebuilt only when the status changes.
 
+use mc_mods::{ModEvent, RowButton};
 use mc_ui::screens::aero_title::update_notice::{NoticeButton, NoticeView, UpdateNotice};
-use mc_update::service::{ServiceConfig, Status, Updater};
+use mc_update::service::{CheckState, ServiceConfig, Status, Updater};
 
 use crate::app::Client;
 
-/// The `aero_title` mod's option.
+/// The `aero_title` mod's option, "Check automatically".
 pub(crate) const CHECK_OPTION: &str = "check_for_updates";
+
+/// The mod whose menu section holds the "Check for updates" row.
+const MENU_MOD_ID: &str = super::game_version::MENU_MOD_ID;
+/// The "Check for updates" row's key in that section (the Game version row's is 1).
+const UPDATE_ROW: u64 = 2;
 
 /// The client's side of the updater (`AeroTitleState::update`).
 #[derive(Debug, Default)]
 pub(crate) struct UpdateUi {
-    /// The updater thread, while "Check for updates" is on in a portable install.
+    /// The updater thread, in a portable install: started by the first title screen while
+    /// "Check automatically" is on, else by "Check now".
     updater: Option<Updater>,
     /// The settings generation the option was last read at (`0`: never).
     seen_settings: u64,
+    /// "Check automatically", as last read.
+    automatic: bool,
+    /// A title screen showed, or automatic checks were turned on, since the last automatic check
+    /// went to the updater.
+    check_pending: bool,
     /// No updater this launch: not a portable install, or this build's update setup is unusable.
     unavailable: bool,
+    /// The updater generation `row_status` is from.
+    row_generation: u64,
+    /// What the updater said, as the menu row last read it.
+    row_status: Option<Status>,
     /// The updater generation `view` was built from.
     view_generation: u64,
     /// What the updater said last.
@@ -45,45 +68,92 @@ pub(crate) struct UpdateUi {
 }
 
 impl UpdateUi {
-    /// Start or stop the updater when the option changed (a `u64` compare per frame otherwise).
+    /// Follow "Check automatically" when it changed (a `u64` compare per frame otherwise). Turned
+    /// on (or read on the first time), it checks as a title screen showing does; turned off, the
+    /// updater stays but gets no more automatic checks.
     fn follow_setting(&mut self, settings: &mc_mods::ModSettings) {
         let generation = settings.generation();
         if self.seen_settings == generation {
             return;
         }
         self.seen_settings = generation;
-        let wanted = settings.bool("aero_title", CHECK_OPTION);
-        if !wanted {
-            if self.updater.take().is_some() {
-                self.status = None;
-                self.view = None;
-                self.view_generation = 0;
+        let automatic = settings.bool("aero_title", CHECK_OPTION);
+        if automatic && !self.automatic {
+            self.check_pending = true;
+        }
+        self.automatic = automatic;
+    }
+
+    /// The Aero title screen just appeared: its next frame sends the automatic check, while
+    /// automatic checks are on.
+    pub(crate) fn title_shown(&mut self) {
+        self.check_pending = true;
+    }
+
+    /// Whether this frame sends the automatic check (then it is no longer pending).
+    fn take_automatic_check(&mut self) -> bool {
+        let send = self.automatic && self.check_pending;
+        if send {
+            self.check_pending = false;
+        }
+        send
+    }
+
+    /// The updater, started first if it is not running: `None` outside a portable install or
+    /// when this build's update setup is unusable (then not tried again this launch).
+    fn start(&mut self) -> Option<&Updater> {
+        if self.updater.is_none() && !self.unavailable {
+            let started = mc_update::install::portable_install().map(|paths| {
+                ServiceConfig::shipped().and_then(|config| {
+                    if !config.can_install() {
+                        tracing::info!(
+                            "no update signing key in this build: updates are announced only"
+                        );
+                    }
+                    Updater::start(paths.clone(), config)
+                })
+            });
+            match started {
+                Some(Ok(updater)) => self.updater = Some(updater),
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "the updater is off this launch");
+                    self.unavailable = true;
+                }
+                None => self.unavailable = true,
             }
-            return;
         }
-        if self.updater.is_some() || self.unavailable {
-            return;
+        self.updater.as_ref()
+    }
+
+    /// "Check now": start the updater if automatic checks are off, and ask GitHub at once. A
+    /// ready update hidden with "Later" shows again.
+    fn check_now(&mut self) {
+        if self.hidden_ready.take().is_some() {
+            self.view_generation = 0;
         }
-        let Some(paths) = mc_update::install::portable_install() else {
-            self.unavailable = true;
-            return;
+        if let Some(updater) = self.start() {
+            updater.check_now();
+        }
+    }
+
+    /// Whether this build checks for updates at all: a portable install (one cached file check)
+    /// whose update setup works.
+    fn can_check(&self) -> bool {
+        !self.unavailable && mc_update::install::portable_install().is_some()
+    }
+
+    /// The "Check for updates" row's badge, written into `badge`; whether the row offers "Check
+    /// now". The status is read again only when the updater's generation changed.
+    fn row_badge(&mut self, badge: &mut String) -> bool {
+        let Some(updater) = self.updater.as_ref() else {
+            return row_badge(CheckState::NotChecked, None, badge);
         };
-        let started = ServiceConfig::shipped().and_then(|config| {
-            if !config.can_install() {
-                tracing::info!("no update signing key in this build: updates are announced only");
-            }
-            Updater::start(paths.clone(), config)
-        });
-        match started {
-            Ok(updater) => {
-                updater.check();
-                self.updater = Some(updater);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the updater is off this launch");
-                self.unavailable = true;
-            }
+        let generation = updater.generation();
+        if generation != self.row_generation {
+            self.row_generation = generation;
+            self.row_status = Some(updater.status());
         }
+        row_badge(updater.check_state(), self.row_status.as_ref(), badge)
     }
 
     /// The card for the updater's status.
@@ -171,6 +241,52 @@ impl UpdateUi {
     }
 }
 
+/// What the "Check for updates" row says after a check that ended in `check`, with the updater
+/// saying `status`, written into `badge`; whether the row offers "Check now" (not while a check,
+/// a download or an install runs). An update on offer comes first: the title screen's card is
+/// where to take it.
+fn row_badge(check: CheckState, status: Option<&Status>, badge: &mut String) -> bool {
+    use std::fmt::Write as _;
+    match (check, status) {
+        (CheckState::Checking, _) => {
+            badge.push_str("Checking...");
+            false
+        }
+        (_, Some(Status::Downloading { version })) => {
+            let _ = write!(badge, "Downloading {version}");
+            false
+        }
+        (_, Some(Status::Installing { version })) => {
+            let _ = write!(badge, "Installing {version}");
+            false
+        }
+        (_, Some(Status::Ready { version, .. })) => {
+            let _ = write!(badge, "{version} is ready");
+            true
+        }
+        (_, Some(Status::Available { version, .. } | Status::Failed { version, .. })) => {
+            let _ = write!(badge, "{version} is available");
+            true
+        }
+        (CheckState::RateLimited, _) => {
+            badge.push_str("Too many checks: try later");
+            true
+        }
+        (CheckState::Failed, _) => {
+            badge.push_str("Couldn't check");
+            true
+        }
+        (CheckState::Checked, _) => {
+            badge.push_str("Up to date");
+            true
+        }
+        (CheckState::NotChecked, _) => {
+            badge.push_str("Not checked yet");
+            true
+        }
+    }
+}
+
 /// The card's generation while it shows a card of the client's own (`sync_notice`'s `other`):
 /// the updater's generations, counted from 1, never reach it.
 pub(crate) const OTHER_CARD: u64 = u64::MAX;
@@ -202,6 +318,11 @@ pub(crate) fn sync_notice(
     other: Option<&NoticeView>,
 ) {
     ui.follow_setting(settings);
+    if ui.take_automatic_check() {
+        if let Some(updater) = ui.start() {
+            updater.check();
+        }
+    }
     #[cfg(test)]
     if let Some((done, total)) = ui.pinned {
         if notice.generation() != ui.view_generation {
@@ -255,6 +376,48 @@ fn open_release_page(url: &str) {
 }
 
 impl Client {
+    /// The "Check for updates" row at the end of the mod menu's Aero Title Screen section, after
+    /// the Game version row (`fill_game_version_row` begins the section's rows): how the last
+    /// check went, and "Check now". Greyed, without the button, in a build that never checks.
+    pub(crate) fn fill_update_row(&mut self, index: usize) {
+        let ui = &mut self.aero.update;
+        let Some(rows) = self.mods.rows.get_mut(index) else {
+            return;
+        };
+        let row = rows.push(UPDATE_ROW);
+        row.label.push_str("Check for updates");
+        if !ui.can_check() {
+            row.badge.push_str("Not in this build");
+            row.muted = true;
+            return;
+        }
+        if ui.row_badge(&mut row.badge) {
+            row.buttons[0] = Some(RowButton::Text("Check now"));
+        }
+    }
+
+    /// This frame's clicks on the row's "Check now" (a length test while no menu event is
+    /// queued). From a world too: the check runs in the background, and an update it finds
+    /// shows on the title screen.
+    pub(crate) fn update_menu_frame(&mut self) {
+        if self.mods.events.is_empty() {
+            return;
+        }
+        let clicked = self.mods.events.iter().any(|event| {
+            matches!(
+                event,
+                ModEvent::RowAction {
+                    mod_id: MENU_MOD_ID,
+                    row: UPDATE_ROW,
+                    action: 0,
+                }
+            )
+        });
+        if clicked {
+            self.aero.update.check_now();
+        }
+    }
+
     /// A mouse edge on the Aero title screen: `Some(true)` when the
     /// update card took it (a press on the card, or the release of one), `None` to let the rest
     /// of the screen have it.
@@ -566,6 +729,198 @@ mod tests {
         }
     }
 
+    /// "Check automatically" on: the first title-screen frame sends the automatic check, and so
+    /// does the frame after each title screen shows, once. Off: none, however often the title
+    /// screen shows; turned on again, one at once. The rules for when that asks GitHub are the
+    /// updater's (`mc_update::service`).
+    #[test]
+    fn automatic_checks_follow_the_option_and_each_title_screen() {
+        let mut settings = mc_mods::ModSettings::new();
+        let mut ui = UpdateUi::default();
+        ui.title_shown();
+        ui.follow_setting(&settings);
+        assert!(ui.take_automatic_check(), "the launch's first title screen");
+        assert!(!ui.take_automatic_check(), "once");
+        ui.title_shown();
+        ui.follow_setting(&settings);
+        assert!(ui.take_automatic_check(), "the title screen showed again");
+
+        settings.set_bool("aero_title", CHECK_OPTION, false);
+        ui.follow_setting(&settings);
+        for _ in 0..3 {
+            ui.title_shown();
+            ui.follow_setting(&settings);
+            assert!(!ui.take_automatic_check(), "off");
+        }
+        settings.set_bool("aero_title", CHECK_OPTION, true);
+        ui.follow_setting(&settings);
+        assert!(ui.take_automatic_check(), "turned on again");
+        assert!(!ui.take_automatic_check());
+        settings.set_bool("aero_title", CHECK_OPTION, false);
+        ui.follow_setting(&settings);
+        settings.set_bool("aero_title", CHECK_OPTION, true);
+        ui.follow_setting(&settings);
+        assert!(ui.take_automatic_check(), "each time it is turned on");
+    }
+
+    /// The row says how the last check went; "Check now" is offered except while a check, a
+    /// download or an install runs. An update on offer comes before the check's outcome.
+    #[test]
+    fn the_update_row_says_how_the_last_check_went() {
+        let badge = |check: CheckState, status: Option<Status>| {
+            let mut text = String::new();
+            let button = row_badge(check, status.as_ref(), &mut text);
+            (text, button)
+        };
+        let v = |text: &str| text.to_owned();
+        let said = |text: &str, button: bool| (v(text), button);
+        assert_eq!(
+            badge(CheckState::NotChecked, None),
+            said("Not checked yet", true)
+        );
+        assert_eq!(
+            badge(CheckState::Checking, Some(Status::Idle)),
+            said("Checking...", false)
+        );
+        assert_eq!(
+            badge(CheckState::Checked, Some(Status::Idle)),
+            said("Up to date", true)
+        );
+        assert_eq!(
+            badge(CheckState::Failed, Some(Status::Idle)),
+            said("Couldn't check", true)
+        );
+        assert_eq!(
+            badge(CheckState::RateLimited, Some(Status::Idle)),
+            said("Too many checks: try later", true)
+        );
+        let available = Status::Available {
+            version: v("0.2.0"),
+            notes_url: None,
+        };
+        for check in [
+            CheckState::Checked,
+            CheckState::Failed,
+            CheckState::RateLimited,
+        ] {
+            assert_eq!(
+                badge(check, Some(available.clone())),
+                said("0.2.0 is available", true),
+                "{check:?}"
+            );
+        }
+        assert_eq!(
+            badge(CheckState::Checking, Some(available)),
+            said("Checking...", false)
+        );
+        assert_eq!(
+            badge(
+                CheckState::Checked,
+                Some(Status::Downloading {
+                    version: v("0.2.0")
+                })
+            ),
+            said("Downloading 0.2.0", false)
+        );
+        assert_eq!(
+            badge(
+                CheckState::Checked,
+                Some(Status::Installing {
+                    version: v("0.2.0")
+                })
+            ),
+            said("Installing 0.2.0", false)
+        );
+        assert_eq!(
+            badge(
+                CheckState::Checked,
+                Some(Status::Ready {
+                    version: v("0.2.0"),
+                    notes_url: None
+                })
+            ),
+            said("0.2.0 is ready", true)
+        );
+        assert_eq!(
+            badge(
+                CheckState::Checked,
+                Some(Status::Failed {
+                    version: v("0.2.0"),
+                    message: "The download was damaged. Try again."
+                })
+            ),
+            said("0.2.0 is available", true)
+        );
+    }
+
+    /// The row sits after the Game version row in the Aero Title Screen section. This test
+    /// binary is no portable install, so it is greyed without a button; a click on "Check now"
+    /// (as the menu sends it) still reaches the updater, which here finds no install, and
+    /// clicks elsewhere do not.
+    #[test]
+    fn the_update_row_follows_the_game_version_row_and_its_click_reaches_the_updater() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::app::config::ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            login: crate::app::config::LoginMode::Offline("Dev".to_owned()),
+            ..crate::app::config::ClientConfig::default()
+        }
+        .with_discovered_assets();
+        if !config.version_jar.as_ref().is_some_and(|p| p.is_file()) {
+            eprintln!("skip: no vanilla jar in this checkout (set MC_JARS_DIR)");
+            return;
+        }
+        let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+        let index = client
+            .mods
+            .settings
+            .index_of(MENU_MOD_ID)
+            .expect("the title screen's mod");
+        client.fill_menu_rows_at(index);
+        let rows = client.mods.rows[index].rows();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].label, "Game version");
+        let row = &rows[1];
+        assert_eq!(row.key, UPDATE_ROW);
+        assert_eq!(row.label, "Check for updates");
+        assert_eq!(row.badge, "Not in this build");
+        assert!(row.muted && row.buttons == [None, None] && !row.cycle);
+
+        for other in [
+            ModEvent::RowAction {
+                mod_id: MENU_MOD_ID,
+                row: 1,
+                action: 0,
+            },
+            ModEvent::RowAction {
+                mod_id: "waypoints",
+                row: UPDATE_ROW,
+                action: 0,
+            },
+            ModEvent::RowCycle {
+                mod_id: MENU_MOD_ID,
+                row: UPDATE_ROW,
+                forward: true,
+            },
+        ] {
+            client.mods.events.push(other);
+            client.update_menu_frame();
+            client.mods.events.clear();
+            assert!(!client.aero.update.unavailable, "{other:?}");
+        }
+        client.mods.events.push(ModEvent::RowAction {
+            mod_id: MENU_MOD_ID,
+            row: UPDATE_ROW,
+            action: 0,
+        });
+        client.update_menu_frame();
+        assert!(
+            client.aero.update.unavailable,
+            "the click looked for an install"
+        );
+        assert!(client.aero.update.updater.is_none());
+    }
+
     #[test]
     fn a_development_build_never_starts_the_updater() {
         // The test binary is not in a portable install: the option is on by default, and still
@@ -574,10 +929,15 @@ mod tests {
         assert!(settings.bool("aero_title", CHECK_OPTION));
         let mut ui = UpdateUi::default();
         let mut notice = UpdateNotice::default();
+        ui.title_shown();
         sync_notice(&mut ui, &mut notice, &settings, None);
         assert!(ui.updater.is_none());
         assert!(ui.unavailable);
         assert_eq!(notice.generation(), 0);
+        // Nor does "Check now".
+        ui.check_now();
+        assert!(ui.updater.is_none());
+        assert!(!ui.can_check());
     }
 
     /// A card of the client's own (the Graphics API's) shows while the updater has nothing to

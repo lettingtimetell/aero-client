@@ -144,8 +144,9 @@ pub(crate) fn listing_is_safe(namespace: &str, dir_prefix: &str) -> bool {
 // java: PackMetadataSection.java
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackMetadata {
-    /// Declared pack format. Held as `i64` so an out-of-range value produces a typed
-    /// [`AssetError::PackFormat`] instead of a parse failure.
+    /// Declared pack format, as vanilla's `JsonUtils.getInt` reads it: a decimal is truncated
+    /// and a number past `int` keeps its low 32 bits. A format this client cannot read is a
+    /// typed [`AssetError::PackFormat`] from [`Self::require_supported`], not a parse failure.
     pub pack_format: i64,
     /// Formatted description, including the `\u{a7}` codes emitted by vanilla's
     /// `IChatComponent.getFormattedText()`.
@@ -153,20 +154,26 @@ pub struct PackMetadata {
 }
 
 impl PackMetadata {
-    /// Parses `pack.mcmeta` bytes.
+    /// Parses `pack.mcmeta` bytes, as vanilla's lenient Gson reads them (see
+    /// [`crate::pack_json`]).
     // java: AbstractResourcePack.java:66 (readMetadata)
     pub fn parse(bytes: &[u8]) -> Result<Self, AssetError> {
         let root: Value =
-            serde_json::from_slice(bytes).map_err(|e| AssetError::json("pack.mcmeta", e))?;
+            crate::pack_json::parse(bytes).map_err(|e| AssetError::json("pack.mcmeta", e))?;
         let pack = root
             .get("pack")
             .ok_or(AssetError::BadPackMeta("missing \"pack\" section"))?;
-        let pack_format =
-            pack.get("pack_format")
-                .and_then(Value::as_i64)
-                .ok_or(AssetError::BadPackMeta(
-                    "missing or non-integer \"pack_format\"",
-                ))?;
+        // java: `JsonUtils.getInt`: any JSON number, through `LazilyParsedNumber.intValue`.
+        let pack_format = match pack.get("pack_format") {
+            Some(Value::Number(number)) => {
+                crate::model::blockstate::parse_java_int_text(&number.to_string())
+            }
+            _ => None,
+        }
+        .map(i64::from)
+        .ok_or(AssetError::BadPackMeta(
+            "missing or non-integer \"pack_format\"",
+        ))?;
         let description = pack
             .get("description")
             .ok_or(AssetError::BadPackMeta("missing \"description\""))
@@ -558,6 +565,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metadata.description, "\u{a7}6a\u{a7}r\u{a7}rb\u{a7}r");
+    }
+
+    /// A `pack.mcmeta` saved by a Windows editor: a UTF-8 byte order mark, CRLF line ends and
+    /// raw section signs. Gson 2.2.4 skips the mark, so vanilla lists the pack.
+    #[test]
+    fn a_byte_order_mark_crlf_and_raw_section_signs_parse_as_in_vanilla() {
+        let m = PackMetadata::parse(
+            b"\xEF\xBB\xBF{\r\n  \"pack\": {\r\n    \"pack_format\": 1,\r\n    \"description\": \"\xC2\xA79\xC2\xA7lBom \xC2\xA7b\xC2\xA7l1k\"\r\n  }\r\n}\r\n",
+        )
+        .expect("vanilla reads it");
+        assert_eq!(m.pack_format, 1);
+        assert_eq!(m.description, "\u{a7}9\u{a7}lBom \u{a7}b\u{a7}l1k\u{a7}r");
+    }
+
+    /// Gson's lenient forms: comments, unquoted and single-quoted names and strings. It still
+    /// refuses a separator right before a closing brace.
+    #[test]
+    fn hand_written_metadata_in_gsons_lenient_forms_parses() {
+        let m = PackMetadata::parse(
+            b"// my pack\n{pack: {pack_format: 1, description: 'Hand made'} # done\n}",
+        )
+        .expect("vanilla reads it");
+        assert_eq!(m.pack_format, 1);
+        assert_eq!(m.description, "Hand made\u{a7}r");
+        assert!(PackMetadata::parse(br#"{"pack":{"pack_format":1,"description":"x",}}"#).is_err());
+    }
+
+    /// java: `JsonUtils.getInt`: any JSON number, read by `LazilyParsedNumber.intValue`, which
+    /// truncates; a numeric string is refused.
+    #[test]
+    fn pack_format_is_read_as_gsons_get_as_int() {
+        let m = PackMetadata::parse(br#"{"pack":{"pack_format":1.0,"description":"x"}}"#).unwrap();
+        assert_eq!(m.pack_format, 1);
+        assert!(m.is_supported());
+        let m = PackMetadata::parse(br#"{"pack":{"pack_format":2.9,"description":"x"}}"#).unwrap();
+        assert_eq!(m.pack_format, 2);
+        assert!(matches!(
+            PackMetadata::parse(br#"{"pack":{"pack_format":"1","description":"x"}}"#),
+            Err(AssetError::BadPackMeta(_))
+        ));
     }
 
     #[test]

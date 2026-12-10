@@ -339,8 +339,9 @@ pub(crate) struct AeroTitleState {
     /// is up over the title screen (the finish would blur the menu's small text); it goes back
     /// when the title screen shows again.
     finish_off: bool,
-    /// The updater's side of the title screen: its thread while "Check for
-    /// updates" is on in a portable install, and the card's view (`w21_updater.rs`).
+    /// The updater's side of the title screen: its thread in a portable install
+    /// (started by the title screen while "Check automatically" is on, else by "Check now"), and
+    /// the card's view (`w21_updater.rs`).
     pub(crate) update: super::w21_updater::UpdateUi,
     /// Tests only: vanilla's title screen instead of this one
     /// ([`Client::vanilla_title_screen_for_tests`]). The game never sets it.
@@ -493,9 +494,14 @@ impl Client {
 
     /// The mod menu is up with no world (the title screen's Mods
     /// button): the greenhouse keeps running behind its glass while the title and the buttons
-    /// step aside, as for the replay browser.
+    /// step aside, as for the replay browser. The Graphics API's
+    /// restart offer over the menu (`graphics_api.rs`) counts as the menu: the scene stays.
     pub(crate) fn mod_menu_over_title(&self) -> bool {
-        matches!(self.ui, Ui::ModMenu(_)) && self.session.is_none()
+        let menu = match &self.ui {
+            Ui::ConfirmRestart(_, menu) => menu,
+            ui => ui,
+        };
+        matches!(menu, Ui::ModMenu(_)) && self.session.is_none()
     }
 
     /// Register the three slots (from `Client::install`, so also after a
@@ -663,6 +669,9 @@ impl Client {
             slots.finish.with(PhaseSlot::empty);
             slots.crisp.with(PhaseSlot::empty);
         }
+        // The next visit fills the finish slot again, so a mod menu still up then must take the
+        // finish out again.
+        self.aero.finish_off = false;
         self.aero.park_live();
         if let Some(render) = &self.render {
             render.sky.with(|phase| phase.hidden = false);
@@ -910,6 +919,8 @@ impl Client {
             scene_offset_s: if glow { 0.0 } else { INTRO_SKIP_S },
             ui_delay,
         });
+        // The automatic update check goes out with the next title-screen frame (`w21_updater.rs`).
+        self.aero.update.title_shown();
     }
 
     /// One frame of the live title screen at `now`.
@@ -1426,6 +1437,31 @@ mod client_tests {
                 {
                     assert!(client.aero.finish_off, "no VHS finish over the menu");
                 }
+                // The Graphics API's restart offer over the menu keeps all of that: the scene
+                // runs on behind it, and the finish stays out, also once the offer is gone.
+                let menu = std::mem::replace(&mut client.ui, Ui::Loading);
+                client.ui = Ui::ConfirmRestart(
+                    Box::new(mc_ui::screens::yes_no::YesNoScreen::new("", "", "", "", 0)),
+                    Box::new(menu),
+                );
+                client.build_ui(&gpu, 0.0);
+                assert!(
+                    client.aero.live.is_some(),
+                    "the greenhouse stays behind the offer"
+                );
+                assert!(!finish_filled(&client), "no VHS finish over the offer");
+                client.graphics_api_close_restart_offer();
+                assert!(matches!(client.ui, Ui::ModMenu(_)));
+                client.build_ui(&gpu, 0.0);
+                assert!(!finish_filled(&client), "no VHS finish over the menu again");
+                // A visit that ended under the menu: the next one takes the finish out again.
+                client.aero_title_leave();
+                client.build_ui(&gpu, 0.0);
+                assert!(client.aero.live.is_some(), "a new visit");
+                assert!(
+                    !finish_filled(&client),
+                    "no VHS finish over the menu, new visit"
+                );
                 client.close_mod_menu(Instant::now());
                 assert!(
                     matches!(client.ui, Ui::MainMenu(_)),

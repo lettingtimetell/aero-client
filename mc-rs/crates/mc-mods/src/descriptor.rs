@@ -21,7 +21,8 @@ pub struct ModDescriptor {
     /// One line, shown under the row when its options are expanded.
     pub description: &'static str,
     /// Whether a fresh install has the mod on. `false` for every mod (PLAN.md: off by default)
-    /// except `raw_input` and `borderless_fullscreen`, where on is today's behaviour.
+    /// except the ones in `catalog`'s test list `DEFAULT_ON`, such as `borderless_fullscreen`,
+    /// where on is today's behaviour.
     pub default_enabled: bool,
     /// The options the menu shows when the row is expanded, in display order.
     pub options: &'static [OptionDescriptor],

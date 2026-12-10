@@ -1,9 +1,10 @@
 //! The Underwater shader pack: the world as if under the sea.
 //!
-//! Two render phases, both driven by the client glue (`mc-client/src/app/mods/tw_underwater.rs`):
+//! Three render phases, all driven by the client glue (`mc-client/src/app/mods/tw_underwater.rs`):
 //!
 //! | phase | order | what it does |
 //! |---|---|---|
+//! | [`UnderwaterSkyPhase`] | [`SKY_ORDER`] (199, before any terrain) | keeps a copy of the sky as drawn, for the window in the water surface |
 //! | [`UnderwaterPhase`] | [`WORLD_ORDER`] (341, right after AO) | light shafts at half or quarter resolution, then one full-resolution composite over the opaque world and the sky |
 //! | [`UnderwaterSnowPhase`] | [`SNOW_ORDER`] (641, before TAA) | marine snow: GPU-generated, depth-tested specks |
 //!
@@ -28,12 +29,16 @@
 //! * **Far fade** into the open water at the render distance (the pack owns the distance fade,
 //!   so the glue turns vanilla's distance fog off while the pack draws).
 //! * **The sky** (depth 1): the underside of the water surface, rippling with the waves that
-//!   made the caustics. Inside Snell's window it shows the real sky, refracted (the frame itself
-//!   where the refracted direction is on screen, vanilla's colours elsewhere); outside it, total
-//!   internal reflection of the depths. Below the horizon: open water.
+//!   made the caustics. Inside Snell's window it shows the real sky, refracted (the sky as drawn
+//!   before any terrain, [`UnderwaterSkyPhase`]'s copy, where the refracted direction is on
+//!   screen; vanilla's colours elsewhere); outside it, total internal reflection of the depths.
+//!   Below the horizon: open water. The copy is what keeps a dragon, a cloud or a player in
+//!   front of the sky from leaving holes in its shape in the window; without the copy (a caller
+//!   that does not register the phase) the window reads the frame where it is still sky.
 //! * **Light shafts** added on top: the caustic pattern, blurred, extruded along the refracted
 //!   sun and integrated along each view ray.
-//! * **Refraction wobble** (off by default) offsets the frame lookup.
+//! * **Refraction wobble** (off by default) offsets the frame lookup, never into the frame's own
+//!   sky: where it lands on the sky, the pixel shows the pack's sky from there.
 //!
 //! # In shadow
 //!
@@ -54,12 +59,15 @@
 //!
 //! # Off costs nothing
 //!
-//! A new phase owns no GPU object. Pipelines, the caustic texture and the shaft target are built
-//! on the first active frame and all dropped by [`UnderwaterPhase::set_enabled`]`(false)`. While
-//! the mod is on but the pack is not drawing (Only under water, eyes in air) the phases report
-//! themselves disabled and the frame is exactly vanilla's; the textures stay so the next dive
-//! does not allocate. With MSAA above 1x both phases stay off, like every post effect.
+//! A new phase owns no GPU object. Pipelines, the caustic texture, the shaft target and the sky
+//! copy are built on the first active frame and all dropped by
+//! [`UnderwaterPhase::set_enabled`]`(false)`. While the mod is on but the pack is not drawing
+//! (Only under water, eyes in air) the phases report themselves disabled and the frame is exactly
+//! vanilla's; the textures stay so the next dive does not allocate. With MSAA above 1x all three
+//! phases stay off, like every post effect.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -69,6 +77,10 @@ use super::caustics::{self, Caustics};
 use crate::post::view_geometry;
 use crate::{Camera, DepthAttachment, Gpu, PhaseOrder, RenderPhase, SceneTextures};
 
+/// The sky copy's order: after everything [`PhaseOrder::SKY`] draws (the sky, the sun, moon and
+/// stars, and the clouds while the eye is below y=128) and the packs' shadow map (which draws
+/// into its own target), before the first terrain.
+pub const SKY_ORDER: PhaseOrder = PhaseOrder(PhaseOrder::TERRAIN_SOLID.0 - 1);
 /// The world phase's order: right after ambient occlusion, before hitboxes and nametags.
 pub const WORLD_ORDER: PhaseOrder = PhaseOrder(PhaseOrder::AMBIENT_OCCLUSION.0 + 1);
 /// The marine snow's order: after translucent terrain and the fog, before anti-aliasing.
@@ -458,6 +470,7 @@ pub struct WorldParams {
     flags: [f32; 4],
     grid: [f32; 4],
     occl: [f32; 4],
+    window: [f32; 4],
 }
 
 impl WorldParams {
@@ -572,6 +585,18 @@ impl WorldParams {
                 ],
                 None => [0.0; 4],
             },
+            // Switched on by the phase for a frame whose sky copy exists.
+            window: [0.0; 4],
+        }
+    }
+
+    /// The same uniform with the window in the water surface reading [`UnderwaterSkyPhase`]'s
+    /// copy of the sky (`true`) or the frame where it is still sky (`false`).
+    #[must_use]
+    pub fn with_sky_copy(self, copy: bool) -> WorldParams {
+        WorldParams {
+            window: [if copy { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            ..self
         }
     }
 }
@@ -712,6 +737,8 @@ struct WorldPipelines {
     composite: wgpu::RenderPipeline,
     params: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    /// Bound in the sky copy's place on a frame without one (the shader does not read it then).
+    no_sky: wgpu::TextureView,
 }
 
 impl WorldPipelines {
@@ -754,6 +781,7 @@ impl WorldPipelines {
                 sampler_entry(4),
                 texture_entry(5, unfiltered, d2),
                 texture_entry(6, uint, d2),
+                texture_entry(7, float, d2),
             ],
         });
         let build = |label: &str, group: &wgpu::BindGroupLayout, entry: &str, target| {
@@ -821,6 +849,22 @@ impl WorldPipelines {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let no_sky = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("shaderpack/underwater no sky copy"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
         WorldPipelines {
             format,
             shaft_layout,
@@ -831,6 +875,7 @@ impl WorldPipelines {
             composite,
             params,
             sampler,
+            no_sky,
         }
     }
 }
@@ -962,10 +1007,110 @@ struct ShaftTarget {
 struct WorldBindings {
     depth: wgpu::Texture,
     scene: wgpu::TextureView,
+    /// The sky copy bound, if the composite reads one.
+    sky: Option<wgpu::TextureView>,
     generation: u64,
     shafts: wgpu::BindGroup,
     blur: wgpu::BindGroup,
     composite: wgpu::BindGroup,
+}
+
+/// The sky as drawn before any terrain, shared by [`UnderwaterSkyPhase`] (which makes it) and
+/// [`UnderwaterPhase`] (whose window in the water surface reads it).
+#[derive(Default)]
+struct SkyCopy {
+    /// The world phase draws this frame with its water-surface sky, so it wants the copy.
+    wanted: Cell<bool>,
+    /// The copy holds this frame's sky: set when it is made, cleared when the world phase takes
+    /// it (and by the sky phase before it copies), so a copy is never read a frame late.
+    fresh: Cell<bool>,
+    /// The copy, at the frame's size and format.
+    target: RefCell<Option<(wgpu::Texture, wgpu::TextureView)>>,
+}
+
+/// Keeps a copy of the sky as drawn (the sky, the sun, moon and stars, the low clouds), taken
+/// right before the first terrain, for the window in [`UnderwaterPhase`]'s water surface. Made by
+/// [`UnderwaterPhase::sky_phase`]; it runs exactly when that phase draws its surface sky, and
+/// costs one copy of the frame then.
+///
+/// The copy is taken straight from the frame's target: while the world phase draws it reads the
+/// frame, so the frame is on a target that allows copies (the caller's own, or the intermediate
+/// one; see [`SceneTextures`]). Should a target not allow it, no copy is made and the window
+/// reads the frame where it is still sky, as it does without this phase.
+pub struct UnderwaterSkyPhase {
+    copy: Rc<SkyCopy>,
+}
+
+impl std::fmt::Debug for UnderwaterSkyPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnderwaterSkyPhase")
+            .field("wanted", &self.copy.wanted.get())
+            .field("allocated", &self.copy.target.borrow().is_some())
+            .finish()
+    }
+}
+
+impl UnderwaterSkyPhase {
+    /// The phase's name in `PhaseList`, GPU timings and captures.
+    pub const NAME: &'static str = "shaderpack/underwater sky";
+}
+
+impl RenderPhase for UnderwaterSkyPhase {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn enabled(&self) -> bool {
+        self.copy.wanted.get()
+    }
+
+    fn record(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        _cam: &Camera,
+    ) {
+        self.copy.fresh.set(false);
+        if !self.copy.wanted.get() {
+            return;
+        }
+        let source = view.texture();
+        if !source.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            || source.sample_count() != 1
+            || source.dimension() != wgpu::TextureDimension::D2
+        {
+            return;
+        }
+        let size = wgpu::Extent3d {
+            depth_or_array_layers: 1,
+            ..source.size()
+        };
+        let format = source.format();
+        let mut target = self.copy.target.borrow_mut();
+        if target
+            .as_ref()
+            .is_none_or(|(texture, _)| texture.size() != size || texture.format() != format)
+        {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shaderpack/underwater sky copy"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            *target = Some((texture, view));
+        }
+        let Some((texture, _)) = target.as_ref() else {
+            return;
+        };
+        enc.copy_texture_to_texture(source.as_image_copy(), texture.as_image_copy(), size);
+        self.copy.fresh.set(true);
+    }
 }
 
 /// The Underwater pack's world phase: light shafts, then the composite. See the [module docs](self).
@@ -989,6 +1134,8 @@ pub struct UnderwaterPhase {
     generation: u64,
     uploaded: Option<WorldParams>,
     passes: u64,
+    /// The sky as drawn before any terrain, shared with [`Self::sky_phase`]'s phase.
+    sky: Rc<SkyCopy>,
 }
 
 impl std::fmt::Debug for UnderwaterPhase {
@@ -1028,7 +1175,25 @@ impl UnderwaterPhase {
             generation: 0,
             uploaded: None,
             passes: 0,
+            sky: Rc::default(),
         }
+    }
+
+    /// The phase that keeps the sky for this phase's window in the water surface: register it
+    /// at [`SKY_ORDER`]. It runs only while this phase draws its surface sky.
+    #[must_use]
+    pub fn sky_phase(&self) -> UnderwaterSkyPhase {
+        UnderwaterSkyPhase {
+            copy: Rc::clone(&self.sky),
+        }
+    }
+
+    /// Tell the sky phase whether this frame wants its copy. Every setter that can change the
+    /// answer calls it, so it is right whenever the frame records.
+    fn sync_sky(&self) {
+        self.sky
+            .wanted
+            .set(self.is_active() && self.settings.surface_sky);
     }
 
     /// The light-occlusion map for the glue to fill: [`OCCLUSION_SIZE`] rows (north to south) of
@@ -1058,6 +1223,7 @@ impl UnderwaterPhase {
                 self.release();
             }
         }
+        self.sync_sky();
     }
 
     /// Whether the mod is on.
@@ -1069,11 +1235,13 @@ impl UnderwaterPhase {
     /// Whether the pack draws this frame (the glue decides: mode, medium, dimension, world).
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
+        self.sync_sky();
     }
 
     /// The settings.
     pub fn set_settings(&mut self, settings: UnderwaterSettings) {
         self.settings = settings.sanitized();
+        self.sync_sky();
     }
 
     /// The settings in effect.
@@ -1102,6 +1270,7 @@ impl UnderwaterPhase {
             || self.occlusion_texture.is_some()
             || !self.occlusion.is_empty()
             || self.bindings.is_some()
+            || self.sky.target.borrow().is_some()
     }
 
     /// Whether the baked caustics (not the placeholder) are bound.
@@ -1131,9 +1300,21 @@ impl UnderwaterPhase {
         self.occlusion_dirty = false;
         self.bindings = None;
         self.uploaded = None;
+        *self.sky.target.borrow_mut() = None;
+        self.sky.fresh.set(false);
     }
 
     fn prepare(&mut self, gpu: &Gpu, scene: &SceneTextures<'_>) {
+        // The window reads the sky copy only if the sky phase made it this frame.
+        let sky = if self.sky.fresh.replace(false) {
+            self.sky
+                .target
+                .borrow()
+                .as_ref()
+                .map(|(_, view)| view.clone())
+        } else {
+            None
+        };
         if self
             .pipelines
             .as_ref()
@@ -1194,6 +1375,7 @@ impl UnderwaterPhase {
         if self.bindings.as_ref().is_none_or(|b| {
             b.depth != *gpu.depth_texture()
                 || b.scene != *scene.color
+                || b.sky != sky
                 || b.generation != self.generation
         }) {
             let depth_view = gpu
@@ -1230,18 +1412,21 @@ impl UnderwaterPhase {
                     entry(4, wgpu::BindingResource::Sampler(&pipelines.sampler)),
                     entry(5, view(&shafts.clean)),
                     entry(6, view(&occlusion.view)),
+                    entry(7, view(sky.as_ref().unwrap_or(&pipelines.no_sky))),
                 ],
             });
             self.bindings = Some(WorldBindings {
                 depth: gpu.depth_texture().clone(),
                 scene: scene.color.clone(),
+                sky: sky.clone(),
                 generation: self.generation,
                 shafts: shaft_group,
                 blur: blur_group,
                 composite: composite_group,
             });
         }
-        let params = WorldParams::new(&self.settings, &self.frame, self.frame_index, shafts.size);
+        let params = WorldParams::new(&self.settings, &self.frame, self.frame_index, shafts.size)
+            .with_sky_copy(sky.is_some());
         if self.uploaded != Some(params) {
             gpu.write_buffer_staged(&pipelines.params, 0, bytemuck::bytes_of(&params));
             self.uploaded = Some(params);
@@ -1586,6 +1771,9 @@ mod tests {
 
     #[test]
     fn the_orders_bracket_the_world_the_way_the_docs_say() {
+        assert!(SKY_ORDER > PhaseOrder::SKY);
+        assert!(SKY_ORDER > crate::shaderpack::order::SHADOW);
+        assert!(SKY_ORDER < PhaseOrder::TERRAIN_SOLID);
         assert!(WORLD_ORDER > PhaseOrder::AMBIENT_OCCLUSION);
         assert!(WORLD_ORDER < crate::entity::hitbox::HITBOX_PHASE_ORDER);
         assert!(WORLD_ORDER < PhaseOrder::BLOCK_OVERLAY);
@@ -1632,6 +1820,36 @@ mod tests {
             ..UnderwaterSettings::default()
         });
         assert!(!snow.is_active(), "no snow, no pass");
+    }
+
+    #[test]
+    fn the_sky_copy_runs_only_while_the_pack_draws_its_surface_sky() {
+        let mut phase = UnderwaterPhase::new(1);
+        let sky = phase.sky_phase();
+        assert!(!sky.enabled());
+        assert!(!sky.needs_scene_color());
+        phase.set_enabled(true);
+        assert!(!sky.enabled(), "the glue has not said it draws");
+        phase.set_active(true);
+        assert!(sky.enabled());
+        phase.set_settings(UnderwaterSettings {
+            surface_sky: false,
+            ..UnderwaterSettings::default()
+        });
+        assert!(!sky.enabled(), "no surface, no window, no copy");
+        phase.set_settings(UnderwaterSettings::default());
+        assert!(sky.enabled());
+        phase.set_active(false);
+        assert!(!sky.enabled());
+        phase.set_active(true);
+        phase.set_enabled(false);
+        assert!(!sky.enabled());
+
+        let mut msaa = UnderwaterPhase::new(4);
+        let sky = msaa.sky_phase();
+        msaa.set_enabled(true);
+        msaa.set_active(true);
+        assert!(!sky.enabled(), "post effects switch off with MSAA");
     }
 
     #[test]
@@ -1806,16 +2024,20 @@ mod tests {
 
     // ------------------------------------------------------------------ GPU: a synthetic world
 
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// A phase that paints `underwater_test_scene.wgsl`'s world, colour and depth.
+    /// A phase that paints `underwater_test_scene.wgsl`'s world, colour and depth: all of it
+    /// (`fs_scene`) or one part (`fs_sky`, `fs_ground`, `fs_ground_flying`), drawing only while
+    /// its switch, if it has one, is in the given position.
     struct TestScene {
         pipeline: wgpu::RenderPipeline,
+        on: Option<(Rc<Cell<bool>>, bool)>,
     }
 
     impl TestScene {
         fn new(gpu: &Gpu) -> TestScene {
+            TestScene::part(gpu, "fs_scene", None)
+        }
+
+        fn part(gpu: &Gpu, entry: &str, on: Option<(Rc<Cell<bool>>, bool)>) -> TestScene {
             let source = format!(
                 "{}\n{}",
                 view_geometry::COMMON_WGSL,
@@ -1856,7 +2078,7 @@ mod tests {
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
-                        entry_point: Some("fs_scene"),
+                        entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: gpu.config.format,
@@ -1867,13 +2089,18 @@ mod tests {
                     multiview_mask: None,
                     cache: None,
                 });
-            TestScene { pipeline }
+            TestScene { pipeline, on }
         }
     }
 
     impl RenderPhase for TestScene {
         fn name(&self) -> &'static str {
             "test scene"
+        }
+        fn enabled(&self) -> bool {
+            self.on
+                .as_ref()
+                .is_none_or(|(switch, when)| switch.get() == *when)
         }
         fn record(
             &mut self,
@@ -1931,10 +2158,27 @@ mod tests {
         cam: Camera,
         width: u32,
         height: u32,
+        /// [`Synthetic::split`]'s switch for the slab flying in the sky.
+        flying: Rc<Cell<bool>>,
     }
 
     impl Synthetic {
         fn new(width: u32, height: u32) -> Option<Synthetic> {
+            Synthetic::build(width, height, false)
+        }
+
+        /// The world drawn in two parts the way a frame draws it, the sky at the sky's order and
+        /// the ground at the terrain's, with the slab in the sky behind [`Synthetic::fly`], and
+        /// the sky copy registered between them as the client registers it.
+        fn split(width: u32, height: u32) -> Option<Synthetic> {
+            Synthetic::build(width, height, true)
+        }
+
+        fn fly(&self, on: bool) {
+            self.flying.set(on);
+        }
+
+        fn build(width: u32, height: u32, split: bool) -> Option<Synthetic> {
             let gpu = match Gpu::headless(
                 width,
                 height,
@@ -1952,8 +2196,24 @@ mod tests {
             };
             let world = Rc::new(RefCell::new(UnderwaterPhase::new(1)));
             let snow = Rc::new(RefCell::new(UnderwaterSnowPhase::new(1)));
+            let flying = Rc::new(Cell::new(false));
             let mut phases = crate::PhaseList::new();
-            phases.insert(PhaseOrder::SKY, Box::new(TestScene::new(&gpu)));
+            if split {
+                let part = |entry, on| Box::new(TestScene::part(&gpu, entry, on));
+                phases.insert(PhaseOrder::SKY, part("fs_sky", None));
+                phases.insert(SKY_ORDER, Box::new(world.borrow().sky_phase()));
+                // One ground or the other, as the slab is in the sky or not.
+                phases.insert(
+                    PhaseOrder::TERRAIN_SOLID,
+                    part("fs_ground", Some((flying.clone(), false))),
+                );
+                phases.insert(
+                    PhaseOrder::TERRAIN_SOLID,
+                    part("fs_ground_flying", Some((flying.clone(), true))),
+                );
+            } else {
+                phases.insert(PhaseOrder::SKY, Box::new(TestScene::new(&gpu)));
+            }
             phases.insert(WORLD_ORDER, Box::new(Handle(world.clone())));
             phases.insert(SNOW_ORDER, Box::new(Handle(snow.clone())));
             let mut cam = Camera::default();
@@ -1970,6 +2230,7 @@ mod tests {
                 cam,
                 width,
                 height,
+                flying,
             })
         }
 
@@ -2217,10 +2478,164 @@ mod tests {
         assert!(changed * 50 < total, "sparse: {changed} of {total} pixels");
     }
 
+    /// The refraction wobble only moves the picture: it never shows the frame's own sky, which
+    /// the composite replaces everywhere else. It used to read the frame wherever its offset
+    /// landed on the sky, so the vanilla sky's light blue cut into every silhouette against the
+    /// pack's sky. With every effect that depends on a pixel's own distance off or neutral, each
+    /// wobbled pixel has to look like the still picture somewhere near it: inside the per-channel
+    /// range of its neighbourhood there.
+    #[test]
+    fn the_wobble_only_moves_the_picture_and_never_shows_the_vanilla_sky() {
+        let (width, height) = (640usize, 360usize);
+        let Some(mut s) = Synthetic::new(width as u32, height as u32) else {
+            return;
+        };
+        let still = UnderwaterSettings {
+            clarity: 1024.0,
+            clear_range: 64.0,
+            red_fade: 0.0,
+            depth_darkening: 0.0,
+            caustics: false,
+            light_shafts: false,
+            marine_snow: false,
+            refraction: false,
+            refraction_strength: 1.0,
+            ..UnderwaterSettings::default()
+        };
+        let frame = UnderwaterFrame {
+            render_distance: 4096.0,
+            ..s.frame()
+        };
+        s.set(true, still, frame);
+        let flat = s.render();
+        let wobble = UnderwaterSettings {
+            refraction: true,
+            ..still
+        };
+        s.set(true, wobble, frame);
+        let wobbled = s.render();
+        s.save(&flat, "synthetic_wobble_still");
+        s.save(&wobbled, "synthetic_wobble_on");
+
+        // The offset is at most 6 pixels at 1080p (2 here), plus the bilinear footprint.
+        let reach = 3;
+        // Rounding through the linear round trip, and the little absorption left.
+        let slack = 3;
+        let mut moved = 0;
+        let mut outside = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4;
+                if wobbled[i..i + 3] != flat[i..i + 3] {
+                    moved += 1;
+                }
+                let mut lo = [u8::MAX; 3];
+                let mut hi = [0u8; 3];
+                for ny in y.saturating_sub(reach)..=(y + reach).min(height - 1) {
+                    for nx in x.saturating_sub(reach)..=(x + reach).min(width - 1) {
+                        let j = (ny * width + nx) * 4;
+                        for c in 0..3 {
+                            lo[c] = lo[c].min(flat[j + c]);
+                            hi[c] = hi[c].max(flat[j + c]);
+                        }
+                    }
+                }
+                let pixel = [wobbled[i], wobbled[i + 1], wobbled[i + 2]];
+                if (0..3).any(|c| {
+                    i32::from(pixel[c]) < i32::from(lo[c]) - slack
+                        || i32::from(pixel[c]) > i32::from(hi[c]) + slack
+                }) {
+                    outside.push((x, y, pixel, lo, hi));
+                }
+            }
+        }
+        eprintln!(
+            "the wobble moved {moved} pixels; {} are unlike anything near them",
+            outside.len()
+        );
+        assert!(moved > 2000, "the wobble moves the picture: {moved} pixels");
+        assert!(
+            outside.is_empty(),
+            "{} wobbled pixels are unlike the still picture around them, e.g. (x, y, rgb, \
+             low, high) {:?}",
+            outside.len(),
+            &outside[..outside.len().min(4)]
+        );
+    }
+
+    /// The window in the water surface shows the sky as it was drawn, before anything stood in
+    /// front of it. It used to read the finished frame and fall back to flat colours wherever
+    /// its refracted view landed on something in the sky (the dragon, a cloud, a player on a
+    /// ledge above): holes in that thing's shape, a little beside it. Now something in the sky
+    /// changes its own pixels and nothing else.
+    #[test]
+    fn something_in_the_sky_leaves_the_window_in_the_surface_whole() {
+        let Some(mut s) = Synthetic::split(640, 360) else {
+            return;
+        };
+        // Looking up through the window, the slab a little below the middle of the picture.
+        s.cam.pitch = -60.0;
+        s.cam.update();
+        // Nothing that moves from frame to frame, nothing on the ground that could change.
+        let plain = UnderwaterSettings {
+            caustics: false,
+            light_shafts: false,
+            marine_snow: false,
+            ..UnderwaterSettings::default()
+        };
+        // The slab's own pixels: where it changes the frame with the pack off.
+        s.set(false, plain, s.frame());
+        s.fly(false);
+        let bare = s.render();
+        s.fly(true);
+        let slab = s.render();
+        let own: Vec<bool> = bare
+            .chunks_exact(4)
+            .zip(slab.chunks_exact(4))
+            .map(|(a, b)| a[..3] != b[..3])
+            .collect();
+        let size = own.iter().filter(|&&o| o).count();
+        assert!(size > 1000, "the slab is on screen: {size} pixels");
+
+        s.set(true, plain, s.frame());
+        s.fly(false);
+        s.render();
+        let water = s.render();
+        s.fly(true);
+        let water_slab = s.render();
+        s.save(&water, "synthetic_window");
+        s.save(&water_slab, "synthetic_window_slab");
+        {
+            let world = s.world.borrow();
+            assert!(
+                world.sky.target.borrow().is_some(),
+                "the sky phase made its copy"
+            );
+            assert!(
+                world.uploaded.is_some_and(|p| p.window[0] == 1.0),
+                "and the window reads it"
+            );
+        }
+        let elsewhere = (0..own.len())
+            .filter(|&i| !own[i] && water[i * 4..i * 4 + 3] != water_slab[i * 4..i * 4 + 3])
+            .count();
+        eprintln!("the slab covers {size} pixels and changes {elsewhere} others");
+        assert_eq!(
+            elsewhere, 0,
+            "the slab changes {elsewhere} pixels of the window around it"
+        );
+
+        // Off drops the copy with everything else.
+        s.set(false, plain, s.frame());
+        assert!(!s.world.borrow().allocated());
+    }
+
     /// GPU time of the pack's passes at 1080p on the synthetic world, from timestamp queries:
     /// `MC_GPU_TIMING=1 cargo test -p mc-render --lib synthetic_gpu_timing -- --ignored
-    /// --nocapture`. The composite's cost does not depend on the scene; the shafts' does a
-    /// little (the march stops at the geometry). Provisional while other work shares the GPU.
+    /// --nocapture`. The world is drawn the way a frame draws it, with the sky copy between the
+    /// sky and the ground (`shaderpack/underwater sky`). The composite's cost does not depend on
+    /// the scene; the shafts' does a little (the march stops at the geometry). Provisional while
+    /// other work shares the GPU.
     #[test]
     #[ignore = "GPU timing run; needs MC_GPU_TIMING=1"]
     fn synthetic_gpu_timing() {
@@ -2228,7 +2643,7 @@ mod tests {
             eprintln!("SKIP: set MC_GPU_TIMING=1");
             return;
         }
-        let Some(mut s) = Synthetic::new(1920, 1080) else {
+        let Some(mut s) = Synthetic::split(1920, 1080) else {
             return;
         };
         s.world.borrow_mut().wait_for_caustics();

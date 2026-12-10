@@ -91,6 +91,27 @@ fn writer_options() -> WriterOptions {
     WriterOptions::default()
 }
 
+/// A recording's writer (`prelude`: the state prefix and the session
+/// buffer's snapshot of a recording started mid-world). A protocol 47 recording gets saved
+/// states (the fold behind them reads 1.8.9's packets), unless `MC_REPLAY_STATES=0`.
+fn recording_writer(
+    path: &Path,
+    meta: &ReplayMeta,
+    prelude: Option<(Vec<Record>, mc_replay::Snapshot)>,
+) -> Result<Writer, mc_replay::ReplayError> {
+    use super::tw_replay_play::saved_state;
+    if meta.protocol == 47 && saved_state::enabled() {
+        let saver = Box::new(saved_state::Saver::new(saved_state::interval()));
+        return Writer::create_with_states(path, meta, writer_options(), prelude, saver);
+    }
+    match prelude {
+        Some((prefix, snapshot)) => {
+            Writer::create_with_prelude(path, meta, writer_options(), prefix, snapshot)
+        }
+        None => Writer::create(path, meta, writer_options()),
+    }
+}
+
 /// Whether clips start from a saved state. `MC_CLIPS_STATE=0` writes them as
 /// before (the world's whole history from its join, the window marked), as a safety valve and
 /// for A/B comparisons. Read once.
@@ -836,7 +857,7 @@ impl RecState {
                 &stem,
                 title_unix_ms,
             );
-            match Writer::create(&path, &meta, writer_options()) {
+            match recording_writer(&path, &meta, None) {
                 Ok(mut writer) => {
                     // The state prefix, straight from the log (a memcpy each, no copies).
                     if !conn.sticky.entries.is_empty() {
@@ -932,7 +953,7 @@ impl RecState {
             return;
         };
         let snapshot = buffer.writer.snapshot();
-        match Writer::create_with_prelude(&path, &meta, writer_options(), prefix, snapshot) {
+        match recording_writer(&path, &meta, Some((prefix, snapshot))) {
             Ok(writer) => {
                 tracing::info!(file = %nw_ra::log_name(&path), "replay recording started mid-world");
                 conn.recording = Some(Recording {

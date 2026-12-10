@@ -27,11 +27,13 @@
 //! # Rules every mod follows
 //!
 //! * **Off by default.** `default_enabled` is `false` for every mod in the catalog except
-//!   `raw_input` and `borderless_fullscreen`, whose ON state is today's behaviour, and the mods
-//!   named after a vanilla feature (`fog`, `vignette`, `tall_grass`, `dynamic_fov`), whose ON
-//!   state is vanilla. One exception by the user's request: `aero_title`, the custom title
-//!   screen, is always on ([`settings::ALWAYS_ON`]): the player cannot switch it off. The full
-//!   list of mods that start on is `catalog`'s test list `DEFAULT_ON` (1.7 Animations is one).
+//!   `borderless_fullscreen`, whose ON state is today's behaviour, and the mods named after a
+//!   vanilla feature (`fog`, `vignette`, `tall_grass`, `dynamic_fov`), whose ON state is
+//!   vanilla. One exception by the user's request: `aero_title`, the custom title screen, is
+//!   always on ([`settings::ALWAYS_ON`]): the player cannot switch it off. The full list of mods
+//!   that start on is `catalog`'s test list `DEFAULT_ON` (1.7 Animations is one). Raw Mouse
+//!   Input (`raw_input`) is off: off is vanilla's mouse path. Aim Delay Fix (`aim_delay_fix`)
+//!   is on: off is vanilla 1.8.9's aim, a tick behind a fast turn.
 //! * **Off means vanilla.** A disabled mod must not change a pixel, a packet or the timing.
 //! * **Hot paths read a snapshot, never the store.** Keep a small typed struct with the values
 //!   you need and refresh it only when [`ModSettings::generation`] changes. See `API.md`.

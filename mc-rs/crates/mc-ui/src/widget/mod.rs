@@ -21,6 +21,7 @@
 
 pub mod button;
 pub mod checkbox;
+mod clip;
 pub mod draw;
 mod fractional;
 pub mod gpu;
@@ -146,6 +147,23 @@ pub(crate) mod test_support {
         let data =
             FontData::from_parts(&ragged_ascii_png(), &[0u8; 0x1_0000]).expect("synthetic font");
         FontRenderer::new(data, false, false)
+    }
+
+    /// How many batches of `list` are drawn with `options_background.png`, the menus' dirt.
+    pub(crate) fn dirt_batches(list: &super::DrawList) -> usize {
+        let dirt = super::UiTexture::gui(super::OPTIONS_BACKGROUND);
+        list.batches().iter().filter(|b| b.texture == dirt).count()
+    }
+
+    /// The vertices of `list` that lie above `y`, in order: what a see-through scrolling list
+    /// leaves above its viewport, which must not change when its rows scroll up into the edge.
+    pub(crate) fn vertices_above(list: &super::DrawList, y: i32) -> Vec<super::UiVertex> {
+        let y = y as f32;
+        list.vertices()
+            .iter()
+            .filter(|v| v.pos[1] < y)
+            .copied()
+            .collect()
     }
 
     /// FNV-1a 64, so a whole vertex buffer can be pinned as one literal.

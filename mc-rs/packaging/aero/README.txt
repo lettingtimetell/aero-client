@@ -67,9 +67,10 @@ GOOD TO KNOW
   - Accounts: add, switch or remove them on the Accounts screen. Your sign-in is kept for your
     Windows user, outside the "Aero Client" folder, so a copy of the folder never contains it.
   - To move Aero Client, move the whole "Aero Client" folder.
-  - Updates: when a new Aero Client is out, the title screen says so at the bottom left. An
-    update never changes your "game" folder. To stop checking, open the mod menu and turn off
-    Aero Title Screen > Check for updates.
+  - Updates: Aero Client looks for a new version each time it starts, and when one is out the
+    title screen says so at the bottom left. An update never changes your "game" folder. To
+    stop the automatic checks, open the mod menu and turn off Aero Title Screen > Check
+    automatically; "Check now" in the same section looks at any time.
   - When you join a server, Aero Client tells it its name ("Aero", where the original game says
     "vanilla"). With Build Height or Bed Wars Resources on (mod menu, HUD > Bed Wars), it also
     asks Hypixel, and only Hypixel, which game and map you are in.
@@ -92,7 +93,10 @@ IF SOMETHING GOES WRONG
   The game runs badly on your graphics card, or says "... didn't start last time"
       Aero Client draws with Vulkan or DirectX 12. Open Options > Video Settings, click
       "Graphics API" until it shows the other one, then click "Restart now". Auto picks one by
-      your graphics card's maker, and switches by itself if one fails to start.
+      your graphics card's maker, and switches by itself if one fails to start. On an NVIDIA
+      card, Auto starts borderless fullscreen without VSync on DirectX 12 and everything else on
+      Vulkan; when turning Borderless Fullscreen on or off changes that, the game offers a
+      restart.
 
   "Microsoft sign-in isn't set up in this build of Aero Client"
       This copy was built without sign-in. Get Aero Client from its official download page.

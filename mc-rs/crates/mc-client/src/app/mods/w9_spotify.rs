@@ -105,6 +105,8 @@ pub(crate) struct W9State {
     pub(crate) enabled: bool,
     options: SpotifyOptions,
     filter: SourceFilter,
+    /// Download covers given only as web addresses (the Linux option; always off elsewhere).
+    web_covers: bool,
     /// Play/pause, next, previous.
     keys: [Input; 3],
     keys_down: [bool; 3],
@@ -113,6 +115,8 @@ pub(crate) struct W9State {
     pub(crate) hub: Option<MediaHub>,
     /// The filter the running hub was given.
     hub_filter: SourceFilter,
+    /// What the running hub was told about web covers.
+    hub_web_covers: bool,
     pub(crate) factory: HubFactory,
     /// The hub generation `now_playing` was read at.
     media_generation: u64,
@@ -148,11 +152,13 @@ impl Default for W9State {
             enabled: false,
             options: SpotifyOptions::default(),
             filter: SourceFilter::Spotify,
+            web_covers: false,
             keys: [Input::Unbound; 3],
             keys_down: [false; 3],
             keys_armed: false,
             hub: None,
             hub_filter: SourceFilter::Spotify,
+            hub_web_covers: false,
             factory: HubFactory::default(),
             media_generation: 0,
             now_playing: None,
@@ -228,6 +234,20 @@ fn fit_cover(art: &AlbumArt) -> Option<(Cow<'_, [u8]>, u32, u32)> {
     Some((Cow::Owned(out), ow, oh))
 }
 
+/// The "Online covers" option, which only Linux has: Windows' media session hands over the
+/// picture itself, so nothing is downloaded there.
+fn web_covers_option(settings: &ModSettings) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        settings.bool(MOD_ID, ids::WEB_COVERS)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = settings;
+        false
+    }
+}
+
 impl W9State {
     /// Refresh the option snapshot when the settings generation moved.
     fn sync(&mut self, settings: &ModSettings) {
@@ -241,11 +261,13 @@ impl W9State {
             1 => SourceFilter::Any,
             _ => SourceFilter::Spotify,
         };
+        self.web_covers = web_covers_option(settings);
         self.keys = [ids::KEY_PLAY_PAUSE, ids::KEY_NEXT, ids::KEY_PREVIOUS]
             .map(|id| Input::from_lwjgl(settings.key(MOD_ID, id)));
     }
 
-    /// Start the hub when the mod is on, drop it when it is off, pass on a new source filter.
+    /// Start the hub when the mod is on, drop it when it is off, pass on a new source filter
+    /// and the web-cover option.
     fn drive_hub(&mut self) {
         if !self.enabled {
             if self.hub.is_some() {
@@ -255,15 +277,26 @@ impl W9State {
         }
         match &self.hub {
             None => {
-                self.hub = Some((self.factory.0)(self.filter));
+                let hub = (self.factory.0)(self.filter);
+                // A new hub downloads nothing until told to.
+                if self.web_covers {
+                    hub.set_web_covers(true);
+                }
+                self.hub = Some(hub);
                 self.hub_filter = self.filter;
+                self.hub_web_covers = self.web_covers;
                 self.media_generation = 0;
             }
-            Some(hub) if self.hub_filter != self.filter => {
-                hub.set_filter(self.filter);
-                self.hub_filter = self.filter;
+            Some(hub) => {
+                if self.hub_filter != self.filter {
+                    hub.set_filter(self.filter);
+                    self.hub_filter = self.filter;
+                }
+                if self.hub_web_covers != self.web_covers {
+                    hub.set_web_covers(self.web_covers);
+                    self.hub_web_covers = self.web_covers;
+                }
             }
-            Some(_) => {}
         }
     }
 
@@ -837,6 +870,33 @@ mod tests {
         // No hub, no command.
         state.send(MediaCommand::Next);
         assert!(fakes.borrow()[0].take_commands().is_empty());
+    }
+
+    /// Linux has the "Online covers" option (on by default); elsewhere the hub is never told
+    /// to download anything.
+    #[test]
+    fn the_online_covers_option_reaches_the_hub() {
+        let (state, fakes, settings) = enabled_state();
+        let told = fakes.borrow()[0].web_covers();
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!told, "no downloads off Linux");
+            drop((state, settings));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (mut state, mut settings) = (state, settings);
+            assert!(told, "on by default, from the start");
+            settings.set_bool(MOD_ID, ids::WEB_COVERS, false);
+            state.sync(&settings);
+            state.drive_hub();
+            assert_eq!(fakes.borrow().len(), 1, "no restart");
+            assert!(!fakes.borrow()[0].web_covers());
+            settings.set_bool(MOD_ID, ids::WEB_COVERS, true);
+            state.sync(&settings);
+            state.drive_hub();
+            assert!(fakes.borrow()[0].web_covers());
+        }
     }
 
     #[test]

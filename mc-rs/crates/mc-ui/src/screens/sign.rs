@@ -39,6 +39,8 @@ const SIGN_TEXTURE_HEIGHT: f32 = 32.0;
 const SIGN_GUI_SCALE: f32 = 93.75;
 const SIGN_RENDER_SCALE: f32 = 0.666_666_7;
 const SIGN_MODEL_SCALE: f32 = 0.0625;
+/// `Blocks.standing_sign`, in 1.8.9 and 1.7.10 alike.
+const STANDING_SIGN_ID: u16 = 63;
 
 /// Which block-state orientation the sign editor's preview represents.
 ///
@@ -77,6 +79,22 @@ impl SignPreviewKind {
     #[must_use]
     pub const fn wall(metadata: u8) -> Self {
         Self::Wall { metadata }
+    }
+
+    /// The branch for the block at the sign's position.
+    ///
+    /// `GuiEditSign.drawScreen` and `TileEntitySignRenderer.renderTileEntityAt` both test
+    /// `getBlockType() == Blocks.standing_sign` (id 63); every other block takes the wall branch
+    /// with its own metadata. That is a wall sign (68), but also whatever block stands where
+    /// `handleSignEditorOpen` fabricated a tile because the position held no sign (air, for an
+    /// unloaded one): such a sign has no stick.
+    #[must_use]
+    pub const fn for_block(block_id: u16, metadata: u8) -> Self {
+        if block_id == STANDING_SIGN_ID {
+            Self::standing(metadata)
+        } else {
+            Self::wall(metadata)
+        }
     }
 
     /// Whether this preview includes the standing sign's support stick.
@@ -150,13 +168,20 @@ pub struct SignPreviewGeometry {
 
 impl SignPreviewGeometry {
     /// Emit the projected sign model with vanilla's sign texture.
+    ///
+    /// A `TexturedQuad` lists its corners around the quad, as GL quads take them, while
+    /// [`DrawList::quad`] takes a triangle strip (top-left, bottom-left, top-right,
+    /// bottom-right). Given the corners as they come, its second triangle would span two
+    /// opposite corners, wound backwards, and the UI's back-face cull would drop it: half of
+    /// every face would be missing, with the back face showing through the board along the
+    /// diagonal. Seen straight on, the front face's corners 1, 2, 0, 3 are exactly the strip's
+    /// four, so the two triangles split each quad along its 0-2 diagonal.
     pub fn draw(&self, d: &mut DrawList) {
         let texture = UiTexture::gui(SIGN_TEXTURE);
         for face in &self.faces {
-            let positions = face
-                .vertices
-                .map(|vertex| [vertex.position[0], vertex.position[1]]);
-            let uv = face.vertices.map(|vertex| vertex.uv);
+            let strip = [1, 2, 0, 3].map(|corner| face.vertices[corner]);
+            let positions = strip.map(|vertex| [vertex.position[0], vertex.position[1]]);
+            let uv = strip.map(|vertex| vertex.uv);
             d.quad(&texture, positions, uv, [[1.0; 4]; 4]);
         }
     }
@@ -287,9 +312,10 @@ fn model_box_faces(
     let ty = texture_y;
     let d = depth;
     let faces = [
-        // ModelBox's six TexturedQuad constructions, in source order.
+        // ModelBox's six TexturedQuad constructions, in source order. The indices name `points`
+        // above, not the `positiontexturevertexN` suffixes.
         (
-            [4, 1, 2, 5],
+            [5, 1, 2, 6],
             [
                 [tx + d + w + d, ty + d],
                 [tx + d + w, ty + d],
@@ -316,7 +342,7 @@ fn model_box_faces(
             ],
         ),
         (
-            [1, 3, 7, 6],
+            [2, 3, 7, 6],
             [
                 [tx + d + w + w, ty + d],
                 [tx + d + w, ty + d],
@@ -582,6 +608,12 @@ impl EditSignScreen {
     /// sign before the world bridge has supplied a tile.
     pub fn set_preview_kind(&mut self, kind: SignPreviewKind) {
         self.preview_kind = kind;
+    }
+
+    /// Select the preview from the block at the sign's position (id and metadata), as
+    /// [`SignPreviewKind::for_block`] maps it.
+    pub fn set_preview_block(&mut self, block_id: u16, metadata: u8) {
+        self.preview_kind = SignPreviewKind::for_block(block_id, metadata);
     }
 
     /// Build the centered/scaled tile geometry for this editor at a GUI width.
@@ -1692,6 +1724,40 @@ mod tests {
         );
     }
 
+    /// `GuiEditSign.drawScreen` and `TileEntitySignRenderer` both ask whether the tile's block
+    /// is `Blocks.standing_sign`; anything else takes the wall branch with that block's
+    /// metadata. `handleSignEditorOpen` fabricates its tile at a position holding no sign, so a
+    /// server's text prompt there draws as a wall sign: no stick, and lower on the screen.
+    #[test]
+    fn a_sign_fabricated_at_another_block_takes_the_wall_branch() {
+        let has_stick = |screen: &EditSignScreen| {
+            screen
+                .preview_geometry(854)
+                .faces
+                .iter()
+                .any(|face| face.part == SignPreviewPart::Stick)
+        };
+        let mut screen = EditSignScreen::new(position(), Default::default());
+        screen.set_preview_block(63, 4);
+        assert_eq!(screen.preview_kind(), SignPreviewKind::standing(4));
+        assert!(has_stick(&screen));
+        screen.set_preview_block(68, 5);
+        assert_eq!(screen.preview_kind(), SignPreviewKind::wall(5));
+        assert!(!has_stick(&screen));
+
+        // Air (also what an unloaded position reads as), stone with a variant, a north chest.
+        for (block, metadata) in [(0, 0), (1, 3), (54, 2)] {
+            let mut fabricated = EditSignScreen::new(position(), Default::default());
+            fabricated.set_preview_block(block, metadata);
+            assert_eq!(
+                fabricated.preview_kind(),
+                SignPreviewKind::wall(metadata),
+                "a fabricated sign at block {block}:{metadata}"
+            );
+            assert!(!has_stick(&fabricated), "block {block}:{metadata}");
+        }
+    }
+
     #[test]
     fn sign_preview_draws_caret_text_after_model_with_a_balanced_transform() {
         let screen =
@@ -1716,6 +1782,138 @@ mod tests {
             .iter()
             .skip(12 * 6)
             .any(|vertex| vertex.pos[0] != 427.0));
+    }
+
+    /// Vanilla 1.8.9's `ModelBox` constructor, written out by corner coordinates rather than
+    /// by vertex index: each of the six `TexturedQuad`s lies flat on its own side of the box,
+    /// and `TexturedQuad` gives its corners (u2, v1), (u1, v1), (u1, v2), (u2, v2).
+    #[test]
+    fn model_box_faces_follow_vanillas_corner_table() {
+        type Corners = [[f32; 3]; 4];
+        let check = |min: [f32; 3], size: [f32; 3], texture: [i32; 2]| {
+            let [x1, y1, z1] = min;
+            let [x2, y2, z2] = [min[0] + size[0], min[1] + size[1], min[2] + size[2]];
+            let (w, h, d) = (size[0] as i32, size[1] as i32, size[2] as i32);
+            let [tx, ty] = texture;
+            // (corners, [u1, v1, u2, v2]) per quadList entry, in vanilla's order.
+            let expected: [(Corners, [i32; 4]); 6] = [
+                (
+                    [[x2, y1, z2], [x2, y1, z1], [x2, y2, z1], [x2, y2, z2]],
+                    [tx + d + w, ty + d, tx + d + w + d, ty + d + h],
+                ),
+                (
+                    [[x1, y1, z1], [x1, y1, z2], [x1, y2, z2], [x1, y2, z1]],
+                    [tx, ty + d, tx + d, ty + d + h],
+                ),
+                (
+                    [[x2, y1, z2], [x1, y1, z2], [x1, y1, z1], [x2, y1, z1]],
+                    [tx + d, ty, tx + d + w, ty + d],
+                ),
+                (
+                    [[x2, y2, z1], [x1, y2, z1], [x1, y2, z2], [x2, y2, z2]],
+                    [tx + d + w, ty + d, tx + d + w + w, ty],
+                ),
+                (
+                    [[x2, y1, z1], [x1, y1, z1], [x1, y2, z1], [x2, y2, z1]],
+                    [tx + d, ty + d, tx + d + w, ty + d + h],
+                ),
+                (
+                    [[x1, y1, z2], [x2, y1, z2], [x2, y2, z2], [x1, y2, z2]],
+                    [tx + d + w + d, ty + d, tx + d + w + d + w, ty + d + h],
+                ),
+            ];
+            let faces = model_box_faces(SignPreviewPart::Board, min, size, texture, Mat4::IDENTITY);
+            assert_eq!(faces.len(), 6);
+            for (index, (face, (corners, [u1, v1, u2, v2]))) in
+                faces.iter().zip(expected).enumerate()
+            {
+                let uv = |u: i32, v: i32| [u as f32 / 64.0, v as f32 / 32.0];
+                assert_eq!(
+                    face.vertices.map(|vertex| vertex.position),
+                    corners,
+                    "quadList[{index}] corners of the box at {min:?}"
+                );
+                assert_eq!(
+                    face.vertices.map(|vertex| vertex.uv),
+                    [uv(u2, v1), uv(u1, v1), uv(u1, v2), uv(u2, v2)],
+                    "quadList[{index}] texture corners of the box at {min:?}"
+                );
+            }
+        };
+        // ModelSign's board and stick.
+        check([-12.0, -14.0, -1.0], [24.0, 12.0, 2.0], [0, 0]);
+        check([-1.0, -2.0, -1.0], [2.0, 14.0, 2.0], [0, 14]);
+    }
+
+    /// Each face is a GL quad. The two triangles it reaches the draw list as must cover exactly
+    /// that quad, wound the same way it is: the UI culls back faces, so a triangle wound against
+    /// its face drops out (half the board's front went missing that way, and the back face
+    /// showed through the hole along the diagonal).
+    #[test]
+    fn every_preview_face_reaches_the_draw_list_as_two_triangles_tiling_it() {
+        let signed_area = |points: &[[f32; 2]]| {
+            let mut twice = 0.0;
+            for (index, a) in points.iter().enumerate() {
+                let b = points[(index + 1) % points.len()];
+                twice += a[0] * b[1] - b[0] * a[1];
+            }
+            twice / 2.0
+        };
+        let mut kinds: Vec<_> = (0..16).map(SignPreviewKind::standing).collect();
+        kinds.extend([0, 2, 3, 4, 5].map(SignPreviewKind::wall));
+        for kind in kinds {
+            let geometry = sign_preview_geometry(854, kind);
+            let mut draw = DrawList::new();
+            geometry.draw(&mut draw);
+            assert_eq!(draw.vertices().len(), geometry.faces.len() * 6);
+            let mut front_facing = 0;
+            for (index, (face, emitted)) in geometry
+                .faces
+                .iter()
+                .zip(draw.vertices().chunks(6))
+                .enumerate()
+            {
+                let corners = face.vertices.map(|v| [v.position[0], v.position[1]]);
+                let quad = signed_area(&corners);
+                let triangles = [
+                    signed_area(&[emitted[0].pos, emitted[1].pos, emitted[2].pos]),
+                    signed_area(&[emitted[3].pos, emitted[4].pos, emitted[5].pos]),
+                ];
+                let tolerance = 1e-3 * quad.abs().max(1.0);
+                assert!(
+                    (triangles[0] + triangles[1] - quad).abs() <= tolerance,
+                    "{kind:?} face {index} ({:?}): triangles {triangles:?} do not tile the \
+                     quad's {quad}",
+                    face.part
+                );
+                for triangle in triangles {
+                    assert!(
+                        triangle.abs() <= tolerance || triangle.signum() == quad.signum(),
+                        "{kind:?} face {index} ({:?}): a triangle of {triangle} is wound \
+                         against its quad's {quad}",
+                        face.part
+                    );
+                }
+                // Every emitted vertex is one of the face's corners, with that corner's UV.
+                for vertex in emitted {
+                    assert!(
+                        face.vertices.iter().any(|corner| {
+                            [corner.position[0], corner.position[1]] == vertex.pos
+                                && corner.uv == vertex.uv
+                        }),
+                        "{kind:?} face {index}: {vertex:?} is not one of its corners"
+                    );
+                }
+                // Negative in the GUI's y-down coordinates is counter-clockwise on screen: the
+                // winding the UI pipeline keeps.
+                if quad < -tolerance {
+                    front_facing += 1;
+                }
+            }
+            // Straight on, only the board's front (and the stick's) faces the viewer.
+            let expected = if kind.is_standing() { 2 } else { 1 };
+            assert_eq!(front_facing, expected, "{kind:?}");
+        }
     }
 }
 

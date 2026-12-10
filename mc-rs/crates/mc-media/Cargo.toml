@@ -43,6 +43,12 @@ windows-future = { version = "0.3", default-features = false }
 # graph (std's own platform crate's twin, used by mc-shell, tokio, cpal and more), so no new crate.
 # The D-Bus client itself is this crate's own (`src/dbus`): std sockets, no system library.
 libc = "0.2"
+# Covers that a player gives only as a web address (`src/mpris/web_cover.rs`): the client's own
+# HTTP client (reqwest with rustls and its bundled roots, already in the graph through the client)
+# on a current-thread runtime of the download thread, as the updater does. Linux only: Windows'
+# media session hands over the picture itself.
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
 # Cover files for the Linux source's tests. Already in the graph.

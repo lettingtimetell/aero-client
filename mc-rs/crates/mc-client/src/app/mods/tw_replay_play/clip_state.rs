@@ -31,16 +31,19 @@
 //!   the scoreboard and teams, titles, the action bar, chat history (as many messages as the Chat
 //!   mod can show), time, weather, world border, difficulty, server brand, camera.
 //! * **The recording client's own records:** the last tick's player state and keys
-//!   ([`StateOp::Player`], with what that tick wrote on the local player: its head yaw, watched
-//!   sprint flag and air), the session record (enchantment glint clock, F1), the recorded screen
-//!   and pointer, and the latest (or recent) records of the kinds listed in [`CARRIED_KINDS`]
-//!   (records other replay features add, such as HUD records).
+//!   ([`StateOp::Player`], with what that tick wrote on the local player: its no-clip flag, head
+//!   yaw, watched sprint flag and air), the sprint attribute entry the player's own sprinting left
+//!   ([`StateOp::Sprint`]), the session record (enchantment glint clock, F1), the recorded
+//!   screen and pointer, and the latest (or recent) records of the kinds listed in
+//!   [`CARRIED_KINDS`] (records other replay features add, such as HUD records).
 //!
-//! Every kept packet is applied at the client tick and on the recording's clock it was first
-//! applied at ([`StateOp::Clock`]), so what the client stamps with them comes out the same (chat
-//! lines and their age, block cracks, a moving world border), and the plain countdowns in
-//! between (titles, the action bar, potion effects, the world clock, the player's hurt and death
-//! timers) run on for the ticks that passed.
+//! Every kept packet is applied at the client tick and on the recording's clock of its own
+//! record ([`StateOp::Clock`]), so what the client stamps with them comes out the same, to within
+//! a frame (chat lines and their age, block cracks, a moving world border; playing applies a
+//! packet with the record after it that applies the packets waiting, a frame or a tick a few
+//! milliseconds later), and the plain countdowns in between (titles, the action bar, potion
+//! effects, the world clock, the player's hurt and death timers, from the last hit, regeneration
+//! and hurt) run on for the ticks that passed.
 //!
 //! # What a clip does not carry yet
 //!
@@ -59,6 +62,19 @@
 //! * per-entity animation state restarts (walk cycle phase, ages and the item spin, hurt
 //!   flashes, a creeper's swell, death animations), as do texture animations, and the hand
 //!   rises into view;
+//! * an item the player was using (a bow being drawn, food being eaten, a sword held up to
+//!   block) is not in use, and the hand's click timers start ready: the recorded use key starts
+//!   a use again when the hand is ready, so a bow is drawn from the start, and a use can start
+//!   or end a few ticks off. What the client predicts from a use on its own can then differ (a
+//!   release that shoots, taking an arrow and a point of the bow's wear from the inventory, or
+//!   one too short to) until the server sends those slots again; a block the player was
+//!   breaking starts its cracks again;
+//! * a block the player placed or broke before the start on the client's own prediction, which
+//!   the server never sent back (a ghost block of the recording), is the server's block until
+//!   the server sends that block;
+//! * of a respawn into another dimension and straight back only the last respawn is kept, which
+//!   then rebuilds no world, so the world's own tick count (read only by the beacon beam's render
+//!   clock, which follows its changes) keeps the ticks run before it;
 //! * particles alive at the start are not there; sounds already playing (music discs, the
 //!   jukebox's "Now playing") do not play; the random streams behind particles and per-entity
 //!   jitter are reseeded, not continued;
@@ -80,8 +96,8 @@ use mc_replay::{
 use super::super::super::{held_item_popup_name, held_item_popup_source, Client};
 use super::clock::{FrameAnchor, ReplayClock};
 use super::codec::{
-    EventRecord, FrameRecord, Reader, SessionRecord, TickRecord, Writer, GLINT_CLOCK_PERIOD_MS,
-    KIND_EVENT, KIND_FRAME, KIND_SESSION, KIND_TICK,
+    EventRecord, FrameRecord, PlayerStateRecord, Reader, SessionRecord, TickRecord, Writer,
+    GLINT_CLOCK_PERIOD_MS, KIND_EVENT, KIND_FRAME, KIND_SESSION, KIND_TICK,
 };
 use super::decode_packet;
 use super::gui::{
@@ -120,6 +136,11 @@ pub(crate) enum StateOp {
     Player { tick: Box<TickRecord> },
     /// The end of the state, with the ticks left of the held-item name above the hotbar.
     End { popup_ticks: u8 },
+    /// The player's sprint attribute entry (the 30% speed boost) as that
+    /// last tick left it, right after [`StateOp::Player`]: the tick record does not hold it, and
+    /// the last attribute packet alone may not say it (the player's own sprint starts and stops
+    /// since change it). Clients that do not know this op skip it.
+    Sprint { amount: Option<f64> },
 }
 
 impl StateOp {
@@ -156,6 +177,13 @@ impl StateOp {
                 w.u8(3);
                 w.u8(*popup_ticks);
             }
+            StateOp::Sprint { amount } => {
+                let mut w = Writer::reuse(&mut out);
+                w.u8(Self::VERSION);
+                w.u8(4);
+                w.bool(amount.is_some());
+                w.f64(amount.unwrap_or(0.0));
+            }
         }
         out
     }
@@ -167,8 +195,7 @@ impl StateOp {
                 let mut r = Reader::new(rest);
                 let (client_tick, ticks_run, time) =
                     (r.varint().checked_sub(1), r.varint(), r.svarint());
-                let possible =
-                    ticks_run <= MAX_STATE_TICKS && time.unsigned_abs() <= mc_replay::MAX_META_TIME;
+                let possible = Self::possible_clock(ticks_run, time);
                 (!r.short() && possible).then_some(StateOp::Clock {
                     client_tick,
                     ticks_run,
@@ -181,6 +208,14 @@ impl StateOp {
             [_, 3, popup_ticks, ..] => Some(StateOp::End {
                 popup_ticks: *popup_ticks,
             }),
+            [_, 4, rest @ ..] => {
+                let mut r = Reader::new(rest);
+                // Any amount: an attribute packet may give the entry any.
+                let (set, amount) = (r.bool(), r.f64());
+                (!r.short()).then_some(StateOp::Sprint {
+                    amount: set.then_some(amount),
+                })
+            }
             _ => None,
         }
     }
@@ -191,6 +226,12 @@ impl StateOp {
             stream: StreamId::Client(KIND_STATE),
             payload: self.encode(),
         }
+    }
+
+    /// Whether a recording could have a clock that ran `ticks_run` ticks and stands at `time`
+    /// (see [`MAX_STATE_TICKS`]); anything else is damage, or a crafted file.
+    pub(crate) fn possible_clock(ticks_run: u64, time: i64) -> bool {
+        ticks_run <= MAX_STATE_TICKS && time.unsigned_abs() <= mc_replay::MAX_META_TIME
     }
 }
 
@@ -421,6 +462,12 @@ enum Body {
     Bytes(Vec<u8>),
     /// An entity's spawn packet, written at the end at where the entity was then.
     Spawn(i32),
+    /// A saved state's fold: the record at this place in the file, kept by
+    /// its place instead of its bytes (`saved_state.rs`).
+    Ref(u64),
+    /// A saved state's fold: one column (its index) of the chunk bulk at
+    /// this place in the file.
+    Column(u64, u16),
 }
 
 #[derive(Debug)]
@@ -436,7 +483,7 @@ enum Load {
     Own(usize),
     /// A bulk kept whole (its sky light did not match the world's), shared with other columns.
     Bulk(usize),
-    /// An unload that must stay: the column's load before was a bulk still kept for others.
+    /// An unload that must stay: a bulk still kept for other columns would load this one again.
     Unload(usize),
 }
 
@@ -444,6 +491,9 @@ enum Load {
 #[derive(Debug, Default)]
 struct Column {
     load: Option<Load>,
+    /// The bulks kept whole that include this column (some may be gone since): while one is
+    /// kept, an unload of the column must stay after it, however the column was loaded since.
+    under: Vec<usize>,
     changes: Vec<usize>,
     chests: HashMap<(i32, i32, i32), usize>,
     signs: HashMap<(i32, i32, i32), usize>,
@@ -453,6 +503,41 @@ struct Column {
 impl Column {
     fn loaded(&self) -> bool {
         matches!(self.load, Some(Load::Own(_) | Load::Bulk(_)))
+    }
+}
+
+/// The player's sprint attribute entry, as the recording client's last
+/// write left it. The player's own sprint starts and stops (`setSprinting`) set or clear it and
+/// restart the sprint countdown at 600 or 0; a server's echo of the sprint flag sets the flag
+/// alone; an attribute packet sets the entry as it says; a new player has none. The tick records
+/// hold the flag and the countdown after each tick, which show each start (600) and each stop
+/// (0 after a running countdown, or a flag the tick itself turned off). A stop the flag and the
+/// countdown cannot show (a knockback hit while not sprinting, with the countdown at 0) is
+/// missed: the entry is wrong until the next start, stop or attribute packet.
+#[derive(Debug, Default)]
+struct SprintFold {
+    amount: Option<f64>,
+    /// As the last tick left it.
+    at_tick: Option<f64>,
+    left: i32,
+    sprinting: bool,
+    /// The flag a server's echo set since the last tick.
+    echoed: Option<bool>,
+}
+
+impl SprintFold {
+    fn tick(&mut self, player: &PlayerStateRecord) {
+        let before = self.echoed.take().unwrap_or(self.sprinting);
+        if player.sprinting_ticks_left == 600 {
+            self.amount = Some(mc_physics::state::SPRINT_SPEED_BOOST);
+        } else if player.sprinting_ticks_left == 0
+            && (self.left > 0 || (before && !player.sprinting))
+        {
+            self.amount = None;
+        }
+        self.left = player.sprinting_ticks_left;
+        self.sprinting = player.sprinting;
+        self.at_tick = self.amount;
     }
 }
 
@@ -480,6 +565,8 @@ struct Ent {
     properties: Vec<(usize, Vec<String>)>,
     death: Option<usize>,
     debug: Option<usize>,
+    /// The player's last hurt status.
+    hurt: Option<usize>,
     bed: Option<usize>,
     /// Ride (0) and leash (1) links, with the vehicle or holder.
     attach: [Option<(usize, i32)>; 2],
@@ -497,6 +584,7 @@ impl Ent {
         items.extend(self.properties.iter().map(|(i, _)| *i));
         items.extend(self.death);
         items.extend(self.debug);
+        items.extend(self.hurt);
         items.extend(self.bed);
         items.extend(self.attach.iter().flatten().map(|(i, _)| *i));
         items
@@ -578,8 +666,11 @@ struct TeamFold {
 
 /// The state built so far.
 #[derive(Debug)]
-struct Fold {
+pub(super) struct Fold {
     kept: Vec<Option<Kept>>,
+    /// A saved state's fold keeps the file's records by their place: the
+    /// place of the record being folded (`None`: a clip's fold, which keeps their bytes).
+    place: Option<u64>,
     stamp: Stamp,
     /// Inside a cut clip's own state (between its clock and its player record): records keep
     /// that clock's time rather than their own.
@@ -608,9 +699,13 @@ struct Fold {
     /// Tab-list updates (latency, game mode, display name): the entries each still sets.
     tab_updates: HashMap<usize, usize>,
     tab_owner: HashMap<(uuid::Uuid, u8), usize>,
-    /// Health packets: the last hit (the packet before it and its own), then the last one.
+    /// Health packets: the last hit (the packet before it and its own), the last change of
+    /// health (the same pair, a regeneration's: it restarts the hurt timer too), then the last
+    /// one.
     hit: Option<(usize, usize)>,
+    health_change: Option<(usize, usize)>,
     last_health: Option<(usize, f32)>,
+    sprint: SprintFold,
     last_tick: Option<TickRecord>,
     /// Where among the kept records the last tick ran (its player record goes there).
     last_tick_at: usize,
@@ -636,6 +731,7 @@ impl Default for Fold {
     fn default() -> Fold {
         Fold {
             kept: Vec::new(),
+            place: None,
             stamp: Stamp::default(),
             in_state: false,
             applied_ticks: 0,
@@ -657,7 +753,9 @@ impl Default for Fold {
             tab_updates: HashMap::new(),
             tab_owner: HashMap::new(),
             hit: None,
+            health_change: None,
             last_health: None,
+            sprint: SprintFold::default(),
             last_tick: None,
             last_tick_at: 0,
             held_slot: None,
@@ -718,9 +816,39 @@ fn column_of(x: i32, z: i32) -> (i32, i32) {
     (x >> 4, z >> 4)
 }
 
+/// One column of a chunk bulk as the full chunk packet the world builds the same column from
+/// (when the bulk's sky light matches the world's: see the bulk's split in `Fold::packet`).
+pub(super) fn bulk_column(column: mc_protocol::chunk::ChunkBulkColumn) -> S2CPlay {
+    S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
+        chunk_x: column.chunk_x,
+        chunk_z: column.chunk_z,
+        ground_up_continuous: true,
+        primary_bit_mask: column.primary_bit_mask,
+        data: column.data,
+    })
+}
+
 impl Fold {
+    /// The fold behind a recording's saved states: it keeps records by
+    /// their place in the file ([`Fold::set_place`]), and carries no other kinds (a full file
+    /// holds them all; playback indexes them from there).
+    pub(super) fn for_saved_states() -> Fold {
+        Fold {
+            place: Some(0),
+            carried: &[],
+            ..Fold::default()
+        }
+    }
+
+    /// The record about to be folded is the file's record at `place`.
+    pub(super) fn set_place(&mut self, place: u64) {
+        if self.place.is_some() {
+            self.place = Some(place);
+        }
+    }
+
     /// The next record is at `time`.
-    fn at(&mut self, time: ReplayTime) {
+    pub(super) fn at(&mut self, time: ReplayTime) {
         if !self.in_state {
             self.stamp.time = i64::try_from(time).unwrap_or(i64::MAX);
         }
@@ -734,8 +862,14 @@ impl Fold {
         self.kept.len() - 1
     }
 
+    /// Keep the record being folded (`payload` is its bytes): by its place in a saved state's
+    /// fold, by its bytes in a clip's.
     fn keep_bytes(&mut self, payload: &[u8]) -> usize {
-        self.keep(Body::Bytes(payload.to_vec()))
+        let body = match self.place {
+            Some(place) => Body::Ref(place),
+            None => Body::Bytes(payload.to_vec()),
+        };
+        self.keep(body)
     }
 
     /// Keep `payload` as the one record for `key`.
@@ -752,10 +886,13 @@ impl Fold {
         }
     }
 
-    fn tick(&mut self, tick: TickRecord) {
+    pub(super) fn tick(&mut self, tick: TickRecord) {
         self.stamp.tick = Some(tick.client_tick);
         self.stamp.ticks_run += 1;
         self.applied_ticks = tick.client_tick;
+        if let Some(player) = &tick.player {
+            self.sprint.tick(player);
+        }
         if self.held_slot.is_some_and(|slot| slot != tick.held_slot) {
             self.held_changed_at = Some(tick.client_tick);
         }
@@ -764,7 +901,7 @@ impl Fold {
         self.last_tick_at = self.kept.len();
     }
 
-    fn record(&mut self, record: &RecordRef<'_>) {
+    pub(super) fn record(&mut self, record: &RecordRef<'_>) {
         match record.stream {
             StreamId::Packet => self.packet(record.payload),
             StreamId::Client(KIND_FRAME) => {
@@ -818,8 +955,18 @@ impl Fold {
                     self.stamp.tick = Some(tick.client_tick);
                     self.applied_ticks = tick.client_tick;
                     self.held_slot = Some(tick.held_slot);
+                    if let Some(player) = &tick.player {
+                        self.sprint.left = player.sprinting_ticks_left;
+                        self.sprint.sprinting = player.sprinting;
+                        self.sprint.echoed = None;
+                        self.sprint.at_tick = self.sprint.amount;
+                    }
                     self.last_tick = Some(tick);
                     self.last_tick_at = self.kept.len();
+                }
+                Some(StateOp::Sprint { amount }) => {
+                    self.sprint.amount = amount;
+                    self.sprint.at_tick = amount;
                 }
                 Some(StateOp::End { .. }) => self.in_state = false,
                 None => {}
@@ -929,6 +1076,10 @@ impl Fold {
             // ---- world resets ----
             S2CPlay::JoinGame(join) => {
                 self.world_reset(true);
+                // The first join makes a new player; a later one keeps it.
+                if self.local_id.is_none() {
+                    self.sprint = SprintFold::default();
+                }
                 self.local_id = Some(join.entity_id);
                 self.dimension = Some(i32::from(join.dimension));
                 self.forget_key(&Key::WorldRespawn);
@@ -936,6 +1087,10 @@ impl Fold {
                 self.keep_keyed(Key::Join, payload);
             }
             S2CPlay::Respawn(respawn) => {
+                // A new player: no sprint entry, its countdown at 0, and
+                // the old player's flag (its watched flags are copied over).
+                self.sprint.amount = None;
+                self.sprint.left = 0;
                 if self.dimension == Some(respawn.dimension) {
                     // A new local player in the same world: every remote entity goes.
                     self.remove_all_entities();
@@ -981,17 +1136,15 @@ impl Fold {
                         .iter()
                         .all(|column| column.primary_bit_mask != 0);
                 if split {
-                    for column in bulk.columns {
+                    for (index, column) in bulk.columns.into_iter().enumerate() {
                         let pos = (column.chunk_x, column.chunk_z);
                         self.clear_column(pos);
-                        let packet = S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
-                            chunk_x: column.chunk_x,
-                            chunk_z: column.chunk_z,
-                            ground_up_continuous: true,
-                            primary_bit_mask: column.primary_bit_mask,
-                            data: column.data,
-                        });
-                        let i = self.keep(Body::Bytes(encode(&packet)));
+                        // A saved state names the column in the file's bulk.
+                        let body = match (self.place, u16::try_from(index)) {
+                            (Some(place), Ok(index)) => Body::Column(place, index),
+                            _ => Body::Bytes(encode(&bulk_column(column))),
+                        };
+                        let i = self.keep(body);
                         self.columns.entry(pos).or_default().load = Some(Load::Own(i));
                     }
                 } else {
@@ -1000,7 +1153,9 @@ impl Fold {
                     for column in &bulk.columns {
                         let pos = (column.chunk_x, column.chunk_z);
                         self.clear_column(pos);
-                        self.columns.entry(pos).or_default().load = Some(Load::Bulk(i));
+                        let column = self.columns.entry(pos).or_default();
+                        column.load = Some(Load::Bulk(i));
+                        column.under.push(i);
                         live += 1;
                     }
                     self.bulks.insert(i, live);
@@ -1229,6 +1384,20 @@ impl Fold {
                 if !self.has_entity(metadata.entity_id) {
                     return;
                 }
+                if self.local_id == Some(metadata.entity_id) {
+                    // A server's echo of the player's sprint flag.
+                    let flags = metadata
+                        .metadata
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.index == 0);
+                    if let Some(entry) = flags {
+                        self.sprint.echoed = Some(matches!(
+                            entry.value,
+                            mc_protocol::MetadataValue::Byte(flags) if flags & 0x08 != 0
+                        ));
+                    }
+                }
                 let indices: Vec<u8> = metadata.metadata.iter().map(|entry| entry.index).collect();
                 if indices.is_empty() {
                     return;
@@ -1302,6 +1471,12 @@ impl Fold {
                 if !self.has_entity(properties.entity_id) {
                     return;
                 }
+                if self.local_id == Some(properties.entity_id) {
+                    if let Some(entry) = crate::session::local_sprint_entry(&properties.properties)
+                    {
+                        self.sprint.amount = entry;
+                    }
+                }
                 let keys: Vec<String> = properties
                     .properties
                     .iter()
@@ -1330,10 +1505,12 @@ impl Fold {
             }
             S2CPlay::EntityStatus(status) => {
                 let local = self.local_id == Some(status.entity_id);
-                // Death lasts until the entity goes; the reduced-debug flags are the player's.
+                // Death lasts until the entity goes; the reduced-debug flags are the player's;
+                // the player's last hurt starts its hurt timers, which run on to the start.
                 // Every other status is an animation or a sound.
                 let debug = local && matches!(status.opcode, 22 | 23);
-                if !(status.opcode == 3 || debug) || !self.has_entity(status.entity_id) {
+                let hurt = local && status.opcode == 2;
+                if !(status.opcode == 3 || debug || hurt) || !self.has_entity(status.entity_id) {
                     return;
                 }
                 let i = self.keep_bytes(payload);
@@ -1346,6 +1523,8 @@ impl Fold {
                 ) {
                     let slot = if debug {
                         &mut ent.debug
+                    } else if hurt {
+                        &mut ent.hurt
                     } else {
                         &mut ent.death
                     };
@@ -1625,29 +1804,28 @@ impl Fold {
 
     /// `S06`: the player's health, food and saturation. The last one sets them; the last hit
     /// (a packet with less health than the one before it, and that one) sets how much the hit
-    /// took and starts the hurt timers, which then run on to the start.
+    /// took and starts the hurt timers, and the last change of health (the same pair, or a
+    /// regeneration's: it restarts the hurt timer at half) sets that timer; they then run on to
+    /// the start.
     fn health(&mut self, health: f32, payload: &[u8]) {
         let i = self.keep_bytes(payload);
-        let previous = self.last_health.replace((i, health));
-        match previous {
-            Some((before, before_health)) if health < before_health => {
-                if let Some((old_before, old_hit)) = self.hit.replace((before, i)) {
-                    for old in [old_before, old_hit] {
-                        if old != before {
-                            forget(&mut self.kept, old);
-                        }
-                    }
-                }
+        let Some((before, before_health)) = self.last_health.replace((i, health)) else {
+            return;
+        };
+        let pairs = [self.hit, self.health_change];
+        if health < before_health {
+            self.hit = Some((before, i));
+        }
+        if health != before_health {
+            self.health_change = Some((before, i));
+        }
+        let held = [self.hit, self.health_change];
+        let old = pairs.into_iter().flatten().flat_map(|(a, b)| [a, b]);
+        for old in old.chain([before]) {
+            let still = held.iter().flatten().any(|&(a, b)| a == old || b == old);
+            if old != i && !still {
+                forget(&mut self.kept, old);
             }
-            Some((before, _)) => {
-                let in_hit = self
-                    .hit
-                    .is_some_and(|(hit_before, hit)| before == hit_before || before == hit);
-                if !in_hit {
-                    forget(&mut self.kept, before);
-                }
-            }
-            None => {}
         }
     }
 
@@ -1791,16 +1969,8 @@ impl Fold {
             forget(&mut self.kept, i);
         }
         match load {
-            Some(Load::Own(i)) => {
-                forget(&mut self.kept, i);
-                false
-            }
-            // An unload kept after a bulk: the bulk is still there, so the next unload (or load)
-            // takes its place.
-            Some(Load::Unload(i)) => {
-                forget(&mut self.kept, i);
-                true
-            }
+            // An unload kept after a bulk: the next unload (or load) takes its place.
+            Some(Load::Own(i) | Load::Unload(i)) => forget(&mut self.kept, i),
             Some(Load::Bulk(bulk)) => {
                 let live = self.bulks.get_mut(&bulk).map(|live| {
                     *live = live.saturating_sub(1);
@@ -1810,10 +1980,12 @@ impl Fold {
                     self.bulks.remove(&bulk);
                     forget(&mut self.kept, bulk);
                 }
-                live.is_some_and(|live| live > 0)
             }
-            None => false,
+            None => {}
         }
+        let bulks = &self.bulks;
+        column.under.retain(|bulk| bulks.contains_key(bulk));
+        !column.under.is_empty()
     }
 
     /// A block change, partial chunk or explosion block in column `pos`: it belongs to the
@@ -1843,12 +2015,11 @@ impl Fold {
     ) {
         // A spawn on a live id replaces that entity.
         self.remove_entity(id);
-        let body = if packet.is_some() {
-            Body::Spawn(id)
+        let i = if packet.is_some() {
+            self.keep(Body::Spawn(id))
         } else {
-            Body::Bytes(payload.to_vec())
+            self.keep_bytes(payload)
         };
-        let i = self.keep(body);
         self.entities.insert(
             id,
             Ent {
@@ -1908,26 +2079,26 @@ impl Fold {
         let kept_len = kept.len();
         // The last tick's player record goes where that tick ran: the packets the recording
         // applied after it come after it here too.
+        let sprint = StateOp::Sprint {
+            amount: self.sprint.at_tick,
+        };
         let mut player = self.last_tick.take().map(|tick| {
             let popup_ticks = self
                 .held_changed_at
                 .map(|at| tick.client_tick.saturating_sub(at))
                 .filter(|elapsed| *elapsed < POPUP_TICKS)
                 .map_or(0, |elapsed| (POPUP_TICKS - elapsed) as u8);
-            (
-                StateOp::Player {
-                    tick: Box::new(tick),
-                }
-                .record(),
-                popup_ticks,
-            )
+            let player = StateOp::Player {
+                tick: Box::new(tick),
+            };
+            ([player.record(), sprint.record()], popup_ticks)
         });
         let popup_ticks = player.as_ref().map_or(0, |(_, popup)| *popup);
         let player_at = self.last_tick_at.min(kept_len);
         for (index, item) in kept.into_iter().enumerate() {
             if index == player_at {
-                if let Some((record, _)) = player.take() {
-                    out.push(record);
+                if let Some((records, _)) = player.take() {
+                    out.extend(records);
                 }
             }
             let Some(item) = item else {
@@ -1954,10 +2125,12 @@ impl Fold {
                     payload,
                 }),
                 Body::Spawn(id) => self.spawn_records(id, &mut out),
+                // A saved state's fold is read by `saved_items`, never finished.
+                Body::Ref(_) | Body::Column(..) => {}
             }
         }
-        if let Some((record, _)) = player.take() {
-            out.push(record);
+        if let Some((records, _)) = player.take() {
+            out.extend(records);
         }
         // The clock at the end of the state.
         if current != Some(self.stamp) {
@@ -2060,6 +2233,127 @@ impl Fold {
         lead.sort_by_key(|record| record.time);
         out.push(StateOp::End { popup_ticks }.record());
         (out, lead)
+    }
+
+    /// The state as it stands, as a saved state's items: what
+    /// [`Fold::finish`] writes for a clip whose time 0 is the file's (the kept records in the
+    /// order the recording applied them with the clock between them, the last tick's player
+    /// record where that tick ran, the session, the recorded inventory and screen, the end),
+    /// with the file's records named by their place. The fold is left as it is, to go on.
+    /// Kinds carried for clips are not written: a full file holds them all.
+    pub(super) fn saved_items(&self) -> Vec<super::saved_state::Item> {
+        use super::saved_state::Item;
+        let mut out = Vec::with_capacity(self.kept.len() / 2 + 16);
+        let mut current: Option<Stamp> = None;
+        let mut ticks_emitted = 0u64;
+        let clock = |stamp: Stamp, ticks_emitted: u64| Item::Clock {
+            client_tick: stamp.tick,
+            ticks_run: stamp.ticks_run.saturating_sub(ticks_emitted),
+            time: stamp.time,
+        };
+        let popup_ticks = self.last_tick.as_ref().map_or(0, |tick| {
+            self.held_changed_at
+                .map(|at| tick.client_tick.saturating_sub(at))
+                .filter(|elapsed| *elapsed < POPUP_TICKS)
+                .map_or(0, |elapsed| (POPUP_TICKS - elapsed) as u8)
+        });
+        let mut player = self.last_tick.as_ref().map(|tick| {
+            let op = StateOp::Player {
+                tick: Box::new(tick.clone()),
+            };
+            let sprint = StateOp::Sprint {
+                amount: self.sprint.at_tick,
+            };
+            [
+                Item::Client(KIND_STATE, op.encode()),
+                Item::Client(KIND_STATE, sprint.encode()),
+            ]
+        });
+        let player_at = self.last_tick_at.min(self.kept.len());
+        let mut spawned = Vec::new();
+        for (index, item) in self.kept.iter().enumerate() {
+            if index == player_at {
+                out.extend(player.take().into_iter().flatten());
+            }
+            let Some(item) = item else {
+                continue;
+            };
+            if current != Some(item.stamp) {
+                out.push(clock(item.stamp, ticks_emitted));
+                ticks_emitted = item.stamp.ticks_run;
+                current = Some(item.stamp);
+            }
+            match &item.body {
+                Body::Bytes(payload) => out.push(Item::Packet(payload.clone())),
+                Body::Spawn(id) => {
+                    self.spawn_records(*id, &mut spawned);
+                    out.extend(spawned.drain(..).map(|record| Item::Packet(record.payload)));
+                }
+                Body::Ref(place) => out.push(Item::Ref(*place)),
+                Body::Column(place, column) => out.push(Item::Column(*place, *column)),
+            }
+        }
+        out.extend(player.take().into_iter().flatten());
+        if current != Some(self.stamp) {
+            out.push(clock(self.stamp, ticks_emitted));
+        }
+        if let Some(session) = &self.session {
+            let mut session = session.clone();
+            session.glint_ms = if self.lead.is_none() {
+                self.glint
+            } else {
+                self.glint_before_lead
+            };
+            if let Some(hidden) = self.hud_hidden {
+                session.hud_hidden = hidden;
+            }
+            let mut payload = Vec::new();
+            session.encode_into(&mut payload);
+            out.push(Item::Client(KIND_SESSION, payload));
+        } else if let Some(hidden) = self.hud_hidden {
+            let mut payload = Vec::new();
+            EventRecord::HudHidden(hidden).encode_into(&mut payload);
+            out.push(Item::Client(KIND_EVENT, payload));
+        }
+        if !self.inventory.is_empty() {
+            let record = InventoryRecord {
+                slots: self
+                    .inventory
+                    .iter()
+                    .map(|(slot, stack)| (*slot, stack.clone()))
+                    .collect(),
+            };
+            let mut payload = Vec::new();
+            record.encode_into(&mut payload);
+            out.push(Item::Client(KIND_INVENTORY, payload));
+        }
+        if self.screen.seen {
+            let screen = &self.screen;
+            let mut slots: Vec<(u16, Option<ItemStack>)> = screen
+                .container
+                .iter()
+                .enumerate()
+                .filter(|(_, stack)| stack.is_some())
+                .map(|(slot, stack)| (slot as u16, stack.clone()))
+                .collect();
+            if screen.carried.is_some() {
+                slots.push((CARRIED, screen.carried.clone()));
+            }
+            let record = ScreenRecord {
+                state: Some(screen.state.clone()),
+                pointer: screen.pointer,
+                slots,
+                layout: screen.layout,
+            };
+            let mut payload = Vec::new();
+            record.encode_into(&mut payload);
+            out.push(Item::Client(KIND_SCREEN, payload));
+        }
+        out.push(Item::Client(
+            KIND_STATE,
+            StateOp::End { popup_ticks }.encode(),
+        ));
+        out
     }
 
     /// An entity's spawn packet, at its last server position and rotation (and the ground
@@ -2195,6 +2489,14 @@ impl Client {
                         .and_then(crate::session::Session::predictor_mut),
                 ) {
                     player.apply(&mut predictor.state);
+                    // The tick set the no-clip flag from spectator mode before it moved the
+                    // player (vanilla 1.8.9's `EntityPlayer.onUpdate`); the record has no room
+                    // for it.
+                    predictor.state.no_clip = predictor.state.spectator;
+                }
+                // As the end of every tick: the local entity's packet fields follow the player.
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_local_entity_packet_shadow();
                 }
                 // What every tick writes on the local player besides its physics: the head
                 // follows the body's yaw (unless the player cannot move), the watched sprint flag
@@ -2234,6 +2536,15 @@ impl Client {
                 if let Some(playback) = self.tw_play.playback.as_deref_mut() {
                     playback.last_keys = Some((tick.input, tick.keys.held));
                     playback.applied_ticks = tick.client_tick;
+                }
+            }
+            StateOp::Sprint { amount } => {
+                if let Some(predictor) = self
+                    .session
+                    .as_mut()
+                    .and_then(crate::session::Session::predictor_mut)
+                {
+                    predictor.state.sprint_modifier_amount = amount;
                 }
             }
             StateOp::End { popup_ticks } => {
@@ -3182,6 +3493,337 @@ mod tests {
         );
     }
 
+    fn chunk_summary(state: &[Record]) -> Vec<String> {
+        decoded(state)
+            .iter()
+            .filter_map(|packet| match packet {
+                S2CPlay::ChunkData(chunk) => Some(format!(
+                    "column {} {} mask {}",
+                    chunk.chunk_x, chunk.chunk_z, chunk.primary_bit_mask
+                )),
+                S2CPlay::MapChunkBulk(bulk) => Some(format!("bulk {}", bulk.columns.len())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A column a whole bulk loaded, then loaded on its own and unloaded: the bulk is kept for
+    /// its other column, so the unload stays with it, however the column was loaded in between.
+    #[test]
+    fn an_unload_stays_while_any_kept_bulk_loads_the_column() {
+        let own_load = vec![
+            packet(0, &join()),
+            packet(0, &bulk(false, &[(5, 5), (6, 5)])),
+            packet(0, &chunk(6, 5, 0, 0)),
+            packet(0, &chunk(6, 5, 1, 0)),
+            packet(0, &chunk(6, 5, 0, 0)),
+            tick(0, 1),
+        ];
+        let state = build(own_load, 10).state;
+        assert_eq!(
+            chunk_summary(&state),
+            vec!["bulk 2", "column 6 5 mask 0"],
+            "{:?}",
+            decoded(&state)
+        );
+
+        let split_load = vec![
+            packet(0, &join()),
+            packet(0, &bulk(false, &[(5, 5), (6, 5)])),
+            packet(0, &bulk(true, &[(6, 5), (7, 5)])),
+            packet(0, &chunk(6, 5, 0, 0)),
+            tick(0, 1),
+        ];
+        let state = build(split_load, 10).state;
+        assert_eq!(
+            chunk_summary(&state),
+            vec!["bulk 2", "column 7 5 mask 1", "column 6 5 mask 0"],
+            "{:?}",
+            decoded(&state)
+        );
+    }
+
+    /// A tick record with the player's sprint flag and countdown as that tick left them.
+    fn sprint_tick(client_tick: u64, left: i32, sprinting: bool) -> Record {
+        let mut state = mc_physics::state::PhysicsState::new_player(mc_math::DVec3::ZERO);
+        state.sprinting_ticks_left = left;
+        state.sprinting = sprinting;
+        let record = TickRecord {
+            client_tick,
+            input_allowed: true,
+            keys: super::super::codec::KeyRecord::default(),
+            input: mc_physics::state::MoveInput::default(),
+            third_person_view: 0,
+            held_slot: 0,
+            player: Some(PlayerStateRecord::capture(&state)),
+        };
+        Record {
+            time: 0,
+            stream: StreamId::Client(KIND_TICK),
+            payload: record.encode(),
+        }
+    }
+
+    /// The player's movement speed attribute, with or without a sprint entry.
+    fn speed(sprint: Option<f64>) -> S2CPlay {
+        S2CPlay::EntityProperties(s2c::EntityProperties {
+            entity_id: 7,
+            properties: vec![s2c::AttributePropertySnapshot {
+                key: "generic.movementSpeed".into(),
+                base_value: 0.1,
+                modifiers: sprint
+                    .map(|amount| s2c::AttributeModifierSnapshot {
+                        uuid: uuid::Uuid::from_u128(0x662A6B8D_DA3E_4C1C_8813_96EA6097278D),
+                        amount,
+                        operation: s2c::AttributeModifierOperation::Multiply,
+                    })
+                    .into_iter()
+                    .collect(),
+            }],
+        })
+    }
+
+    fn sprint_flag(sprinting: bool) -> S2CPlay {
+        S2CPlay::EntityMetadata(s2c::EntityMetadata {
+            entity_id: 7,
+            metadata: vec![mc_protocol::MetadataEntry {
+                index: 0,
+                value: mc_protocol::MetadataValue::Byte(if sprinting { 0x08 } else { 0 }),
+            }],
+        })
+    }
+
+    /// The sprint entry a state gives the player: the one the last write
+    /// before its last tick left, whether that was the player's own start or stop, an attribute
+    /// packet, or a new player.
+    #[test]
+    fn a_state_gives_the_player_the_sprint_entry_its_last_write_left() {
+        let boost = Some(mc_physics::state::SPRINT_SPEED_BOOST);
+        let entry = |records: &[Record]| {
+            let mut all = vec![packet(0, &join())];
+            all.extend_from_slice(records);
+            let state = build(all, 10).state;
+            let ops: Vec<StateOp> = state
+                .iter()
+                .filter(|record| record.stream == StreamId::Client(KIND_STATE))
+                .filter_map(|record| StateOp::decode(&record.payload))
+                .collect();
+            let at = ops
+                .iter()
+                .position(|op| matches!(op, StateOp::Player { .. }))
+                .expect("a player record");
+            match ops.get(at + 1) {
+                Some(StateOp::Sprint { amount }) => *amount,
+                other => panic!("no sprint entry after the player record: {other:?}"),
+            }
+        };
+        // A start, and its countdown running.
+        assert_eq!(
+            entry(&[sprint_tick(1, 600, true), sprint_tick(2, 599, true)]),
+            boost
+        );
+        // An attribute packet without the entry after the start (the server's view of an
+        // earlier stop): gone, though the countdown runs on.
+        assert_eq!(
+            entry(&[
+                sprint_tick(1, 600, true),
+                packet(0, &speed(None)),
+                sprint_tick(2, 599, true)
+            ]),
+            None
+        );
+        // A stop.
+        assert_eq!(
+            entry(&[sprint_tick(1, 600, true), sprint_tick(2, 0, false)]),
+            None
+        );
+        // An attribute packet with the entry, then no start: its entry.
+        assert_eq!(
+            entry(&[packet(0, &speed(Some(0.25))), sprint_tick(1, 0, false)]),
+            Some(0.25)
+        );
+        // An echoed flag the tick turned off: a stop, though the countdown was at 0.
+        assert_eq!(
+            entry(&[
+                packet(0, &speed(Some(0.25))),
+                sprint_tick(1, 0, false),
+                packet(0, &sprint_flag(true)),
+                sprint_tick(2, 0, false)
+            ]),
+            None
+        );
+        // An echoed flag the tick left on: no write.
+        assert_eq!(
+            entry(&[
+                packet(0, &speed(Some(0.25))),
+                sprint_tick(1, 0, false),
+                packet(0, &sprint_flag(true)),
+                sprint_tick(2, 0, true)
+            ]),
+            Some(0.25)
+        );
+        // A new player has none.
+        let respawn = S2CPlay::Respawn(s2c::Respawn {
+            dimension: 0,
+            difficulty: 1,
+            game_mode: 0,
+            level_type: "default".into(),
+        });
+        assert_eq!(
+            entry(&[
+                sprint_tick(1, 600, true),
+                packet(0, &respawn),
+                sprint_tick(2, 0, true)
+            ]),
+            None
+        );
+    }
+
+    /// What a replay's player reads at `time`: health, the last hit, the hurt timers.
+    fn hurt_at(
+        client: &mut Client,
+        meta: mc_replay::ReplayMeta,
+        records: Vec<Record>,
+        time: ReplayTime,
+    ) -> String {
+        client.replay_open_records(meta, records).expect("opens");
+        client.replay_render_at(time);
+        let seen = client.session.as_ref().map(|session| {
+            let local = &session.state().local;
+            format!(
+                "health {} last damage {} hurt {} resistant {}",
+                local.health, local.last_damage, local.hurt_time, local.hurt_resistant_time
+            )
+        });
+        client.replay_close();
+        format!("{seen:?}")
+    }
+
+    /// A hit, a regeneration and a hurt the health did not show (absorption took it) shortly
+    /// before a clip: the clip's player has the health, the last hit and the hurt timers the
+    /// recording's had at the clip's start.
+    #[test]
+    fn a_clips_player_has_the_hurt_timers_the_recording_had() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let health = |health: f32, food_level: i32| {
+            S2CPlay::UpdateHealth(s2c::UpdateHealth {
+                health,
+                food_level,
+                saturation_level: 5.0,
+            })
+        };
+        let hurt = S2CPlay::EntityStatus(s2c::EntityStatus {
+            entity_id: 7,
+            opcode: 2,
+        });
+        let regenerated = vec![
+            (60, health(20.0, 20)),
+            (70, health(15.0, 20)),
+            (76, health(16.0, 20)),
+            (78, health(16.0, 19)),
+        ];
+        let mut hurt_after = regenerated.clone();
+        hurt_after.push((79, hurt));
+        for (label, packets) in [
+            ("a regeneration after a hit", regenerated),
+            ("a hurt after them", hurt_after),
+        ] {
+            let (records, meta, end) = ticked(100, &packets);
+            let start = 80 * 50_000 + 10_000;
+            let full = hurt_at(&mut client, meta.clone(), records.clone(), start);
+            let (clip_meta, clip, clip_start) = cut_clip(&records, &meta, start, end);
+            let in_clip = hurt_at(&mut client, clip_meta, clip, clip_start);
+            assert_eq!(full, in_clip, "{label}");
+            println!("{label}: {full}");
+        }
+    }
+
+    /// A clip's player record leaves the local entity's packet fields where the end of a tick
+    /// leaves them: on the player (here standing on the ground), not where the last packet
+    /// before it left them.
+    #[test]
+    fn a_clips_player_record_leaves_the_packet_fields_on_the_player() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let feet = mc_math::DVec3::new(8.5, 65.0, 8.5);
+        let mut standing = mc_physics::state::PhysicsState::new_player(feet);
+        standing.on_ground = true;
+        let player = PlayerStateRecord::capture(&standing);
+        let (mut records, meta, end) = ticked(100, &[]);
+        for record in &mut records {
+            if record.stream == StreamId::Client(KIND_TICK) {
+                let mut tick = TickRecord::decode(&record.payload).expect("a tick record");
+                tick.player = Some(player);
+                record.payload = tick.encode();
+            }
+        }
+        let start = 80 * 50_000 + 10_000;
+        let (clip_meta, clip, clip_start) = cut_clip(&records, &meta, start, end);
+        client.replay_open_records(clip_meta, clip).expect("opens");
+        client.replay_render_at(clip_start);
+        let fields = client.session.as_ref().map(|session| {
+            let local = &session.state().local;
+            (local.on_ground, local.packet_position)
+        });
+        client.replay_close();
+        assert_eq!(fields, Some((true, feet)));
+    }
+
+    /// A spectator is no-clip from a clip's first frame, as the recording's last tick left it:
+    /// every tick sets the flag from spectator mode before it moves the player (vanilla 1.8.9's
+    /// `EntityPlayer.onUpdate`), and the player record does not carry it.
+    #[test]
+    fn a_clips_spectator_is_no_clip_as_in_the_recording() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let own = uuid::Uuid::from_u128(7);
+        let spectating =
+            S2CPlay::PlayerListItem(s2c::PlayerListItem::AddPlayer(vec![s2c::AddPlayerEntry {
+                uuid: own,
+                username: "Dev".to_owned(),
+                properties: Vec::new(),
+                game_mode: s2c::GameMode::Spectator,
+                ping: 0,
+                display_name: None,
+            }]));
+        let feet = mc_math::DVec3::new(8.5, 65.0, 8.5);
+        let player = PlayerStateRecord::capture(&mc_physics::state::PhysicsState::new_player(feet));
+        let (mut records, mut meta, end) = ticked(100, &[(1, spectating)]);
+        for record in &mut records {
+            if record.stream == StreamId::Client(KIND_TICK) {
+                let mut tick = TickRecord::decode(&record.payload).expect("a tick record");
+                tick.player = Some(player);
+                record.payload = tick.encode();
+            }
+        }
+        meta.player_uuid = own.to_string();
+        let no_clip = |client: &Client| {
+            client
+                .session
+                .as_ref()
+                .and_then(crate::session::Session::predictor)
+                .map(|predictor| predictor.state.no_clip)
+        };
+        let start = 80 * 50_000 + 10_000;
+        client
+            .replay_open_records(meta.clone(), records.clone())
+            .expect("opens");
+        client.replay_render_at(start);
+        let recorded = no_clip(&client);
+        client.replay_close();
+        let (clip_meta, clip, clip_start) = cut_clip(&records, &meta, start, end);
+        client.replay_open_records(clip_meta, clip).expect("opens");
+        client.replay_render_at(clip_start);
+        let in_clip = no_clip(&client);
+        client.replay_close();
+        assert_eq!(recorded, Some(true), "the recording's ticks");
+        assert_eq!(in_clip, recorded, "the clip");
+    }
+
     /// Tab-list updates go once every entry in them is set again later; additions and
     /// removals stay.
     #[test]
@@ -3492,5 +4134,299 @@ mod tests {
                 String::new()
             )
         );
+    }
+
+    /// A full recording's records, of every kind the fold keeps:
+    /// chunks, bulks split and whole, block changes, an explosion, entities that move, change
+    /// and leave, chat, health, the held slot, the scoreboard, a title, the recorded inventory and
+    /// screen, F1, and ticks between them.
+    fn recording_for_saved_states() -> Vec<Record> {
+        let change = |x: i32, id: i32| {
+            S2CPlay::BlockChange(s2c::BlockChange {
+                position: mc_math::BlockPos::new(x, 70, 1),
+                block_state_id: id,
+            })
+        };
+        let chat = |text: &str| {
+            S2CPlay::Chat(s2c::Chat {
+                component: format!("{{\"text\":\"{text}\"}}"),
+                position: 0,
+            })
+        };
+        let health = |health: f32| {
+            S2CPlay::UpdateHealth(s2c::UpdateHealth {
+                health,
+                food_level: 20,
+                saturation_level: 5.0,
+            })
+        };
+        let metadata = |value: i8| {
+            S2CPlay::EntityMetadata(s2c::EntityMetadata {
+                entity_id: 20,
+                metadata: vec![mc_protocol::MetadataEntry {
+                    index: 0,
+                    value: mc_protocol::MetadataValue::Byte(value),
+                }],
+            })
+        };
+        let client = |time: ReplayTime, kind: u8, payload: Vec<u8>| Record {
+            time,
+            stream: StreamId::Client(kind),
+            payload,
+        };
+        let hud_hidden = |hidden: bool| {
+            let mut payload = Vec::new();
+            EventRecord::HudHidden(hidden).encode_into(&mut payload);
+            payload
+        };
+        let inventory = {
+            let mut payload = Vec::new();
+            InventoryRecord {
+                slots: vec![(36, None), (37, None)],
+            }
+            .encode_into(&mut payload);
+            payload
+        };
+        let screen = {
+            let mut payload = Vec::new();
+            ScreenRecord {
+                state: Some(ScreenState::Inventory),
+                pointer: Some((3, -4)),
+                slots: Vec::new(),
+                layout: None,
+            }
+            .encode_into(&mut payload);
+            payload
+        };
+        vec![
+            packet(0, &join()),
+            client(0, KIND_EVENT, hud_hidden(false)),
+            packet(0, &chunk(0, 0, 1, 1)),
+            packet(0, &chunk(1, 0, 1, 1)),
+            packet(0, &bulk(true, &[(2, 0), (3, 0), (4, 0)])),
+            packet(0, &bulk(false, &[(5, 0), (6, 0)])),
+            tick(0, 100),
+            packet(50_000, &change(2, 16)),
+            packet(50_000, &zombie(20, 0)),
+            packet(50_000, &zombie(21, 0)),
+            packet(50_000, &metadata(1)),
+            packet(50_000, &chat("one")),
+            packet(50_000, &health(20.0)),
+            tick(50_000, 101),
+            packet(100_000, &chunk(0, 0, 1, 2)),
+            packet(100_000, &chunk(3, 0, 0, 0)),
+            packet(100_000, &chunk(6, 0, 0, 0)),
+            packet(100_000, &change(3, 32)),
+            packet(
+                100_000,
+                &S2CPlay::EntityRelMove(s2c::EntityRelMove {
+                    entity_id: 20,
+                    delta_x: 32,
+                    delta_y: 0,
+                    delta_z: 0,
+                    on_ground: true,
+                }),
+            ),
+            packet(
+                100_000,
+                &S2CPlay::DestroyEntities(s2c::DestroyEntities {
+                    entity_ids: vec![21],
+                }),
+            ),
+            packet(100_000, &health(14.0)),
+            packet(100_000, &metadata(3)),
+            tick(100_000, 102),
+            packet(
+                150_000,
+                &S2CPlay::Explosion(s2c::Explosion {
+                    x: 33.5,
+                    y: 70.0,
+                    z: 1.5,
+                    strength: 2.0,
+                    affected_blocks: vec![
+                        s2c::ExplosionAffectedBlock {
+                            dx: 0,
+                            dy: 0,
+                            dz: 0,
+                        },
+                        s2c::ExplosionAffectedBlock {
+                            dx: 1,
+                            dy: 0,
+                            dz: 0,
+                        },
+                    ],
+                    motion_x: 0.0,
+                    motion_y: 0.0,
+                    motion_z: 0.0,
+                }),
+            ),
+            packet(150_000, &chat("two")),
+            packet(
+                150_000,
+                &S2CPlay::HeldItemChange(s2c::HeldItemChange { slot: 3 }),
+            ),
+            packet(
+                150_000,
+                &S2CPlay::ScoreboardObjective(s2c::ScoreboardObjective {
+                    objective_name: "board".into(),
+                    mode: s2c::ScoreboardObjectiveMode::Create {
+                        display_name: "Board".into(),
+                        render_type: s2c::ScoreboardRenderType::Integer,
+                    },
+                }),
+            ),
+            packet(
+                150_000,
+                &S2CPlay::UpdateScore(s2c::UpdateScore {
+                    player_name: "line".into(),
+                    objective_name: "board".into(),
+                    action: s2c::UpdateScoreAction::Change { value: 4 },
+                }),
+            ),
+            packet(
+                150_000,
+                &S2CPlay::Title(s2c::Title::SetTitle {
+                    text: "{\"text\":\"go\"}".into(),
+                }),
+            ),
+            client(150_000, KIND_INVENTORY, inventory),
+            client(150_000, KIND_SCREEN, screen),
+            tick(150_000, 103),
+            packet(200_000, &chat("three")),
+            client(200_000, KIND_EVENT, hud_hidden(true)),
+            packet(200_000, &health(15.0)),
+            tick(200_000, 104),
+            tick(250_000, 105),
+        ]
+    }
+
+    /// A saved state names the file's records instead of holding
+    /// them. Read back against the file, its items at every tick are exactly the records a
+    /// clip's state cut at that tick holds (a clip with its time 0 at the file's, nothing
+    /// carried), in the same order: the state a jump applies is the clip state, nothing less.
+    #[test]
+    fn a_saved_state_is_the_clip_state_at_its_tick_by_reference() {
+        use super::super::saved_state::Item;
+        let records = recording_for_saved_states();
+        let resolve = |item: &Item| -> (StreamId, Vec<u8>) {
+            match item {
+                Item::Ref(place) => {
+                    let record = &records[*place as usize];
+                    assert_eq!(record.stream, StreamId::Packet, "a place names a packet");
+                    (StreamId::Packet, record.payload.clone())
+                }
+                Item::Column(place, index) => {
+                    let Ok(S2CPlay::MapChunkBulk(bulk)) =
+                        decode_packet(&records[*place as usize].payload)
+                    else {
+                        panic!("a column of a bulk");
+                    };
+                    let column = bulk.columns[usize::from(*index)].clone();
+                    (StreamId::Packet, encode(&bulk_column(column)))
+                }
+                Item::Packet(payload) => (StreamId::Packet, payload.clone()),
+                Item::Client(kind, payload) => (StreamId::Client(*kind), payload.clone()),
+                Item::Clock {
+                    client_tick,
+                    ticks_run,
+                    time,
+                } => (
+                    StreamId::Client(KIND_STATE),
+                    StateOp::Clock {
+                        client_tick: *client_tick,
+                        ticks_run: *ticks_run,
+                        time: *time,
+                    }
+                    .encode(),
+                ),
+            }
+        };
+        let mut cuts = 0;
+        for (cut, record) in records.iter().enumerate() {
+            if record.stream != StreamId::Client(KIND_TICK) {
+                continue;
+            }
+            cuts += 1;
+            let mut clip = Fold {
+                carried: &[],
+                ..Fold::default()
+            };
+            let mut saved = Fold::for_saved_states();
+            for (place, record) in records.iter().enumerate().take(cut + 1) {
+                let view = RecordRef {
+                    time: record.time,
+                    stream: record.stream,
+                    payload: &record.payload,
+                };
+                for fold in [&mut clip, &mut saved] {
+                    fold.at(record.time);
+                    if record.stream == StreamId::Client(KIND_TICK) {
+                        fold.tick(TickRecord::decode(&record.payload).expect("a tick"));
+                    } else {
+                        fold.set_place(place as u64);
+                        fold.record(&view);
+                    }
+                }
+            }
+            let items = saved.saved_items();
+            assert!(
+                items.iter().any(|item| matches!(item, Item::Ref(_))),
+                "the saved state names records"
+            );
+            let (state, _) = clip.finish(0);
+            let expected: Vec<(StreamId, Vec<u8>)> = state
+                .into_iter()
+                .map(|record| (record.stream, record.payload))
+                .collect();
+            let got: Vec<(StreamId, Vec<u8>)> = items.iter().map(resolve).collect();
+            assert_eq!(got, expected, "the saved state at the tick record {cut}");
+            // The fold goes on after a saved state: the next one sees the same records.
+            let again: Vec<(StreamId, Vec<u8>)> = saved.saved_items().iter().map(resolve).collect();
+            assert_eq!(again, got);
+        }
+        assert_eq!(cuts, 6);
+    }
+
+    /// The negative control: a fold that leaves one record out
+    /// (the last load of a column) comes out different, so the comparison above can fail.
+    #[test]
+    fn a_saved_state_missing_a_record_differs_from_the_clip_state() {
+        let records = recording_for_saved_states();
+        let ticks: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.stream == StreamId::Client(KIND_TICK))
+            .map(|(index, _)| index)
+            .collect();
+        let cut = ticks[3];
+        let skipped = records
+            .iter()
+            .position(|record| {
+                decode_packet(&record.payload).is_ok_and(|packet| {
+                matches!(packet, S2CPlay::ChunkData(chunk) if chunk.data.first() == Some(&2))
+            })
+            })
+            .expect("the column's second load");
+        let fold_up_to = |skip: Option<usize>| {
+            let mut fold = Fold::for_saved_states();
+            for (place, record) in records.iter().enumerate().take(cut + 1) {
+                if Some(place) == skip {
+                    continue;
+                }
+                fold.at(record.time);
+                if record.stream == StreamId::Client(KIND_TICK) {
+                    fold.tick(TickRecord::decode(&record.payload).expect("a tick"));
+                } else {
+                    fold.set_place(place as u64);
+                    fold.record(&RecordRef {
+                        time: record.time,
+                        stream: record.stream,
+                        payload: &record.payload,
+                    });
+                }
+            }
+            fold.saved_items()
+        };
+        assert_ne!(fold_up_to(Some(skipped)), fold_up_to(None));
     }
 }

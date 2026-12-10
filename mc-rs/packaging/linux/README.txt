@@ -4,49 +4,59 @@ AERO CLIENT FOR LINUX (@VERSION@)
 A Minecraft 1.8.9 and 1.7.10 PvP client. You need your own copy of Minecraft Java Edition.
 
 This is the first Linux version of Aero Client. It is newer and less tested than the Windows
-one, and a few things don't work on Linux yet (see "NOT ON LINUX YET" below).
+one.
 @TEST@
 @TEST@
-@TEST@THIS IS A TEST BUILD (TEST 3)
+@TEST@THIS IS A TEST BUILD (TEST 4)
 @TEST@-----------------------------
-@TEST@What's new in test 3: everything since test 1, and what to tell us about each.
+@TEST@What's new in test 4: the answers to your report on test 3, and what to tell us about
+@TEST@each.
 @TEST@
-@TEST@  1. The mouse on Wayland (from the first report, KDE Plasma on Wayland; also in test 2).
-@TEST@     In game the mouse no longer gets stuck behind an invisible wall with Raw Mouse Input
-@TEST@     off: Wayland doesn't let a game move the pointer, so on Wayland the game now always
-@TEST@     locks the pointer and reads the mouse's own movement, whatever Raw Mouse Input says
-@TEST@     (the mod menu says so on Wayland). Opening the inventory, chat or any other screen
-@TEST@     puts the pointer in the middle of the window again, instead of where it was the last
-@TEST@     time. F11 is always borderless on Wayland (before, it did nothing with Borderless
-@TEST@     Fullscreen off). The log names the window system: "window system window_system=Wayland"
-@TEST@     (or X11).
-@TEST@     Tell us: does looking around work with Raw Mouse Input off and on, does the pointer
-@TEST@     start in the middle when you open and close the inventory a few times, and does F11
-@TEST@     work.
-@TEST@  2. Video export. The replay viewer's "Export" button (or E) now makes an MP4 video on
-@TEST@     Linux too, with the ffmpeg on your PATH (see "WHAT YOUR COMPUTER NEEDS"). Videos go
-@TEST@     to your Videos folder, in "Aero Client". Without ffmpeg, the export window says how
-@TEST@     to install it.
-@TEST@     Tell us: did an export finish, and does the video play; which encoder the export's
-@TEST@     progress panel named (for example "H.264 (GPU)" or "H.264 (CPU)"); and if you tried
-@TEST@     it without ffmpeg, what the export window said.
-@TEST@  3. Desktop audio in replays. "Record desktop audio" (Mods > Replay, off by default) now
-@TEST@     records what other programs play (music, a voice call) through PulseAudio or
-@TEST@     PipeWire. It never records the game itself (the replay has the game's sound already).
-@TEST@     "Record microphone" works as before.
-@TEST@     Tell us: does the replay play that sound (and your microphone, if you record it) at
-@TEST@     the right moment, and does the game's own sound play only once.
-@TEST@  4. Now Playing. The "Now Playing" mod now works on Linux: it shows the song from Spotify,
-@TEST@     or with its Source set to "Any player", from any player your desktop's media controls
-@TEST@     show (MPRIS). Covers show only when the player keeps them as files on your computer.
-@TEST@     Tell us: which player you used, whether the title, artist and time show, and whether
-@TEST@     play/pause, next, previous and the volume slider work (open chat to click them).
-@TEST@  5. Updates. Aero Client for Linux can now update itself, as on Windows (see "Updates"
-@TEST@     under "GOOD TO KNOW"). It only finds updates once Linux versions are published as
-@TEST@     releases, and none is yet: until then it finds nothing and shows nothing.
-@TEST@     Tell us: if the title screen ever shows an update message or an error (bottom left).
+@TEST@  1. Menu text. The mod menu and Aero's other menus (the title screen's labels, the replay
+@TEST@     screens, Now Playing's Aero style) no longer use the Minecraft font. They use the
+@TEST@     first of Segoe UI, Selawik, Noto Sans and Open Sans that your computer has, or else
+@TEST@     your desktop's own sans-serif font (the one fontconfig picks). The log names it, in a
+@TEST@     line "menu font" with the font's family and files.
+@TEST@     Tell us: does the mod menu's text look like your desktop's text, is it sharp, and
+@TEST@     which family the "menu font" line names.
+@TEST@  2. Blurry menus. Item 1 was one cause: the Minecraft font, stretched by an uneven
+@TEST@     factor. The other is the size the game draws its screens at: it follows your
+@TEST@     monitor's height. In full screen on a monitor 1440 pixels high, GUI Scale "Extra
+@TEST@     Large" (the default) makes each pixel of the game's screens 5.33 screen pixels wide,
+@TEST@     which softens their edges a little; "Large" makes it exactly 4, which is sharp.
+@TEST@     Windows does the same. The log now also has a line "window scale factor" with your
+@TEST@     desktop's scale for the window and the window's size.
+@TEST@     Tell us: is anything still blurry, and where (the mod menu, the title screen, or the
+@TEST@     game's own screens such as Options or the inventory); whether GUI Scale "Large"
+@TEST@     (Options > Video Settings) makes it sharp; your desktop's display scale (in KDE:
+@TEST@     System Settings > Display & Monitor > Scale, for example 100% or 125%); and the
+@TEST@     "window scale factor" lines of game/logs/latest-launch.log.
+@TEST@  3. Now Playing covers. A cover that the player gives as a web address (most streaming
+@TEST@     apps and browsers do) now shows: Aero Client downloads the picture from that address
+@TEST@     (https only, at most 4 MB, without cookies or account details) and keeps it in memory
+@TEST@     while the game runs. "Online covers" in Now Playing's settings turns the downloads
+@TEST@     off. Covers that the player keeps on your computer show either way.
+@TEST@     Tell us: which player you used, whether its cover shows, and if it doesn't, what the
+@TEST@     log's line "a cover download from ... failed" says.
+@TEST@  4. The crash with exit code 255 ("the GPU device was lost"). The log doesn't say why
+@TEST@     the graphics card's device was lost, so nothing is fixed for it yet. Test 4 records
+@TEST@     more: the crash report (in game/crash-reports) gets a part "GPU device lost" with how
+@TEST@     long the game ran, the present mode, and what happened to the window (resized, a
+@TEST@     scale change, focus) in the minute before.
+@TEST@     Tell us, if it happens again: what this prints right after it, before you restart the
+@TEST@     computer (your graphics driver's messages; put sudo in front if it says you have no
+@TEST@     access):
+@TEST@       journalctl -k -b 0 | grep -i -E "nvrm|xid"
+@TEST@     How often it happens, and after how long. Whether it ever happens on the title
+@TEST@     screen, or only in a world (after joining or switching servers, changing texture
+@TEST@     packs, switching windows or fullscreen). And whether other games have ever crashed
+@TEST@     like this on this computer.
+@TEST@  5. Also in test 4: the changes of Aero Client 1.1.2 (see "Updates" below for where the
+@TEST@     releases are) and a few fixes made since. From test 3, if you didn't get to them:
+@TEST@     does looking around work with Raw Mouse Input off and on, did a replay export finish
+@TEST@     and play, and does "Record desktop audio" record what other programs play.
 @TEST@
-@TEST@Thank you for testing. Everything new in test 3 has only run in a Linux virtual machine on
+@TEST@Thank you for testing. Everything new in test 4 has only run in a Linux virtual machine on
 @TEST@Windows, with a software Vulkan driver and no real Linux desktop, so whatever you find
 @TEST@helps, even "it didn't start". What to send back is at the end of this file ("WHAT TO
 @TEST@REPORT BACK").
@@ -139,12 +149,14 @@ GOOD TO KNOW
     app, including its Flatpak and Snap packages.
   - The "Now Playing" mod shows the song from Spotify or, with its Source set to "Any player",
     from any player your desktop's media controls show (players that support MPRIS: browsers
-    and most music and video players). Covers show when the player keeps them as files on your
-    computer; Spotify's covers are online and Aero Client doesn't download them, so a note shows
-    instead.
-  - On Wayland, Raw Mouse Input is always on and fullscreen is always borderless: Wayland
-    doesn't let a game move the pointer or switch the screen's video mode. Under X11 both
-    switches work as on Windows.
+    and most music and video players). A cover that the player keeps on your computer is read
+    from there. A cover that it gives as a web address (https) is downloaded from that address,
+    without cookies or account details, and kept in memory while the game runs: "Online covers"
+    in Now Playing's settings turns that off.
+  - On Wayland, mouse look always reads the mouse directly, as with Raw Mouse Input on (the
+    switch is off by default; on Wayland it changes nothing), and fullscreen is always
+    borderless: Wayland doesn't let a game move the pointer or switch the screen's video mode.
+    Under X11 both switches work as on Windows.
   - To move Aero Client, move the whole folder.
   - When you join a server, Aero Client tells it its name ("Aero", where the original game says
     "vanilla").
@@ -153,15 +165,11 @@ GOOD TO KNOW
     download is signed by Aero Client, puts the new version in place of the old one inside this
     folder and starts it; if the new version doesn't start, it goes back to the old one by
     itself. Your "game" folder stays as it is, and so do the folder's name and your menu entry.
-    It looks at most every 6 hours; "Check for updates" (mod menu, Aero Title Screen) turns it
-    off. Keep the folder somewhere your user can write to (in your home folder), so Aero
+    It looks each time it starts (and again after 6 hours if it stays open); "Check
+    automatically" (mod menu, Aero Title Screen) turns that off, and "Check now" there looks at
+    any time. Keep the folder somewhere your user can write to (in your home folder), so Aero
     Client can update itself. All versions are on
       https://github.com/@REPO@/releases
-
-
-NOT ON LINUX YET
-----------------
-  - The mod menu shows its text in the Minecraft font (Windows uses Segoe UI there).
 
 
 IF SOMETHING GOES WRONG
@@ -223,7 +231,7 @@ IF SOMETHING GOES WRONG
 @TEST@     names your graphics card and driver. A photo or screenshot of the F3 screen is ideal.
 @TEST@  4. Anything wrong: graphics glitches, no sound, keys or the mouse misbehaving, the window
 @TEST@     or fullscreen acting oddly, a crash.
-@TEST@  5. For each item of "What's new in test 3" at the top of this file: what it asks.
+@TEST@  5. For each item of "What's new in test 4" at the top of this file: what it asks.
 @TEST@  6. The files in  game/logs  (latest-launch.log and latest-launch.errors.log), and the
 @TEST@     newest file in  game/crash-reports  if it crashed. The logs name the servers you
 @TEST@     joined and your Minecraft name.

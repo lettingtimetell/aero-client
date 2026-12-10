@@ -27,6 +27,7 @@ use mc_assets::{ResourceLocation, Sprite};
 use mc_render::entity::tilepass::{BuiltinTileItem, TileModels};
 
 use crate::font::{FontTexture, GlyphQuad, SolidRect, TextSink};
+use crate::widget::clip::{self, ClipVertex, Placement};
 use crate::widget::transform::Transform;
 
 /// Vanilla's GUI textures are all 256×256, and `drawTexturedModalRect` hard-codes `1/256`.
@@ -330,6 +331,13 @@ pub fn unpack_argb(argb: u32) -> [f32; 4] {
 ///
 /// The stack is part of the list's state, so [`PartialEq`] compares it too; balanced callers
 /// always compare with it empty.
+///
+/// # The clip stack
+///
+/// [`push_clip_y`](Self::push_clip_y)/[`pop_clip_y`](Self::pop_clip_y) cut what is drawn in
+/// between to a horizontal band of the screen, for a list whose rows scroll out of a viewport
+/// with no opaque band to hide them under. Like the transform stack it is part of the list's
+/// state, and with it empty nothing about emission changes.
 #[derive(Debug, Clone, Default)]
 pub struct DrawList {
     vertices: Vec<UiVertex>,
@@ -340,6 +348,10 @@ pub struct DrawList {
     /// Each entry is the *fully composed* matrix at that depth, so emission only ever reads
     /// the last one.
     transforms: Vec<Transform>,
+    /// Each entry is the band `(top, bottom)`, in stored (transformed) GUI pixels, that geometry
+    /// is cut to; already intersected with the ones under it, so emission only ever reads the
+    /// last one.
+    clips: Vec<(f32, f32)>,
     /// Builtin/entity item descriptors whose geometry was emitted into this list.  Their fixed
     /// entity sheets (and a banner's layered composite) are uploaded by [`UiRenderer`] before
     /// the list reaches the GPU; keeping the descriptors beside the batches makes the dynamic
@@ -376,6 +388,7 @@ impl PartialEq for DrawList {
             && self.depths == other.depths
             && self.batches == other.batches
             && self.transforms == other.transforms
+            && self.clips == other.clips
             && self.builtin_tile_items == other.builtin_tile_items
     }
 }
@@ -387,12 +400,13 @@ impl DrawList {
         Self::default()
     }
 
-    /// Drop everything, including any unbalanced transform stack. Call once per frame.
+    /// Drop everything, including any unbalanced transform or clip stack. Call once per frame.
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.depths.clear();
         self.batches.clear();
         self.transforms.clear();
+        self.clips.clear();
         self.builtin_tile_items.clear();
         self.depth_mode = UiDepth::Overlay;
         self.cull_mode = UiCull::Back;
@@ -567,6 +581,51 @@ impl DrawList {
         let out = f(self);
         self.pop_transform();
         out
+    }
+
+    /// Cut away everything drawn from now until the matching [`pop_clip_y`](Self::pop_clip_y)
+    /// that lies above `top` or below `bottom`, both in the space of the transform in force now
+    /// (its vertical scale and offset; the band is meant for drawing that is not rotated).
+    ///
+    /// Triangles wholly inside the band are stored exactly as without it, triangles wholly
+    /// outside are dropped, and the rest are cut along the band's edges with their texture
+    /// coordinates, colours and depths interpolated to the cut. A quad with a horizontal top and
+    /// bottom stays one quad of six vertices. Nested bands intersect.
+    ///
+    /// ```
+    /// use mc_ui::widget::DrawList;
+    /// let mut d = DrawList::new();
+    /// d.push_clip_y(10.0, 20.0);
+    /// d.rect(0, 0, 4, 15, 0xFFFF_FFFF);
+    /// d.rect(0, 30, 4, 40, 0xFFFF_FFFF);
+    /// d.pop_clip_y();
+    /// assert_eq!(d.vertices().len(), 6);
+    /// assert_eq!(d.vertices()[0].pos, [0.0, 10.0]);
+    /// ```
+    pub fn push_clip_y(&mut self, top: f32, bottom: f32) {
+        let (mut top, mut bottom) = match self.transforms.last() {
+            Some(t) => {
+                let (a, b) = (t.apply([0.0, top])[1], t.apply([0.0, bottom])[1]);
+                (a.min(b), a.max(b))
+            }
+            None => (top, bottom),
+        };
+        if let Some(&(outer_top, outer_bottom)) = self.clips.last() {
+            top = top.max(outer_top);
+            bottom = bottom.min(outer_bottom);
+        }
+        self.clips.push((top, bottom.max(top)));
+    }
+
+    /// Pop the innermost band. Popping an empty stack does nothing.
+    pub fn pop_clip_y(&mut self) {
+        self.clips.pop();
+    }
+
+    /// The band geometry is cut to now, in stored GUI pixels, or `None` when nothing is cut.
+    #[must_use]
+    pub fn clip_y(&self) -> Option<(f32, f32)> {
+        self.clips.last().copied()
     }
 
     /// Multiply the opacity of geometry emitted by `f`, including cached/appended geometry.
@@ -807,6 +866,8 @@ impl DrawList {
     /// the stack — the empty case must not so much as multiply by 1.0, because `1.0 * -0.0`
     /// summed with `0.0 * y` is `+0.0`, a different bit pattern from the `-0.0` the caller
     /// passed in. [`Self::triangle_with_blend_depth`] keeps the same rule.
+    ///
+    /// The clip band (see [`Self::push_clip_y`]) is applied after the transform.
     fn push_quad_vertices(
         &mut self,
         texture: &UiTexture,
@@ -819,18 +880,58 @@ impl DrawList {
                 v.uv = SOLID_SENTINEL_UV;
             }
         }
-        self.extend_or_open_batch(texture, blend, 6);
-        match self.transforms.last() {
-            Some(t) => {
-                let t = *t;
-                self.vertices.extend(verts.iter().map(|v| UiVertex {
-                    pos: t.apply(v.pos),
-                    ..*v
-                }));
+        if let Some(t) = self.transforms.last() {
+            let t = *t;
+            for v in &mut verts {
+                v.pos = t.apply(v.pos);
             }
-            None => self.vertices.extend_from_slice(&verts),
         }
+        if let Some(&band) = self.clips.last() {
+            match clip::placement(verts.iter().map(|v| v.pos[1]), band) {
+                Placement::Inside => {}
+                Placement::Outside => return,
+                Placement::Across => match clip::clip_quad(&verts, band) {
+                    Some(cut) => verts = cut,
+                    None => {
+                        let corner = |v: UiVertex| ClipVertex { vertex: v, depth };
+                        let triangles = [
+                            [verts[0], verts[1], verts[2]].map(corner),
+                            [verts[3], verts[4], verts[5]].map(corner),
+                        ];
+                        self.push_cut_triangles(texture, blend, &triangles, band);
+                        return;
+                    }
+                },
+            }
+        }
+        self.extend_or_open_batch(texture, blend, 6);
+        self.vertices.extend_from_slice(&verts);
         self.depths.extend_from_slice(&[depth; 6]);
+    }
+
+    /// `triangles` (transformed already) cut to `band` and pushed for `texture`/`blend`, under
+    /// one batch check.
+    fn push_cut_triangles(
+        &mut self,
+        texture: &UiTexture,
+        blend: UiBlend,
+        triangles: &[[ClipVertex; 3]],
+        band: (f32, f32),
+    ) {
+        let mut cut = Vec::new();
+        for triangle in triangles {
+            match clip::placement(triangle.iter().map(|c| c.vertex.pos[1]), band) {
+                Placement::Inside => cut.extend_from_slice(triangle),
+                Placement::Outside => {}
+                Placement::Across => clip::clip_triangle(*triangle, band, &mut cut),
+            }
+        }
+        if cut.is_empty() {
+            return;
+        }
+        self.extend_or_open_batch(texture, blend, cut.len());
+        self.vertices.extend(cut.iter().map(|c| c.vertex));
+        self.depths.extend(cut.iter().map(|c| c.depth));
     }
 
     /// Two triangles covering a quad whose corners are given in vanilla's triangle-strip order:
@@ -921,8 +1022,30 @@ impl DrawList {
         // triangle); the batch key — a `String` compare for the item atlas — runs once, and the
         // transform rule of `push_quad_vertices` applies.
         let solid = self.merge_solid && matches!(texture, UiTexture::Solid);
-        self.extend_or_open_batch(texture, blend, 3);
         let transform = self.transforms.last().copied();
+        if let Some(&band) = self.clips.last() {
+            let corner = |i: usize| ClipVertex {
+                vertex: UiVertex {
+                    pos: match transform {
+                        Some(t) => t.apply(pos[i]),
+                        None => pos[i],
+                    },
+                    uv: if solid { SOLID_SENTINEL_UV } else { uv[i] },
+                    color: color[i],
+                },
+                depth: depth[i],
+            };
+            let triangle = [corner(0), corner(1), corner(2)];
+            match clip::placement(triangle.iter().map(|c| c.vertex.pos[1]), band) {
+                Placement::Inside => {}
+                Placement::Outside => return,
+                Placement::Across => {
+                    self.push_cut_triangles(texture, blend, &[triangle], band);
+                    return;
+                }
+            }
+        }
+        self.extend_or_open_batch(texture, blend, 3);
         for i in 0..3 {
             let at = match transform {
                 Some(t) => t.apply(pos[i]),
@@ -953,6 +1076,25 @@ impl DrawList {
                 continue;
             }
             let solid = self.merge_solid && matches!(batch.texture, UiTexture::Solid);
+            if let Some(&band) = self.clips.last() {
+                let corner = |v: &UiVertex| ClipVertex {
+                    vertex: UiVertex {
+                        pos: match transform {
+                            Some(t) => t.apply(v.pos),
+                            None => v.pos,
+                        },
+                        uv: if solid { SOLID_SENTINEL_UV } else { v.uv },
+                        color: v.color,
+                    },
+                    depth,
+                };
+                let triangles: Vec<[ClipVertex; 3]> = source
+                    .chunks_exact(3)
+                    .map(|t| [corner(&t[0]), corner(&t[1]), corner(&t[2])])
+                    .collect();
+                self.push_cut_triangles(&batch.texture, batch.blend, &triangles, band);
+                continue;
+            }
             self.extend_or_open_batch(&batch.texture, batch.blend, source.len());
             self.vertices.extend(source.iter().map(|v| UiVertex {
                 pos: match transform {
@@ -1753,6 +1895,137 @@ mod tests {
         assert_eq!(d.transform_depth(), 0);
         d.rect(0, 0, 1, 1, 0xFFFF_FFFF);
         assert_eq!(d.vertices()[0].pos, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_band_around_everything_changes_no_byte() {
+        let mut clipped = DrawList::new();
+        clipped.push_clip_y(-1.0e6, 1.0e6);
+        draw_canonical_scene(&mut clipped);
+        clipped.pop_clip_y();
+        assert_eq!(clipped, canonical_scene());
+        assert_eq!(
+            scene_fingerprint(&clipped),
+            scene_fingerprint(&canonical_scene())
+        );
+    }
+
+    #[test]
+    fn a_band_cuts_quads_to_quads_and_drops_what_is_outside() {
+        let icons = UiTexture::gui(ICONS_TEXTURE);
+        let mut d = DrawList::new();
+        d.push_clip_y(10.0, 20.0);
+        d.blit_sized(&icons, 0, 0, 0.0, 0.0, 16, 16, 256.0, 256.0);
+        d.gradient_rect(0, 15, 8, 35, 0xFF00_0000, 0x0000_0000);
+        d.rect(0, 25, 8, 30, 0xFFFF_FFFF);
+        d.pop_clip_y();
+        assert_eq!(d.vertices().len(), 12, "two cut quads, the third dropped");
+        let icon = &d.vertices()[..6];
+        assert_eq!(icon[0].pos, [0.0, 10.0]);
+        assert_eq!(icon[1].pos, [0.0, 16.0], "the bottom was inside");
+        assert_eq!(icon[0].uv, [0.0, 10.0 / 256.0]);
+        let fade = &d.vertices()[6..];
+        assert_eq!(fade[1].pos, [0.0, 20.0]);
+        assert_eq!(fade[1].color[3], 0.75, "a quarter of the way down the fade");
+        assert_eq!(
+            fade[0].color,
+            unpack_argb(0xFF00_0000),
+            "the top was inside"
+        );
+        assert_eq!(d.batches().len(), 2);
+        assert_eq!(d.batches()[1].range, 6..12);
+    }
+
+    #[test]
+    fn a_band_cuts_triangles_with_their_depth_and_winding() {
+        let mut d = DrawList::new();
+        d.push_clip_y(10.0, 20.0);
+        d.with_render_state(UiDepth::Item, UiCull::Back, |d| {
+            d.triangle_with_blend_depth(
+                &UiTexture::Solid,
+                UiBlend::Alpha,
+                [0.0, 0.3, 0.6],
+                [[0.0, 0.0], [0.0, 30.0], [30.0, 15.0]],
+                [[0.0, 0.0], [0.0, 1.0], [1.0, 0.5]],
+                [[1.0; 4]; 3],
+            );
+        });
+        d.pop_clip_y();
+        assert_eq!(d.vertices().len(), 9, "the strip of the triangle, fanned");
+        assert_eq!(d.depths().len(), 9);
+        assert_eq!(d.batches().len(), 1);
+        assert_eq!(d.batches()[0].depth, UiDepth::Item);
+        for (v, depth) in d.vertices().iter().zip(d.depths()) {
+            assert!((10.0..=20.0).contains(&v.pos[1]), "{v:?}");
+            // Depth stays on the triangle's plane: 0.015 per pixel right, 0.01 per pixel down.
+            let expected = v.pos[0] * 0.015 + v.pos[1] * 0.01;
+            assert!((depth - expected).abs() < 1e-5, "{v:?} at {depth}");
+        }
+        for t in d.vertices().chunks_exact(3) {
+            let [a, b, c] = [t[0].pos, t[1].pos, t[2].pos];
+            let twice_area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            assert!(twice_area < 0.0, "the original winding: {t:?}");
+        }
+    }
+
+    #[test]
+    fn nested_bands_intersect_and_a_band_follows_the_transform() {
+        let mut d = DrawList::new();
+        d.push_clip_y(10.0, 50.0);
+        d.push_clip_y(30.0, 80.0);
+        assert_eq!(d.clip_y(), Some((30.0, 50.0)));
+        d.pop_clip_y();
+        assert_eq!(d.clip_y(), Some((10.0, 50.0)));
+        d.pop_clip_y();
+        d.pop_clip_y();
+        assert_eq!(d.clip_y(), None, "popping an empty stack is a no-op");
+
+        d.push_transform(Transform::translate(0.0, 100.0).then_scale(2.0));
+        d.push_clip_y(10.0, 20.0);
+        assert_eq!(d.clip_y(), Some((120.0, 140.0)));
+        d.rect(0, 0, 4, 15, 0xFFFF_FFFF);
+        assert_eq!(d.vertices()[0].pos, [0.0, 120.0]);
+        assert_eq!(d.vertices()[1].pos, [0.0, 130.0]);
+    }
+
+    #[test]
+    fn appended_geometry_is_cut_like_geometry_drawn_here() {
+        let mut cached = DrawList::new();
+        cached.gradient_rect(0, 0, 10, 40, 0xFF11_2233, 0x4455_6677);
+        cached.rect(20, 0, 30, 5, 0xFFFF_FFFF);
+        let mut appended = DrawList::new();
+        appended.push_clip_y(10.0, 30.0);
+        appended.append(&cached);
+        appended.pop_clip_y();
+        let mut drawn = DrawList::new();
+        drawn.push_clip_y(10.0, 30.0);
+        for t in cached.vertices().chunks_exact(3) {
+            drawn.triangle(
+                &UiTexture::Solid,
+                [t[0].pos, t[1].pos, t[2].pos],
+                [t[0].uv, t[1].uv, t[2].uv],
+                [t[0].color, t[1].color, t[2].color],
+            );
+        }
+        drawn.pop_clip_y();
+        assert_eq!(appended, drawn);
+        assert!(appended
+            .vertices()
+            .iter()
+            .all(|v| (10.0..=30.0).contains(&v.pos[1])));
+    }
+
+    #[test]
+    fn a_cut_merged_solid_keeps_the_sentinel_and_clear_drops_the_band() {
+        let mut d = DrawList::new();
+        d.enable_solid_merging();
+        d.push_clip_y(10.0, 20.0);
+        d.rect(0, 0, 10, 30, 0xFF80_8080);
+        assert!(d.vertices().iter().all(|v| v.uv == SOLID_SENTINEL_UV));
+        d.clear();
+        assert_eq!(d.clip_y(), None);
+        d.rect(0, 0, 10, 30, 0xFF80_8080);
+        assert_eq!(d.vertices()[1].pos, [0.0, 30.0]);
     }
 
     #[test]

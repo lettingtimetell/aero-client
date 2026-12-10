@@ -99,7 +99,7 @@ impl Waker {
 
     /// Lets the next wake through, as the worker does when it handles one (for a test that
     /// drives a backend without a worker).
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn rearm(&self) {
         self.queued.store(false, Ordering::Release);
     }

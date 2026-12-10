@@ -286,3 +286,35 @@ fn the_selection_follows_its_account_when_the_rows_change() {
     s.set_rows(rows()[..1].to_vec(), Some(AccountKey::Launcher));
     assert_eq!(s.selected_key(), None);
 }
+
+/// Opened from the Options screen over a game, the screen is drawn over the world like it, its
+/// list see-through, and so is the removal question; at the title screen both keep the dirt.
+#[test]
+fn over_a_world_the_list_and_the_removal_question_are_see_through() {
+    use crate::widget::test_support::dirt_batches;
+    let mut font = uniform_font();
+    for world in [false, true] {
+        let mut s = screen(Some(ALPHA));
+        s.set_world_loaded(world);
+        let mut d = DrawList::new();
+        s.draw(&mut d, &mut font, &ctx(), (0, 0), &lang());
+        assert_eq!(
+            dirt_batches(&d) == 0,
+            world,
+            "the list, in a world: {world}"
+        );
+        assert_eq!(d.clip_y(), None);
+
+        s.select(BETA);
+        click_button(&mut s, ids::REMOVE);
+        assert!(s.is_confirming());
+        s.init(&ctx(), &lang());
+        let mut d = DrawList::new();
+        s.draw(&mut d, &mut font, &ctx(), (0, 0), &lang());
+        assert_eq!(
+            dirt_batches(&d) == 0,
+            world,
+            "the question, in a world: {world}"
+        );
+    }
+}

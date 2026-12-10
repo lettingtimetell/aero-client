@@ -437,7 +437,8 @@ impl Client {
                 let warm_start = window_start(bench)
                     .saturating_sub((bench.spec.warm * SECOND) as ReplayTime)
                     .max(bench.base);
-                self.replay_seek(warm_start);
+                // The measured world is the one playing reaches.
+                self.replay_seek_exact(warm_start);
                 if let Some(seed) = bench.spec.flicks {
                     bench.flicks = flick_script(
                         seed,

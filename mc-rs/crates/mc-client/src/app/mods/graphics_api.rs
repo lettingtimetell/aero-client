@@ -7,6 +7,15 @@
 //!   [`Client::graphics_api_status`] gives Video Settings what the session runs on.
 //! - **Restart now** ([`Client::graphics_api_restart`]) leaves the world or replay, asks `main`
 //!   to start the game again the way it was started (`crate::restart`) and quits.
+//! - **The screen mode**: on NVIDIA, Auto's API follows how the game starts (borderless
+//!   fullscreen without vsync: DirectX 12; otherwise Vulkan). Moving the Borderless Fullscreen
+//!   switch in the mod menu offers a restart over the menu when that changes the API the next
+//!   start runs on away from this session's ([`Client::graphics_api_borderless_frame`]). F11 and
+//!   VSync never ask: Video Settings' option shows the API the next start runs on, with its own
+//!   Restart now.
+//! - **DirectX 12's compiled shaders** are kept in `<gameDir>/cache/dx12-shaders` between starts
+//!   ([`Client::graphics_api_before_start`]), so only a first start (or the first after an update
+//!   that changed a shader) compiles them; `MC_DX12_SHADER_CACHE=0` keeps none.
 //! - **Can't start**: an explicit API with no adapter, device or surface on this PC falls back to
 //!   the other API inside the context. The option then goes back to Auto, and the title screen's
 //!   card says what happened ([`Client::graphics_api_context_ready`]).
@@ -26,18 +35,21 @@
 //!   the platform default, and a card that says so. Choosing a remembered API again forgets its
 //!   failure. Off Windows, or with `MC_GPU_BACKEND` set, none of this runs.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use mc_render::context::{
-    auto_api_for, backend_label, recommended_api, BackendOverride, GraphicsApiReport,
+    auto_api_for, backend_label, recommended_api, AutoByStart, BackendOverride, GraphicsApiReport,
 };
 use mc_render::settings::GameSettings;
 use mc_render::RenderError;
 use mc_ui::screens::aero_title::update_notice::{NoticeButton, NoticeView};
-use mc_ui::screens::options::graphics_api::GraphicsApiStatus;
+use mc_ui::screens::options::graphics_api::{borderless_offer, GraphicsApiStatus, RestartLeaves};
+use mc_ui::screens::yes_no::YesNoScreen;
 
+use crate::app::driver::Ui;
 use crate::app::Client;
 
 /// The start check's file, in the game folder.
@@ -47,6 +59,16 @@ pub(crate) const START_CHECK_FILE: &str = "graphics-api-start.txt";
 /// ([`FailedApis`]).
 pub(crate) const FAILED_APIS_FILE: &str = "graphics-api-failed.txt";
 
+/// The folder in the game folder's `cache` that DirectX 12's compiled shaders are kept in.
+pub(crate) const DX12_SHADER_CACHE_DIR: &str = "dx12-shaders";
+
+/// Where DirectX 12 keeps the shaders it compiled, given `MC_DX12_SHADER_CACHE`'s value (`env`):
+/// `<gameDir>/cache/dx12-shaders`, or nowhere with `0` (a start that compiles every shader, to
+/// compare with).
+fn dx12_shader_cache(game_dir: &Path, env: Option<&OsStr>) -> Option<PathBuf> {
+    (env != Some(OsStr::new("0"))).then(|| game_dir.join("cache").join(DX12_SHADER_CACHE_DIR))
+}
+
 /// How long the game runs loaded before the start check is removed. A GPU that fails on the
 /// first heavy frames (a lost device half a second into the title screen) still fails the start.
 pub(crate) const START_CHECK_SETTLE: Duration = Duration::from_secs(5);
@@ -54,6 +76,10 @@ pub(crate) const START_CHECK_SETTLE: Duration = Duration::from_secs(5);
 /// How often the panic hook tries for a start check another thread is writing, a millisecond
 /// apart, before it leaves the crash unmarked.
 const FAULT_LOCK_ATTEMPTS: u32 = 50;
+
+/// The restart offer's buttons wake after this many client ticks (half a second), so a quick
+/// second click on the switch cannot land on Restart now.
+const OFFER_ARM_TICKS: i32 = 10;
 
 /// The client's side of the Graphics API option.
 #[derive(Debug, Default)]
@@ -70,6 +96,8 @@ pub(crate) struct GraphicsApiState {
     checking: bool,
     /// When the first frame after the load was drawn, while the start check is on.
     loaded_since: Option<Instant>,
+    /// The Borderless Fullscreen switch as the last frame saw it (`None` before the first).
+    borderless_seen: Option<bool>,
 }
 
 impl GraphicsApiState {
@@ -154,26 +182,45 @@ impl GraphicsApiState {
         (game_dir, options): (&Path, &Path),
     ) {
         let windows = cfg!(windows);
-        // Auto's choice: what a start with Auto ran on, or what an explicit choice fell back to
-        // (the option is then back on Auto); otherwise the vendor table's, without an API that
-        // failed at a start here.
-        let auto_here = self
-            .failed
-            .auto_choice(auto_api_for(context.vendor, windows));
+        // Auto's choice for each kind of start (borderless fullscreen without vsync or not): the
+        // vendor table's, without an API that failed at a start here. What a start with Auto
+        // really ran on, or what an explicit choice fell back to (the option is then back on
+        // Auto), is Auto's choice for this start; when it is not the table's (no driver for
+        // that API here, or it could not start), the table is not to be trusted for the other
+        // kind of start either, and Auto stays on that API.
+        let table = |borderless_without_vsync| {
+            self.failed.auto_choice(auto_api_for(
+                context.vendor,
+                windows,
+                borderless_without_vsync,
+            ))
+        };
+        let mut auto_by_start = AutoByStart {
+            borderless_without_vsync: table(true),
+            otherwise: table(false),
+        };
         let started_with_auto =
             report.env.unwrap_or(settings.graphics_api) == BackendOverride::Auto;
-        let auto_choice = if started_with_auto || report.fell_back_from.is_some() {
-            BackendOverride::for_backend(context.backend).unwrap_or(auto_here)
-        } else {
-            auto_here
-        };
+        if started_with_auto || report.fell_back_from.is_some() {
+            if let Some(ran) = BackendOverride::for_backend(context.backend) {
+                if report.fell_back_from.is_some()
+                    || ran != auto_by_start.for_start(report.borderless_without_vsync)
+                {
+                    auto_by_start = AutoByStart::always(ran);
+                }
+            }
+        }
         self.status = Some(GraphicsApiStatus {
             active: context.backend,
             adapter: context.adapter.clone(),
-            auto_choice,
+            auto_by_start,
             recommended: recommended_api(context.vendor, windows),
             env: report.env,
             fell_back_from: report.fell_back_from,
+            borderless_without_vsync: report.borderless_without_vsync,
+            // Filled in when Video Settings asks (`Client::graphics_api_status`).
+            exclusive_fullscreen: false,
+            now_borderless_without_vsync: report.borderless_without_vsync,
         });
         if !option_applies() {
             return;
@@ -804,8 +851,12 @@ pub(crate) fn notice_for(
 impl Client {
     /// Before the window opens (`main`): act on a start check left by a start that failed on its
     /// graphics API (and on what failed before), then arm the check for this start, which the
-    /// panic hook marks from now on.
+    /// panic hook marks from now on. DirectX 12 keeps its compiled shaders in the game folder.
     pub fn graphics_api_before_start(&mut self) {
+        mc_render::context::set_dx12_shader_cache_dir(dx12_shader_cache(
+            &self.config.game_dir,
+            std::env::var_os("MC_DX12_SHADER_CACHE").as_deref(),
+        ));
         self.graphics_api_check_start();
         *CRASH_WATCH.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(Arc::downgrade(&self.graphics_api.check.0));
@@ -874,17 +925,22 @@ impl Client {
         self.graphics_api.run_failed(error);
     }
 
-    /// What Video Settings' Graphics API option shows besides the setting; `None` off Windows
-    /// (the option is hidden there) and before the GPU context exists.
+    /// What Video Settings' Graphics API option shows besides the setting, with the screen mode
+    /// the game is in now; `None` off Windows (the option is hidden there) and before the GPU
+    /// context exists.
     pub(crate) fn graphics_api_status(&self) -> Option<GraphicsApiStatus> {
         if !cfg!(windows) {
             return None;
         }
-        self.graphics_api.status.clone()
+        let mut status = self.graphics_api.status.clone()?;
+        status.exclusive_fullscreen = self.m3.exclusive_fullscreen;
+        status.refresh_screen_mode(&self.settings);
+        Some(status)
     }
 
-    /// Video Settings' Restart now (`Action::RestartGame`): leave the world or replay, then quit
-    /// with a restart asked for; `main` starts the game again once everything is saved.
+    /// Video Settings' Restart now (`Action::RestartGame`), and the restart offer's: leave the
+    /// world or replay, then quit with a restart asked for; `main` starts the game again once
+    /// everything is saved.
     pub(crate) fn graphics_api_restart(&mut self) {
         tracing::info!("restarting to apply the graphics API");
         crate::restart::request();
@@ -892,6 +948,79 @@ impl Client {
             self.disconnect();
         }
         self.quit();
+    }
+
+    /// Once a frame, after `Client::m3_frame` read the mod settings: when the Borderless
+    /// Fullscreen switch moved in the mod menu and that changed the API Auto runs on from the
+    /// next start away from this session's ([`GraphicsApiStatus::borderless_switch_offer`]),
+    /// the restart offer goes over the menu. One `bool` compare while the switch stays put.
+    pub(crate) fn graphics_api_borderless_frame(&mut self) {
+        let borderless = !self.m3.exclusive_fullscreen;
+        if self.graphics_api.borderless_seen.replace(borderless) != Some(!borderless) {
+            return;
+        }
+        if !matches!(self.ui, Ui::ModMenu(_)) {
+            return;
+        }
+        let offer = self
+            .graphics_api_status()
+            .and_then(|status| status.borderless_switch_offer(&self.settings, borderless));
+        if let Some(api) = offer {
+            self.offer_graphics_api_restart(api);
+        }
+    }
+
+    /// Put the restart offer for `api` over the screen that is up (the mod menu). Its buttons
+    /// wake after [`OFFER_ARM_TICKS`].
+    fn offer_graphics_api_restart(&mut self, api: BackendOverride) {
+        let leaves = if self.tw_play.playback.is_some() {
+            RestartLeaves::Replay
+        } else if self.session.is_some() {
+            RestartLeaves::Server
+        } else {
+            RestartLeaves::Nothing
+        };
+        tracing::info!(
+            api = api.label(),
+            "the screen mode changes the graphics API of the next start: restart offered"
+        );
+        let offer = borderless_offer(api, leaves);
+        // Dimmed over what the menu was over, which keeps drawing: the world, or the title
+        // screen's scene (`Client::mod_menu_over_title`). Never vanilla's dirt.
+        let mut question =
+            YesNoScreen::new(offer.title, offer.detail, offer.restart, offer.not_now, 0)
+                .with_world_loaded(true);
+        question.set_button_delay(OFFER_ARM_TICKS);
+        let parent = std::mem::replace(&mut self.ui, Ui::Loading);
+        self.ui = Ui::ConfirmRestart(Box::new(question), Box::new(parent));
+    }
+
+    /// Close the restart offer (Not now, Escape): the mod menu it covered comes back as it was,
+    /// and the game runs on.
+    pub(crate) fn graphics_api_close_restart_offer(&mut self) {
+        match std::mem::replace(&mut self.ui, Ui::Loading) {
+            Ui::ConfirmRestart(_, parent) => {
+                self.ui = *parent;
+                // Its render phase went off while the offer covered it.
+                if matches!(self.ui, Ui::ModMenu(_)) {
+                    self.mods.menu_live = true;
+                }
+            }
+            other => self.ui = other,
+        }
+    }
+
+    /// After a click: act on the restart offer's answer, once.
+    pub(crate) fn graphics_api_drain_restart_offer(&mut self) {
+        let answer = match &mut self.ui {
+            Ui::ConfirmRestart(question, _) => question.take_result(),
+            _ => None,
+        };
+        match answer {
+            Some(answer) if answer.confirmed => self.graphics_api_restart(),
+            Some(_) => self.graphics_api_close_restart_offer(),
+            None => {}
+        }
     }
 }
 
@@ -982,10 +1111,22 @@ mod tests {
             vendor: u32,
             fell_back_from: Option<BackendOverride>,
         ) {
+            self.context_exists_starting(backend, vendor, fell_back_from, false);
+        }
+
+        /// [`Self::context_exists`] for a start in borderless fullscreen without vsync or not.
+        fn context_exists_starting(
+            &mut self,
+            backend: wgpu::Backend,
+            vendor: u32,
+            fell_back_from: Option<BackendOverride>,
+            borderless_without_vsync: bool,
+        ) {
             let report = GraphicsApiReport {
                 setting: self.state.request(self.settings.graphics_api),
                 env: None,
                 fell_back_from,
+                borderless_without_vsync,
             };
             let context = ContextFacts {
                 backend,
@@ -1021,6 +1162,18 @@ mod tests {
     /// A panic location in the game's own code (an index out of bounds in a tick).
     const GAME_FILE: &str = "crates\\mc-client\\src\\app\\driver.rs";
 
+    /// DirectX 12's compiled shaders go to the game folder's cache, unless `MC_DX12_SHADER_CACHE`
+    /// is `0`.
+    #[test]
+    fn dx12_shaders_are_kept_in_the_game_folders_cache_unless_turned_off() {
+        let game = Path::new("game");
+        let kept = Some(game.join("cache").join("dx12-shaders"));
+        assert_eq!(dx12_shader_cache(game, None), kept);
+        assert_eq!(dx12_shader_cache(game, Some(OsStr::new("1"))), kept);
+        assert_eq!(dx12_shader_cache(game, Some(OsStr::new(""))), kept);
+        assert_eq!(dx12_shader_cache(game, Some(OsStr::new("0"))), None);
+    }
+
     /// Restart now asks `main` for a restart and quits the game.
     #[test]
     fn restart_now_asks_for_a_restart_and_quits() {
@@ -1031,6 +1184,162 @@ mod tests {
         client.handle_action(mc_ui::screens::Action::RestartGame);
         assert!(crate::restart::requested());
         assert!(!client.running(), "the game quits");
+    }
+
+    /// A session on an NVIDIA GPU with the option on Auto, in fullscreen without vsync, that runs
+    /// on `backend` and started in borderless fullscreen without vsync or not.
+    fn nvidia_session(client: &mut Client, backend: wgpu::Backend, borderless_start: bool) {
+        client.settings.graphics_api = BackendOverride::Auto;
+        client.settings.fullscreen = true;
+        client.settings.enable_vsync = false;
+        let context = ContextFacts {
+            backend,
+            vendor: NVIDIA_VENDOR_ID,
+            adapter: "Test GPU".to_owned(),
+        };
+        let report = GraphicsApiReport {
+            setting: BackendOverride::Auto,
+            env: None,
+            fell_back_from: None,
+            borderless_without_vsync: borderless_start,
+        };
+        let game_dir = client.config.game_dir.clone();
+        let options = client.config.options_path();
+        client.graphics_api.context_ready(
+            &context,
+            report,
+            &mut client.settings,
+            (&game_dir, &options),
+        );
+    }
+
+    /// The Borderless Fullscreen switch moves, and a frame follows.
+    fn switch_borderless(client: &mut Client, on: bool) {
+        client
+            .mods
+            .settings
+            .set_enabled(mc_mods::mods::borderless_fullscreen::DESCRIPTOR.id, on);
+        client.m3.sync(&client.mods.settings);
+        client.graphics_api_borderless_frame();
+    }
+
+    fn offered(client: &Client) -> bool {
+        matches!(&client.ui, Ui::ConfirmRestart(_, parent) if matches!(**parent, Ui::ModMenu(_)))
+    }
+
+    /// Lay the offer out as a frame does, click one of its buttons, and drain the answer.
+    fn click_offer(client: &mut Client, restart: bool) {
+        let ctx = mc_ui::screen_stack::ScreenCtx::new(client.resolution(854, 480), 0.0);
+        if let Ui::ConfirmRestart(question, _) = &mut client.ui {
+            question.resize_keeping_delay(ctx.width, ctx.height);
+        }
+        let x = if restart {
+            ctx.width / 2 - 155
+        } else {
+            ctx.width / 2 + 5
+        };
+        client.cursor = (x + 1, ctx.height / 6 + 96 + 1);
+        client.mouse_clicked(0, ctx);
+    }
+
+    fn arm_offer(client: &mut Client) {
+        let input = mc_physics::state::MoveInput::default();
+        for _ in 0..OFFER_ARM_TICKS {
+            client.tick(&input);
+        }
+    }
+
+    /// On an NVIDIA GPU with Auto, in fullscreen without vsync: turning Borderless Fullscreen
+    /// off on a DirectX 12 session offers Vulkan over the mod menu, and on again on a Vulkan
+    /// session offers DirectX 12. Escape and Not now bring the same menu back and the game runs
+    /// on; a click before the buttons wake does nothing; Restart now restarts. A switch back to
+    /// what this session runs on, a window, VSync, an explicit API, or a switch outside the mod
+    /// menu offer nothing.
+    #[test]
+    fn the_borderless_switch_offers_a_restart_over_the_mod_menu() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        nvidia_session(&mut client, wgpu::Backend::Dx12, true);
+        client.open_mod_menu(Instant::now());
+        client.graphics_api_borderless_frame();
+        switch_borderless(&mut client, false);
+        if !cfg!(windows) {
+            assert!(matches!(client.ui, Ui::ModMenu(_)), "Windows only");
+            return;
+        }
+        assert!(offered(&client), "Vulkan offered: {}", client.ui.name());
+        assert_eq!(client.ui.name(), "confirm_restart");
+        assert!(client.ui.is_clients_own() && client.ui.shows_world());
+        // Over the title screen, its scene keeps running behind the offer as behind the menu.
+        assert!(client.mod_menu_over_title());
+
+        // Escape: the same menu again, drawn again.
+        client.mods.menu_live = false;
+        client.key_pressed(escape());
+        assert!(matches!(client.ui, Ui::ModMenu(_)));
+        assert!(client.mods.menu_live);
+        // On again: the next start is DirectX 12, as this session is.
+        switch_borderless(&mut client, true);
+        assert!(matches!(client.ui, Ui::ModMenu(_)));
+
+        // Off again: offered. Too early, then Not now once armed.
+        switch_borderless(&mut client, false);
+        assert!(offered(&client));
+        click_offer(&mut client, false);
+        assert!(offered(&client), "not armed yet");
+        arm_offer(&mut client);
+        click_offer(&mut client, false);
+        assert!(matches!(client.ui, Ui::ModMenu(_)), "Not now");
+        assert!(client.running());
+
+        // Nothing where the switch does not decide the API, or outside the mod menu.
+        switch_borderless(&mut client, true);
+        for (fullscreen, vsync, setting) in [
+            (false, false, BackendOverride::Auto),
+            (true, true, BackendOverride::Auto),
+            (true, false, BackendOverride::Dx12),
+        ] {
+            client.settings.fullscreen = fullscreen;
+            client.settings.enable_vsync = vsync;
+            client.settings.graphics_api = setting;
+            for on in [false, true] {
+                switch_borderless(&mut client, on);
+                assert!(
+                    matches!(client.ui, Ui::ModMenu(_)),
+                    "fullscreen={fullscreen} vsync={vsync} {setting:?} switch={on}"
+                );
+            }
+        }
+        nvidia_session(&mut client, wgpu::Backend::Dx12, true);
+        client.close_mod_menu(Instant::now());
+        switch_borderless(&mut client, false);
+        assert!(
+            matches!(client.ui, Ui::InGame | Ui::MainMenu(_)),
+            "{}",
+            client.ui.name()
+        );
+
+        // A Vulkan session (started in real fullscreen): on offers DirectX 12; Restart now.
+        nvidia_session(&mut client, wgpu::Backend::Vulkan, false);
+        client.open_mod_menu(Instant::now());
+        switch_borderless(&mut client, true);
+        assert!(offered(&client), "DirectX 12 offered");
+        arm_offer(&mut client);
+        click_offer(&mut client, true);
+        assert!(crate::restart::requested());
+        assert!(!client.running(), "the game quits to restart");
+    }
+
+    fn escape() -> crate::app::input::KeyPress {
+        crate::app::input::KeyPress {
+            sequence: 0,
+            code: winit::keyboard::KeyCode::Escape,
+            lwjgl: mc_ui::widget::keys::ESCAPE,
+            typed: None,
+            mods: mc_ui::widget::keys::Modifiers::NONE,
+            repeat: false,
+        }
     }
 
     /// A crash during the load or the first seconds that is not the GPU's (the game's own panic,
@@ -1117,6 +1426,52 @@ mod tests {
         );
     }
 
+    /// On an NVIDIA GPU, what Video Settings says Auto runs on follows the start: DirectX 12
+    /// for borderless fullscreen without vsync (Vulkan goes through the desktop compositor
+    /// there), Vulkan otherwise; and a start with Auto shows the API it really ran on.
+    #[test]
+    fn auto_on_nvidia_follows_a_start_in_borderless_fullscreen_without_vsync() {
+        for (borderless_without_vsync, auto) in [
+            (false, BackendOverride::Vulkan),
+            (true, BackendOverride::Dx12),
+        ] {
+            let Some(mut game) = Game::new(BackendOverride::Vulkan) else {
+                return;
+            };
+            game.start();
+            game.state.opening(Some(wgpu::Backend::Vulkan));
+            game.context_exists_starting(
+                wgpu::Backend::Vulkan,
+                NVIDIA_VENDOR_ID,
+                None,
+                borderless_without_vsync,
+            );
+            let status = game.state.status.clone().expect("status");
+            assert_eq!(status.runs_on(BackendOverride::Auto), auto);
+            assert_eq!(status.borderless_without_vsync, borderless_without_vsync);
+            assert_eq!(
+                status.restart_needed(BackendOverride::Auto),
+                auto == BackendOverride::Dx12
+            );
+
+            let Some(mut game) = Game::new(BackendOverride::Auto) else {
+                return;
+            };
+            game.start();
+            game.state.opening(Some(wgpu::Backend::Vulkan));
+            game.state.opening(auto.backend());
+            game.context_exists_starting(
+                auto.backend().expect("an API"),
+                NVIDIA_VENDOR_ID,
+                None,
+                borderless_without_vsync,
+            );
+            let status = game.state.status.clone().expect("status");
+            assert_eq!(status.runs_on(BackendOverride::Auto), auto);
+            assert!(!status.restart_needed(BackendOverride::Auto));
+        }
+    }
+
     /// Auto on DirectX 12 (an AMD GPU) whose start failed on it: Auto stays the option, uses
     /// Vulkan from the next start on, and the title screen says so; Video Settings shows
     /// "Auto (Vulkan)". A crash while DirectX 12 opened and a GPU crash once it ran both count.
@@ -1160,7 +1515,10 @@ mod tests {
             );
             game.context_exists(wgpu::Backend::Vulkan, AMD_VENDOR_ID, None);
             let status = game.state.status.clone().expect("status");
-            assert_eq!(status.auto_choice, BackendOverride::Vulkan);
+            assert_eq!(
+                status.runs_on(BackendOverride::Auto),
+                BackendOverride::Vulkan
+            );
             assert!(!status.restart_needed(BackendOverride::Auto));
 
             // And at every start after that, with no card.

@@ -366,8 +366,8 @@ impl Client {
         self.marker_sound(PLACE_PITCH);
     }
 
-    /// The eye and the look angles the crosshair uses (as `update_render_hit_result` does): the
-    /// local player's interpolated eye, or the spectated entity's.
+    /// The eye and the look angles the crosshair uses (as `update_render_hit_result` does with
+    /// Aim Delay Fix on): the local player's interpolated eye, or the spectated entity's.
     fn marker_view(&self, partial_ticks: f32) -> Option<(DVec3, f32, f32)> {
         let session = self.session.as_ref()?;
         if session.render_view_is_local() {

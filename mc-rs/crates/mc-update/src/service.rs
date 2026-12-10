@@ -3,13 +3,20 @@
 //!
 //! Nothing here touches the frame: the title screen compares [`Updater::generation`] (one atomic
 //! load) and takes the status lock only when it changed; the download's progress is two relaxed
-//! atomic loads while it is shown. With "Check for updates" off, or outside a portable install,
-//! the client never creates an [`Updater`], so no thread exists and nothing is read or sent.
+//! atomic loads while it is shown. Outside a portable install the client never creates an
+//! [`Updater`]. With automatic checks off it creates one only when the player clicks "Check now";
+//! until then no thread exists and nothing is read or sent.
+//!
+//! When GitHub is asked (`check_due`): by the automatic check ([`Updater::check`], sent each
+//! time the title screen shows) the first time each launch, however recent the last launch's
+//! check, and again once this launch's last check is [`ServiceConfig::check_interval`] old; by
+//! "Check now" ([`Updater::check_now`]) at once. After GitHub answers that this address asks too
+//! often, neither asks until the interval has passed.
 //!
 //! The thread never panics on bad input (every failure is a [`UpdateError`] turned into a status
 //! and a log line), because the client's panic hook would report any panic as a game crash.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -72,6 +79,37 @@ pub enum Status {
     },
 }
 
+/// How the last check went, for the menu's "Check for updates" row ([`Updater::check_state`]).
+/// What a check found is in [`Status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CheckState {
+    /// Not checked yet this launch.
+    #[default]
+    NotChecked,
+    /// Asking GitHub now.
+    Checking,
+    /// GitHub answered.
+    Checked,
+    /// GitHub could not be reached, or its answer could not be read.
+    Failed,
+    /// GitHub answered that this address asks too often: no check, automatic or asked for,
+    /// until [`ServiceConfig::check_interval`] has passed.
+    RateLimited,
+}
+
+impl CheckState {
+    fn from_u8(value: u8) -> CheckState {
+        match value {
+            1 => CheckState::Checking,
+            2 => CheckState::Checked,
+            3 => CheckState::Failed,
+            4 => CheckState::RateLimited,
+            _ => CheckState::NotChecked,
+        }
+    }
+}
+
 /// How the updater is set up.
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
@@ -83,7 +121,8 @@ pub struct ServiceConfig {
     pub public_key: Option<[u8; 32]>,
     /// This build's version.
     pub current: Version,
-    /// The least time between checks, across launches.
+    /// How old this launch's last check must be before the automatic check asks again, and how
+    /// long a rate limit from GitHub holds off every check.
     pub check_interval: Duration,
     /// Install releases verified by their SHA-256 alone when there is no `public_key`. Never in
     /// the shipped configuration: both hashes come from the same GitHub release, so whoever can
@@ -142,9 +181,15 @@ struct Shared {
     cancel: AtomicBool,
     /// Commands the worker has finished (tests wait on it).
     processed: AtomicU64,
+    /// A [`CheckState`].
+    check: AtomicU8,
 }
 
 impl Shared {
+    fn set_check(&self, state: CheckState) {
+        self.check.store(state as u8, Ordering::Release);
+    }
+
     fn set(&self, status: Status) {
         let mut current = self
             .status
@@ -165,7 +210,10 @@ impl Shared {
 }
 
 enum Command {
-    Check,
+    Check {
+        /// "Check now": the interval does not hold it off.
+        manual: bool,
+    },
     Download,
     Later,
     DismissFailure,
@@ -192,7 +240,7 @@ impl std::fmt::Debug for Updater {
 impl Updater {
     /// Start the updater thread for the install at `paths`. It first shows what the saved state
     /// holds (a rolled-back update, a staged one, one found by an earlier check) and then waits
-    /// for [`Updater::check`] or [`Updater::download`].
+    /// for [`Updater::check`], [`Updater::check_now`] or [`Updater::download`].
     pub fn start(paths: InstallPaths, config: ServiceConfig) -> Result<Updater, UpdateError> {
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(1),
@@ -200,6 +248,7 @@ impl Updater {
             progress: Progress::default(),
             cancel: AtomicBool::new(false),
             processed: AtomicU64::new(0),
+            check: AtomicU8::new(CheckState::NotChecked as u8),
         });
         let (commands, receiver) = mpsc::channel();
         let can_install = config.can_install();
@@ -209,7 +258,7 @@ impl Updater {
             shared: Arc::clone(&shared),
             runtime: None,
             http: None,
-            checked: false,
+            asked_unix: None,
         };
         std::thread::Builder::new()
             .name("aero-updater".to_owned())
@@ -257,9 +306,31 @@ impl Updater {
         )
     }
 
-    /// Ask GitHub, unless this launch already did or the last check is under the interval old.
+    /// The automatic check, which the client sends each time its title screen shows: ask GitHub
+    /// if this launch has not asked yet (however recent the last launch's check), or this
+    /// launch's last check is [`ServiceConfig::check_interval`] old. Not while a rate limit
+    /// holds.
     pub fn check(&self) {
-        let _ = self.commands.send(Command::Check);
+        let _ = self.commands.send(Command::Check { manual: false });
+    }
+
+    /// "Check now": ask GitHub at once, whatever the interval says (only a rate limit holds it
+    /// off), and offer a version the player said "Later" to again. [`Updater::check_state`] says
+    /// [`CheckState::Checking`] from this call on; a call while it does is ignored.
+    pub fn check_now(&self) {
+        let checking = CheckState::Checking as u8;
+        if self.shared.check.swap(checking, Ordering::AcqRel) == checking {
+            return;
+        }
+        if self.commands.send(Command::Check { manual: true }).is_err() {
+            self.shared.set_check(CheckState::Failed);
+        }
+    }
+
+    /// How the last check went.
+    #[must_use]
+    pub fn check_state(&self) -> CheckState {
+        CheckState::from_u8(self.shared.check.load(Ordering::Acquire))
     }
 
     /// Download, verify and stage the available release (the player clicked Update).
@@ -313,7 +384,45 @@ struct Worker {
     shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
     http: Option<reqwest::Client>,
-    checked: bool,
+    /// When this launch last asked GitHub (Unix seconds).
+    asked_unix: Option<u64>,
+}
+
+/// Whether a check asks GitHub ([`check_due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    /// Ask now.
+    Ask,
+    /// The automatic check, while this launch's last check is under the interval old.
+    Recent,
+    /// GitHub's rate limit holds until the interval has passed.
+    RateLimited,
+}
+
+/// Whether `then` is under `interval` seconds before `now` (a time after `now`, left by a clock
+/// that went back, is not).
+fn within(then: u64, now: u64, interval: u64) -> bool {
+    then <= now && now - then < interval
+}
+
+/// When a check asks GitHub, at `now`: never while a rate limit GitHub answered with
+/// (`rate_limited_unix`) is under `interval` old; "Check now" (`manual`) otherwise always; the
+/// automatic check when this launch has not asked yet (`asked_unix`), whatever the last launch
+/// did, or once this launch's last check is `interval` old.
+fn check_due(
+    rate_limited_unix: Option<u64>,
+    asked_unix: Option<u64>,
+    now: u64,
+    interval: u64,
+    manual: bool,
+) -> Due {
+    if rate_limited_unix.is_some_and(|then| within(then, now, interval)) {
+        Due::RateLimited
+    } else if !manual && asked_unix.is_some_and(|then| within(then, now, interval)) {
+        Due::Recent
+    } else {
+        Due::Ask
+    }
 }
 
 /// A release read back from `state.json` is checked again before it is used (the file is in the
@@ -348,13 +457,13 @@ impl Worker {
         self.shared.processed.fetch_add(1, Ordering::Release);
         while let Ok(command) = commands.recv() {
             match command {
-                Command::Check => self.check(),
+                Command::Check { manual } => self.check(manual),
                 Command::Download => self.download(),
                 Command::Later => self.later(),
                 Command::DismissFailure => self.dismiss_failure(),
                 Command::Shutdown => break,
             }
-            // Commands are rare (a check per launch, a click): between them the thread holds no
+            // Commands are rare (a title screen shown, a click): between them the thread holds no
             // runtime, connection pool or TLS state, only its stack. Rebuilt in milliseconds.
             self.http = None;
             self.runtime = None;
@@ -428,21 +537,30 @@ impl Worker {
             .ok_or_else(|| UpdateError::Apply("no HTTP client".to_owned()))
     }
 
-    fn check(&mut self) {
-        if self.checked {
-            return;
-        }
-        self.checked = true;
+    /// A check ([`check_due`] says whether it asks GitHub). "Check now" (`manual`) also offers a
+    /// version the player said "Later" to again.
+    fn check(&mut self, manual: bool) {
         let now = crate::now_unix();
-        let last = state::read(&self.paths).last_check_unix;
         let interval = self.config.check_interval.as_secs();
-        if last.is_some_and(|last| last <= now && now - last < interval) {
-            return;
+        let rate_limited = state::read(&self.paths).rate_limited_unix;
+        match check_due(rate_limited, self.asked_unix, now, interval, manual) {
+            Due::Ask => {}
+            Due::Recent => return,
+            Due::RateLimited => {
+                self.shared.set_check(CheckState::RateLimited);
+                return;
+            }
         }
+        self.asked_unix = Some(now);
+        self.shared.set_check(CheckState::Checking);
         match self.fetch_release() {
             Ok(found) => {
                 let saved = state::update(&self.paths, |state| {
                     state.last_check_unix = Some(now);
+                    state.rate_limited_unix = None;
+                    if manual {
+                        state.dismissed_version = None;
+                    }
                     state.known_release = found;
                     state.clone()
                 });
@@ -451,12 +569,20 @@ impl Worker {
                 if let (Ok(state), true) = (saved, showing_offer) {
                     self.show_offer(&state);
                 }
+                self.shared.set_check(CheckState::Checked);
             }
             Err(UpdateError::RateLimited) => {
                 tracing::info!("update check rate limited; next try after the interval");
-                let _ = state::update(&self.paths, |state| state.last_check_unix = Some(now));
+                let _ = state::update(&self.paths, |state| {
+                    state.last_check_unix = Some(now);
+                    state.rate_limited_unix = Some(now);
+                });
+                self.shared.set_check(CheckState::RateLimited);
             }
-            Err(error) => tracing::info!(%error, "update check failed"),
+            Err(error) => {
+                tracing::info!(%error, "update check failed");
+                self.shared.set_check(CheckState::Failed);
+            }
         }
     }
 
@@ -614,5 +740,77 @@ impl Worker {
             }
         });
         self.show_offer(&state::read(&self.paths));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_due, CheckState, Due};
+
+    const HOUR: u64 = 60 * 60;
+    const INTERVAL: u64 = 6 * HOUR;
+    const NOW: u64 = 1_800_000_000;
+
+    /// The automatic check asks once each launch whatever the last launch did, then again once
+    /// this launch's check is the interval old; "Check now" asks whenever; a rate limit holds
+    /// both off for the interval.
+    #[test]
+    fn checks_ask_each_launch_then_per_interval_and_never_under_a_rate_limit() {
+        // A new launch has not asked yet (the age of the saved last check plays no part).
+        assert_eq!(check_due(None, None, NOW, INTERVAL, false), Due::Ask);
+        // The same launch: not again until its check is the interval old.
+        for asked in [NOW, NOW - HOUR, NOW - INTERVAL + 1] {
+            assert_eq!(
+                check_due(None, Some(asked), NOW, INTERVAL, false),
+                Due::Recent,
+                "{}",
+                NOW - asked
+            );
+            assert_eq!(
+                check_due(None, Some(asked), NOW, INTERVAL, true),
+                Due::Ask,
+                "Check now"
+            );
+        }
+        assert_eq!(
+            check_due(None, Some(NOW - INTERVAL), NOW, INTERVAL, false),
+            Due::Ask
+        );
+        // A rate limit holds off both, in this launch or a new one, for the interval.
+        for manual in [false, true] {
+            for asked in [None, Some(NOW - INTERVAL)] {
+                assert_eq!(
+                    check_due(Some(NOW - HOUR), asked, NOW, INTERVAL, manual),
+                    Due::RateLimited
+                );
+                assert_eq!(
+                    check_due(Some(NOW - INTERVAL + 1), asked, NOW, INTERVAL, manual),
+                    Due::RateLimited
+                );
+                assert_eq!(
+                    check_due(Some(NOW - INTERVAL), asked, NOW, INTERVAL, manual),
+                    Due::Ask
+                );
+            }
+        }
+        // Times after now, left by a clock that went back, hold nothing off.
+        assert_eq!(
+            check_due(Some(NOW + HOUR), Some(NOW + HOUR), NOW, INTERVAL, false),
+            Due::Ask
+        );
+    }
+
+    #[test]
+    fn check_states_survive_the_atomic() {
+        for state in [
+            CheckState::NotChecked,
+            CheckState::Checking,
+            CheckState::Checked,
+            CheckState::Failed,
+            CheckState::RateLimited,
+        ] {
+            assert_eq!(CheckState::from_u8(state as u8), state);
+        }
+        assert_eq!(CheckState::default(), CheckState::NotChecked);
     }
 }

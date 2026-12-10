@@ -4683,6 +4683,8 @@ impl EntityTracker {
                 decoded_metadata_revision: None,
             },
         );
+        // The spawn packet's own watcher (S0F, S0C) is what the next frame draws, tick or not.
+        self.refresh_live_watched_facts(world, network_id);
         // Leash S1B may arrive before the holder's spawn packet. Keep the raw relation pending
         // and resolve it against this exact ECS generation when the holder finally appears.
         // Without a possible unresolved leash no record can match, so skip the O(n) walk that
@@ -5444,7 +5446,21 @@ impl EntityTracker {
                 return false;
             }
         }
+        self.refresh_live_watched_facts(world, network_id);
         true
+    }
+
+    /// [`decode_live_watched_facts`] for one entity, from the watcher a packet just wrote: what
+    /// vanilla's renderers would read off it in the next frame.
+    fn refresh_live_watched_facts(&mut self, world: &World, network_id: i32) {
+        let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
+            return;
+        };
+        let Ok(metadata) = world.ecs.get::<&Metadata>(tracked.entity) else {
+            return;
+        };
+        let rotation_yaw = current_rotation(world, tracked).0;
+        decode_live_watched_facts(tracked, &metadata, rotation_yaw);
     }
 
     /// Apply one wire-list entry while preserving Java's per-entry callback boundary.
@@ -8082,6 +8098,35 @@ fn decode_entity_state(kind: TrackedKind, metadata: &Metadata, state: &mut Entit
     });
 }
 
+/// [`decode_entity_state`] at the packet that wrote the watcher, for the facts vanilla's renderers
+/// read straight off the `DataWatcher` on every frame.
+///
+/// java: `RendererLivingEntity.renderModel` asks `isInvisible()` and `doRender` asks `isChild()`
+/// (an armour stand's `isSmall()`) each frame; `ModelArmorStand.setRotationAngles` reads
+/// `getShowArms()` and `hasNoBasePlate()` the same way, as do the other renderers for every
+/// field the decode fills. 1.8.9 applies packets every frame, before that frame's ticks
+/// (`Minecraft.runGameLoop`'s `scheduledTasks` drain), so frames come between a spawn and the
+/// next client tick: decoded by [`advance_render_state`] alone, a hologram stand drew its
+/// default, visible body until then.
+///
+/// The six pose rotations are the exception and keep their tick: `EntityArmorStand.onUpdate`
+/// copies them off the watcher into the fields the model reads, which hold the constructor's
+/// `DEFAULT_*_ROTATION` pose until the first tick. `decoded_metadata_revision` is left alone, so
+/// that tick still runs the full decode.
+fn decode_live_watched_facts(tracked: &mut TrackedEntity, metadata: &Metadata, rotation_yaw: f32) {
+    let tick_pose = tracked.render.entity.armor_stand.unwrap_or_default();
+    decode_entity_state(tracked.kind, metadata, &mut tracked.render.entity);
+    if let Some(pose) = tracked.render.entity.armor_stand.as_mut() {
+        pose.head = tick_pose.head;
+        pose.body = tick_pose.body;
+        pose.left_arm = tick_pose.left_arm;
+        pose.right_arm = tick_pose.right_arm;
+        pose.left_leg = tick_pose.left_leg;
+        pose.right_leg = tick_pose.right_leg;
+        pose.rotation_yaw = rotation_yaw;
+    }
+}
+
 /// One tick of `EntityLivingBase`'s render-facing bookkeeping, run after the position for this
 /// tick is final.
 ///
@@ -8098,8 +8143,9 @@ fn advance_render_state(
     let (_, pitch) = current_rotation(world, tracked);
 
     // ---- watched values -----------------------------------------------------------------
-    // java: `RendererLivingEntity`'s subclasses read these off the entity every frame; here the
-    // decode runs once a tick, since a `DataWatcher` can only change on a packet boundary.
+    // java: `RendererLivingEntity`'s subclasses read these off the entity every frame. The packet
+    // that changes the watcher decodes them for the next frame (`decode_live_watched_facts`);
+    // this per-tick decode adds the armour-stand pose `EntityArmorStand.onUpdate` copies.
     if let Ok(metadata) = world.ecs.get::<&Metadata>(tracked.entity) {
         // The decode is a pure function of the immutable kind and the bag, and nothing else
         // writes the fields it fills except the armour-stand base-plate yaw, which it resets to

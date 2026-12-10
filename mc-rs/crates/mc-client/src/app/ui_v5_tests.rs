@@ -819,6 +819,9 @@ impl<'a> Shell<'a> {
         client.install(gpu, &mut phases, 64, 64);
         client.ui = Ui::InGame;
         client.mods.settings.set_enabled("zoom", true);
+        // `frame` moves the mouse with device counts (`on_raw_motion`), which mouse look reads
+        // with Raw Mouse Input on; off, its default since 1.1.3, it follows the OS pointer.
+        client.mods.settings.set_enabled("raw_input", true);
         let mut input = mc_render::InputState::new();
         input.request_cursor(mc_render::CursorMode::Grabbed);
         Self {

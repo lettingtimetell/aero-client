@@ -198,7 +198,13 @@ pub static CATEGORIES: &[MenuCategory] = &[
             MenuSection {
                 title: "Mouse & window",
                 // Background FPS.
-                mods: &["raw_input", "borderless_fullscreen", "background_fps"],
+                // Aim Delay Fix, next to Raw Mouse Input.
+                mods: &[
+                    "raw_input",
+                    "aim_delay_fix",
+                    "borderless_fullscreen",
+                    "background_fps",
+                ],
             },
             MenuSection {
                 title: "Also here",
@@ -463,7 +469,7 @@ pub static MOD_META: &[ModMeta] = &[
     ),
     meta_row(
         "particles",
-        "Amount and size of each particle type",
+        "Every particle type: off, fewer or more",
         &[
             "crits",
             "crit",
@@ -475,6 +481,36 @@ pub static MOD_META: &[ModMeta] = &[
             "lava",
             "explosion",
             "block breaking",
+            // Every particle type has a group now (the "All particles" list, whose row labels
+            // search also finds). Words that find other mods ("rain", "eat", "flames") are not
+            // repeated here.
+            "particle settings",
+            "all particles",
+            "bubbles",
+            "drips",
+            "smoke",
+            "torch",
+            "portal",
+            "ender pearl",
+            "redstone",
+            "fireworks",
+            "dust",
+            "footsteps",
+            "poof",
+            "hearts",
+            "notes",
+            "villager",
+            "bone meal",
+            "enchanting",
+            "witch",
+            "elder guardian",
+            "snow",
+            "slime",
+            "food",
+            "item break",
+            "void",
+            "spores",
+            "mycelium",
         ],
     ),
     meta_row(
@@ -943,6 +979,21 @@ pub static MOD_META: &[ModMeta] = &[
             "sensitivity",
             "enhance pointer precision",
             "mouse accel",
+        ],
+    ),
+    meta_row(
+        "aim_delay_fix",
+        "Clicks keep up with fast turns",
+        &[
+            "aim",
+            "delay",
+            "click",
+            "hit",
+            "outline",
+            "fast turn",
+            "flick",
+            "head yaw",
+            "50 ms",
         ],
     ),
     meta_row(
@@ -1526,7 +1577,12 @@ mod tests {
             Some("Part of vanilla Minecraft: on is the normal game.")
         );
         assert_eq!(note("aero_title"), Some("Always on in Aero."));
-        assert_eq!(note("raw_input"), Some("On by default in Aero."));
+        assert_eq!(
+            note("borderless_fullscreen"),
+            Some("On by default in Aero.")
+        );
+        // Off by default (vanilla's mouse path), so no note.
+        assert_eq!(note("raw_input"), None);
         assert_eq!(note("fps"), None);
     }
 

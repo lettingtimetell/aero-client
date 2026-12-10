@@ -566,7 +566,7 @@ impl std::fmt::Display for LanguageInfo {
 // java: LanguageMetadataSectionSerializer.java
 pub fn parse_language_sections(mcmeta: &[u8]) -> Result<Vec<LanguageInfo>, AssetError> {
     let root: Value =
-        serde_json::from_slice(mcmeta).map_err(|e| AssetError::json("pack.mcmeta", e))?;
+        crate::pack_json::parse(mcmeta).map_err(|e| AssetError::json("pack.mcmeta", e))?;
     // The Java metadata entry point receives a JsonObject.  Reject a top-level array, scalar,
     // or null instead of silently treating it as metadata with no language section.
     let root = root
@@ -1010,6 +1010,19 @@ mod tests {
         assert_eq!(langs[0].code, "en_GB");
         assert_eq!(langs[0].to_string(), "English (United Kingdom)");
         assert!(langs[1].bidirectional);
+    }
+
+    /// The language section of a `pack.mcmeta` with a UTF-8 byte order mark and a comment,
+    /// which vanilla's lenient Gson reads.
+    #[test]
+    fn language_sections_parse_from_lenient_metadata() {
+        let meta = b"\xEF\xBB\xBF{\"pack\":{\"pack_format\":1,\"description\":\"d\"},\r\n\
+            // added by hand\r\n\
+            \"language\":{\"xx_XX\":{\"region\":\"Somewhere\",\"name\":\"Pack tongue\"}}}\r\n";
+        let langs = parse_language_sections(meta).expect("vanilla reads it");
+        assert_eq!(langs.len(), 1);
+        assert_eq!(langs[0].code, "xx_XX");
+        assert_eq!(langs[0].to_string(), "Pack tongue (Somewhere)");
     }
 
     #[test]

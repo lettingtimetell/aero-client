@@ -36,7 +36,9 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 
 - A wgpu + winit renderer with pipelined frame submission, built with profile-guided
   optimisation (PGO), on Vulkan or DirectX 12 (Video Settings > Graphics API; Auto picks by the
-  graphics card's maker)
+  graphics card's maker, and on NVIDIA picks DirectX 12 for a start in borderless fullscreen
+  without VSync, which skips the desktop compositor there; DirectX 12 keeps its compiled shaders
+  in the game folder, so only its first start compiles them)
 - Behaviour checked against the original client by parity tests: maths, physics, lighting, the
   wire format and rendering
 - A 1.7.10 mode: a "1.7.10 | 1.8.9" switch on the title screen (and in the mod menu) picks the
@@ -55,10 +57,13 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - Optional graphics, each zero-cost when off: TAA/FXAA anti-aliasing, screen-space ambient
   occlusion, anisotropic filtering, per-pixel motion blur, menu blur, volumetric clouds and
   built-in shader effects
+- Particle settings: every kind of particle can be switched off or scaled (Video Settings >
+  Particle Settings..., or the mod menu's Particles), and a kind that is off is never created
 - Replays: record a session, play it back, export it as an MP4 video; the replay browser shows
   your recordings by folder and sorts them by date, name, server, length, size and more; a replay
-  shows the recorded player's CPS, keystrokes, FPS, reach and Toggle Sprint, and a clip of a 1.8.9
-  game starts from a saved state of the world
+  shows the recorded player's CPS, keystrokes, FPS, reach and Toggle Sprint; a clip of a 1.8.9
+  game starts from a saved state of the world, and a full replay of a 1.8.9 game saves a state
+  about once a minute, so a jump far into it starts close by
 - Animated title screens, and a now-playing widget for the music playing on your PC
 - Discord Rich Presence, off until you switch it on: through the Discord app on your PC, your
   profile shows that you play Aero Client, whether you are in the menus, in game or watching a
@@ -71,28 +76,36 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   answers Hypixel's Mod API greeting (`hypixel:hello`) with one `hypixel:register` message
   asking for the player's location; never on other servers, in 1.7.10 mode or in replays
 - An update check against this repository's releases for the downloaded client (installed or
-  portable); with a signing key compiled in, it downloads, verifies and installs signed updates
+  portable), each time it starts and whenever the player clicks Check now; with a signing key
+  compiled in, it downloads, verifies and installs signed updates
 
 ## Status
 
 - **Experimental** (see the notice above). With a mod off, or a setting at its vanilla default,
   the client is meant to behave exactly like vanilla 1.8.9, or in 1.7.10 mode like vanilla 1.7.10
   (some looks and sounds stay 1.8.9's). A few client features are on by default and can each be
-  switched off: a lower frame rate in the background, Borderless Fullscreen, Raw Mouse Input and
-  Modern Keybinds (the last two change how your input is read), Centered Inventory (the inventory
-  stays centred when potion effects are listed beside it), Item Renderer (the held item's sealed
-  edges and resource packs' custom item textures), 1.7 Animations (1.7's block-hit, held item
+  switched off: a lower frame rate in the background, Borderless Fullscreen, Modern Keybinds (it
+  changes how your input is read), Aim Delay Fix (in 1.8.9 mode, clicks and the block outline go
+  where the crosshair points; vanilla aims them where you looked on the last game tick, a tick
+  behind a fast turn), Centered Inventory (the inventory stays centred when potion
+  effects are listed beside it), Item Renderer (the held item's sealed edges and resource packs'
+  custom item textures), 1.7 Animations (1.7's block-hit, held item
   positions and poses; its "Using items stops mining" lets go of attack for you when you block,
   draw a bow, eat or drink while mining, and presses it again afterwards, sending what a player
   who does that by hand sends), a small "Aero Client" logo in the corner of inventory screens,
   and three chat settings (chat kept between servers, a 1,000-line history, shadows under chat
   symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where vanilla
   starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
-  1.7 Animations included. Six differences have no switch: the client brand above; chat you type
-  can be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10
+  1.7 Animations included. Nine differences have no switch: the client brand above; chat you
+  type can be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10
   disconnects you for a longer message); the Aero title screen; the F5 camera passes through
   cobwebs; the GUI scale follows your monitor's height, so that a setting looks as it does at
-  1080p; and the Options screen has no Snooper Settings (the client sends no usage data). A new
+  1080p; the Options screen has no Snooper Settings (the client sends no usage data); in a world,
+  the options pages with lists (Video Settings, Resource Packs, Language, Controls, Accounts) show
+  the game through them, where vanilla draws its dirt background; the vignette darkens and clears
+  at the pace vanilla has at 60 FPS, whatever the frame rate (vanilla's pace follows the frame
+  rate); and in 1.7.10 mode each packet leaves at once, as in 1.8.9, where vanilla 1.7.10 lets a
+  small packet wait while an earlier one is unacknowledged (Nagle's algorithm). A new
   player's server list starts with one entry, Mega Skywars (`megaskywars.com`, a server run by
   the project's publisher), which can be edited or removed like any other, and the Aero title
   screen has a Discord button that opens the project's Discord invite in your browser.
@@ -157,7 +170,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `launch-mc-rs.ps1`, `launch-mc-rs.cmd` | Starts the installed client |
 | `package-aero-client.ps1` | Builds `release/Aero Client.zip`, the portable client for other players |
 | `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, the Linux archive script, and the generic Windows/Linux/macOS packaging scripts |
-| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with one DirectX 12 fix (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
+| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with two DirectX 12 patches (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
 | `mc-rs/optimization/` | The ms/frame benchmark tool (`quick_ab.py`), the PGO training inputs and the benchmark fixtures the tests replay |
 | `parity/wire/` | Packets as the real 1.8.9 client (serverbound) and the real 1.7.10 client write them, read by the wire tests of `mc-parity`, `mc-protocol` and `mc-client` |
 
@@ -226,9 +239,10 @@ General Public License for more details.
   read profile textures (`json.rs` and `adapters.rs` in `mc-rs/crates/mc-auth/src/textures/`,
   translated from Gson 2.2.4, Apache-2.0).
 - wgpu-hal 30.0.0 in `mc-rs/vendor/wgpu-hal/`: MIT OR Apache-2.0 (`LICENSE.MIT` and
-  `LICENSE.APACHE` in that folder). It is the crates.io release with one file changed,
-  `src/dx12/mod.rs`, where each change is marked `Aero Client patch`; `AERO-PATCH.md` in that
-  folder says what the change does and why.
+  `LICENSE.APACHE` in that folder). It is the crates.io release with two DirectX 12 patches: one
+  new file, `src/dx12/shader_disk_cache.rs`, and changes in `src/dx12/mod.rs`,
+  `src/dx12/device.rs` and `src/dx12/shader_compilation.rs`, each marked `Aero Client patch`;
+  `AERO-PATCH.md` in that folder says what the patches do and why.
 - The other Rust dependencies listed in `mc-rs/Cargo.lock` are downloaded by cargo, each under its
   own licence; every one is compatible with GPL-3.0-or-later. The portable zip carries their
   licence and notice texts, and the ones above, in `app\licenses\THIRD-PARTY-NOTICES.txt`; the GPL

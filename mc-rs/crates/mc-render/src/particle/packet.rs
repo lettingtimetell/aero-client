@@ -270,14 +270,48 @@ pub fn spawn_one_with(
     speed: DVec3,
     args: &[i32],
     icons: &dyn IconLookup,
+    adjust: impl FnMut(&mut Particle),
+) -> bool {
+    let group = ParticleGroup::of_particle_id(particle_id);
+    spawn_one_as(
+        system,
+        world,
+        cam_pos,
+        particle_id,
+        group,
+        ignore_range,
+        pos,
+        speed,
+        args,
+        icons,
+        adjust,
+    )
+}
+
+/// [`spawn_one_with`] tuned by the particles mod as `group` instead of the type's own group
+/// (the client spawns an entity's `EXPLOSION_NORMAL` poof as [`ParticleGroup::Poof`]). A group
+/// the mod hides returns at once: no gate, no factory.
+// The argument list mirrors `RenderGlobal.spawnParticle`'s own, plus the group.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_one_as(
+    system: &mut ParticleSystem,
+    world: &World,
+    cam_pos: DVec3,
+    particle_id: i32,
+    group: Option<ParticleGroup>,
+    ignore_range: bool,
+    pos: DVec3,
+    speed: DVec3,
+    args: &[i32],
+    icons: &dyn IconLookup,
     mut adjust: impl FnMut(&mut Particle),
 ) -> bool {
-    if !system.should_spawn(ignore_range, cam_pos, pos) {
+    if system.hides(group) || !system.should_spawn(ignore_range, cam_pos, pos) {
         return false;
     }
     // Without the particles mod's table this is exactly build, adjust, `spawn`, on the system
     // RNG; with it, the table picks how many copies to build and their render size.
-    system.spawn_attempt(world, particle_id, |rng| {
+    system.spawn_attempt_as(world, particle_id, group, |rng| {
         let mut particle = build(rng, particle_id, pos, speed, args, icons)?;
         adjust(&mut particle);
         Some(particle)
@@ -335,7 +369,7 @@ pub fn add_block_destroy_effects(
     tint: [f32; 3],
     icons: &dyn IconLookup,
 ) -> usize {
-    if mc_data::block_props(state).is_air() {
+    if mc_data::block_props(state).is_air() || system.hides(Some(ParticleGroup::Block)) {
         return 0;
     }
     let Some(icon) = icons.block_icon(state) else {
@@ -404,6 +438,9 @@ pub fn add_block_hit_effects(
     face: Facing,
     icons: &dyn IconLookup,
 ) -> bool {
+    if system.hides(Some(ParticleGroup::Block)) {
+        return false;
+    }
     let state = world.block_at(pos);
     let props = mc_data::block_props(state);
     if props.is_air() || props.render_type == mc_data::RenderType::Invisible {
@@ -507,6 +544,10 @@ fn spawn_packet(
     ignore_range: bool,
     icons: &dyn IconLookup,
 ) {
+    // A type the particles mod hides costs nothing: no scatter draws, no gate, no factory.
+    if system.hides(ParticleGroup::of_particle_id(packet.particle_id)) {
+        return;
+    }
     if packet.count == 0 {
         let speed = DVec3::new(
             f64::from(packet.speed * packet.offset.x),

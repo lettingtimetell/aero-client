@@ -300,12 +300,11 @@ impl ResourceManager {
         Ok(String::from_utf8_lossy(&self.load(l)?).into_owned())
     }
 
-    /// Reads a resource and deserialises it as JSON.
-    ///
-    /// S09 leans on this for blockstate and model files.
+    /// Reads a resource and deserialises it as JSON, as vanilla's lenient Gson reads pack JSON
+    /// (see [`crate::pack_json`]).
     pub fn load_json<T: DeserializeOwned>(&self, l: &ResourceLocation) -> Result<T, AssetError> {
         let bytes = self.load(l)?;
-        serde_json::from_slice(&bytes).map_err(|e| AssetError::json(l.to_string(), e))
+        crate::pack_json::from_slice(&bytes).map_err(|e| AssetError::json(l.to_string(), e))
     }
 
     /// Reads a resource together with its `.mcmeta` sidecar and originating pack name.
@@ -682,6 +681,20 @@ mod tests {
             "Java's file entry must be visible: {error}"
         );
         assert!(error.source().is_some(), "serde's typed cause must survive");
+    }
+
+    /// Pack JSON is read as vanilla's lenient Gson reads it: a byte order mark and a comment.
+    #[test]
+    fn load_json_reads_what_vanilla_reads() {
+        let mut rm = ResourceManager::new();
+        rm.push_pack(MemPack::boxed(
+            "p",
+            &[("minecraft:lenient.json", "\u{feff}{'a': 1} \r\n")],
+        ));
+        let value = rm
+            .load_json::<serde_json::Value>(&loc("lenient.json"))
+            .expect("vanilla reads it");
+        assert_eq!(value, serde_json::json!({"a": 1}));
     }
 
     #[test]

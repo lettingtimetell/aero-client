@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::backend::{read_cover_file, Connector, MprisBackend};
 use super::tests::{dict, properties};
+use super::web_cover::{MakeFetch, WebCovers};
 use super::{PATH, PLAYER, PREFIX};
 use crate::dbus::connection::Connection;
 use crate::dbus::testbus::TestBus;
@@ -225,6 +226,14 @@ struct Harness {
 }
 
 fn harness(players: Vec<FakePlayer>) -> Harness {
+    harness_with(players, |_| None)
+}
+
+/// A harness whose backend shows web covers from `covers`, given the backend's waker.
+fn harness_with(
+    players: Vec<FakePlayer>,
+    covers: impl FnOnce(Waker) -> Option<WebCovers>,
+) -> Harness {
     let world = Arc::new(Mutex::new(World {
         players,
         ..World::default()
@@ -233,11 +242,14 @@ fn harness(players: Vec<FakePlayer>) -> Harness {
     let connects = Arc::default();
     let unavailable = Arc::default();
     let (waker, wakes) = Waker::detached();
-    let backend = MprisBackend::with_connector(
+    let mut backend = MprisBackend::with_connector(
         waker.clone(),
         connector(&world, &buses, &connects, &unavailable),
         Duration::from_millis(300),
     );
+    if let Some(covers) = covers(waker.clone()) {
+        backend = backend.with_web_covers(covers);
+    }
     Harness {
         world,
         buses,
@@ -615,7 +627,7 @@ fn covers_come_from_local_regular_files_only() {
     h.reading(SourceFilter::Spotify);
     assert_eq!(h.backend.cover(), Some(bytes));
 
-    // A web address is never fetched.
+    // Without web covers, a web address gives no cover.
     h.edit(":1.10", |p| {
         p.properties = properties("Playing", "Song", Some("https://i.scdn.co/image/ab67"));
     });
@@ -649,6 +661,62 @@ fn covers_come_from_local_regular_files_only() {
         .unwrap();
     assert_eq!(read_cover_file(huge.as_os_str().as_encoded_bytes()), None);
     assert_eq!(read_cover_file(b"/nonexistent/mc-media/cover.png"), None);
+}
+
+/// A fetch that records the addresses asked for and answers each with `bytes`.
+fn fetch_answering(bytes: Vec<u8>) -> (MakeFetch, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let make: MakeFetch = Box::new(move || {
+        Box::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_owned());
+            Ok(bytes.clone())
+        })
+    });
+    (make, asked)
+}
+
+#[test]
+fn a_web_cover_is_downloaded_and_the_finished_download_reads_as_a_change() {
+    let url = "https://covers.example.com/image/1";
+    let mut music = player("music", ":1.10", "Playing", "Song");
+    music.properties = properties("Playing", "Song", Some(url));
+    let bytes = png_bytes(64, 40);
+    let (make, asked) = fetch_answering(bytes.clone());
+    let enabled = Arc::new(AtomicBool::new(true));
+    let switch = Arc::clone(&enabled);
+    let mut h = harness_with(vec![music], move |waker| {
+        Some(WebCovers::new(switch, waker, make))
+    });
+    assert!(h.reading(SourceFilter::Any).media_changed, "a new player");
+    while h.wakes.try_recv().is_ok() {}
+    h.waker.rearm();
+    assert_eq!(h.backend.cover(), None, "the download only starts");
+    assert_eq!(
+        h.wakes.recv_timeout(Duration::from_secs(10)),
+        Ok(Msg::Wake),
+        "the finished download woke the worker"
+    );
+    let reading = h.reading(SourceFilter::Any);
+    assert!(reading.media_changed, "so the worker reads the cover again");
+    assert_eq!(h.backend.cover(), Some(bytes.clone()));
+    assert!(!h.reading(SourceFilter::Any).media_changed);
+    assert_eq!(h.backend.cover(), Some(bytes), "from memory");
+    assert_eq!(*asked.lock().unwrap(), [url], "downloaded once");
+
+    // Switched off: the cover reads anew, and is gone.
+    enabled.store(false, Ordering::Release);
+    assert!(h.reading(SourceFilter::Any).media_changed);
+    assert_eq!(h.backend.cover(), None);
+
+    // A plain-HTTP address is never downloaded.
+    enabled.store(true, Ordering::Release);
+    h.edit(":1.10", |p| {
+        p.properties = properties("Playing", "Song", Some("http://covers.example.com/image/2"));
+    });
+    assert!(h.reading(SourceFilter::Any).media_changed);
+    assert_eq!(h.backend.cover(), None);
+    assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
 /// The hub's own worker over the backend over the fake bus: what the widget reads.
@@ -727,6 +795,36 @@ fn the_hub_shows_an_mpris_player_with_its_local_cover_and_sends_commands() {
     assert!(eventually(|| hub.state().now_playing.is_none()));
 }
 
+/// The whole hub with a player whose cover is a web address: the widget gets the picture.
+#[test]
+fn the_hub_shows_a_web_cover_once_downloaded() {
+    let mut music = player("music", ":1.10", "Playing", "Song");
+    music.properties = properties("Playing", "Song", Some("https://covers.example.com/a"));
+    let world = Arc::new(Mutex::new(World {
+        players: vec![music],
+        ..World::default()
+    }));
+    let buses: Arc<Mutex<Vec<TestBus>>> = Arc::default();
+    let connect = connector(&world, &buses, &Arc::default(), &Arc::default());
+    let (make, asked) = fetch_answering(png_bytes(200, 70));
+    let hub = MediaHub::with_backend(SourceFilter::Any, move |waker| {
+        let covers = WebCovers::new(Arc::new(AtomicBool::new(true)), waker.clone(), make);
+        Some(
+            MprisBackend::with_connector(waker, connect, Duration::from_millis(500))
+                .with_web_covers(covers),
+        )
+    });
+    assert!(eventually(|| hub
+        .state()
+        .now_playing
+        .is_some_and(|now| now.art.is_some())));
+    let now = hub.state().now_playing.unwrap();
+    let art = now.art.as_ref().unwrap();
+    assert_eq!((art.width, art.height), (128, 128));
+    assert_eq!(&art.rgba[..4], &[70, 0, 0, 255]);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
 // ---- live: this session's bus, run by hand ------------------------------------------------------
 
 /// The first two tracks of the fake player (`tools/fake_mpris_player.py`).
@@ -753,7 +851,7 @@ fn live_poll(backend: &mut MprisBackend, filter: SourceFilter) -> Reading {
 #[ignore = "reads this session's real D-Bus (read-only)"]
 fn live_read_only() {
     let (waker, _wakes) = Waker::detached();
-    let mut backend = MprisBackend::new(waker).expect("backend");
+    let mut backend = MprisBackend::new(waker, Arc::default()).expect("backend");
     for filter in [SourceFilter::Spotify, SourceFilter::Any] {
         let started = Instant::now();
         let poll = backend.poll(filter);
@@ -802,7 +900,7 @@ fn live_fake_player_end_to_end() {
         return;
     };
     let (waker, _wakes) = Waker::detached();
-    let mut backend = MprisBackend::new(waker).expect("backend");
+    let mut backend = MprisBackend::new(waker, Arc::default()).expect("backend");
     let reading = live_poll(&mut backend, SourceFilter::Spotify);
     assert_eq!(
         reading.source_app, fake,

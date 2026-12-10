@@ -1,8 +1,9 @@
 //! The Underwater shader pack's client half (`shaders_underwater`).
 //!
 //! The effect is `mc_render::shaderpack::underwater`: a world phase at
-//! [`WORLD_ORDER`] (shafts + composite) and the marine snow at [`SNOW_ORDER`]. This file moves
-//! the mod's settings into them and decides, every frame, whether the pack draws:
+//! [`WORLD_ORDER`] (shafts + composite), its copy of the sky at [`SKY_ORDER`] (for the window in
+//! the water surface) and the marine snow at [`SNOW_ORDER`]. This file moves the mod's settings
+//! into them and decides, every frame, whether the pack draws:
 //!
 //! * the mod is on, a world is on screen, no MSAA;
 //! * Everywhere mode: the Overworld (no water in the Nether, no sky in the End); Only under water:
@@ -33,8 +34,8 @@ use mc_mods::mods::shaders_underwater as desc;
 use mc_render::post::overlay::OverlayKind;
 use mc_render::shaderpack::underwater::{
     absorption, rgb_from_argb, water_glow, UnderwaterFrame, UnderwaterMode, UnderwaterPhase,
-    UnderwaterQuality, UnderwaterSettings, UnderwaterSnowPhase, OCCLUSION_SIZE, SNOW_ORDER,
-    WORLD_ORDER,
+    UnderwaterQuality, UnderwaterSettings, UnderwaterSnowPhase, OCCLUSION_SIZE, SKY_ORDER,
+    SNOW_ORDER, WORLD_ORDER,
 };
 use mc_render::shaderpack::{CoreConfig, PackId};
 use mc_render::sky::fog::{
@@ -221,12 +222,14 @@ impl Client {
         &mut self.mods.settings
     }
 
-    /// Register the two phases. Runs from `Client::install`, so also after a resource reload
+    /// Register the three phases. Runs from `Client::install`, so also after a resource reload
     /// (which rebuilds every phase); the next frame pushes the settings again.
     pub(crate) fn install_tw_underwater(&mut self, gpu: &Gpu, phases: &mut PhaseList) {
         let samples = gpu.sample_count();
         let world = Shared::new(UnderwaterPhase::new(samples));
         let snow = Shared::new(UnderwaterSnowPhase::new(samples));
+        // The world phase drives its sky copy itself: the glue never touches it.
+        phases.insert(SKY_ORDER, Box::new(world.with(|w| w.sky_phase())));
         phases.insert(WORLD_ORDER, Box::new(world.clone()));
         phases.insert(SNOW_ORDER, Box::new(snow.clone()));
         self.tw_underwater = TwUnderwaterState {

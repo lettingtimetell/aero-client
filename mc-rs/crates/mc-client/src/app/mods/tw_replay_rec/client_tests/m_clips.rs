@@ -40,6 +40,9 @@ use super::{client, open, skywars_capture};
 
 // Every family of state a clip's state keeps, case by case.
 mod families;
+// A full recording's saved states: written, used by a viewer's seek, and
+// kept away from exact seeks.
+mod saved_states;
 
 /// The scene's frames are 50 ms of capture and of frame clock each: one tick a frame.
 const STEP_MICROS: u64 = 50_000;
@@ -177,6 +180,8 @@ struct Seen {
     player_column: Option<(i32, i32)>,
     /// Where each mob and player is turning to (the server's last look), by network id.
     rotations: BTreeMap<i32, (f32, f32)>,
+    /// The player's collision box `(min, max)` (also in `text`).
+    player_box: Option<(DVec3, DVec3)>,
 }
 
 /// The attributes the digest prints for an entity that has them.
@@ -199,6 +204,10 @@ enum Start {
     State,
     /// The world's history (an old-style clip): exactly where the recording draws it.
     History,
+    /// A saved state some ticks before (a viewer's jump): it glides from
+    /// where the state put it, so it is drawn near where the recording draws it (how near is
+    /// printed); one that finished gliding, exactly there.
+    Jump,
 }
 
 /// Drop every `index: {...}` map from a Debug dump (an NBT compound's name lookup, printed in a
@@ -262,6 +271,7 @@ fn seen(client: &Client) -> Seen {
     let mut objects = BTreeMap::new();
     let mut player_column = None;
     let mut rotations = BTreeMap::new();
+    let mut player_box = None;
     let _ = writeln!(
         out,
         "tick {} hud {}",
@@ -278,11 +288,14 @@ fn seen(client: &Client) -> Seen {
             objects,
             player_column,
             rotations,
+            player_box,
         };
     };
     let state = session.state();
     if let Some(predictor) = session.predictor() {
         let _ = writeln!(out, "player {:?}", predictor.state);
+        let bb = predictor.state.aabb();
+        player_box = Some((bb.min, bb.max));
         let feet = predictor.state.pos;
         player_column = Some(((feet.x.floor() as i32) >> 4, (feet.z.floor() as i32) >> 4));
     }
@@ -535,7 +548,58 @@ fn seen(client: &Client) -> Seen {
         objects,
         player_column,
         rotations,
+        player_box,
     }
+}
+
+/// `text` with the player's collision box left out of its `player` line, and the signals the
+/// tick before the start left there for the client to act on in that tick (a footstep, the block
+/// stood on): a jump runs no tick there, and the client acted on them before the start.
+fn without_player_box(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.starts_with("player ") {
+            let mut line = match line.find(", bb: Aabb {") {
+                Some(at) => format!("{}, bb: _ }}", &line[..at]),
+                None => line.to_owned(),
+            };
+            for field in ["ground_contact", "step_sound"] {
+                line = without_field(&line, field);
+            }
+            out.push_str(&line);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `line` (a `Debug` text) with the value of its field `field` written `_`.
+fn without_field(line: &str, field: &str) -> String {
+    let key = format!(", {field}: ");
+    let Some(at) = line.find(&key) else {
+        return line.to_owned();
+    };
+    let start = at + key.len();
+    let mut depth = 0u32;
+    let mut end = line.len();
+    for (offset, ch) in line[start..].char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                end = start + offset;
+                break;
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                end = start + offset;
+                break;
+            }
+            _ => {}
+        }
+    }
+    format!("{}_{}", &line[..start], &line[end..])
 }
 
 /// Every line that differs (up to 40), then the line counts if they differ.
@@ -618,11 +682,33 @@ fn assert_same(a: &Seen, b: &Seen, start: Start, what: &str) {
             }
         }
     }
-    assert!(
-        a.text == b.text,
-        "{what}: {}{blocks}",
-        first_difference(&a.text, &b.text)
-    );
+    if start == Start::Jump {
+        // A jump puts the player's box around its feet
+        // (`set_position`); playing from the start moves the box every tick since the last
+        // teleport, so the last bits of its float rounding differ. The box must still be the
+        // same one; everything else in the text exactly the same, but for the last tick's
+        // signals the client already acted on ([`without_player_box`]).
+        if let (Some(mine), Some(theirs)) = (a.player_box, b.player_box) {
+            let off = (mine.0 - theirs.0)
+                .abs()
+                .max_element()
+                .max((mine.1 - theirs.1).abs().max_element());
+            assert!(off < 1e-9, "{what}: the player's box is {off} blocks off");
+            println!("{what}: the player's box at most {off:e} blocks off");
+        }
+        let (left, right) = (without_player_box(&a.text), without_player_box(&b.text));
+        assert!(
+            left == right,
+            "{what}: {}{blocks}",
+            first_difference(&left, &right)
+        );
+    } else {
+        assert!(
+            a.text == b.text,
+            "{what}: {}{blocks}",
+            first_difference(&a.text, &b.text)
+        );
+    }
     let (mut living, mut gliding) = (0, 0);
     let (mut farthest_living, mut farthest_object) = (0.0f64, 0.0f64);
     for (id, (is_living, settled, drawn, server)) in &a.entities {
@@ -643,7 +729,7 @@ fn assert_same(a: &Seen, b: &Seen, start: Start, what: &str) {
         }
         if *settled || start == Start::History {
             assert_eq!(drawn, clip_drawn, "{what}: entity {id} is drawn elsewhere");
-        } else {
+        } else if start == Start::State {
             assert_eq!(
                 *clip_drawn, *server,
                 "{what}: entity {id} at its server position"

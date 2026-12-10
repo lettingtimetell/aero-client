@@ -579,8 +579,10 @@ impl From<ModelResolveError> for AssetError {
 const MAX_PARENT_DEPTH: usize = 32;
 
 /// Normalize the lexical extensions accepted by Gson's lenient `JsonReader` for model files.
-/// This is deliberately model-local: language, metadata, and asset-index JSON keep using the
-/// strict generic [`ResourceManager::load_json`] path.
+///
+/// Model files are first read by [`crate::pack_json`], which reads what Gson reads. This older
+/// pass is the fallback: it also drops a separator right before `}` or `]`, which Gson refuses
+/// (or, in an array, reads as a trailing `null`), so model files that loaded before still load.
 fn normalize_lenient_model_json(bytes: &[u8]) -> String {
     let input = String::from_utf8_lossy(bytes);
     let chars = input.chars().collect::<Vec<_>>();
@@ -733,6 +735,11 @@ fn load_raw_model(
     location: &ResourceLocation,
 ) -> Result<RawModel, AssetError> {
     let bytes = rm.load(location)?;
+    // java: `ModelBlock.deserialize`, lenient Gson: a byte order mark, comments, `=`, `;`...
+    if let Ok(model) = crate::pack_json::from_slice::<RawModel>(&bytes) {
+        return Ok(model);
+    }
+    // The older pass, whose error is the one reported when neither reads the file.
     let normalized = normalize_lenient_model_json(&bytes);
     serde_json::from_str(&normalized).map_err(|error| {
         let (path, message) = model_json_error_context(&error);
@@ -1457,6 +1464,19 @@ mod tests {
             model.textures["marker"],
             "a//b/*c*/,[]{}:\"quoted\" and 'apostrophe'"
         );
+        assert!(!model.ambient_occlusion);
+    }
+
+    /// The rest of what vanilla's lenient Gson reads in a model: a UTF-8 byte order mark, `=`
+    /// and `=>` after a name, `;` between members, and keywords in any letter case.
+    #[test]
+    fn block_model_loader_reads_a_byte_order_mark_and_gsons_other_separators() {
+        let model = resolve_model(
+            "\u{feff}{\r\n  \"parent\": \"builtin/generated\";\r\n  \"textures\" = {\"all\": \"blocks/stone\"},\r\n  ambientocclusion: FALSE\r\n}\r\n",
+            "{parent => 'block/root'}",
+            "\u{feff}{\"parent\":\"block/middle\"}",
+        );
+        assert_eq!(model.textures["all"], "blocks/stone");
         assert!(!model.ambient_occlusion);
     }
 

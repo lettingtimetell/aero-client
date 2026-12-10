@@ -447,6 +447,7 @@ mod tests {
             LayerBlend::OpaqueUnlitCulled,
             LayerBlend::Additive,
             LayerBlend::AdditiveNoDepthWrite,
+            LayerBlend::DragonEyes,
             LayerBlend::Translucent,
             LayerBlend::TranslucentDepthWrite,
             LayerBlend::MapTranslucentDepthWrite,

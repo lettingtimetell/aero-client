@@ -1,14 +1,16 @@
 //! The Linux backend over the session bus: the connection, choosing and reading the player,
-//! the commands and the cover file.
+//! the commands and the cover (a local file, or a download by `web_cover`).
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::web_cover::{is_fetchable, WebCovers};
 use super::{
     choose, local_art_path, signal_effect, wanted, Candidate, PlayerState, PATH, PLAYER, PREFIX,
 };
@@ -100,20 +102,23 @@ pub(crate) struct MprisBackend {
     warned_unavailable: bool,
     followed: Option<Followed>,
     call_timeout: Duration,
+    /// Covers given as web addresses; `None`: such covers are not shown.
+    web_covers: Option<WebCovers>,
 }
 
 impl MprisBackend {
     /// The backend on this session's bus. It connects on the first poll, so this never
-    /// blocks.
-    pub(crate) fn new(waker: Waker) -> Option<Self> {
+    /// blocks. Covers given as web addresses are downloaded while `web_covers` is set.
+    pub(crate) fn new(waker: Waker, web_covers: Arc<AtomicBool>) -> Option<Self> {
         let connector: Connector = Box::new(|on_event| {
             let addresses = connection::session_addresses();
             Connection::open(&addresses, connection::effective_uid(), on_event)
         });
-        Some(Self::with_connector(waker, connector, CALL_TIMEOUT))
+        let covers = WebCovers::https(web_covers, waker.clone());
+        Some(Self::with_connector(waker, connector, CALL_TIMEOUT).with_web_covers(covers))
     }
 
-    /// The backend over connections from `connector` (the tests' fake bus).
+    /// The backend over connections from `connector` (the tests' fake bus), without web covers.
     pub(crate) fn with_connector(
         waker: Waker,
         connector: Connector,
@@ -127,7 +132,14 @@ impl MprisBackend {
             warned_unavailable: false,
             followed: None,
             call_timeout,
+            web_covers: None,
         }
+    }
+
+    /// The same backend, showing covers given as web addresses from `covers`.
+    pub(crate) fn with_web_covers(mut self, covers: WebCovers) -> Self {
+        self.web_covers = Some(covers);
+        self
     }
 
     /// Makes sure there is a live connection. `false` while the bus is unavailable.
@@ -302,10 +314,19 @@ impl Backend for MprisBackend {
                 }
             }
         }
+        // A download that finished, or downloads switched on or off: a web cover reads anew.
+        let covers_changed = self
+            .web_covers
+            .as_mut()
+            .is_some_and(WebCovers::take_changed);
         let Some(followed) = self.followed.as_mut() else {
             return Poll::NoPlayer;
         };
-        if pending.announcers_overflowed || pending.announcers.contains(&followed.owner) {
+        let web_cover = followed.state.art_url.as_deref().is_some_and(is_fetchable);
+        if pending.announcers_overflowed
+            || pending.announcers.contains(&followed.owner)
+            || (covers_changed && web_cover)
+        {
             followed.media_changed = true;
         }
         Poll::Player(followed.reading())
@@ -313,12 +334,17 @@ impl Backend for MprisBackend {
 
     fn cover(&mut self) -> Option<Vec<u8>> {
         let url = self.followed.as_ref()?.state.art_url.as_deref()?;
-        let Some(path) = local_art_path(url) else {
-            let scheme = url.split(':').next().unwrap_or_default();
-            tracing::debug!("the cover is not a local file ({scheme}:), so none is shown");
-            return None;
-        };
-        read_cover_file(&path)
+        if let Some(path) = local_art_path(url) {
+            return read_cover_file(&path);
+        }
+        if is_fetchable(url) {
+            if let Some(covers) = self.web_covers.as_mut() {
+                return covers.cover(url);
+            }
+        }
+        let scheme = url.split(':').next().unwrap_or_default();
+        tracing::debug!("the cover is not a local file ({scheme}:), so none is shown");
+        None
     }
 
     fn volume(&mut self) -> Option<f32> {

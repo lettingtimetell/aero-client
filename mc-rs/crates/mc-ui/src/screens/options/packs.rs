@@ -26,7 +26,7 @@ use mc_render::settings::GameSettings;
 
 use crate::font::FontRenderer;
 use crate::screen_stack::ScreenCtx;
-use crate::screens::common::{draw_dirt_background, TITLE_COLOR};
+use crate::screens::common::{draw_world_background, TITLE_COLOR};
 use crate::screens::modmenu::paint::{black, white, Fill, Painter, Rect as PaintRect, Rgba};
 use crate::screens::yes_no::YesNoScreen;
 use crate::screens::Action;
@@ -146,6 +146,9 @@ pub struct ResourcePacksScreen {
     done: Button,
     /// `gameSettings.touchscreen`: keeps every row's icon controls visible.
     touchscreen: bool,
+    /// A world is loaded: the screen is drawn over it (the in-world gradient and see-through
+    /// columns) instead of over dirt.
+    in_world: bool,
     /// Vanilla substitutes the built-in pack's image when a pack has no readable `pack.png`.
     default_icon: Option<UiTexture>,
     /// The modal `GuiYesNo` shown before an incompatible pack can be enabled.
@@ -259,6 +262,7 @@ impl ResourcePacksScreen {
             open_folder: Button::new(2, 0, 0, ""),
             done: Button::new(1, 0, 0, ""),
             touchscreen: false,
+            in_world: false,
             default_icon: None,
             confirmation: None,
             confirmation_text: ConfirmationText::default(),
@@ -276,6 +280,14 @@ impl ResourcePacksScreen {
     #[must_use]
     pub fn with_touchscreen(mut self, touchscreen: bool) -> Self {
         self.touchscreen = touchscreen;
+        self
+    }
+
+    /// Whether a world is loaded: the screen and its incompatible-pack question are then drawn
+    /// over it, the columns see-through, instead of over dirt.
+    #[must_use]
+    pub fn with_in_world(mut self, in_world: bool) -> Self {
+        self.in_world = in_world;
         self
     }
 
@@ -849,13 +861,16 @@ impl ResourcePacksScreen {
                     } else {
                         self.confirmation_text.old.clone()
                     };
+                    // java: GuiYesNo.drawScreen starts with drawDefaultBackground, the in-world
+                    // gradient while a world is loaded.
                     let mut dialog = YesNoScreen::new(
                         self.confirmation_text.title.clone(),
                         message,
                         self.confirmation_text.yes.clone(),
                         self.confirmation_text.no.clone(),
                         0,
-                    );
+                    )
+                    .with_world_loaded(self.in_world);
                     dialog.resize(self.screen_size.0, self.screen_size.1);
                     let confirmation = PackConfirmation {
                         pack_name: self.available[i].name.clone(),
@@ -1045,9 +1060,13 @@ impl ResourcePacksScreen {
             return;
         }
 
-        draw_dirt_background(d, ctx.width, ctx.height, 0.0);
+        // java: GuiScreenResourcePacks.drawScreen draws dirt (`drawBackground(0)`) even over a
+        // world; this screen is drawn over the world there, like the Options screen, with its
+        // two columns see-through.
+        draw_world_background(d, ctx.width, ctx.height, self.in_world);
         for column in [PackColumn::Available, PackColumn::Selected] {
             let c = column as usize;
+            self.lists[c].see_through = self.in_world;
             self.lists[c].draw_background(d);
 
             let header = match column {
@@ -1734,6 +1753,56 @@ mod tests {
         assert!(
             s.lists[0].scrollbar().is_none(),
             "the short list needs no bar"
+        );
+    }
+
+    /// Over a world the screen is drawn over the game like the Options screen: no dirt, both
+    /// columns cut at their viewport (the scrolled header and rows included), and the
+    /// incompatible-pack question over the world too, as `GuiYesNo` draws it.
+    #[test]
+    fn over_a_world_the_columns_are_see_through_and_cut_at_the_viewport() {
+        use crate::widget::test_support::{dirt_batches, vertices_above};
+        let lang = Language::new("en_US");
+        let mut font = uniform_font();
+        let mut packs: Vec<PackEntry> = (0..20)
+            .map(|i| PackEntry::new(format!("pack{i}.zip"), "a pack", true))
+            .collect();
+        packs.push(PackEntry::new("old.zip", "ancient", true).with_pack_format(0));
+
+        let mut title = ResourcePacksScreen::new(packs.clone(), &[]);
+        title.init(&ctx(), &lang);
+        let mut d = DrawList::new();
+        title.draw(&mut d, &mut font, &ctx(), (0, 0), &lang);
+        assert!(dirt_batches(&d) > 0, "the title screen keeps its dirt");
+
+        let mut s = ResourcePacksScreen::new(packs, &[]).with_in_world(true);
+        s.init(&ctx(), &lang);
+        let mut unscrolled = DrawList::new();
+        s.draw(&mut unscrolled, &mut font, &ctx(), (0, 0), &lang);
+        s.lists[0].scroll_by(20);
+        let mut d = DrawList::new();
+        s.draw(&mut d, &mut font, &ctx(), (0, 0), &lang);
+        assert_eq!(dirt_batches(&d), 0, "no dirt over the world");
+        assert_eq!(d.clip_y(), None, "the cuts end with the columns");
+        let top = s.lists[0].top;
+        assert_eq!(
+            vertices_above(&d, top),
+            vertices_above(&unscrolled, top),
+            "nothing of the column above its viewport"
+        );
+
+        s.lists[0].scroll_by(-20);
+        let old = s.row_rect(PackColumn::Available, 20);
+        s.lists[0].scroll_by(old.y - s.lists[0].top - 40);
+        let old = s.row_rect(PackColumn::Available, 20);
+        s.mouse_clicked(old.x + 4, old.y + 4, 0);
+        assert!(s.confirmation_open());
+        let mut question = DrawList::new();
+        s.draw(&mut question, &mut font, &ctx(), (0, 0), &lang);
+        assert_eq!(
+            dirt_batches(&question),
+            0,
+            "the question is over the world too"
         );
     }
 

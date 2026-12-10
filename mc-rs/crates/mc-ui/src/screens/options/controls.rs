@@ -441,6 +441,8 @@ impl ControlsScreen {
     ) {
         draw_world_background(d, ctx.width, ctx.height, self.in_world);
         self.list.size = self.rows.len();
+        // Over a running game the rows scroll over the world instead of over dirt.
+        self.list.see_through = self.in_world;
         self.list.draw_background(d);
         for index in self.list.visible_slots() {
             let r = self.list.slot_rect(index);
@@ -961,5 +963,36 @@ mod tests {
         s.init(&ctx(), &settings, &font, &l);
         s.mouse_dragged(x_at(0.1), &mut settings, &l);
         assert!((settings.mouse_sensitivity - 0.9).abs() < 0.01, "released");
+    }
+
+    /// Over a world the key list scrolls over the game with no dirt, its rows cut at the
+    /// viewport's top; at the title screen the dirt stays.
+    #[test]
+    fn over_a_world_the_key_list_is_see_through_and_cut_at_the_viewport() {
+        use crate::widget::test_support::{dirt_batches, vertices_above};
+        let settings = GameSettings::default();
+        let l = Language::new("en_US");
+        let mut font = uniform_font();
+
+        let mut title = screen(&settings);
+        let mut d = DrawList::new();
+        title.draw(&mut d, &mut font, &ctx(), (0, 0), &settings, &l);
+        assert!(dirt_batches(&d) > 0, "the title screen keeps its dirt");
+
+        let mut s = ControlsScreen::new(&settings.keys, true);
+        s.init(&ctx(), &settings, &font, &l);
+        let mut unscrolled = DrawList::new();
+        s.draw(&mut unscrolled, &mut font, &ctx(), (0, 0), &settings, &l);
+        // Half a row: the first row now straddles the viewport's top.
+        s.list.scroll_by(10);
+        let mut d = DrawList::new();
+        s.draw(&mut d, &mut font, &ctx(), (0, 0), &settings, &l);
+        assert_eq!(dirt_batches(&d), 0, "no dirt over the world");
+        assert_eq!(d.clip_y(), None, "the cut ends with the list");
+        assert_eq!(
+            vertices_above(&d, s.list.top),
+            vertices_above(&unscrolled, s.list.top),
+            "nothing of the rows above the viewport"
+        );
     }
 }

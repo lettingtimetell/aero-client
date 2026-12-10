@@ -481,8 +481,9 @@ fn load_blockstate_definition(
 
     let mut merged = BlockStateJson::default();
     for resource in resources {
+        // java: `ModelBlockDefinition.parseFromReader`, lenient Gson (see `crate::pack_json`).
         let definition =
-            serde_json::from_slice::<BlockStateJson>(&resource.data).map_err(|error| {
+            crate::pack_json::from_slice::<BlockStateJson>(&resource.data).map_err(|error| {
                 AssetError::json(format!("{location} in {}", resource.pack_name), error)
             })?;
         // Java's `mapVariants.putAll` replaces the entire `Variants` object; it does not append
@@ -1753,6 +1754,29 @@ mod tests {
         assert!(
             model("chest").is_empty(),
             "tile-entity-rendered blocks remain intentionally empty"
+        );
+    }
+
+    /// Vanilla reads blockstates with lenient Gson: a UTF-8 byte order mark, CRLF line ends,
+    /// comments and unquoted names load.
+    #[test]
+    fn a_blockstate_with_a_byte_order_mark_and_comments_loads() {
+        let mut manager = ResourceManager::new();
+        manager.push_pack(BlockstatePack::boxed(
+            "hand-edited",
+            &[(
+                "minecraft:blockstates/stone.json",
+                "\u{feff}// edited by hand\r\n{variants: {normal: {model: 'stone_custom'}}}\r\n",
+            )],
+        ));
+        let definition = load_blockstate_definition(
+            &manager,
+            &ResourceLocation::minecraft("blockstates/stone.json"),
+        )
+        .expect("vanilla reads it");
+        assert_eq!(
+            definition.variants["normal"][0].model.to_string(),
+            "minecraft:block/stone_custom"
         );
     }
 

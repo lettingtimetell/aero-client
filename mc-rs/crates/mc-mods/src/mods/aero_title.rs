@@ -113,14 +113,16 @@ pub const ACCOUNTS: OptionDescriptor = OptionDescriptor {
                   corner (top right) opens the same screen.",
 };
 
-/// "Check for updates": whether the portable Aero Client asks GitHub
-/// for a newer release when the Aero title screen opens (at most once every 6 hours) and shows a
-/// card at the bottom left when there is one. On by default. Nothing is downloaded until the
+/// "Check automatically" (the id is from when it was called "Check for updates"): whether the
+/// portable Aero Client asks GitHub for a newer release by itself, when the Aero title screen
+/// first opens each launch and when it opens again once that check is 6 hours old, and shows a
+/// card at the bottom left when there is one. On by default. Off, it asks only when the player
+/// clicks "Check now" on the section's "Check for updates" row. Nothing is downloaded until the
 /// player clicks Update (and a build without an update signing key only links the release page).
 /// Builds from source never check. Client half: `mc-client/src/app/mods/w21_updater.rs`.
 pub const CHECK_FOR_UPDATES: OptionDescriptor = OptionDescriptor {
     id: "check_for_updates",
-    label: "Check for updates",
+    label: "Check automatically",
     kind: OptionKind::Toggle,
     default: OptionValue::Bool(true),
     description: UPDATES_DESCRIPTION,
@@ -129,9 +131,11 @@ pub const CHECK_FOR_UPDATES: OptionDescriptor = OptionDescriptor {
 /// [`CHECK_FOR_UPDATES`]'s description: the Windows package and the Linux archive update
 /// themselves (`mc_update::install`).
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
-const UPDATES_DESCRIPTION: &str = "Look for a new Aero Client version on GitHub when the title \
-                                   screen opens (at most every 6 hours) and show it at the bottom \
-                                   left. Nothing is downloaded unless you click Update.";
+const UPDATES_DESCRIPTION: &str = "Look for a new Aero Client version on GitHub each time the \
+                                   game starts, and again on the title screen after 6 hours, and \
+                                   show it at the bottom left of the title screen. Off: only when \
+                                   you click Check now. Nothing is downloaded unless you click \
+                                   Update.";
 
 /// Elsewhere no package updates itself, and the option says so rather than promise a check that
 /// never happens.
@@ -148,6 +152,7 @@ mod tests {
     #[test]
     fn check_for_updates_is_a_toggle_on_by_default_under_updates() {
         assert_eq!(CHECK_FOR_UPDATES.id, "check_for_updates");
+        assert_eq!(CHECK_FOR_UPDATES.label, "Check automatically");
         assert_eq!(CHECK_FOR_UPDATES.kind, OptionKind::Toggle);
         assert!(DESCRIPTOR.option("check_for_updates").is_some());
         let settings = ModSettings::new();
@@ -198,6 +203,21 @@ mod tests {
                 "{}",
                 CHECK_FOR_UPDATES.description
             );
+            // When it checks: each start, and after 6 hours in a long session; off, only when
+            // asked; and never a download without a click.
+            for says in [
+                "each time the game starts",
+                "after 6 hours",
+                "Off: only when you click Check now",
+                "Nothing is downloaded unless you click Update",
+            ] {
+                assert!(
+                    CHECK_FOR_UPDATES.description.contains(says),
+                    "{says}: {}",
+                    CHECK_FOR_UPDATES.description
+                );
+            }
+            assert!(!CHECK_FOR_UPDATES.description.contains("at most"));
         }
         assert!(!CHECK_FOR_UPDATES.description.contains("Windows only"));
     }

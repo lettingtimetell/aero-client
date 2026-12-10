@@ -2059,12 +2059,17 @@ mod tests {
     }
 
     /// The tick pick of a 1.7.10 session aims with the current yaw, not last tick's head yaw.
+    /// The 1.8.9 control is vanilla 1.8.9's aim: Aim Delay Fix off.
     #[test]
     fn the_1_7_10_pick_aims_with_the_current_yaw() {
         for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
             let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(version, None) else {
                 return;
             };
+            client
+                .mods
+                .settings
+                .set_enabled(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
             // The player faces the stone at (3, 65, 4) this frame (yaw 0, +Z) with its eye on
             // the block's lower edge, while last tick's head yaw still points the other way.
             if let Some(session) = client.session.as_mut() {
@@ -2083,6 +2088,108 @@ mod tests {
                 "{version:?}: {:?}",
                 client.hit
             );
+        }
+    }
+
+    /// Aim Delay Fix is 1.8.9's. 1.7.10 aims its clicks and its outline with the
+    /// current `rotationYaw` (java17 `EntityLivingBase.getLook`) either way, so the switch changes
+    /// neither pick there, and both are at the crosshair. Control: the same turn moves both 1.8.9
+    /// picks with the switch.
+    #[test]
+    fn aim_delay_fix_changes_nothing_in_1_7_10() {
+        let aim_delay_fix = mc_mods::mods::aim_delay_fix::DESCRIPTOR.id;
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(version, None) else {
+                return;
+            };
+            // The player faces the stone at (3, 65, 4) this frame (yaw 0, +Z) with its eye on
+            // the block's lower edge, while the head yaw of the last ticks points the other way.
+            if let Some(session) = client.session.as_mut() {
+                session.face_local_player(180.0, 0.0);
+                if let Some(predictor) = session.predictor_mut() {
+                    predictor.state.set_position(DVec3::new(3.5, 63.38, 1.5));
+                    predictor.state.yaw = 0.0;
+                }
+            }
+            let mut seen = Vec::new();
+            for on in [true, false] {
+                client.mods.settings.set_enabled(aim_delay_fix, on);
+                client.update_hit_result();
+                client.update_render_hit_result(1.0);
+                seen.push((client.hit, client.render_hit));
+            }
+            let on_stone = |hit: HitResult| matches!(hit, HitResult::Block(hit) if hit.pos.z == 4);
+            if version.is_1_7_10() {
+                assert_eq!(seen[0], seen[1], "1.7.10: the switch changes nothing");
+                assert!(
+                    on_stone(seen[0].0) && on_stone(seen[0].1),
+                    "1.7.10 clicks and outlines at the crosshair: {seen:?}"
+                );
+            } else {
+                assert!(
+                    on_stone(seen[0].0) && on_stone(seen[0].1),
+                    "1.8.9 on: {seen:?}"
+                );
+                assert!(
+                    !on_stone(seen[1].0) && !on_stone(seen[1].1),
+                    "1.8.9 off: {seen:?}"
+                );
+            }
+        }
+    }
+
+    /// The outline's yaw in 1.7.10 mode at a partial tick: java17 `EntityLivingBase.getLook`
+    /// (`:1871-1895`) lerps `prevRotationYaw -> rotationYaw`, which `setAngles` keeps on the live
+    /// mouse yaw, so a turn since the last tick moves the outline with the camera, whatever Aim
+    /// Delay Fix says. Control: 1.8.9 follows the switch, the camera's yaw on and the head-yaw
+    /// lerp off.
+    #[test]
+    fn the_1_7_10_outline_aims_with_the_cameras_yaw() {
+        use crate::session::LocalAimYaw;
+        let aim_delay_fix = mc_mods::mods::aim_delay_fix::DESCRIPTOR.id;
+        let partial_ticks = 0.5;
+        for version in [GameVersion::V1_7_10, GameVersion::V1_8_9] {
+            let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(version, None) else {
+                return;
+            };
+            // The last ticks left the head yaw at 180; since then the mouse has turned the camera
+            // to the stone at (3, 65, 4) (yaw 0, +Z).
+            if let Some(session) = client.session.as_mut() {
+                session.face_local_player(180.0, 0.0);
+                if let Some(predictor) = session.predictor_mut() {
+                    predictor.state.set_position(DVec3::new(3.5, 63.38, 1.5));
+                    predictor.state.yaw = 0.0;
+                }
+            }
+            let render = client
+                .session
+                .as_ref()
+                .expect("session")
+                .local_render_state();
+            let head_lerp =
+                interpolated_head_yaw(render.prev_head_yaw, render.head_yaw, partial_ticks);
+            let mut camera = Camera::default();
+            client.place_camera(&mut camera, partial_ticks);
+            assert_ne!(head_lerp, camera.yaw, "precondition: the two yaws differ");
+            for on in [true, false] {
+                client.mods.settings.set_enabled(aim_delay_fix, on);
+                let camera_aim = version.is_1_7_10() || on;
+                let aim = client.outline_aim();
+                let (_, yaw, _) = client
+                    .render_pick_ray(partial_ticks, aim)
+                    .expect("a local ray");
+                client.update_render_hit_result(partial_ticks);
+                let on_stone = matches!(client.render_hit, HitResult::Block(hit) if hit.pos.z == 4);
+                let case = format!("{version:?}, Aim Delay Fix {on}");
+                if camera_aim {
+                    assert_eq!(aim, LocalAimYaw::Camera, "{case}");
+                    assert_eq!(yaw, camera.yaw, "{case}: the camera's yaw");
+                } else {
+                    assert_eq!(aim, LocalAimYaw::Head, "{case}");
+                    assert_eq!(yaw, head_lerp, "{case}: the head-yaw lerp");
+                }
+                assert_eq!(on_stone, camera_aim, "{case}: {:?}", client.render_hit);
+            }
         }
     }
 

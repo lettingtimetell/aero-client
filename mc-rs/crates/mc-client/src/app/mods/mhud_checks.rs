@@ -1,10 +1,12 @@
-//! View Bobbing Strength and Held Item Name against the vanilla code they change (2026-11-28).
-//! Test-only.
+//! View Bobbing Strength and Held Item Name against the vanilla code they change (2026-11-28),
+//! and View Bobbing's Hand Only against vanilla's ON and OFF. Test-only.
 
 use mc_math::DVec3;
 use mc_render::entity::Mat4;
+use mc_render::settings::ViewBobbing;
 use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::widget::DrawList;
+use mc_version::GameVersion;
 
 use super::super::{menu_camera, Client};
 use crate::app::config::{ClientConfig, LoginMode};
@@ -29,8 +31,20 @@ fn offline_client() -> Option<(Client, tempfile::TempDir)> {
 /// A joined session (the local player exists). Keep the returned receiver alive: it is where the
 /// session's packets go.
 fn join(client: &mut Client) -> tokio::sync::mpsc::UnboundedReceiver<crate::net::ToNet> {
+    join_as(client, GameVersion::V1_8_9)
+}
+
+/// [`join`], on a connection playing `version`.
+fn join_as(
+    client: &mut Client,
+    version: GameVersion,
+) -> tokio::sync::mpsc::UnboundedReceiver<crate::net::ToNet> {
     let (handle, to_game, to_net) = crate::net::channel::NetHandle::new_pair();
-    let mut session = crate::session::Session::new(handle, crate::session::JoinSettings::default());
+    let mut session = crate::session::Session::with_version(
+        handle,
+        crate::session::JoinSettings::default(),
+        version,
+    );
     to_game
         .try_send(crate::net::ToGame::Packet(
             mc_protocol::play::S2CPlay::JoinGame(mc_protocol::play::s2c::JoinGame {
@@ -226,6 +240,164 @@ fn both_bob_sites_use_the_strengths_matrix() {
         assert!(
             after.trim_start().starts_with('}'),
             "{name}: the strength's matrix is what the closure returns"
+        );
+    }
+}
+
+/// The local player mid-way through the hurt shake (`EntityLivingBase.hurtTime` 7 of 10).
+fn hurt(client: &mut Client) {
+    let local = &mut client.session.as_mut().expect("joined").state_mut().local;
+    local.hurt_time = 7;
+    local.max_hurt_time = 10;
+}
+
+/// The mods a View Bobbing case turns on, all off.
+fn bob_mods_off(client: &mut Client) {
+    for id in ["view_bobbing", "no_hurt_cam", "old_animations", "zoom"] {
+        client.mods.settings.set_enabled(id, false);
+    }
+}
+
+/// Set up one View Bobbing case on top of the cases before it.
+fn bob_case(client: &mut Client, case: &str) {
+    let settings = &mut client.mods.settings;
+    match case {
+        "View Bobbing Strength 200%" => {
+            settings.set_enabled("view_bobbing", true);
+            settings.set_f32("view_bobbing", "strength", 200.0);
+        }
+        "hurt shake" => hurt(client),
+        "No Hurt Cam 50%" => {
+            settings.set_enabled("no_hurt_cam", true);
+            settings.set_f32("no_hurt_cam", "intensity", 50.0);
+        }
+        "1.7 Animations" => {
+            settings.set_enabled("old_animations", true);
+        }
+        "zoomed" => {
+            settings.set_enabled("zoom", true);
+            settings.set_bool("zoom", mc_mods::mods::zoom::SHOW_HAND, true);
+            client.m3.sync(&client.mods.settings);
+            client.m3.zoom.drive(true, 1.0);
+            assert!(client.m3.zoom.active, "zoomed");
+        }
+        _ => {}
+    }
+}
+
+/// View Bobbing: Hand Only keeps the world camera still. Walking, its camera is OFF's bit for bit
+/// and ON's is not, in 1.8.9 and 1.7.10, at View Bobbing Strength's 200 %, and during the hurt
+/// shake, which still plays (vanilla's `setupCameraTransform` runs `hurtCameraEffect` whatever
+/// `viewBobbing` says) and which No Hurt Cam still scales.
+#[test]
+fn hand_only_keeps_the_world_camera_still() {
+    let Some((mut client, _dir)) = offline_client() else {
+        return;
+    };
+    fn camera(client: &mut Client, mode: ViewBobbing) -> [u32; 16] {
+        client.settings.set_view_bobbing_mode(mode);
+        bits(view(client))
+    }
+    for version in GameVersion::ALL {
+        let _net = join_as(&mut client, version);
+        walking(&mut client, [0.08, 0.1], [0.4, 0.6]);
+        bob_mods_off(&mut client);
+        let unhurt = camera(&mut client, ViewBobbing::Off);
+        for case in [
+            "vanilla",
+            "View Bobbing Strength 200%",
+            "hurt shake",
+            "No Hurt Cam 50%",
+        ] {
+            bob_case(&mut client, case);
+            let still = camera(&mut client, ViewBobbing::Off);
+            assert_ne!(
+                camera(&mut client, ViewBobbing::On),
+                still,
+                "{version:?}, {case}: ON bobs the camera"
+            );
+            assert_eq!(
+                camera(&mut client, ViewBobbing::HandOnly),
+                still,
+                "{version:?}, {case}: Hand Only's camera is OFF's"
+            );
+            if case == "hurt shake" {
+                assert_ne!(
+                    still, unhurt,
+                    "{version:?}: the hurt shake moves the camera"
+                );
+            }
+        }
+    }
+}
+
+/// View Bobbing: Hand Only bobs the held item exactly as ON does: the matrix the hand's render
+/// phase gets is ON's bit for bit and OFF's is not, in 1.8.9 and 1.7.10, at View Bobbing
+/// Strength's 200 %, during the hurt shake, with No Hurt Cam, with 1.7 Animations on and zoomed
+/// with the held item shown. The phase needs a GPU.
+#[test]
+fn hand_only_bobs_the_held_item_as_on_does() {
+    let Some((mut client, _dir)) = offline_client() else {
+        return;
+    };
+    let gpu = match mc_render::Gpu::headless(64, 64, mc_render::GpuOptions::default()) {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            eprintln!("skip: no GPU adapter: {error}");
+            return;
+        }
+    };
+    let mut phases = mc_render::PhaseList::new();
+    client.install(&gpu, &mut phases, 64, 64);
+    // `Client::frame`: the settings as `m3_shell_frame` and `m5_frame_camera` read them, then the
+    // hand's inputs.
+    fn hand(client: &mut Client, mode: ViewBobbing) -> [u32; 16] {
+        client.settings.set_view_bobbing_mode(mode);
+        client.m3.sync(&client.mods.settings);
+        client.m5_frame_camera(&mut menu_camera(), 0.37);
+        client.drive_first_person(0.37);
+        bits(
+            client
+                .render
+                .as_ref()
+                .expect("installed")
+                .first_person
+                .with(|phase| phase.view_bobbing),
+        )
+    }
+    for version in GameVersion::ALL {
+        let _net = join_as(&mut client, version);
+        walking(&mut client, [0.08, 0.1], [0.4, 0.6]);
+        bob_mods_off(&mut client);
+        for case in [
+            "vanilla",
+            "View Bobbing Strength 200%",
+            "hurt shake",
+            "No Hurt Cam 50%",
+            "1.7 Animations",
+            "zoomed",
+        ] {
+            bob_case(&mut client, case);
+            let bobbing = hand(&mut client, ViewBobbing::On);
+            assert_ne!(
+                hand(&mut client, ViewBobbing::Off),
+                bobbing,
+                "{version:?}, {case}: ON bobs the hand"
+            );
+            assert_eq!(
+                hand(&mut client, ViewBobbing::HandOnly),
+                bobbing,
+                "{version:?}, {case}: Hand Only's hand is ON's"
+            );
+        }
+        assert!(
+            client
+                .render
+                .as_ref()
+                .expect("installed")
+                .first_person
+                .with(|phase| phase.old_animations.is_some()),
+            "{version:?}: the hand took 1.7 Animations' path"
         );
     }
 }

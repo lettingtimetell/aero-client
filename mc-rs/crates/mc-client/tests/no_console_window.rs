@@ -51,10 +51,12 @@ const WINDOWED_BINDINGS: [(&str, &str, &str, &str); 1] = [(
 /// Files that only other systems compile: the `cfg` that keeps each out of a Windows build is on
 /// its `mod` line, in its parent's file, where this check does not look. `mc-shell`'s `desktop`
 /// starts Linux's dialog programs (`zenity`, `kdialog`) for the packaged start; `mc-video`'s
-/// `ffmpeg` `process` and `writer` start `ffmpeg` for Linux's replay exports. As (file, parent
-/// file, the parent's declaration of it with that `cfg`): a declaration that no longer reads so
-/// fails the test rather than let the file's starts pass unchecked.
-const OTHER_SYSTEMS_ONLY: [(&str, &str, &str); 3] = [
+/// `ffmpeg` `process` and `writer` start `ffmpeg` for Linux's replay exports; `mc-ui`'s
+/// `system_font` starts `fc-match` for the menus' face where there is no Segoe UI (a Windows build
+/// compiles it for its tests only). As (file, parent file, the parent's declaration of it with
+/// that `cfg`): a declaration that no longer reads so fails the test rather than let the file's
+/// starts pass unchecked.
+const OTHER_SYSTEMS_ONLY: [(&str, &str, &str); 4] = [
     (
         "mc-shell/src/desktop.rs",
         "mc-shell/src/lib.rs",
@@ -69,6 +71,11 @@ const OTHER_SYSTEMS_ONLY: [(&str, &str, &str); 3] = [
         "mc-video/src/ffmpeg/writer.rs",
         "mc-video/src/ffmpeg/mod.rs",
         "#[cfg(target_os = \"linux\")]\npub(crate) mod writer;",
+    ),
+    (
+        "mc-ui/src/screens/modmenu/system_font.rs",
+        "mc-ui/src/screens/modmenu/mod.rs",
+        "#[cfg(any(not(windows), test))]\n#[cfg_attr(windows, allow(dead_code))]\nmod system_font;",
     ),
 ];
 

@@ -42,6 +42,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::background_wait::{background_cap, BackgroundWait, LoopStep};
 use crate::context::PresentPreference;
+use crate::device_loss::{DeviceLossReport, WindowChange, WindowChanges};
 use crate::frame::telemetry::{FramePhase, FrameTelemetry, FrameWorkStats, PhaseTimings};
 use crate::frame::{
     Camera, DiagnosticTimerError, FrameLimiter, FrameStats, FrameTimeSummary, Timer,
@@ -85,6 +86,33 @@ impl PresentRequest {
     pub fn apply(self, gpu: &mut Gpu) -> wgpu::PresentMode {
         gpu.set_present_options(self.preference, self.vsync, self.frame_latency)
     }
+
+    /// Whether this request presents without vsync: a frame goes to the screen as soon as it
+    /// is done (`Immediate`, or Auto with `enableVsync` off), not at the next refresh.
+    #[must_use]
+    pub fn without_vsync(self) -> bool {
+        match self.preference {
+            PresentPreference::Auto => !self.vsync,
+            PresentPreference::Immediate => true,
+            PresentPreference::Fifo
+            | PresentPreference::FifoRelaxed
+            | PresentPreference::Mailbox => false,
+        }
+    }
+}
+
+/// Whether the game starts in borderless fullscreen without vsync, which the Graphics API's
+/// Auto goes by ([`crate::context::ApiRecommendation::for_start`]): `fullscreen` is
+/// [`ShellApp::wants_fullscreen`], `exclusive` [`ShellApp::wants_exclusive_fullscreen`] and
+/// `present` [`ShellApp::wants_present`] at startup. With the live values it says how the next
+/// start begins (Video Settings' Graphics API option and its restart offer).
+#[must_use]
+pub fn starts_borderless_without_vsync(
+    fullscreen: Option<bool>,
+    exclusive: bool,
+    present: PresentRequest,
+) -> bool {
+    fullscreen == Some(true) && !exclusive && present.without_vsync()
 }
 
 /// How the shell should open its window and when it should stop.
@@ -355,6 +383,10 @@ pub trait ShellApp {
     fn device_lost(&mut self, _reason: &str) -> Option<String> {
         None
     }
+    /// The GPU device was lost: what the shell saw then ([`DeviceLossReport`]: the thread that
+    /// met the loss, the swap chain, the window and its recent changes), given just before
+    /// [`Self::device_lost`], for the crash report. Default: nothing.
+    fn device_lost_report(&mut self, _report: &DeviceLossReport) {}
     /// While rendering offscreen: whether to refresh the window this iteration.
     fn wants_window_preview(&self) -> bool {
         false
@@ -534,6 +566,7 @@ impl Shell {
             background: BackgroundWait::default(),
             icon_sizes: None,
             panicked: None,
+            window_changes: WindowChanges::default(),
         };
 
         let loop_result = event_loop.run_app(&mut runner);
@@ -667,6 +700,65 @@ fn newly_reported<T: PartialEq + Copy>(reported: &mut Option<T>, now: T) -> bool
     reported.replace(now) != Some(now)
 }
 
+/// What [`loss_report`] takes from the runner besides the window and the GPU.
+struct LossContext<'a> {
+    started: Instant,
+    frames: u64,
+    focused: bool,
+    submit: &'static str,
+    backend: Option<&'a crate::AdapterFacts>,
+    changes: &'a WindowChanges,
+}
+
+/// Where frames are submitted and presented: `paced` is `None` without a present thread, else
+/// whether that thread paces its frames.
+fn submit_path(paced: Option<bool>, pipelined_submit: bool) -> &'static str {
+    match paced {
+        None => "main thread",
+        Some(true) if pipelined_submit => "present thread, paced",
+        Some(false) if pipelined_submit => "present thread",
+        Some(_) => "main thread, presented on the present thread",
+    }
+}
+
+/// The device-loss report: what the window, the swap chain and the device-lost record say now.
+fn loss_report(state: &Live, reason: &str, context: LossContext<'_>) -> DeviceLossReport {
+    let now = Instant::now();
+    let notice = state.gpu.device_health().notice();
+    let mut changes = context.changes.clone();
+    if let (times, Some(at)) = state.gpu.swap_chain_outdated() {
+        changes.set(WindowChange::SwapChainRebuilt, at, times);
+    }
+    let (width, height) = state.gpu.window_size();
+    let fullscreen = match (state.applied_fullscreen, state.exclusive_active) {
+        (Some(true), true) => "exclusive fullscreen",
+        (Some(true), false) => "borderless fullscreen",
+        _ => "windowed",
+    };
+    DeviceLossReport {
+        reason: reason.to_owned(),
+        thread: notice.as_ref().map(|notice| notice.thread.clone()),
+        noticed_after: notice.map(|notice| now.saturating_duration_since(notice.at)),
+        uptime: now.saturating_duration_since(context.started),
+        frames: context.frames,
+        window_system: format!("{:?}", state.window_system),
+        backend: context.backend.map_or_else(
+            || "(unknown)".to_owned(),
+            |facts| format!("{}, driver {}", facts.backend, facts.driver),
+        ),
+        present_mode: format!("{:?}", state.gpu.present_mode()),
+        frame_latency: state.gpu.frame_latency(),
+        swap_chain: format!("{width}x{height} {:?}", state.gpu.config.format),
+        submit: context.submit.to_owned(),
+        scale_factor: state.window.scale_factor(),
+        fullscreen: fullscreen.to_owned(),
+        focused: context.focused,
+        recent_changes: changes.recent(now),
+        gpu_memory: crate::gpu_health::GpuMemory::of(&state.gpu.device)
+            .map(|memory| memory.to_string()),
+    }
+}
+
 struct Live {
     window: Arc<Window>,
     gpu: Gpu,
@@ -678,6 +770,9 @@ struct Live {
     lock_refusal_logged: bool,
     /// Wayland: the missing exclusive fullscreen was logged (once a run).
     exclusive_refusal_logged: bool,
+    /// A display-mode change is waiting for this desktop to get the input back, and that was
+    /// logged ([`apply_fullscreen`]; once per wait).
+    display_mode_wait_logged: bool,
     applied_cursor: Option<CursorMode>,
     /// The fullscreen state the window was last set to, so `apply_fullscreen` only calls
     /// `Window::set_fullscreen` when [`ShellApp::wants_fullscreen`] actually changes.
@@ -773,6 +868,8 @@ struct Runner<'a, A: ShellApp> {
     /// A panic in a handler winit calls while it waits, held until `run_app` returns (see
     /// [`Runner::contain`]).
     panicked: Option<Box<dyn std::any::Any + Send>>,
+    /// The window's recent changes, for a device-loss report.
+    window_changes: WindowChanges,
 }
 
 impl<A: ShellApp> Runner<'_, A> {
@@ -842,11 +939,19 @@ impl<A: ShellApp> Runner<'_, A> {
         // `presentMode` and `graphicsApi` are carried separately from `gpu_options()` because
         // `GpuOptions` is a struct-literal type across five crates' tests; see
         // `Gpu::for_window_with`.
+        let borderless_without_vsync = starts_borderless_without_vsync(
+            self.app.wants_fullscreen(),
+            self.app.wants_exclusive_fullscreen(),
+            self.app
+                .wants_present()
+                .unwrap_or_else(|| PresentRequest::from_settings(&self.settings)),
+        );
         let mut gpu = Gpu::for_window_choosing(
             Arc::clone(&window),
             self.settings.gpu_options(),
             self.settings.present_mode,
             self.settings.graphics_api,
+            borderless_without_vsync,
             &mut |backend| self.app.graphics_api_opening(backend),
         )?;
         // `frameLatency` is not a `for_window_with` argument (that signature is shared with
@@ -920,6 +1025,7 @@ impl<A: ShellApp> Runner<'_, A> {
             lock_hint: LockHint::default(),
             lock_refusal_logged: false,
             exclusive_refusal_logged: false,
+            display_mode_wait_logged: false,
             applied_cursor: None,
             applied_fullscreen: None,
             applied_exclusive: false,
@@ -1067,6 +1173,14 @@ impl<A: ShellApp> Runner<'_, A> {
         }
         if self.reported_scale != Some(scale) {
             self.reported_scale = Some(scale);
+            // With a fractional desktop scale, a swap chain smaller than the window's physical
+            // size would be magnified by the compositor: the sizes tell.
+            tracing::info!(
+                scale,
+                window = ?state.window.inner_size(),
+                swap_chain = ?state.gpu.window_size(),
+                "window scale factor"
+            );
             self.app.window_scale_changed(scale);
         }
     }
@@ -1125,7 +1239,29 @@ impl<A: ShellApp> Runner<'_, A> {
                 .gpu
                 .device_lost()
                 .unwrap_or_else(|| "no reason given".to_owned());
-            tracing::error!(%reason, "the GPU device was lost; stopping");
+            // What the shell saw, for the log and the crash report: wgpu gives no more than the
+            // reason.
+            let report = loss_report(
+                state,
+                &reason,
+                LossContext {
+                    started: self.started,
+                    frames: self.stats.total_frames(),
+                    focused: self.focused,
+                    submit: submit_path(
+                        self.present_thread.as_ref().map(|thread| thread.pacing),
+                        self.pipelined_submit,
+                    ),
+                    backend: self.adapter_facts.as_ref(),
+                    changes: &self.window_changes,
+                },
+            );
+            tracing::error!(
+                %reason,
+                report = %report.summary(),
+                "the GPU device was lost; stopping"
+            );
+            self.app.device_lost_report(&report);
             // The app's words when it has any (a running export names its fix).
             let message = self.app.device_lost(&reason).unwrap_or(reason);
             self.failure = Some(RenderError::DeviceLost(message));
@@ -1538,7 +1674,14 @@ impl<A: ShellApp> Runner<'_, A> {
         crate::w18_ob_ab::frame_presented();
 
         if self.stats.frame() {
-            tracing::debug!(fps = self.stats.fps(), "fps");
+            // The running totals let a log measure the game's speed: ticks per second of wall
+            // time between two of these lines (20 at any frame rate of 2 FPS or more).
+            tracing::debug!(
+                fps = self.stats.fps(),
+                frames = self.stats.total_frames(),
+                ticks = self.ticks,
+                "fps"
+            );
         }
         // java: Minecraft.runGameLoop — Display.sync(getLimitFramerate()). See `frame_cap`.
         {
@@ -2029,6 +2172,72 @@ mod os_cursor {
         fn GetCursorPos(point: *mut Point) -> i32;
         /// `BOOL ScreenToClient(HWND hWnd, LPPOINT lpPoint)`.
         fn ScreenToClient(window: *mut c_void, point: *mut Point) -> i32;
+        /// `HDESK OpenInputDesktop(DWORD dwFlags, BOOL fInherit, ACCESS_MASK dwDesiredAccess)`.
+        fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut c_void;
+        /// `HDESK GetThreadDesktop(DWORD dwThreadId)`.
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+        /// `BOOL CloseDesktop(HDESK hDesktop)`.
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+        /// `BOOL GetUserObjectInformationW(HANDLE hObj, int nIndex, PVOID pvInfo, DWORD nLength,
+        /// LPDWORD lpnLengthNeeded)`.
+        fn GetUserObjectInformationW(
+            object: *mut c_void,
+            index: i32,
+            info: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        /// `DWORD GetCurrentThreadId()`.
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    /// `DESKTOP_READOBJECTS`: enough to read a desktop's name.
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+
+    /// `UOI_NAME`.
+    const UOI_NAME: i32 = 2;
+
+    /// A desktop's name (`Default`, `Winlogon`...), or `None` when Windows will not say.
+    fn desktop_name(desktop: *mut c_void) -> Option<Vec<u16>> {
+        let mut name = [0_u16; 256];
+        let mut needed = 0_u32;
+        // SAFETY: `name` is writable for the byte length passed, and `needed` is writable.
+        let read = unsafe {
+            GetUserObjectInformationW(
+                desktop,
+                UOI_NAME,
+                name.as_mut_ptr().cast(),
+                std::mem::size_of_val(&name) as u32,
+                &mut needed,
+            )
+        } != 0;
+        read.then(|| name.iter().copied().take_while(|&unit| unit != 0).collect())
+    }
+
+    /// Whether this thread's desktop is the one with the keyboard, the mouse and the screen.
+    /// Windows changes the display mode for no other: not for a desktop nobody sees, and not for
+    /// the player's own while the lock screen, Ctrl+Alt+Del or an administrator prompt has the
+    /// input (`OpenInputDesktop` is refused then). `true` when the names cannot be read.
+    pub(super) fn on_input_desktop() -> bool {
+        // SAFETY: handle queries only. The input desktop's handle is closed here; the thread's
+        // desktop handle belongs to Windows and is not closed.
+        unsafe {
+            let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if input.is_null() {
+                return false;
+            }
+            let ours = GetThreadDesktop(GetCurrentThreadId());
+            let same = match (desktop_name(input), desktop_name(ours)) {
+                (Some(input), Some(ours)) => input == ours,
+                _ => true,
+            };
+            CloseDesktop(input);
+            same
+        }
     }
 
     /// Win32's `POINT`.
@@ -2116,6 +2325,10 @@ mod os_cursor {
 
     pub(super) fn pointer_in_client(_window: isize) -> Option<(i32, i32)> {
         None
+    }
+
+    pub(super) fn on_input_desktop() -> bool {
+        true
     }
 }
 
@@ -2373,10 +2586,35 @@ fn apply_fullscreen(state: &mut Live, wants: Option<bool>, exclusive: bool) {
         wants,
         exclusive,
     ) else {
+        state.display_mode_wait_logged = false;
         return;
     };
+    // Into or out of real fullscreen is a display-mode change. Windows refuses those to a desktop
+    // without the input (the lock screen, Ctrl+Alt+Del or an administrator prompt is up, or nobody
+    // sees this desktop), and winit panics on the refusal. The change waits for the input instead:
+    // the next frames try again, as LWJGL 2's `appActivate` sets the mode again on reactivation.
+    if switches_display_mode(state.exclusive_active, kind) && !os_cursor::on_input_desktop() {
+        if !std::mem::replace(&mut state.display_mode_wait_logged, true) {
+            tracing::info!(
+                ?kind,
+                "the display mode changes when this desktop has the input"
+            );
+        }
+        if kind == FullscreenKind::Exclusive {
+            // Borderless until then: fullscreen without a display-mode change. The next frames
+            // still ask for real fullscreen, as `applied_exclusive` says borderless.
+            state
+                .window
+                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+            state.applied_fullscreen = Some(true);
+            state.applied_exclusive = false;
+        }
+        return;
+    }
+    state.display_mode_wait_logged = false;
     // Borderless is mc-rs's F11 and the default: no mode switch, instant alt-tab, and the
-    // measured Independent Flip fast path (the project notes, "Display latency"). Exclusive is the
+    // Independent Flip fast path where the API gets it (DirectX 12; Vulkan on NVIDIA only with
+    // the driver's DXGI-layered present method: `context::API_RECOMMENDATIONS`). Exclusive is the
     // opt-in LWJGL 2 behaviour (Borderless Fullscreen off): `Display.setFullscreen`
     // switches the display mode with `ChangeDisplaySettings(CDS_FULLSCREEN)`.
     let fullscreen = match kind {
@@ -2390,10 +2628,79 @@ fn apply_fullscreen(state: &mut Live, wants: Option<bool>, exclusive: bool) {
             }
         },
     };
-    state.exclusive_active = matches!(fullscreen, Some(Fullscreen::Exclusive(_)));
-    state.window.set_fullscreen(fullscreen);
+    let exclusive_now = matches!(fullscreen, Some(Fullscreen::Exclusive(_)));
+    if state.exclusive_active || exclusive_now {
+        // winit asserts that `ChangeDisplaySettingsExW` succeeded. A refusal is not the game's
+        // crash: vanilla 1.8.9's `Minecraft.toggleFullscreen` logs a failed
+        // `Display.setFullscreen` ("Couldn't toggle fullscreen") and goes on.
+        let window = &state.window;
+        if let Err(payload) = mc_core::panic_scope::contain(|| window.set_fullscreen(fullscreen)) {
+            let reason = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            tracing::warn!(?kind, reason, "the display mode could not be changed");
+            settle_refused_fullscreen(window, kind, exclusive_now);
+            state.exclusive_active = false;
+            state.applied_fullscreen = Some(kind != FullscreenKind::Windowed);
+            state.applied_exclusive =
+                exclusive_settled_after_refusal(exclusive, os_cursor::on_input_desktop());
+            return;
+        }
+    } else {
+        state.window.set_fullscreen(fullscreen);
+    }
+    state.exclusive_active = exclusive_now;
     state.applied_fullscreen = Some(kind != FullscreenKind::Windowed);
     state.applied_exclusive = exclusive;
+}
+
+/// Whether [`apply_fullscreen`]'s `kind` goes into or out of real fullscreen from the state it
+/// last set (`exclusive_active`): a display-mode change, which needs this desktop to have the
+/// input (`os_cursor::on_input_desktop`).
+fn switches_display_mode(exclusive_active: bool, kind: FullscreenKind) -> bool {
+    exclusive_active != (kind == FullscreenKind::Exclusive)
+}
+
+/// After winit refused a display-mode change ([`apply_fullscreen`]), make the window what was
+/// asked for, without real fullscreen: borderless, or windowed for
+/// [`FullscreenKind::Windowed`]. `entering`: the refused change was into real fullscreen.
+///
+/// winit (0.30) records the new fullscreen state before it changes the display mode, and its
+/// assert comes before it restyles or moves the window: after a refusal the window and the
+/// display mode are as they were, while winit counts the window as changed. Into real
+/// fullscreen, winit counts it as exclusive, so going back out restores the display mode first
+/// (nothing to restore; refused again only when the input is gone). Otherwise winit has to be
+/// made to restyle the window: through the other non-exclusive state and back, two changes
+/// that touch no display mode and so cannot be refused. A refused exit leaves the display mode
+/// that real fullscreen set (the monitor's own size and refresh rate) until the game exits,
+/// when Windows restores it, or until the next real fullscreen.
+fn settle_refused_fullscreen(window: &Window, kind: FullscreenKind, entering: bool) {
+    let target = (kind != FullscreenKind::Windowed).then_some(Fullscreen::Borderless(None));
+    if entering {
+        let back_out = target.clone();
+        if mc_core::panic_scope::contain(|| window.set_fullscreen(back_out)).is_ok() {
+            return;
+        }
+    }
+    let other = match target {
+        Some(_) => None,
+        None => Some(Fullscreen::Borderless(None)),
+    };
+    let _ = mc_core::panic_scope::contain(|| {
+        window.set_fullscreen(other);
+        window.set_fullscreen(target);
+    });
+}
+
+/// What [`apply_fullscreen`] records as applied for real fullscreen (`applied_exclusive`) after
+/// a refusal. Refused while this desktop has no input (it went away after the check): not
+/// applied, so the next frames ask again and wait for the input. Refused with the input here:
+/// applied as asked, so it is not retried every frame; the window stays borderless until F11
+/// or the Borderless Fullscreen setting asks again.
+fn exclusive_settled_after_refusal(exclusive: bool, has_input: bool) -> bool {
+    exclusive && has_input
 }
 
 /// Whether the frame's [`apply_fullscreen`] asks for real fullscreen: what the app asks for,
@@ -2526,8 +2833,8 @@ fn pick_video_mode(
 /// the grab and [`InputState::os_pointer_look`] is on, the pointer is confined to the client
 /// rectangle and hidden by a blank icon, so it can move and report `CursorMoved`; the poll at
 /// the top of every frame ([`poll_pointer_look`]) warps it back to the centre once it moved.
-/// This takes and leaves the mode. With raw input on (the default) it is one `bool` test per
-/// frame.
+/// This takes and leaves the mode. With raw input on, or where the window system cannot move
+/// the pointer (Wayland), it is one `bool` test per frame.
 ///
 /// winit clips a grabbed pointer to a single pixel whenever it is hidden (`Locked` always;
 /// `Confined` with `set_cursor_visible(false)` too: winit-0.30.13 `refresh_os_cursor`), which
@@ -3855,6 +4162,10 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
         if self.background_window && is_user_input(&event) {
             return;
         }
+        // For a device-loss report: a resize, a scale change, a focus change and so on.
+        if let Some(change) = WindowChange::of(&event) {
+            self.window_changes.note(change);
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
 
@@ -4743,6 +5054,151 @@ mod tests {
         // Borderless and windowed never suspend: nothing to want.
         assert!(!exclusive_wanted(false, false));
         assert!(!exclusive_wanted(false, true));
+    }
+
+    /// Only a change into or out of real fullscreen switches the display mode, so only those
+    /// wait for this desktop to have the input ([`apply_fullscreen`]).
+    #[test]
+    fn only_entering_or_leaving_real_fullscreen_switches_the_display_mode() {
+        use FullscreenKind::{Borderless, Exclusive, Windowed};
+        assert!(
+            switches_display_mode(false, Exclusive),
+            "into real fullscreen"
+        );
+        assert!(
+            switches_display_mode(true, Borderless),
+            "out, to borderless"
+        );
+        assert!(switches_display_mode(true, Windowed), "out, to a window");
+        assert!(!switches_display_mode(false, Borderless));
+        assert!(!switches_display_mode(false, Windowed));
+        assert!(
+            !switches_display_mode(true, Exclusive),
+            "already in real fullscreen"
+        );
+    }
+
+    /// The Graphics API's Auto goes by a start in borderless fullscreen without vsync: only
+    /// there does the API decide whether frames go straight to the screen.
+    #[test]
+    fn auto_goes_by_a_start_in_borderless_fullscreen_without_vsync() {
+        use PresentPreference::{Auto, Fifo, FifoRelaxed, Immediate, Mailbox};
+        let request = |vsync, preference| PresentRequest {
+            vsync,
+            preference,
+            frame_latency: 2,
+        };
+        let no_vsync = request(false, Auto);
+        assert!(starts_borderless_without_vsync(Some(true), false, no_vsync));
+        assert!(
+            !starts_borderless_without_vsync(Some(true), true, no_vsync),
+            "real fullscreen (Borderless Fullscreen off)"
+        );
+        assert!(
+            !starts_borderless_without_vsync(Some(false), false, no_vsync),
+            "a window"
+        );
+        assert!(
+            !starts_borderless_without_vsync(None, false, no_vsync),
+            "an app that does not say"
+        );
+        assert!(
+            !starts_borderless_without_vsync(Some(true), false, request(true, Auto)),
+            "vsync on"
+        );
+        assert!(
+            starts_borderless_without_vsync(Some(true), false, request(true, Immediate)),
+            "Immediate overrides enableVsync"
+        );
+        for preference in [Fifo, FifoRelaxed, Mailbox] {
+            assert!(
+                !starts_borderless_without_vsync(Some(true), false, request(false, preference)),
+                "{preference:?} waits for the refresh"
+            );
+        }
+    }
+
+    /// After a refused change into real fullscreen ([`settle_refused_fullscreen`] has made the
+    /// window borderless), the next frames ask for it again only when the refusal came from a
+    /// missing input (it went away after the check), and then wait for the input. Refused with
+    /// the input here, it is not asked again every frame.
+    #[test]
+    fn a_refused_real_fullscreen_is_asked_again_only_when_the_input_was_missing() {
+        let next_frame = |has_input| {
+            fullscreen_change(
+                Some(true),
+                exclusive_settled_after_refusal(true, has_input),
+                Some(true),
+                true,
+            )
+        };
+        assert_eq!(next_frame(false), Some(FullscreenKind::Exclusive));
+        assert_eq!(next_frame(true), None);
+        // A refused exit asks for no real fullscreen either way.
+        assert!(!exclusive_settled_after_refusal(false, true));
+        assert!(!exclusive_settled_after_refusal(false, false));
+    }
+
+    /// Windows refuses a display-mode change to a desktop without the input, and winit panics on
+    /// the refusal: a client started on a desktop nobody sees, with Borderless Fullscreen off,
+    /// crashed at its first frame. [`apply_fullscreen`] waits for the input instead, so
+    /// `on_input_desktop` must say no on such a desktop.
+    #[cfg(windows)]
+    #[test]
+    fn a_desktop_nobody_sees_does_not_have_the_input() {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(
+                name: *const u16,
+                device: *const u16,
+                mode: *const c_void,
+                flags: u32,
+                access: u32,
+                attributes: *const c_void,
+            ) -> *mut c_void;
+            fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+            fn CloseDesktop(desktop: *mut c_void) -> i32;
+        }
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let name: Vec<u16> = format!("mc-render-test-{}", std::process::id())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated name; null device, mode and attributes are the defaults.
+        let desktop = unsafe {
+            CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                GENERIC_ALL,
+                std::ptr::null(),
+            )
+        };
+        if desktop.is_null() {
+            eprintln!(
+                "SKIP: no desktop could be made here: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let handle = desktop as usize;
+        let has_input = std::thread::spawn(move || {
+            // SAFETY: a new thread has no windows or hooks, so it may change its desktop.
+            let moved = unsafe { SetThreadDesktop(handle as *mut c_void) } != 0;
+            assert!(
+                moved,
+                "SetThreadDesktop: {}",
+                std::io::Error::last_os_error()
+            );
+            os_cursor::on_input_desktop()
+        })
+        .join()
+        .expect("the thread on the new desktop");
+        // SAFETY: the only thread that used the desktop has ended.
+        unsafe { CloseDesktop(desktop) };
+        assert!(!has_input, "a desktop nobody sees has no input");
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> ClipRect {
@@ -6223,6 +6679,49 @@ mod tests {
         assert!(draw.contains("exclusive_available(state, exclusive)"));
     }
 
+    /// A lost device: the app gets the shell's report before its `device_lost`, and every window
+    /// event is looked at for the report's recent changes before anything handles it.
+    #[test]
+    fn a_device_loss_report_reaches_the_app_first() {
+        let source = include_str!("shell.rs");
+        let body = |from: &str, to: &str| {
+            source
+                .split_once(from)
+                .unwrap_or_else(|| panic!("{from}"))
+                .1
+                .split_once(to)
+                .unwrap_or_else(|| panic!("{to}"))
+                .0
+                .to_owned()
+        };
+        let lost = body("if state.gpu.is_device_lost() {", "self.failure = Some(");
+        let report = lost
+            .find("self.app.device_lost_report(&report);")
+            .expect("the report hook");
+        let hook = lost
+            .find("self.app.device_lost(&reason)")
+            .expect("the hook");
+        assert!(report < hook);
+        assert!(lost.contains("report = %report.summary()"), "and the log");
+        let events = body("fn window_event(", "fn device_event(");
+        let note = events
+            .find("self.window_changes.note(change);")
+            .expect("changes noted");
+        assert!(note < events.find("match event {").expect("the match"));
+    }
+
+    #[test]
+    fn the_submit_path_names_the_thread_that_submits() {
+        assert_eq!(submit_path(None, false), "main thread");
+        assert_eq!(submit_path(None, true), "main thread");
+        assert_eq!(submit_path(Some(true), true), "present thread, paced");
+        assert_eq!(submit_path(Some(false), true), "present thread");
+        assert_eq!(
+            submit_path(Some(true), false),
+            "main thread, presented on the present thread"
+        );
+    }
+
     /// The OS-pointer look's centre is LWJGL 2's (`WindowsDisplay.centerCursor`): the middle of
     /// the client rectangle on screen by Java's truncating division, in client pixels. Left of
     /// or above the main monitor the division rounds towards zero, so an odd size puts it one
@@ -6548,9 +7047,9 @@ mod tests {
         assert_eq!(reads.iter().sum::<i32>(), 400, "late, not lost");
     }
 
-    /// Raw Mouse Input on, the default: the counts come as raw input, and the poll neither
-    /// reads the pointer nor moves it, so every frame reads the counts the hand made, at every
-    /// frame rate, and nothing is ever warped.
+    /// Raw Mouse Input on: the counts come as raw input, and the poll neither reads the pointer
+    /// nor moves it, so every frame reads the counts the hand made, at every frame rate, and
+    /// nothing is ever warped.
     #[test]
     fn raw_input_reads_every_count_at_every_frame_rate_and_never_warps() {
         let reports = hand_reports();

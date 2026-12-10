@@ -16,7 +16,7 @@ use crate::install::{
     DESKTOP_ENTRY_TEMPLATE, LAUNCHER_CMD, LAUNCHER_EXE, LAUNCHER_SCRIPT, MARKER_FILE,
 };
 use crate::net::HttpPolicy;
-use crate::service::{ServiceConfig, Status, Updater};
+use crate::service::{CheckState, ServiceConfig, Status, Updater};
 use crate::state::{self, StagedUpdate};
 use crate::version::Version;
 
@@ -816,9 +816,23 @@ async fn a_sha256_asset_stands_in_for_a_missing_digest() {
     assert_eq!(exe_in_staging(&paths), "exe 0.2.0");
 }
 
+/// How many times the updater asked `server` for the latest release.
+async fn api_calls(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().contains("/releases/latest"))
+        .count()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_check_honours_the_interval_and_quiet_answers() {
-    // Checked an hour ago: no request at all, the release found then is offered.
+    // Checked an hour ago, by the last launch: the release found then is offered before any
+    // request, and this launch's first check asks all the same. Another check in the same launch
+    // (the title screen shown again) asks nothing while this launch's check is under the
+    // interval old.
     let dir = tempfile::tempdir().unwrap();
     let paths = fake_install(dir.path(), "0.1.0");
     let server = MockServer::start().await;
@@ -842,23 +856,54 @@ async fn the_check_honours_the_interval_and_quiet_answers() {
         state.known_release = info;
     })
     .unwrap();
-    Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&server)
-        .await;
+    serve_release(&server, &release_json(&server, &zip, true, &[])).await;
     let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
     assert!(
         matches!(settle(&updater, 1).await, Status::Available { .. }),
         "from the saved state"
     );
+    assert_eq!(
+        api_calls(&server).await,
+        0,
+        "nothing asked before the check"
+    );
+    updater.check();
+    assert!(matches!(
+        settle(&updater, 2).await,
+        Status::Available { .. }
+    ));
+    assert_eq!(api_calls(&server).await, 1, "every launch checks");
+    updater.check();
+    settle(&updater, 3).await;
+    assert_eq!(api_calls(&server).await, 1, "not again within the interval");
+    drop(updater);
+    // The next launch asks again, however recent the last check.
+    let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
     updater.check();
     settle(&updater, 2).await;
+    assert_eq!(api_calls(&server).await, 2, "the next launch checks too");
     drop(updater);
-    server.verify().await;
+    // A long session: once this launch's check is the interval old, the next check asks again
+    // (with an interval of zero every check is that old).
+    let mut no_interval = config(&server, None);
+    no_interval.check_interval = Duration::ZERO;
+    let updater = Updater::start(paths.clone(), no_interval).unwrap();
+    updater.check();
+    settle(&updater, 2).await;
+    updater.check();
+    settle(&updater, 3).await;
+    assert_eq!(
+        api_calls(&server).await,
+        4,
+        "again once the interval has passed"
+    );
+    drop(updater);
 
     // No release (404) and a rate limit (403): nothing offered, the check is recorded.
-    for status_code in [404_u16, 403] {
+    for (status_code, check_state) in [
+        (404_u16, CheckState::Checked),
+        (403, CheckState::RateLimited),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let paths = fake_install(dir.path(), "0.1.0");
         let server = MockServer::start().await;
@@ -875,6 +920,7 @@ async fn the_check_honours_the_interval_and_quiet_answers() {
             state::read(&paths).last_check_unix.is_some(),
             "{status_code}"
         );
+        assert_eq!(updater.check_state(), check_state, "{status_code}");
     }
 
     // A server error is not recorded as a check (the next launch tries again).
@@ -888,9 +934,127 @@ async fn the_check_honours_the_interval_and_quiet_answers() {
     )
     .await;
     let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
+    settle(&updater, 1).await;
+    assert_eq!(updater.check_state(), CheckState::NotChecked);
     updater.check();
     assert_eq!(settle(&updater, 2).await, Status::Idle);
     assert_eq!(state::read(&paths).last_check_unix, None);
+    assert_eq!(updater.check_state(), CheckState::Failed);
+}
+
+/// "Check now" asks at once, even right after this launch's automatic check, and offers again a
+/// version the player said "Later" to. The check state says Checking from the click on, and a
+/// second click while it does sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_now_asks_at_once_and_offers_a_dismissed_version_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fake_install(dir.path(), "0.1.0");
+    let server = MockServer::start().await;
+    let zip = package_zip("0.2.0", &[]);
+    // A slow answer, so the clicks below land while the check runs.
+    serve(
+        &server,
+        "/repos/o/r/releases/latest",
+        ResponseTemplate::new(200)
+            .set_body_json(release_json(&server, &zip, true, &[]))
+            .set_delay(Duration::from_millis(300)),
+    )
+    .await;
+    let available = Status::Available {
+        version: "0.2.0".to_owned(),
+        notes_url: Some("https://github.com/o/r/releases/tag/v0.2.0".to_owned()),
+    };
+    let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
+    settle(&updater, 1).await;
+    updater.check();
+    assert_eq!(settle(&updater, 2).await, available);
+    assert_eq!(updater.check_state(), CheckState::Checked);
+    updater.later();
+    assert_eq!(settle(&updater, 3).await, Status::Idle);
+    // The automatic check asks nothing more this launch, and the version stays hidden.
+    updater.check();
+    assert_eq!(settle(&updater, 4).await, Status::Idle);
+    assert_eq!(api_calls(&server).await, 1);
+
+    updater.check_now();
+    assert_eq!(
+        updater.check_state(),
+        CheckState::Checking,
+        "from the click"
+    );
+    updater.check_now();
+    assert_eq!(settle(&updater, 5).await, available, "offered again");
+    assert_eq!(updater.check_state(), CheckState::Checked);
+    assert_eq!(api_calls(&server).await, 2, "one request for both clicks");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(updater.processed(), 5, "the second click sent nothing");
+    assert_eq!(state::read(&paths).dismissed_version, None);
+    assert!(
+        !paths.download_dir().exists(),
+        "nothing downloaded before Update"
+    );
+}
+
+/// A rate limit holds off every check, automatic or asked for, in this launch and the next,
+/// until the interval has passed; then the check asks again and the answer clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limit_holds_off_every_check_for_the_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fake_install(dir.path(), "0.1.0");
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        "/repos/o/r/releases/latest",
+        ResponseTemplate::new(403),
+    )
+    .await;
+    let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
+    updater.check();
+    assert_eq!(settle(&updater, 2).await, Status::Idle);
+    assert_eq!(updater.check_state(), CheckState::RateLimited);
+    let saved = state::read(&paths);
+    assert!(saved.rate_limited_unix.is_some());
+    assert_eq!(
+        saved.last_check_unix, saved.rate_limited_unix,
+        "recorded as a check too"
+    );
+    updater.check_now();
+    settle(&updater, 3).await;
+    assert_eq!(updater.check_state(), CheckState::RateLimited);
+    drop(updater);
+    // The next launch: neither check asks.
+    let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
+    updater.check();
+    settle(&updater, 2).await;
+    assert_eq!(updater.check_state(), CheckState::RateLimited);
+    updater.check_now();
+    settle(&updater, 3).await;
+    assert_eq!(updater.check_state(), CheckState::RateLimited);
+    assert_eq!(
+        api_calls(&server).await,
+        1,
+        "one request, then none for the interval"
+    );
+    drop(updater);
+
+    // The interval has passed: the next check asks, and its answer (no release) clears the limit.
+    state::update(&paths, |state| {
+        state.rate_limited_unix = Some(crate::now_unix() - crate::CHECK_INTERVAL.as_secs());
+    })
+    .unwrap();
+    server.reset().await;
+    serve(
+        &server,
+        "/repos/o/r/releases/latest",
+        ResponseTemplate::new(404),
+    )
+    .await;
+    let updater = Updater::start(paths.clone(), config(&server, None)).unwrap();
+    updater.check();
+    assert_eq!(settle(&updater, 2).await, Status::Idle);
+    assert_eq!(updater.check_state(), CheckState::Checked);
+    assert_eq!(api_calls(&server).await, 1);
+    assert_eq!(state::read(&paths).rate_limited_unix, None);
 }
 
 /// A hand-edited `state.json` can't point the download at another file name or a huge size.

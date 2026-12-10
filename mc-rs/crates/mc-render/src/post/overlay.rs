@@ -117,7 +117,8 @@ pub struct OverlayPhase {
     /// this when Fancy graphics is enabled, matching `renderGameOverlay`'s gate.
     pub border_warning: Option<[f32; 4]>,
     /// Java's persistent `GuiIngame.prevVignetteBrightness`, initialized to fully dark and
-    /// eased by one percent toward `1 - playerBrightness` on each rendered Fancy frame.
+    /// eased by one percent toward `1 - playerBrightness` on each rendered Fancy frame (by time,
+    /// at vanilla's pace at 60 FPS, through [`Self::set_vignette_brightness_at`]).
     pub prev_vignette_brightness: f32,
     /// Whether this frame is rendering the Fancy in-world HUD vignette. Fast graphics and
     /// worldless screens suppress the draw without advancing the persistent value.
@@ -128,6 +129,8 @@ pub struct OverlayPhase {
     /// [`Self::prev_vignette_brightness`] keeps easing, so switching back on resumes exactly
     /// where vanilla would be.
     pub ordinary_vignette: bool,
+    /// When [`Self::set_vignette_brightness_at`] last eased [`Self::prev_vignette_brightness`].
+    vignette_clock: VignetteClock,
 
     /// Java's global `GameSettings.anaglyph`, applied at every decoded overlay upload boundary.
     /// Raw resource bytes stay with each resident texture so a live toggle never double-converts.
@@ -472,6 +475,53 @@ const VIGNETTE_IDENTITY_MAX: f32 = 1.0 / 33_554_432.0;
 fn advance_vignette_brightness(previous: f32, player_brightness: f32) -> f32 {
     let target = (1.0 - player_brightness).clamp(0.0, 1.0);
     (f64::from(previous) + f64::from(target - previous) * 0.01) as f32
+}
+
+/// `GuiIngame.prevVignetteBrightness` after `frames` of vanilla's rendered frames at once,
+/// fractions included: their one-percent steps add up to `1 - 0.99^frames` of the way to the
+/// target. Never past the target, and `frames == 0.0` leaves the value as it is.
+fn ease_vignette_brightness(previous: f32, player_brightness: f32, frames: f64) -> f32 {
+    let target = (1.0 - player_brightness).clamp(0.0, 1.0);
+    let step = 1.0 - 0.99_f64.powf(frames);
+    (f64::from(previous) + f64::from(target - previous) * step) as f32
+}
+
+/// The frame rate whose pace [`OverlayPhase::set_vignette_brightness_at`] keeps: the 60 frames a
+/// second vanilla's one-percent-a-frame ease was made for.
+const VIGNETTE_EASE_FPS: f64 = 60.0;
+
+/// The longest gap between two frames that [`VignetteClock`] counts in full, in milliseconds:
+/// six of vanilla's frames at 60 FPS. Vanilla moves the vignette one step per rendered frame
+/// however long the frame took; a longer gap here (a stall, a jump of the clock) counts as this
+/// long, so no single frame moves the vignette more than `1 - 0.99^6`, about 6%, of the way.
+const VIGNETTE_LONGEST_FRAME_MS: u64 = 100;
+
+/// The time half of the ordinary vignette's ease: when [`OverlayPhase::set_vignette_brightness_at`]
+/// last eased it, on its caller's millisecond clock. `None` before the first frame and after a
+/// frame without the vignette.
+#[derive(Debug, Clone, Copy, Default)]
+struct VignetteClock {
+    last_ms: Option<u64>,
+}
+
+impl VignetteClock {
+    /// How many of vanilla's 60 FPS frames the frame drawn at `now_ms` stands for, and the clock
+    /// moved on to it. The first frame (and the first after a pause) only starts the clock, so a
+    /// paused ease resumes where it stopped like vanilla's; frames sharing a millisecond count
+    /// nothing until the next one, so no time is counted twice or lost; a clock going backwards
+    /// counts nothing.
+    fn frames_until(&mut self, now_ms: u64) -> f64 {
+        let elapsed = self.last_ms.map_or(0, |last| {
+            now_ms.saturating_sub(last).min(VIGNETTE_LONGEST_FRAME_MS)
+        });
+        self.last_ms = Some(now_ms);
+        elapsed as f64 * VIGNETTE_EASE_FPS / 1000.0
+    }
+
+    /// A frame without the vignette: the next one starts the clock again.
+    fn pause(&mut self) {
+        self.last_ms = None;
+    }
 }
 
 /// The standalone `textures/misc/underwater.png` texture. Vanilla binds this file directly;
@@ -1229,6 +1279,7 @@ impl OverlayPhase {
             prev_vignette_brightness: 1.0,
             vignette_active: false,
             ordinary_vignette: true,
+            vignette_clock: VignetteClock::default(),
             anaglyph,
             pipeline,
             tint_buffer,
@@ -1535,16 +1586,46 @@ impl OverlayPhase {
         self.border_warning = warning;
     }
 
-    /// Advance and gate Java's ordinary brightness vignette for this rendered frame.
+    /// Advance and gate Java's ordinary brightness vignette by exactly one of vanilla's rendered
+    /// frames (the frame driver eases by time instead: [`Self::set_vignette_brightness_at`]).
     ///
     /// `Some` means the Fancy in-world HUD is being drawn and advances the persistent value
     /// exactly once. `None` suppresses this frame without mutating it, matching the Fast branch
     /// that skips `GuiIngame.renderVignette` entirely.
     pub fn set_vignette_brightness(&mut self, player_brightness: Option<f32>) {
         self.vignette_active = player_brightness.is_some();
-        if let Some(player_brightness) = player_brightness {
-            self.prev_vignette_brightness =
-                advance_vignette_brightness(self.prev_vignette_brightness, player_brightness);
+        match player_brightness {
+            Some(player_brightness) => {
+                self.prev_vignette_brightness =
+                    advance_vignette_brightness(self.prev_vignette_brightness, player_brightness);
+            }
+            None => self.vignette_clock.pause(),
+        }
+    }
+
+    /// Advance and gate Java's ordinary brightness vignette for a frame drawn at `now_ms` on the
+    /// caller's millisecond clock: [`Self::set_vignette_brightness`], eased by time.
+    ///
+    /// Vanilla 1.8.9's `GuiIngame.renderVignette` (1.7.10's too) moves the value 1% of the way to
+    /// its target on every rendered frame, so how fast the corners darken follows the frame
+    /// rate: in a dark spot they take about five seconds to go fully dark at 60 FPS, but a
+    /// quarter of a second at 1,000 FPS, where even a walk through a doorway or a short tunnel
+    /// blacks them out. Here every elapsed millisecond counts as 60/1000 of one of vanilla's
+    /// frames ([`VignetteClock`]), so at any frame rate the vignette looks as vanilla's does at
+    /// 60 FPS: the same darkness in the same spot after the same time. A frame with `None` pauses
+    /// the ease as in vanilla, and the frame after it only restarts the clock.
+    pub fn set_vignette_brightness_at(&mut self, player_brightness: Option<f32>, now_ms: u64) {
+        self.vignette_active = player_brightness.is_some();
+        match player_brightness {
+            Some(player_brightness) => {
+                let frames = self.vignette_clock.frames_until(now_ms);
+                self.prev_vignette_brightness = ease_vignette_brightness(
+                    self.prev_vignette_brightness,
+                    player_brightness,
+                    frames,
+                );
+            }
+            None => self.vignette_clock.pause(),
         }
     }
 
@@ -2625,6 +2706,76 @@ mod tests {
         assert!(b > 0.0 && b <= VIGNETTE_IDENTITY_MAX, "{b:e}");
         // Back indoors the value climbs above the bound on the very first frame.
         assert!(advance_vignette_brightness(b, 0.0) > VIGNETTE_IDENTITY_MAX);
+    }
+
+    /// The time-based ease counts every millisecond as 60/1000 of a vanilla frame; the first
+    /// frame after a pause only starts the clock, and one long frame counts 100 ms at most.
+    #[test]
+    fn the_vignette_clock_counts_vanilla_frames_at_sixty_a_second() {
+        let mut clock = VignetteClock::default();
+        assert_eq!(clock.frames_until(5_000), 0.0, "the first frame starts it");
+        assert_eq!(
+            clock.frames_until(5_000),
+            0.0,
+            "a frame in the same millisecond"
+        );
+        assert!((clock.frames_until(5_050) - 3.0).abs() < 1e-12);
+        assert!((clock.frames_until(5_067) - 1.02).abs() < 1e-12);
+        assert!(
+            (clock.frames_until(5_167) - 6.0).abs() < 1e-12,
+            "100 ms in full"
+        );
+        assert!(
+            (clock.frames_until(65_167) - 6.0).abs() < 1e-12,
+            "a minute as 100 ms"
+        );
+        assert_eq!(clock.frames_until(1_000), 0.0, "a clock going backwards");
+        assert!((clock.frames_until(1_016) - 0.96).abs() < 1e-12);
+        clock.pause();
+        assert_eq!(
+            clock.frames_until(9_000),
+            0.0,
+            "after a pause it starts again"
+        );
+        // One second of frames at any frame rate is 60 of vanilla's.
+        for fps in [60_u64, 144, 1_000, 7_000] {
+            let mut clock = VignetteClock::default();
+            let total: f64 = (0..=fps)
+                .map(|frame| clock.frames_until(frame * 1_000 / fps))
+                .sum();
+            assert!((total - 60.0).abs() < 1e-9, "{fps} FPS: {total}");
+        }
+    }
+
+    /// Easing by `n` frames at once is vanilla's `n` one-percent steps added up.
+    #[test]
+    fn easing_by_frames_is_vanillas_steps_added_up() {
+        for (previous, brightness) in [
+            (1.0, 1.0),
+            (0.25, -1.0),
+            (0.25, 2.0),
+            (0.0, 0.0),
+            (0.6, 0.3),
+        ] {
+            assert_eq!(
+                ease_vignette_brightness(previous, brightness, 0.0),
+                previous
+            );
+            let one = advance_vignette_brightness(previous, brightness);
+            assert!((ease_vignette_brightness(previous, brightness, 1.0) - one).abs() <= 1e-7);
+            let halves = ease_vignette_brightness(
+                ease_vignette_brightness(previous, brightness, 0.5),
+                brightness,
+                0.5,
+            );
+            assert!((halves - one).abs() <= 1e-7, "{halves} vs {one}");
+            let mut stepped = previous;
+            for _ in 0..90 {
+                stepped = advance_vignette_brightness(stepped, brightness);
+            }
+            let eased = ease_vignette_brightness(previous, brightness, 90.0);
+            assert!((eased - stepped).abs() < 1e-5, "{eased} vs {stepped}");
+        }
     }
 
     #[test]

@@ -82,9 +82,7 @@ use mc_ui::screens::options::packs::ResourcePacksScreen;
 use mc_ui::screens::options::sounds::SoundOptionsScreen;
 use mc_ui::screens::options::{OptionListEvent, OptionListScreen, OptionsPage, OptionsScreen};
 use mc_ui::screens::pause::PauseScreen;
-use mc_ui::screens::sign::{
-    CommandBlockAction, CommandBlockTarget, EditSignScreen, SignPreviewKind,
-};
+use mc_ui::screens::sign::{CommandBlockAction, CommandBlockTarget, EditSignScreen};
 use mc_ui::screens::sleep::{SleepAction, SleepScreen};
 use mc_ui::screens::spectator::{SpectatorAction, SpectatorEntry, SpectatorHud};
 use mc_ui::screens::stats::{self, AchievementsScreen, StatsScreen};
@@ -1579,6 +1577,10 @@ pub enum Ui {
     /// from the pause menu's server list (no vanilla equivalent): the screen it came from and the
     /// held join. All of its logic is in `app/mods/w18_fb.rs`.
     ConfirmLeaveServer(Box<YesNoScreen>, Box<Ui>, Box<ServerEntry>),
+    /// The restart offer after the Borderless Fullscreen switch changed the graphics API the
+    /// next start runs on (no vanilla equivalent), over the mod menu it was switched in. All of
+    /// its logic is in `app/mods/graphics_api.rs`.
+    ConfirmRestart(Box<YesNoScreen>, Box<Ui>),
     /// The mod menu on the menu key (Right Shift by default
     /// 2026-11-09; no vanilla equivalent). Drawn by its own
     /// render phase; all of its logic is in `app/mods/mod.rs`.
@@ -1631,6 +1633,7 @@ impl Ui {
             Ui::ConfirmDeleteServer(_, _) => "confirm_delete_server",
             Ui::ConfirmServerResourcePack(_, _, _) => "confirm_server_resource_pack",
             Ui::ConfirmLeaveServer(..) => "confirm_leave_server",
+            Ui::ConfirmRestart(..) => "confirm_restart",
             Ui::ModMenu(_) => "mod_menu",
             Ui::ReplayBrowser(_) => "replay_browser",
             Ui::Accounts(_) => "accounts",
@@ -1659,12 +1662,16 @@ impl Ui {
     }
 
     /// Whether this is one of the client's own screens, which have no vanilla counterpart: the
-    /// mod menu, the replay browser, the accounts screen and the join question.
+    /// mod menu, the replay browser, the accounts screen, the join question and the restart offer.
     #[must_use]
     pub fn is_clients_own(&self) -> bool {
         matches!(
             self,
-            Ui::ModMenu(_) | Ui::ReplayBrowser(_) | Ui::Accounts(_) | Ui::ConfirmLeaveServer(..)
+            Ui::ModMenu(_)
+                | Ui::ReplayBrowser(_)
+                | Ui::Accounts(_)
+                | Ui::ConfirmLeaveServer(..)
+                | Ui::ConfirmRestart(..)
         )
     }
 
@@ -1698,6 +1705,7 @@ impl Ui {
             Ui::ConfirmDeleteServer(_, parent) => parent.shows_world(),
             Ui::ConfirmServerResourcePack(_, parent, _) => parent.shows_world(),
             Ui::ConfirmLeaveServer(_, parent, _) => parent.shows_world(),
+            Ui::ConfirmRestart(_, parent) => parent.shows_world(),
             // java: `GuiWinGame` paints the scrolling dirt background itself, while
             // `GuiGameOver` is translucent over the live world.
             Ui::GameOver(screen) => !screen.is_win_game(),
@@ -2294,6 +2302,8 @@ pub struct Client {
     local_player_ticks_existed: u32,
     started: Instant,
     shutdown_report: Option<ShutdownReport>,
+    /// What the shell saw when the GPU device was lost, for the crash report.
+    gpu_loss: Option<mc_render::device_loss::DeviceLossReport>,
 
     /// The local player's active potion effects, keyed by potion id. java:
     /// `EntityLivingBase.activePotionsMap`, but for the local player only — S14 never modelled
@@ -4541,6 +4551,7 @@ impl Client {
             local_player_ticks_existed: 0,
             started: Instant::now(),
             shutdown_report: None,
+            gpu_loss: None,
             active_effects: HashMap::new(),
             active_effect_order: JavaEffectMapOrder::default(),
             last_lightning_bolt: 0,
@@ -9577,18 +9588,24 @@ impl Client {
     /// producers have consumed it. Keeping two snapshots makes that ordering explicit instead of
     /// letting a high-FPS outline accidentally steer the next C02/C07.
     ///
-    /// The ray is [`crate::session::Session::tick_pick_ray`]: `getLook(1.0F)` aims with
-    /// `rotationYawHead`, last tick's yaw, and the current pitch. Picking with the frame-fresh
-    /// yaw here let a click land on a player the server's last rotation did not face.
+    /// The ray is [`crate::session::Session::tick_pick_ray`]: vanilla 1.8.9's `getLook(1.0F)`
+    /// aims with `rotationYawHead`, last tick's yaw, and the current pitch, so a click aims where
+    /// the server's last rotation faced.
+    ///
+    /// Aim Delay Fix (on by default) aims the local player
+    /// with the frame-fresh yaw instead, the one the crosshair shows. Its clicks still go out
+    /// before the tick's movement packet, as vanilla's do, so the server learns that yaw just
+    /// after the click (the reason Aero aimed with the head yaw before this fix).
     fn update_hit_result(&mut self) {
         if self.plays_1_7_10() {
             return self.update_hit_result_v5();
         }
         mc_core::profile_scope!("client.update_hit_result");
+        let aim = self.m3_local_aim_yaw();
         let Some((eye, yaw, pitch)) = self
             .session
             .as_ref()
-            .and_then(crate::session::Session::tick_pick_ray)
+            .and_then(|session| session.tick_pick_ray(aim))
         else {
             self.hit = HitResult::Miss;
             return;
@@ -9607,29 +9624,64 @@ impl Client {
     /// **head** yaw lerp `prevRotationYawHead -> rotationYawHead`, which only moves on a tick.
     /// So the outline trails a fast turn exactly as far as the next click's yaw does, and keeps
     /// predicting it.
+    ///
+    /// With Aim Delay Fix on (the default) the local yaw is `Entity.getLook`'s
+    /// `prevRotationYaw -> rotationYaw` lerp instead, which `setAngles` keeps on the live mouse
+    /// yaw: the yaw [`Self::place_camera`] draws with, so the outline sits under the crosshair,
+    /// where the click goes. 1.7.10 mode always aims that way ([`Self::outline_aim`]).
     fn update_render_hit_result(&mut self, partial_ticks: f32) {
         mc_core::profile_scope!("client.update_render_hit_result");
-        let Some((eye, (yaw, pitch))) = self.session.as_ref().and_then(|session| {
-            if session.render_view_is_local() {
-                let predictor = session.predictor()?;
-                let render = session.local_render_state();
-                Some((
-                    self.interpolated_eye(&predictor.state, partial_ticks),
-                    (
-                        interpolated_head_yaw(render.prev_head_yaw, render.head_yaw, partial_ticks),
-                        predictor.state.pitch,
-                    ),
-                ))
-            } else {
-                session
-                    .render_view_eye_position(partial_ticks)
-                    .zip(session.render_view_rotation(partial_ticks))
-            }
-        }) else {
+        let aim = self.outline_aim();
+        let Some((eye, yaw, pitch)) = self.render_pick_ray(partial_ticks, aim) else {
             self.render_hit = HitResult::Miss;
             return;
         };
         self.render_hit = self.pick_result_at(eye, yaw, pitch);
+    }
+
+    /// Which yaw the local player's outline aims with ([`Self::update_render_hit_result`]).
+    ///
+    /// 1.7.10 mode: always the camera's, whatever Aim Delay Fix says. java17
+    /// `EntityLivingBase.getLook(partialTicks)` (`:1871-1895`) lerps `prevRotationYaw ->
+    /// rotationYaw` (no head yaw in 1.7.10's look), and `setAngles` keeps that lerp on the live
+    /// mouse yaw. 1.8.9 mode: Aim Delay Fix picks ([`Client::m3_local_aim_yaw`]).
+    fn outline_aim(&mut self) -> crate::session::LocalAimYaw {
+        if self.plays_1_7_10() {
+            crate::session::LocalAimYaw::Camera
+        } else {
+            self.m3_local_aim_yaw()
+        }
+    }
+
+    /// The outline's ray at `partial_ticks`, as `(eye, yaw, pitch)`
+    /// ([`Self::update_render_hit_result`]). `aim` picks the local player's yaw; a spectated
+    /// entity's ray is its interpolated eye and view rotation either way.
+    fn render_pick_ray(
+        &self,
+        partial_ticks: f32,
+        aim: crate::session::LocalAimYaw,
+    ) -> Option<(DVec3, f32, f32)> {
+        let session = self.session.as_ref()?;
+        if session.render_view_is_local() {
+            let predictor = session.predictor()?;
+            let yaw = match aim {
+                crate::session::LocalAimYaw::Head => {
+                    let render = session.local_render_state();
+                    interpolated_head_yaw(render.prev_head_yaw, render.head_yaw, partial_ticks)
+                }
+                // The yaw `place_camera` turns the local view by.
+                crate::session::LocalAimYaw::Camera => predictor.state.yaw,
+            };
+            Some((
+                self.interpolated_eye(&predictor.state, partial_ticks),
+                yaw,
+                predictor.state.pitch,
+            ))
+        } else {
+            let eye = session.render_view_eye_position(partial_ticks)?;
+            let (yaw, pitch) = session.render_view_rotation(partial_ticks)?;
+            Some((eye, yaw, pitch))
+        }
     }
 
     /// Evaluate one Java `getMouseOver` sample at the supplied eye and current look rotation.
@@ -10354,6 +10406,8 @@ impl Client {
                 Ui::ConfirmLeaveServer(..) => {
                     self.fb_close_join_question();
                 }
+                // Not now: back to the mod menu.
+                Ui::ConfirmRestart(..) => self.graphics_api_close_restart_offer(),
                 // `GuiYesNo` has no explicit Escape result. This port nevertheless owes the
                 // server a terminal C19 for every S48, so dismissing the modal is a refusal.
                 Ui::ConfirmServerResourcePack(_, _, _) => {
@@ -10748,6 +10802,11 @@ impl Client {
                 screen.mouse_clicked(x, y, button);
                 Action::None
             }
+            Ui::ConfirmRestart(screen, _) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.mouse_clicked(x, y, button);
+                Action::None
+            }
             _ => Action::None,
         });
         self.drain_book_actions();
@@ -10756,6 +10815,7 @@ impl Client {
         self.drain_delete_choice();
         // The join question's answer.
         self.fb_drain_join_question();
+        self.graphics_api_drain_restart_offer();
         self.drain_server_resource_pack_choice();
         self.drain_option_list_events();
         self.drain_sound_options_events(matches!(action, Action::Back));
@@ -10911,6 +10971,10 @@ impl Client {
                     let layout = ChatLayout::from_settings(&self.settings);
                     self.chat
                         .refresh(&layout, &self.font, &self.assets.language);
+                }
+                // Video Settings' "Particle Settings...": the mod menu at the Particles mod.
+                OptionListEvent::OpenParticleSettings => {
+                    self.open_particle_settings(Instant::now());
                 }
             }
         }
@@ -16132,8 +16196,10 @@ impl Client {
                 let hurt =
                     hurt_camera_transform(local.hurt_time, local.max_hurt_time, 0.0, partial_ticks);
                 let hurt = self.hurt_cam(hurt, local.hurt_time, local.max_hurt_time, partial_ticks);
+                // View Bobbing ON or Hand Only (`GameSettings::hand_bobs`); the world camera
+                // (`place_camera`) bobs with ON alone.
                 let bob = pose
-                    .filter(|_| self.settings.view_bobbing && session.riding().is_none())
+                    .filter(|_| self.settings.hand_bobs() && session.riding().is_none())
                     .map_or(mc_render::entity::Mat4::IDENTITY, |state| {
                         let vanilla = view_bobbing_transform(state, partial_ticks);
                         // View Bobbing Strength (vanilla's matrix at 100%)
@@ -16764,6 +16830,11 @@ impl Client {
                 use mc_ui::screen_stack::Screen as _;
                 screen.tick();
             }
+            // The restart offer's arm time.
+            Ui::ConfirmRestart(screen, _) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.tick();
+            }
             _ => {}
         }
         // java: `GuiWinGame.updateScreen` calls `sendRespawnPacket` after the final scroll tick.
@@ -16915,7 +16986,8 @@ impl Client {
             .map(|session| session.state_mut().entities.take_particle_events())
             .unwrap_or_default();
         for event in entity_particle_events {
-            self.spawn_effect_particle(
+            // The particles mod's mob poofs group gets an entity's `EXPLOSION_NORMAL`.
+            self.spawn_entity_effect_particle(
                 event.particle_id,
                 event.position,
                 event.velocity,
@@ -16939,7 +17011,10 @@ impl Client {
             .map(|session| session.state_mut().entities.take_firework_particles())
             .unwrap_or_default();
         for particle in firework_particles {
-            self.spawn_entity_particle(particle);
+            self.spawn_entity_particle(
+                mc_render::particle::tuning::ParticleGroup::Firework,
+                particle,
+            );
         }
         // java: entity-polymorphic `S19PacketEntityStatus` callbacks that call a genuinely
         // client-local sound sink (`EntityZombie.handleStatusUpdate(16)` and the
@@ -18448,8 +18523,10 @@ impl Client {
         self.m1_frame();
         self.m2_frame();
         self.m3_frame();
+        // The Borderless Fullscreen switch's restart offer (one `bool` compare while it stays).
+        self.graphics_api_borderless_frame();
         self.mod_m4_frame();
-        self.m6_sync();
+        self.m6_frame();
         self.drive_m7_postfx();
         // Anti-aliasing (camera jitter) + per-pixel motion blur: one u64 compare
         // and one bool while off.
@@ -18506,6 +18583,8 @@ impl Client {
         self.nw_re_voice_frame();
         // The mod menu's Game version row (a length test while no menu event is queued).
         self.game_version_menu_frame();
+        // The mod menu's "Check now" (`w21_updater.rs`; a length test while no event is queued).
+        self.update_menu_frame();
         // Debounced mod-settings persistence (one u64 compare when nothing changed),
         // then this frame's menu events are dropped.
         self.drive_mods_frame();
@@ -21678,6 +21757,12 @@ impl Client {
                 .as_ref()
                 .is_some_and(|session| session.predictor().is_some()))
         .then_some(eye_block_brightness);
+        // The vignette eases by time at vanilla's 60 FPS pace, not 1% per rendered frame
+        // (`OverlayPhase::set_vignette_brightness_at`). It is part of the in-game HUD, so it
+        // takes the HUD's clock: a benchmark's pinned clock, a watched replay's clock.
+        let vignette_clock_ms = self.tw_rb_hud_clock_ms(
+            mc_render::entity::item::animation_clock_ms(self.started.elapsed().as_millis() as u64),
+        );
         let fire_overlay = first_person_awake
             && self.session.as_ref().is_some_and(|session| {
                 let local = &session.state().local;
@@ -21712,7 +21797,7 @@ impl Client {
             // interpolate with `partialTicks`. `record` uploads this value before the water draw,
             // then emits fire immediately after it, matching `ItemRenderer.renderOverlays`.
             phase.set_water_brightness(eye_block_brightness);
-            phase.set_vignette_brightness(vignette_brightness);
+            phase.set_vignette_brightness_at(vignette_brightness, vignette_clock_ms);
             // (Vignette mod: the ordinary darkening; never the border warning)
             self.mod_vignette(phase);
             // (fire height: the first-person fire overlay is drawn by this phase)
@@ -22403,20 +22488,13 @@ impl Client {
                     0xFF_FFFF,
                 );
                 screen.init(&ctx, &self.assets.language);
-                // `GuiEditSign` renders the live tile after its title/background.  S36 tiles
-                // carry the block state in the world bridge, so use its exact metadata whenever
-                // the editor position still resolves to a standing or wall sign; fabricated
-                // editors retain `EditSignScreen`'s standing/meta-zero default.
-                let preview_kind = self.session.as_ref().and_then(|session| {
+                // `GuiEditSign` renders the live tile after its title/background, choosing the
+                // standing or wall branch from the block at the editor's position and using its
+                // metadata. A tile `handleSignEditorOpen` fabricated where no sign stands reads
+                // the same block, so it takes the wall branch: no stick.
+                if let Some(session) = self.session.as_ref() {
                     let state = session.state().world.block_at(screen.position());
-                    match state.block().0 {
-                        63 => Some(SignPreviewKind::standing(state.meta())),
-                        68 => Some(SignPreviewKind::wall(state.meta())),
-                        _ => None,
-                    }
-                });
-                if let Some(kind) = preview_kind {
-                    screen.set_preview_kind(kind);
+                    screen.set_preview_block(state.block().0, state.meta());
                 }
                 screen.draw_preview(&mut list, &mut self.font, ctx.width);
                 screen
@@ -22561,6 +22639,12 @@ impl Client {
             }
             // Laid out without waking its armed buttons early.
             Ui::ConfirmLeaveServer(screen, _, _) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.resize_keeping_delay(ctx.width, ctx.height);
+                screen.draw(&mut list, &mut self.font, &ctx, mouse);
+            }
+            // Laid out without waking its armed buttons early, as the join question is.
+            Ui::ConfirmRestart(screen, _) => {
                 use mc_ui::screen_stack::Screen as _;
                 screen.resize_keeping_delay(ctx.width, ctx.height);
                 screen.draw(&mut list, &mut self.font, &ctx, mouse);
@@ -23434,7 +23518,7 @@ impl Client {
             let used = kib("VmRSS:").unwrap_or(resident);
             let allocated = kib("VmSize:").unwrap_or(used).max(used);
             let max = kib("VmPeak:").unwrap_or(allocated).max(allocated);
-            return (used, allocated, max);
+            (used, allocated, max)
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
@@ -24228,8 +24312,9 @@ impl Client {
         let in_world = self.session.is_some();
         Some(match page {
             // Vanilla's rows, and the Graphics API option on Windows (`app/mods/graphics_api.rs`).
+            // "Particle Settings..." beside Done opens the Particles mod in the mod menu.
             OptionsPage::Video => {
-                let video = OptionListScreen::video(in_world);
+                let video = OptionListScreen::video(in_world).with_particle_settings();
                 Ui::OptionList(
                     page,
                     Box::new(match self.graphics_api_status() {
@@ -24261,7 +24346,8 @@ impl Client {
                     ResourcePacksScreen::new(entries, &self.settings.resource_packs)
                         .with_default_icon(default_resource_pack_icon_key())
                         .with_default_description(self.pack_list.default_description())
-                        .with_touchscreen(self.settings.touchscreen),
+                        .with_touchscreen(self.settings.touchscreen)
+                        .with_in_world(in_world),
                 ))
             }
             // The wildcard is required because [`OptionsPage`] is `#[non_exhaustive]` and
@@ -24838,6 +24924,13 @@ impl Client {
                 report
                     .make_category("Affected level")
                     .add_null("Level name");
+            }
+        }
+        // What the shell saw when the GPU device was lost (the driver says only "lost").
+        if let Some(loss) = &self.gpu_loss {
+            let category = report.make_category("GPU device lost");
+            for (label, value) in loss.lines() {
+                category.add(label, value);
             }
         }
     }
@@ -27294,6 +27387,11 @@ impl mc_render::ShellApp for Client {
     // The export's size did not fit the GPU: the export fails with why.
     fn offscreen_failed(&mut self, error: &str) {
         self.tw_export_offscreen_failed(error);
+    }
+
+    // What the shell saw when the device was lost: kept for the crash report.
+    fn device_lost_report(&mut self, report: &mc_render::device_loss::DeviceLossReport) {
+        self.gpu_loss = Some(report.clone());
     }
 
     // The device was lost: a running export fails and names its fix.
@@ -31291,11 +31389,13 @@ mod tests {
         let (draw_arm, _) = after_sign
             .split_once("Ui::CommandBlock(screen) => {")
             .expect("the sign draw arm ends before command-block UI");
+        // The block-to-branch mapping itself is `SignPreviewKind::for_block`, unit-tested in
+        // mc-ui; this pins that the draw arm feeds it the block at the editor's position.
         assert!(
             draw_arm.contains("screen.draw_preview(&mut list, &mut self.font, ctx.width)")
-                && draw_arm.contains("SignPreviewKind::standing(state.meta())")
-                && draw_arm.contains("SignPreviewKind::wall(state.meta())"),
-            "the sign tile preview must be drawn with metadata-specific orientation"
+                && draw_arm.contains("world.block_at(screen.position())")
+                && draw_arm.contains("screen.set_preview_block(state.block().0, state.meta())"),
+            "the sign tile preview must be drawn with the block's own branch and metadata"
         );
     }
 
@@ -36932,11 +37032,16 @@ mod tests {
     /// `renderWorldPass` with the frame's partial position/current look.  Keeping two deliberately
     /// different blocks on those rays is a biting negative control for accidentally driving the
     /// outline from the packet-facing tick result (or overwriting the packet result in a frame).
+    /// Vanilla 1.8.9's aim: Aim Delay Fix off.
     #[test]
     fn the_render_pick_is_a_separate_snapshot_from_the_tick_pick() {
         let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
             return;
         };
+        client
+            .mods
+            .settings
+            .set_enabled(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
         let tick_target = BlockPos::new(3, 65, 4);
         let render_target = BlockPos::new(6, 65, 3);
         mc_render::terrain::fixture::place(
@@ -37030,11 +37135,17 @@ mod tests {
     /// not its yaw; the click faces where the last C03 told the server the player was looking.
     /// Drives the real `Client::tick` (which copies the head yaw) and the real frame mouse path.
     /// Negative control: the old pick aimed with the frame-fresh yaw and saw the +X block.
+    /// Vanilla 1.8.9's aim: Aim Delay Fix off (`aim_delay_fix_aims_the_click_at_the_crosshair`
+    /// covers it on).
     #[test]
     fn the_click_pick_aims_with_last_ticks_head_yaw_and_the_current_pitch() {
         let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
             return;
         };
+        client
+            .mods
+            .settings
+            .set_enabled(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
         let plus_z = BlockPos::new(3, 65, 4);
         let plus_x = BlockPos::new(6, 65, 3);
         let up_z = BlockPos::new(3, 66, 4);
@@ -37078,7 +37189,7 @@ mod tests {
         let (eye, _, _) = client
             .session
             .as_ref()
-            .and_then(Session::tick_pick_ray)
+            .and_then(|session| session.tick_pick_ray(crate::session::LocalAimYaw::Head))
             .expect("local pick ray");
         assert_eq!(
             client
@@ -37119,6 +37230,202 @@ mod tests {
             Some(plus_x),
             "the head yaw follows one tick behind"
         );
+    }
+
+    /// Aim Delay Fix on (its default): the click pick aims with the yaw the
+    /// camera shows, `Entity.getLook(1.0F)`'s `rotationYaw`, so a mouse turn since the last tick
+    /// moves it. Off it is vanilla 1.8.9's `rotationYawHead`, and the same turn does not. Only
+    /// the predictor's yaw is turned, as the frames' mouse look turns it.
+    #[test]
+    fn aim_delay_fix_aims_the_click_at_the_crosshair() {
+        let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        let aim_delay_fix = mc_mods::mods::aim_delay_fix::DESCRIPTOR.id;
+        let plus_z = BlockPos::new(3, 65, 4);
+        let plus_x = BlockPos::new(6, 65, 3);
+        {
+            let session = client.session.as_mut().expect("live test session");
+            mc_render::terrain::fixture::place(
+                &mut session.state_mut().world,
+                plus_x,
+                "minecraft:stone",
+            );
+            session
+                .predictor_mut()
+                .expect("join built predictor")
+                .state
+                .set_position(DVec3::new(3.5, 64.0, 3.5));
+            // Facing +Z for the last ticks: the head yaw, its lerp and the look agree...
+            session.face_local_player(0.0, 0.0);
+            // ...until the mouse turned the camera to +X after the last tick.
+            session
+                .predictor_mut()
+                .expect("join built predictor")
+                .state
+                .yaw = -90.0;
+        }
+        let block = |client: &Client| client.hit.block().map(|hit| hit.pos);
+        for (on, expected, why) in [
+            (
+                true,
+                plus_x,
+                "on: the click goes where the crosshair points",
+            ),
+            (
+                false,
+                plus_z,
+                "off: vanilla 1.8.9 aims with last tick's head yaw",
+            ),
+            (true, plus_x, "on again, at once"),
+        ] {
+            client.mods.settings.set_enabled(aim_delay_fix, on);
+            client.update_hit_result();
+            assert_eq!(block(&client), Some(expected), "{why}");
+        }
+    }
+
+    /// The block outline's ray with Aim Delay Fix on: the yaw the camera draws
+    /// with at that partial tick ([`Client::place_camera`]), so the outline sits under the
+    /// crosshair. Off: vanilla 1.8.9's `EntityLivingBase.getLook(partialTicks)`, the head-yaw lerp
+    /// `prevRotationYawHead -> rotationYawHead`, which only a tick moves. The eye and the pitch
+    /// are the same either way. The real `Client::tick` moves the head yaw.
+    #[test]
+    fn aim_delay_fix_puts_the_outline_on_the_cameras_yaw() {
+        use crate::session::LocalAimYaw;
+        let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        let aim_delay_fix = mc_mods::mods::aim_delay_fix::DESCRIPTOR.id;
+        let plus_z = BlockPos::new(3, 65, 4);
+        let plus_x = BlockPos::new(6, 65, 3);
+        {
+            let session = client.session.as_mut().expect("live test session");
+            let world = &mut session.state_mut().world;
+            // A floor, so the ticks below leave the eye where it is.
+            for pos in [BlockPos::new(3, 63, 3), plus_x] {
+                mc_render::terrain::fixture::place(world, pos, "minecraft:stone");
+            }
+            let predictor = session.predictor_mut().expect("join built predictor");
+            predictor.state.set_position(DVec3::new(3.5, 64.0, 3.5));
+            predictor.state.pitch = 0.0;
+        }
+        let input = |yaw: f32| MoveInput {
+            yaw,
+            pitch: 0.0,
+            ..MoveInput::default()
+        };
+        // Two ticks turn the head from 10 to 30 degrees...
+        client.tick(&input(10.0));
+        client.tick(&input(30.0));
+        {
+            let render = client
+                .session
+                .as_ref()
+                .expect("live test session")
+                .local_render_state();
+            assert_eq!(
+                (render.prev_head_yaw, render.head_yaw),
+                (10.0, 30.0),
+                "precondition: the head yaw's last two ticks"
+            );
+        }
+        // ...and since then the mouse has turned the camera to +X.
+        client
+            .session
+            .as_mut()
+            .and_then(Session::predictor_mut)
+            .expect("join built predictor")
+            .state
+            .yaw = -90.0;
+
+        let partial_ticks = 0.25;
+        let mut camera = Camera::default();
+        client.place_camera(&mut camera, partial_ticks);
+        let on = client
+            .render_pick_ray(partial_ticks, LocalAimYaw::Camera)
+            .expect("a local ray");
+        let off = client
+            .render_pick_ray(partial_ticks, LocalAimYaw::Head)
+            .expect("a local ray");
+        assert_eq!(on.1, camera.yaw, "on: the yaw the camera draws with");
+        assert_eq!(
+            off.1,
+            interpolated_head_yaw(10.0, 30.0, partial_ticks),
+            "off: the head-yaw lerp"
+        );
+        assert_eq!(off.1, 15.0);
+        assert_eq!((on.0, on.2), (off.0, off.2), "the same eye and pitch");
+
+        // Through the frame hook: the switch picks the ray.
+        let outline = |client: &Client| client.render_hit.block().map(|hit| hit.pos);
+        client.mods.settings.set_enabled(aim_delay_fix, true);
+        client.update_render_hit_result(partial_ticks);
+        assert_eq!(outline(&client), Some(plus_x), "on: under the crosshair");
+        client.mods.settings.set_enabled(aim_delay_fix, false);
+        client.update_render_hit_result(partial_ticks);
+        assert_eq!(outline(&client), Some(plus_z), "off: where the head looked");
+    }
+
+    /// Aim Delay Fix is the local player's. While the view is a spectated
+    /// entity, both picks aim as before: the click with a living entity's head yaw, the outline
+    /// with the entity's interpolated view rotation, whatever the switch says.
+    #[test]
+    fn aim_delay_fix_leaves_a_spectated_entitys_aim_alone() {
+        use crate::session::{LocalAimYaw, RenderViewTarget};
+        use crate::sync::entities::TrackedKind;
+        let Some((mut client, _dir, _to_net)) = client_aimed_at_stone(None) else {
+            return;
+        };
+        {
+            let session = client.session.as_mut().expect("session");
+            // The local player turned since the last tick, so its two aims differ.
+            session.face_local_player(0.0, 0.0);
+            session
+                .predictor_mut()
+                .expect("join built predictor")
+                .state
+                .yaw = -90.0;
+            let state = session.state_mut();
+            state.entities.spawn(
+                &mut state.world,
+                2,
+                TrackedKind::Player,
+                Some(uuid::Uuid::nil()),
+                [96, 2048, 64],
+                40.0,
+                10.0,
+                DVec3::ZERO,
+                mc_world::entity::Metadata::new(),
+            );
+            // Its head turned away from its rotation, as an S19 leaves it.
+            assert!(state.entities.apply_head_look(2, 100.0));
+            session.set_render_view_entity(2);
+        }
+        let session = client.session.as_ref().expect("session");
+        assert!(matches!(
+            session.render_view_target(),
+            RenderViewTarget::Entity { network_id: 2, .. }
+        ));
+        let head = session.tick_pick_ray(LocalAimYaw::Head).expect("a ray");
+        assert_eq!(head.1, 100.0, "a living view entity aims with its head yaw");
+        assert_eq!(session.tick_pick_ray(LocalAimYaw::Camera), Some(head));
+        for partial_ticks in [0.0, 0.5, 1.0] {
+            assert_eq!(
+                client.render_pick_ray(partial_ticks, LocalAimYaw::Camera),
+                client.render_pick_ray(partial_ticks, LocalAimYaw::Head),
+                "{partial_ticks}"
+            );
+        }
+        let aim_delay_fix = mc_mods::mods::aim_delay_fix::DESCRIPTOR.id;
+        let mut seen = Vec::new();
+        for on in [true, false] {
+            client.mods.settings.set_enabled(aim_delay_fix, on);
+            client.update_hit_result();
+            client.update_render_hit_result(0.5);
+            seen.push((client.hit, client.render_hit));
+        }
+        assert_eq!(seen[0], seen[1], "the switch changes neither pick");
     }
 
     /// The pick's reach is `PlayerControllerMP`'s, which reads
@@ -37574,7 +37881,15 @@ mod tests {
         assert!(source.contains("self.tick_first_person(held.as_ref());"));
         assert!(source.contains("self.drive_first_person(partial_ticks);"));
         assert!(production.contains("phase.view_bobbing = view_bobbing;"));
-        assert!(production.contains("self.settings.view_bobbing && session.riding().is_none()"));
+        // The held item bobs with View Bobbing ON and Hand Only, the world camera with ON alone
+        // (`place_camera_gates_bobbing_and_keeps_java_effect_order`).
+        let hand_bob = production
+            .split_once("fn drive_first_person(&self, partial_ticks: f32) {")
+            .and_then(|(_, rest)| rest.split_once("phase.view_bobbing = view_bobbing;"))
+            .expect("the hand's bob is made before the phase receives it")
+            .0;
+        assert!(hand_bob.contains("self.settings.hand_bobs() && session.riding().is_none()"));
+        assert!(!hand_bob.contains("self.settings.view_bobbing"));
         assert!(production.contains("view_bobbing_transform(state, partial_ticks)"));
         assert_eq!(
             production
@@ -38055,6 +38370,8 @@ mod tests {
             .split_once("fn upload_terrain(")
             .expect("the camera producer ends before terrain upload");
         assert!(place_camera.contains("self.settings.view_bobbing && session.riding().is_none()"));
+        // View Bobbing: Hand Only bobs the held item alone (`drive_first_person`).
+        assert!(!place_camera.contains("hand_bobs()"));
         assert!(place_camera.contains("view_bobbing_transform(state, partial_ticks)"));
         assert!(place_camera.contains("death * hurt * bob * portal * orient * camera.view"));
     }
@@ -38509,7 +38826,17 @@ mod tests {
                 && source.contains("phase.set_border_warning(border_warning)"),
             "the frame driver must feed both wall and vignette consumers"
         );
-        assert!(source.contains("phase.set_vignette_brightness(vignette_brightness)"));
+        // The ordinary vignette eases by time on the HUD's clock, not one step per rendered
+        // frame. Looked for above the tests, where this file's own literals cannot match.
+        let production = &source[..source.find("\nmod tests {").expect("the tests module")];
+        assert!(production
+            .contains("phase.set_vignette_brightness_at(vignette_brightness, vignette_clock_ms)"));
+        assert!(!production.contains("phase.set_vignette_brightness(vignette_brightness)"));
+        let clock = production
+            .split_once("let vignette_clock_ms = self.tw_rb_hud_clock_ms(")
+            .map(|(_, rest)| rest.trim_start())
+            .expect("the vignette's clock");
+        assert!(clock.starts_with("mc_render::entity::item::animation_clock_ms("));
         assert!(source.contains("self.settings.fancy_graphics"));
         // Read through the environment's clock (the wall clock live).
         assert!(
@@ -40786,6 +41113,42 @@ mod tests {
         let second = client.shutdown().steps.clone();
         assert_eq!(second, first, "the first report again");
         assert!(!options.exists(), "the second shutdown saved nothing");
+    }
+
+    /// A lost GPU device: what the shell saw goes into the crash report as its own category.
+    #[test]
+    fn the_shells_device_loss_report_is_in_the_crash_report() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let mut report = crash::CrashReport::new("test", "cause");
+        client.describe(&mut report);
+        assert!(!report.complete_report().contains("GPU device lost"));
+
+        let loss = mc_render::device_loss::DeviceLossReport {
+            reason: "Device is lost".to_owned(),
+            thread: Some("mc-render present".to_owned()),
+            present_mode: "Immediate".to_owned(),
+            window_system: "Wayland".to_owned(),
+            ..mc_render::device_loss::DeviceLossReport::default()
+        };
+        <Client as mc_render::ShellApp>::device_lost_report(&mut client, &loss);
+        let mut report = crash::CrashReport::new("test", "cause");
+        client.describe(&mut report);
+        let text = report.complete_report();
+        let category = text
+            .split_once("-- GPU device lost --")
+            .unwrap_or_else(|| panic!("a category: {text}"))
+            .1;
+        for line in [
+            "Reason: Device is lost",
+            "Reported on thread: mc-render present",
+            "Present mode: Immediate",
+            "Window system: Wayland",
+            "Window changes: none in the last minute",
+        ] {
+            assert!(category.contains(line), "{line} in {category}");
+        }
     }
 
     /// A window dragged to its smallest leaves a client area a pixel or

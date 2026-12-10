@@ -1008,3 +1008,127 @@ fn a_1_7_10_rain_pass_is_centred_on_the_eye_and_drawn_ungated() {
         assert_eq!(drawn, expected, "{version}");
     }
 }
+
+/// A server's text prompt: S23 turns a block into a sign, S33 fills its lines, S36 opens the
+/// editor on it, in one batch. In java18 and java17 alike `Chunk.setBlockState` creates the
+/// `TileEntitySign` with the block, `handleUpdateSign` copies the lines into it and
+/// `handleSignEditorOpen` reuses it, so the editor opens on the server's lines (1.7.10 sends
+/// them as plain strings). A standing and a wall sign; then an S33 and S36 at stone, where the
+/// lines are refused ("Unable to locate sign") and the editor opens on a blank detached sign,
+/// leaving the stone alone.
+#[test]
+fn a_server_text_prompt_opens_the_editor_on_its_lines_in_each_version() {
+    let shown = ["", "^^^^^^^^^^^^^^^", "Enter a name", "for the shop"].map(str::to_owned);
+    let prompt = BlockPos::new(3, 70, 5);
+    let stone = BlockPos::new(4, 70, 5);
+    for version in VERSIONS {
+        let Some((mut client, _dir, to_game, _to_net)) = joined(version) else {
+            return;
+        };
+        {
+            let world = &mut session(&mut client).state_mut().world;
+            world.load_empty_chunk(mc_math::ChunkPos::new(0, 0));
+            let block = BlockState::new(block_by_name("stone").expect("stone"), 0);
+            world.set_block(stone, block);
+        }
+        // S23 (unless `block` is `None`), S33 and S36 at `at`, in `version`'s packets, then the
+        // frame poll and the tick's 1.7.10 drain.
+        let deliver = |client: &mut Client, at: BlockPos, block: Option<(u16, u8)>| {
+            let mut packets = Vec::new();
+            match version {
+                GameVersion::V1_8_9 => {
+                    if let Some((id, meta)) = block {
+                        packets.push(ToGame::Packet(S2CPlay::BlockChange(s2c47::BlockChange {
+                            position: at,
+                            block_state_id: i32::from(id) << 4 | i32::from(meta),
+                        })));
+                    }
+                    let lines = [
+                        r#""""#.to_owned(),
+                        r#"{"text":"^^^^^^^^^^^^^^^"}"#.to_owned(),
+                        r#"{"extra":["Enter a name"],"text":""}"#.to_owned(),
+                        r#"{"text":"for the shop"}"#.to_owned(),
+                    ];
+                    packets.push(ToGame::Packet(S2CPlay::UpdateSign(s2c47::UpdateSign {
+                        position: at,
+                        lines,
+                    })));
+                    packets.push(ToGame::Packet(S2CPlay::SignEditorOpen(
+                        s2c47::SignEditorOpen { position: at },
+                    )));
+                }
+                GameVersion::V1_7_10 => {
+                    if let Some((id, meta)) = block {
+                        packets.push(ToGame::PacketV5(Box::new(S2CPlay5::BlockChange(
+                            s2c5::BlockChange {
+                                x: at.x,
+                                y: at.y as u8,
+                                z: at.z,
+                                block_id: i32::from(id),
+                                metadata: meta,
+                            },
+                        ))));
+                    }
+                    packets.push(ToGame::PacketV5(Box::new(S2CPlay5::UpdateSign(
+                        s2c5::UpdateSign {
+                            x: at.x,
+                            y: at.y as i16,
+                            z: at.z,
+                            lines: shown.clone(),
+                        },
+                    ))));
+                    packets.push(ToGame::PacketV5(Box::new(S2CPlay5::SignEditorOpen(
+                        s2c5::SignEditorOpen {
+                            x: at.x,
+                            y: at.y,
+                            z: at.z,
+                        },
+                    ))));
+                }
+            }
+            for packet in packets {
+                to_game.try_send(packet).expect("room");
+            }
+            client.poll_in_place();
+            client.drain_v5_in_world(&mut Camera::default());
+        };
+
+        for block in [(63, 8), (68, 3)] {
+            deliver(&mut client, prompt, Some(block));
+            let Ui::EditSign(screen) = &client.ui else {
+                panic!("{version} {block:?}: no sign editor, {}", client.ui.name());
+            };
+            assert_eq!(screen.position(), prompt, "{version} {block:?}");
+            assert_eq!(
+                screen.raw_lines(),
+                shown,
+                "{version} {block:?}: the editor must open on the server's lines"
+            );
+            let world = &session(&mut client).state().world;
+            let placed = world.block_at(prompt);
+            assert_eq!((placed.block().0, placed.meta()), block, "{version}");
+            assert!(
+                world
+                    .tile_entity(prompt)
+                    .and_then(mc_world::TileEntity::sign)
+                    .is_some(),
+                "{version} {block:?}: the S23 sign owns a live tile"
+            );
+            client.show_screen(None);
+        }
+
+        deliver(&mut client, stone, None);
+        let Ui::EditSign(screen) = &client.ui else {
+            panic!(
+                "{version}: no sign editor at the stone, {}",
+                client.ui.name()
+            );
+        };
+        assert_eq!(screen.position(), stone, "{version}");
+        assert_eq!(screen.raw_lines(), <[String; 4]>::default(), "{version}");
+        let world = &session(&mut client).state().world;
+        assert_eq!(world.block_at(stone).block().0, 1, "{version}");
+        assert!(world.tile_entity(stone).is_none(), "{version}");
+        client.show_screen(None);
+    }
+}

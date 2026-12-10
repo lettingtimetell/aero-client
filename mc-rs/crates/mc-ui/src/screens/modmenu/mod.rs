@@ -70,6 +70,10 @@ mod profiles;
 mod search;
 mod sidebar;
 mod state;
+// The menu's face where there is no Segoe UI. On Windows it builds for its tests only.
+#[cfg(any(not(windows), test))]
+#[cfg_attr(windows, allow(dead_code))]
+mod system_font;
 pub mod text;
 mod widgets;
 // Declare new modmenu modules here.

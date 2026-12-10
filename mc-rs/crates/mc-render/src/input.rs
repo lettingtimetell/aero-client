@@ -832,12 +832,13 @@ impl InputState {
         self.window_size = (width, height);
     }
 
-    /// Choose the grabbed look source (Raw Mouse Input). `false`, the default and
-    /// what mc-rs always did, accumulates `DeviceEvent::MouseMotion` (`WM_INPUT` device counts,
-    /// no OS acceleration). `true` is vanilla LWJGL 2's Windows path instead: grabbed motion is
-    /// the OS pointer's movement between `CursorMoved` positions, so Windows' pointer speed and
-    /// "Enhance pointer precision" apply, and the shell warps the pointer back to the centre
-    /// whenever its poll at the top of a frame finds motion ([`Self::poll_pointer`]).
+    /// Choose the grabbed look source (Raw Mouse Input). `false`, where a new
+    /// `InputState` starts, accumulates `DeviceEvent::MouseMotion` (`WM_INPUT` device counts, no
+    /// OS acceleration): Raw Mouse Input on. `true` is vanilla LWJGL 2's Windows path instead,
+    /// Raw Mouse Input off (the mod's default): grabbed motion is the OS pointer's movement
+    /// between `CursorMoved` positions, so Windows' pointer speed and "Enhance pointer
+    /// precision" apply, and the shell warps the pointer back to the centre whenever its poll at
+    /// the top of a frame finds motion ([`Self::poll_pointer`]).
     ///
     /// Idempotent; the client calls it every frame. A change drops any pending delta and the
     /// anchor, so switching never jerks the view. Without
@@ -2321,15 +2322,15 @@ mod tests {
         assert_eq!(b.iter().count(), 33);
     }
 
-    /// Raw Mouse Input OFF: grabbed look reads the OS pointer's movement, and the
-    /// shell's poll at the top of each frame asks for a re-centre when the pointer moved since
-    /// the last poll. ON, the default, is the raw path exactly as before: pointer positions
-    /// never look and nothing is ever warped.
+    /// Raw Mouse Input OFF (the mod's default): grabbed look reads the OS pointer's
+    /// movement, and the shell's poll at the top of each frame asks for a re-centre when the
+    /// pointer moved since the last poll. ON is the raw path: pointer positions never look and
+    /// nothing is ever warped.
     #[test]
     fn os_pointer_look_reads_pointer_movement_instead_of_raw_motion() {
         let mut input = InputState::new();
         input.request_cursor(CursorMode::Grabbed);
-        assert!(!input.os_pointer_look(), "raw input is the default");
+        assert!(!input.os_pointer_look(), "raw motion until the client asks");
         input.on_cursor_moved(100.0, 100.0);
         input.on_cursor_moved(130.0, 90.0);
         input.on_raw_motion(5.0, -2.0);

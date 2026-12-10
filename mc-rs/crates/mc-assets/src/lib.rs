@@ -63,6 +63,7 @@ mod location;
 mod manager;
 pub mod model;
 mod pack;
+pub mod pack_json;
 pub mod sprite;
 pub mod stitcher;
 // Pack PNGs larger than the graphics device allows, refused at decode.

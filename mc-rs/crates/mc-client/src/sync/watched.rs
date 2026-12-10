@@ -1819,9 +1819,13 @@ pub fn tick_species_particles(
                     if !particles.should_spawn(false, view_pos, pos) {
                         continue;
                     }
-                    let particle =
-                        mc_render::particle::spawn::splash(particles.rng_mut(), pos, motion);
-                    particles.spawn(world, particle);
+                    // java: `WATER_SPLASH`. Built on the particle RNG and added, as vanilla's
+                    // factory does, through the particles mod's table.
+                    particles.spawn_attempt(
+                        world,
+                        mc_render::particle::packet::WATER_SPLASH,
+                        |rng| Some(mc_render::particle::spawn::splash(rng, pos, motion)),
+                    );
                 }
             }
             _ => {}
@@ -1913,9 +1917,14 @@ fn tick_guardian_particles(
             if !particles.should_spawn(false, view_pos, pos) {
                 continue;
             }
-            let particle =
-                mc_render::particle::spawn::bubble(particles.rng_mut(), pos, mc_math::DVec3::ZERO);
-            particles.spawn(world, particle);
+            // java: `WATER_BUBBLE`, through the particles mod's table.
+            particles.spawn_attempt(world, mc_render::particle::packet::WATER_BUBBLE, |rng| {
+                Some(mc_render::particle::spawn::bubble(
+                    rng,
+                    pos,
+                    mc_math::DVec3::ZERO,
+                ))
+            });
         }
     }
 
@@ -1960,9 +1969,14 @@ fn tick_guardian_particles(
         if !particles.should_spawn(false, view_pos, pos) {
             continue;
         }
-        let particle =
-            mc_render::particle::spawn::bubble(particles.rng_mut(), pos, mc_math::DVec3::ZERO);
-        particles.spawn(world, particle);
+        // java: `WATER_BUBBLE`, through the particles mod's table.
+        particles.spawn_attempt(world, mc_render::particle::packet::WATER_BUBBLE, |rng| {
+            Some(mc_render::particle::spawn::bubble(
+                rng,
+                pos,
+                mc_math::DVec3::ZERO,
+            ))
+        });
     }
 }
 

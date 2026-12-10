@@ -15,7 +15,7 @@ members = ["crates/*"]
 exclude = ["crates/logs", "vendor/wgpu-hal"]
 
 [workspace.package]
-version = "1.1.2"
+version = "1.1.3"
 edition = "2021"
 publish = false           # never published to crates.io
 license = "GPL-3.0-or-later"
@@ -182,8 +182,9 @@ codegen-units = 16
 incremental = true
 debug = "line-tables-only"
 
-# wgpu-hal 30.0.0 with one DirectX 12 fix: an image dropped without a present gives back the
-# frame-latency slot its acquire took, so a resize no longer shrinks the frame queue for good
-# (vendor/wgpu-hal/AERO-PATCH.md). Delete both once a wgpu release carries an equivalent fix.
+# wgpu-hal 30.0.0 with two DirectX 12 patches (vendor/wgpu-hal/AERO-PATCH.md): an image dropped
+# without a present gives back the frame-latency slot its acquire took, so a resize no longer
+# shrinks the frame queue for good; and compiled shaders are kept on disk, so later starts skip
+# the shader compiler. Delete the folder and this entry once a wgpu release does both itself.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }

@@ -1292,6 +1292,78 @@ fn a_cycle_badge_asks_for_the_next_value_and_a_fixed_badge_takes_no_click() {
     assert_eq!(h.events.len(), 2, "the click asked for nothing");
 }
 
+/// A titled list of dynamic rows (the Particles mod's "All particles") gets a heading of its
+/// own above its rows: window 3's content grows by exactly one heading, at the full-size menu
+/// and at the smallest. At the end of the scroll the last row's badge and button can be
+/// clicked, the widest badge included.
+#[test]
+fn a_titled_row_list_gets_a_heading_of_its_own() {
+    const ROWS: u64 = 21;
+    let fill = |rows: &mut DynamicRows, title: Option<&'static str>| {
+        rows.begin();
+        if let Some(title) = title {
+            rows.set_title(title);
+        }
+        for key in 0..ROWS {
+            let row = rows.push(key);
+            row.label.push_str("Enchanting and magic");
+            row.badge.push_str("1000%, size 300%");
+            row.cycle = true;
+            row.buttons = [Some(RowButton::Icon(RowIcon::Eye)), None];
+        }
+    };
+    for size in [SCREEN, (854.0, 480.0)] {
+        let mut h = Harness::new();
+        h.size = size;
+        let m = h.settings.index_of("particles").unwrap();
+        let mut content = Vec::new();
+        for (title, ms) in [(None, 1000), (Some("All particles"), 2000)] {
+            fill(&mut h.rows[m], title);
+            h.open("particles", ms);
+            settle(&mut h, ms + 16);
+            content.push(h.screen.max_scroll[Pane::Details.index()]);
+        }
+        // The scroll range is in design pixels, whatever the window size.
+        let heading = super::details::HEADING_H;
+        assert!(
+            (content[1] - content[0] - heading).abs() < 0.5,
+            "{size:?}: {content:?}, one heading is {heading}"
+        );
+
+        // Scrolled to the end, the last row's badge and button take clicks.
+        let body = h
+            .hit_where(|t| *t == Target::Window(Pane::Details.index()))
+            .expect("window 3");
+        let (x, y) = body.center();
+        let mut screen = std::mem::replace(&mut h.screen, ModMenuScreen::new(&[], h.t0));
+        screen.scrolled(x, y, -1000.0, &mut h.input(3000));
+        h.screen = screen;
+        for ms in (3016..5000).step_by(16) {
+            h.build(ms);
+        }
+        h.events.clear();
+        let last = ROWS - 1;
+        h.click_target(|t| *t == Target::DynCycle(m, last), 5000);
+        h.click_target(|t| *t == Target::DynAction(m, last, 0), 5016);
+        assert_eq!(
+            h.events,
+            [
+                ModEvent::RowCycle {
+                    mod_id: "particles",
+                    row: last,
+                    forward: true
+                },
+                ModEvent::RowAction {
+                    mod_id: "particles",
+                    row: last,
+                    action: 0
+                }
+            ],
+            "{size:?}"
+        );
+    }
+}
+
 /// A printable menu key (M) closes the menu, except while a search is being typed: then it
 /// types (searching "zoom" with M as the menu key must work).
 #[test]

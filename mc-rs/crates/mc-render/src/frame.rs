@@ -1198,6 +1198,43 @@ mod tests {
         assert!(fast.abs_diff(slow) <= 1, "fast {fast} vs slow {slow}");
     }
 
+    /// The game's speed at a steady frame rate, as vanilla 1.8.9 and 1.7.10 have it
+    /// (java: `Timer.updateTimer`, the same in both): real time at every frame rate down to
+    /// 2 FPS. A frame runs at most [`MAX_CATCH_UP_TICKS`] ticks (half a second of game time), so
+    /// between 1 and 2 FPS the game runs slower than real time, and a frame longer than a second
+    /// runs none.
+    #[test]
+    fn the_game_keeps_real_time_down_to_two_frames_per_second() {
+        // (frame length in ms, game seconds per wall second)
+        let cases = [
+            (1, 1.0),
+            (4, 1.0),
+            (16, 1.0),
+            (33, 1.0),
+            (50, 1.0),
+            (100, 1.0),
+            (200, 1.0),
+            (333, 1.0),
+            (500, 1.0),
+            (600, 0.5 / 0.6),
+            (750, 0.5 / 0.75),
+            (1000, 0.5),
+            (1001, 0.0),
+            (2000, 0.0),
+        ];
+        for (frame_ms, speed) in cases {
+            let frames = 60_000 / frame_ms;
+            let (ticks, timer) = stepped(frame_ms, frames);
+            let game_secs = (ticks as f32 + timer.render_partial_ticks()) / TICKS_PER_SECOND;
+            let wall_secs = (frames * frame_ms) as f32 / 1000.0;
+            let measured = game_secs / wall_secs;
+            assert!(
+                (measured - speed).abs() < 1e-3,
+                "{frame_ms} ms frames: the game ran {measured} s per second, not {speed}"
+            );
+        }
+    }
+
     #[test]
     fn paused_update_freezes_partial_ticks() {
         let mut t = Timer::new(TICKS_PER_SECOND);

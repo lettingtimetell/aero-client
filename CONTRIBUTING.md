@@ -482,10 +482,13 @@ Windows script has ever been run.
 
 The client's updater (`mc-rs/crates/mc-update`) reads the
 latest release of one GitHub repository (`mc_update::DEFAULT_REPO`; a build can name another with
-`AERO_UPDATE_REPO=owner/name`) at most once per launch and every 6 hours, only in a packaged
-portable install and while "Check for updates" is on in the Aero title screen's options. It skips
-drafts and prereleases and compares the release tag (`v0.2.0`) with the client's version (the
-workspace version in `mc-rs/Cargo.toml`) by semver.
+`AERO_UPDATE_REPO=owner/name`), only in a packaged portable install: when the title screen first
+shows each launch, and again when it shows once that check is 6 hours old, while "Check
+automatically" is on in the Aero title screen's options (Updates); and whenever the player clicks
+"Check now" (the same section's "Check for updates" row). After GitHub answers 403 or 429 (its
+rate limit) it asks nothing for 6 hours, "Check now" included. It skips drafts and prereleases and
+compares the release tag (`v0.2.0`) with the client's version (the workspace version in
+`mc-rs/Cargo.toml`) by semver.
 
 A release carries the portable zip as `Aero-Client-<version>-windows-x64.zip`, with its SHA-256 in
 `Aero-Client-<version>-windows-x64.zip.sha256` (`<hex>  <zip name>`, or GitHub's own asset
@@ -539,6 +542,7 @@ Add `push` and `pull_request` to its `on:` block once a run is green.
 | `MC_PIPELINED_SUBMIT` | `1` encodes, submits and presents frames on a second thread (the launcher's default); `0` for the serial loop |
 | `MC_BACKGROUND_WINDOW` | `1` opens the window without focus and ignores input (benchmarks and smoke tests) |
 | `MC_FRAME_TRACE` | path of a per-frame timing CSV to write |
+| `MC_DX12_SHADER_CACHE` | `0` keeps no compiled DirectX 12 shaders on disk; by default they go to `<game folder>\cache\dx12-shaders` (at most 64 MiB), so only the first start on DirectX 12 compiles them (`mc-rs/vendor/wgpu-hal/AERO-PATCH.md`) |
 | `AERO_MSA_CLIENT_ID` | at build time: the Azure application ID compiled in for the client's own Microsoft sign-in (section 10) |
 | `MC_RS_MSA_CLIENT_ID` | at run time: overrides that ID (development) |
 | `MC_RS_CONFIG_DIR` | the per-user config folder (default `%APPDATA%\mc-rs\config`), where saved sign-ins live |
@@ -553,7 +557,9 @@ On NVIDIA GPUs, set the per-program option for `mc-client.exe` in the NVIDIA Con
 **Vulkan/OpenGL present method = Prefer layered on DXGI Swapchain**. Frames then take Windows'
 fastest presentation path ("Hardware: Independent Flip") instead of going through the desktop
 compositor. In fullscreen play, input-to-photon latency measured 6.75 ms without it and 0.70 ms
-with it. The client cannot detect the setting, so check it again after a driver update.
+with it. The client cannot detect the setting, so check it again after a driver update. The option
+matters for Vulkan: with Graphics API on Auto, a start in borderless fullscreen without VSync runs
+on DirectX 12, which takes that path without it.
 
 ## 16. Troubleshooting
 

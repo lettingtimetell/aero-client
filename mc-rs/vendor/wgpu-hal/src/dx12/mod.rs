@@ -88,9 +88,14 @@ mod instance;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
+// Aero Client patch (shader cache on disk; see AERO-PATCH.md beside Cargo.toml).
+mod shader_disk_cache;
 mod suballocation;
 mod types;
 mod view;
+
+// Aero Client patch (shader cache on disk): where compiled shaders are kept between starts.
+pub use shader_disk_cache::set_dir as set_shader_cache_dir;
 
 use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
 use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};

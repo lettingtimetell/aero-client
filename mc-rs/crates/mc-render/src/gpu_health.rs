@@ -28,6 +28,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Whether the device is still usable, as the device-lost callback last said.
 ///
@@ -39,6 +40,17 @@ use std::sync::{Arc, Mutex};
 pub struct DeviceHealth {
     lost: AtomicBool,
     reason: Mutex<Option<String>>,
+    notice: Mutex<Option<LossNotice>>,
+}
+
+/// Where and when a loss was first recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LossNotice {
+    /// The thread that recorded it. wgpu calls the device-lost callback on the thread whose call
+    /// met the loss (a submit, a present, an acquire, a wait), so this names that thread.
+    pub thread: String,
+    /// When.
+    pub at: Instant,
 }
 
 impl DeviceHealth {
@@ -66,7 +78,17 @@ impl DeviceHealth {
             (_, text) => text.to_owned(),
         };
         if !self.lost.swap(true, Ordering::AcqRel) {
-            tracing::error!(?reason, message = %text, "the GPU device was lost");
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("an unnamed thread")
+                .to_owned();
+            tracing::error!(?reason, message = %text, %thread, "the GPU device was lost");
+            if let Ok(mut slot) = self.notice.lock() {
+                slot.get_or_insert(LossNotice {
+                    thread,
+                    at: Instant::now(),
+                });
+            }
         }
         if let Ok(mut slot) = self.reason.lock() {
             slot.get_or_insert(text);
@@ -87,6 +109,15 @@ impl DeviceHealth {
             return None;
         }
         self.reason.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Where and when the loss was first recorded, once it has been.
+    #[must_use]
+    pub fn notice(&self) -> Option<LossNotice> {
+        if !self.is_lost() {
+            return None;
+        }
+        self.notice.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -386,6 +417,28 @@ mod tests {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
         };
         assert!(try_create_buffer_init(&device, &small).is_ok());
+    }
+
+    /// The first loss names the thread that recorded it and when; a later one changes nothing.
+    #[test]
+    fn a_loss_records_its_thread_and_time_once() {
+        let health = Arc::new(DeviceHealth::default());
+        assert_eq!(health.notice(), None);
+        let before = Instant::now();
+        let recorder = Arc::clone(&health);
+        std::thread::Builder::new()
+            .name("loss recorder".to_owned())
+            .spawn(move || recorder.mark_lost(wgpu::DeviceLostReason::Unknown, "Device is lost"))
+            .unwrap()
+            .join()
+            .unwrap();
+        let notice = health.notice().expect("recorded");
+        assert_eq!(notice.thread, "loss recorder");
+        assert!(notice.at >= before && notice.at <= Instant::now());
+        assert_eq!(health.reason().as_deref(), Some("Device is lost"));
+        health.mark_lost(wgpu::DeviceLostReason::Destroyed, "");
+        assert_eq!(health.notice(), Some(notice), "the first loss is kept");
+        assert_eq!(health.reason().as_deref(), Some("Device is lost"));
     }
 
     #[test]

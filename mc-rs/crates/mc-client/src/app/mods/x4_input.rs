@@ -40,10 +40,11 @@
 //! # Cost
 //!
 //! In game, one tick costs a few `bool` and enum compares (plus one settings-generation compare
-//! on the tick after a screen closed); "Using items stops mining" reads its settings only on a
-//! use press during a dig or a use begun over a resumed dig. Per frame, the outline asks for the
-//! adventure option (one generation compare) and, only when the player lacks `allowEdit`, reads
-//! the held item's NBT lists.
+//! on the tick after a screen closed, and one binding lookup while attack is held, for how long
+//! it has been); "Using items stops mining" reads its settings only on a use press during a dig
+//! or a use begun over a resumed dig. Per frame, the outline asks for the adventure option (one
+//! generation compare) and, only when the player lacks `allowEdit`, reads the held item's NBT
+//! lists.
 
 use mc_render::input::keys;
 use mc_render::{InputState, KeyBindings};
@@ -56,12 +57,16 @@ const ADVENTURE_OUTLINE: &str = "adventure_outline";
 /// 1.7 Animations and its "Using items stops mining" option, which replaced Modern Keybinds' `eat_stops_mining`.
 const OLD_ANIMATIONS: &str = "old_animations";
 const USE_STOPS_MINING: &str = "use_stops_mining";
-/// The ticks a dig must have damaged its block (attack held for
-/// 150 ms) before a use press may end it. Mining is a held button; a PvP click that lands on a
-/// block starts a dig too, but one released within a tick or two. Block-hitting near blocks
-/// therefore stays exactly vanilla (the press is dropped, as every 1.8.9 client does). A use
-/// held from the start of a dig still takes over three ticks later, through vanilla's
-/// held-button repeat.
+/// The ticks (150 ms) attack must have been held since its last
+/// press, or the dig must have damaged its block, before a use press may end the dig. Mining is
+/// a held button; a PvP click that lands on a block starts a dig too, but one released within a
+/// tick or two. Block-hitting near blocks therefore stays exactly vanilla (the press is dropped,
+/// as every 1.8.9 client does). A use held from the start of a dig still takes over three ticks
+/// later, through vanilla's held-button repeat.
+///
+/// The button's own time counts, not only the dig's: under a held button a dig starts again
+/// from zero on the next block, after a hotbar switch, and when the option presses attack again
+/// after a use, and a use pressed then is still a miner's.
 const USE_STOPS_MINING_MIN_DIG_TICKS: u32 = 3;
 
 /// "Using items stops mining" letting go of attack for the player.
@@ -116,6 +121,9 @@ pub(crate) struct X4State {
     let_go: LetGo,
     /// Attack was held in game when this tick's clicks began.
     attack_held: bool,
+    /// Ticks attack has been held in game since its last press: `0` on the press's own tick
+    /// (as a fresh dig's damage ticks) and while it is up.
+    attack_hold_ticks: u32,
     /// Use presses [`LetGo::Replay`] ran.
     #[cfg(test)]
     replays: u32,
@@ -292,11 +300,11 @@ impl Client {
     /// where vanilla's `if (!playerController.getIsHittingBlock())` drops the click; the click is
     /// dropped either way, and arms no delay.
     ///
-    /// When 1.7 Animations and the option are on, attack is held, the dig has run for
-    /// [`USE_STOPS_MINING_MIN_DIG_TICKS`] ticks (a held button, not a PvP click), and the press
-    /// would really start a use ([`Self::x4_use_would_start`]), the option lets go of attack for
-    /// the player ([`LetGo::HeldBack`]): this tick's `sendClickBlockToController` reads the button
-    /// as released and cancels the dig as vanilla's `resetBlockRemoving` does (C07
+    /// When 1.7 Animations and the option are on, attack is held, the button has been held or the
+    /// dig has run for [`USE_STOPS_MINING_MIN_DIG_TICKS`] ticks (a held button, not a PvP click),
+    /// and the press would really start a use ([`Self::x4_use_would_start`]), the option lets go
+    /// of attack for the player ([`LetGo::HeldBack`]): this tick's `sendClickBlockToController`
+    /// reads the button as released and cancels the dig as vanilla's `resetBlockRemoving` does (C07
     /// `ABORT_DESTROY_BLOCK` at `currentBlock` facing down, the crack cleared). The next tick's
     /// click finds no dig and goes through: vanilla's held-button repeat (`rightClickDelayTimer`
     /// is still 0), or [`LetGo::Replay`] for a press whose button is already up. Anything else
@@ -305,7 +313,8 @@ impl Client {
         if self.x4.let_go != LetGo::Off
             || !self.x4.attack_held
             || !self.x4_use_stops_mining_on()
-            || self.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS
+            || (self.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS
+                && self.x4.attack_hold_ticks < USE_STOPS_MINING_MIN_DIG_TICKS)
             || !self.x4_use_would_start()
         {
             return;
@@ -359,7 +368,8 @@ impl Client {
     /// `isUsingItem()` fork: moves [`LetGo`] on by one tick. `attack_held` and `use_held`: the
     /// bindings are down in game. A wait ends with a real `clickMouse` once the use is over,
     /// attack is still held and the crosshair is on a block: the press the player would make,
-    /// and never an attack on an entity. One comparison while nothing is held back.
+    /// and never an attack on an entity. While nothing is held back: the hold count, with one
+    /// binding lookup while attack is down.
     pub(crate) fn x4_let_go_before_clicks(
         &mut self,
         attack_held: bool,
@@ -368,6 +378,18 @@ impl Client {
     ) {
         use crate::app::interact::HitResult;
         self.x4.attack_held = attack_held;
+        // A press of attack since the last tick: the player's own `clickMouse` comes next. Only
+        // looked up while the button is down; up, every test below reads the same either way.
+        let attack_pressed = attack_held
+            && keys
+                .get(keys::ATTACK)
+                .is_some_and(|binding| binding.pending_presses() > 0);
+        // How long the button has been down since its last press (`x4_use_stops_mining`).
+        self.x4.attack_hold_ticks = if attack_held && !attack_pressed {
+            self.x4.attack_hold_ticks.saturating_add(1)
+        } else {
+            0
+        };
         let state = self.x4.let_go;
         if state == LetGo::Off {
             return;
@@ -380,10 +402,6 @@ impl Client {
             return;
         }
         let using = self.controller.is_using_item();
-        // A press of attack since the last tick: the player's own `clickMouse` comes next.
-        let attack_pressed = keys
-            .get(keys::ATTACK)
-            .is_some_and(|binding| binding.pending_presses() > 0);
         let next = match state {
             LetGo::HeldBack { .. } if attack_held && attack_pressed && !using => LetGo::Off,
             LetGo::HeldBack { press } => LetGo::Replay { press },
@@ -2423,6 +2441,153 @@ mod tests {
         let blocks = tick(&mut client, &mut keys, &mut to_net);
         assert_eq!(placements(&blocks), (1, 1), "{blocks:?}");
         assert!(client.controller.is_using_item());
+    }
+
+    // ---- A dig started again under a held attack button --------------------------------------
+
+    /// Dirt next to [`DIRT`], east of it.
+    const NEXT: mc_math::BlockPos = mc_math::BlockPos::new(1, 63, 0);
+
+    /// A mining client (see [`mining_client`]) with the option at its default, attack pressed
+    /// and held until the dig on [`DIRT`] is a held one.
+    fn mining_held(
+        held: mc_protocol::ItemStack,
+        food: i32,
+    ) -> Option<(Client, KeyBindings, ToNet, tempfile::TempDir)> {
+        let (mut client, dir, mut to_net, _to_game) = mining_client(held, food)?;
+        use_stops_mining(&mut client, None);
+        let mut keys = client.settings.keys.clone();
+        keys.set_state(Input::MOUSE_LEFT, true);
+        for _ in 0..=USE_STOPS_MINING_MIN_DIG_TICKS {
+            let _ = tick(&mut client, &mut keys, &mut to_net);
+        }
+        assert_eq!(client.controller.hitting_block(), Some(DIRT));
+        assert!(client.controller.dig_ticks() >= USE_STOPS_MINING_MIN_DIG_TICKS);
+        let _ = drained(&mut to_net);
+        Some((client, keys, to_net, dir))
+    }
+
+    /// The use tick of a dig that is young while attack has been held for long: the ABORT
+    /// alone, at `pos`, and the crack gone; the next tick the use starts with both C08s.
+    fn assert_lets_go(
+        client: &mut Client,
+        keys: &mut KeyBindings,
+        to_net: &mut ToNet,
+        pos: mc_math::BlockPos,
+        what: &str,
+    ) {
+        keys.set_state(Input::MOUSE_RIGHT, true);
+        let used = tick(client, keys, to_net);
+        assert_eq!(used.len(), 1, "{what}: the ABORT alone, {used:?}");
+        assert_eq!(
+            digging(PlayerDiggingStatus::AbortDestroyBlock, &used),
+            [pos],
+            "{what}: {used:?}"
+        );
+        assert_eq!(client.controller.hitting_block(), None, "{what}");
+        assert!(
+            !client.damaged_blocks.contains_key(&1),
+            "{what}: crack gone"
+        );
+        let eats = tick(client, keys, to_net);
+        assert_eq!(placements_anywhere(&eats), (1, 1), "{what}: {eats:?}");
+        assert!(client.controller.is_using_item(), "{what}: eating");
+    }
+
+    /// The option presses attack again when a use is over, and that dig is young; the button has
+    /// been down all along, so a use pressed on the dig's next tick ends it at once, as on any
+    /// held dig. (It used to count the dig's own ticks: such a press was dropped and the block
+    /// went on breaking.)
+    #[test]
+    fn a_use_just_after_the_option_presses_attack_again_stops_mining() {
+        let Some((mut client, mut keys, mut to_net, used, _dir)) =
+            mine_then_use(stack(364, 0), 15, None)
+        else {
+            return;
+        };
+        assert_eq!(
+            digging(PlayerDiggingStatus::AbortDestroyBlock, &used),
+            [DIRT]
+        );
+        let eats = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(placements(&eats), (1, 1), "{eats:?}");
+        keys.set_state(Input::MOUSE_RIGHT, false);
+        let released = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(released.len(), 1, "RELEASE_USE_ITEM alone: {released:?}");
+        let pressed = tick(&mut client, &mut keys, &mut to_net);
+        assert_fresh_press(&client, &pressed, "after the meal");
+        assert!(client.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS);
+        assert_lets_go(&mut client, &mut keys, &mut to_net, DIRT, "after the meal");
+    }
+
+    /// A hotbar switch with attack held starts the dig again (vanilla's `onPlayerDamageBlock`
+    /// sees another item: ABORT, START), but the button stayed down: a use pressed on the next
+    /// tick ends the dig at once.
+    #[test]
+    fn a_use_just_after_a_hotbar_switch_stops_mining() {
+        // A diamond pickaxe selected, steak in the second slot.
+        let Some((mut client, mut keys, mut to_net, _dir)) = mining_held(stack(278, 0), 15) else {
+            return;
+        };
+        client.player_container.set_slot_contents(
+            super::super::super::HOTBAR_SLOT_OFFSET + 1,
+            Some(stack(364, 0)),
+        );
+        client.refresh_hotbar();
+        keys.set_state(Input::Key(KeyCode::Digit2), true);
+        let switched = tick(&mut client, &mut keys, &mut to_net);
+        keys.set_state(Input::Key(KeyCode::Digit2), false);
+        assert_eq!(client.held_slot(), 1);
+        assert_eq!(
+            digging(PlayerDiggingStatus::StartDestroyBlock, &switched),
+            [DIRT],
+            "the dig starts again with the steak: {switched:?}"
+        );
+        assert!(client.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS);
+        assert_lets_go(&mut client, &mut keys, &mut to_net, DIRT, "after a switch");
+    }
+
+    /// Attack held while the crosshair moves on to the next block: vanilla starts the dig again
+    /// there (ABORT, START), and the button stayed down: a use pressed on the next tick ends the
+    /// new dig at once.
+    #[test]
+    fn a_use_just_after_the_crosshair_moves_to_the_next_block_stops_mining() {
+        let Some((mut client, mut keys, mut to_net, _dir)) = mining_held(stack(364, 0), 15) else {
+            return;
+        };
+        client
+            .session
+            .as_mut()
+            .expect("session")
+            .state_mut()
+            .world
+            .set_block(NEXT, block("dirt"));
+        // From the eye (0.5, 65.62, 0.5) east and down to the middle of NEXT's top face.
+        client
+            .session
+            .as_mut()
+            .expect("session")
+            .face_local_player(-90.0, 1.62_f32.atan2(1.0).to_degrees());
+        let moved = tick(&mut client, &mut keys, &mut to_net);
+        assert_eq!(
+            digging(PlayerDiggingStatus::AbortDestroyBlock, &moved),
+            [DIRT],
+            "{moved:?}"
+        );
+        assert_eq!(
+            digging(PlayerDiggingStatus::StartDestroyBlock, &moved),
+            [NEXT],
+            "{moved:?}"
+        );
+        assert_eq!(client.controller.hitting_block(), Some(NEXT));
+        assert!(client.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS);
+        assert_lets_go(
+            &mut client,
+            &mut keys,
+            &mut to_net,
+            NEXT,
+            "on the next block",
+        );
     }
 
     /// Like [`placements`], for a right-click at any block: `(untargeted, targeted)`.

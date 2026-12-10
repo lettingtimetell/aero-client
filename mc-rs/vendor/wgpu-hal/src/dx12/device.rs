@@ -424,13 +424,23 @@ impl super::Device {
             key.shader_model.to_str()
         );
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
+        // Aero Client patch (shader cache on disk): what an earlier start compiled is loaded.
+        let compiled_shader = super::shader_disk_cache::compile_or_load(
+            || self.compiler_container.cache_tag(self),
             &full_stage,
+            &key.entry_point,
+            source_name,
+            &key.source,
+            || {
+                self.compiler_container.compile(
+                    self,
+                    &key.source,
+                    source_name,
+                    &key.entry_point,
+                    stage_bit,
+                    &full_stage,
+                )
+            },
         )?;
 
         {

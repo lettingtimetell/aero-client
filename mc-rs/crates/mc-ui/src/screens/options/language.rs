@@ -178,6 +178,8 @@ impl LanguageScreen {
     ) {
         draw_world_background(d, ctx.width, ctx.height, self.in_world);
         self.list.size = self.languages.len();
+        // Over a running game the rows scroll over the world instead of over dirt.
+        self.list.see_through = self.in_world;
         self.list.draw_background(d);
         for index in self.list.visible_slots() {
             let r = self.list.slot_rect(index);
@@ -433,5 +435,10 @@ mod tests {
             Some(&UiTexture::Solid),
             "a hard-coded dirt call starts with the options-background texture"
         );
+        // Nor does the list put dirt behind its rows, or bands over them, over the world.
+        use crate::widget::test_support::dirt_batches;
+        assert_eq!(dirt_batches(&world_draw), 0);
+        assert_eq!(world_draw.clip_y(), None, "the list's cut ends with it");
+        assert!(dirt_batches(&dirt_draw) > 0);
     }
 }

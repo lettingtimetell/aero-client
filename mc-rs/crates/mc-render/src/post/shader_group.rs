@@ -22,7 +22,8 @@
 //! for the JSON subset these files use (objects, arrays, strings with `\"`/`\\`/`\/`/`\n`-style
 //! escapes, numbers, `true`/`false`/`null`) — general enough for any file in
 //! `assets/minecraft/shaders/**`, not a full RFC 8259 implementation (no `\uXXXX` escapes, no
-//! exponent-form edge cases beyond what `f64::from_str` accepts).
+//! exponent-form edge cases beyond what `f64::from_str` accepts). Text it refuses is read again by
+//! `mc_assets::pack_json` the way vanilla's lenient Gson reads it, written out as strict JSON.
 
 use std::fmt;
 
@@ -714,9 +715,22 @@ fn utf8_len(first_byte: u8) -> usize {
 impl Json {
     /// Parse a complete JSON document.
     ///
+    /// Vanilla reads shader and program files with lenient Gson (`JsonParser.parse` of the
+    /// text), so text this parser refuses is read again the way Gson reads it: a byte order
+    /// mark, comments, unquoted names and the rest (see `mc_assets::pack_json`).
+    ///
     /// # Errors
-    /// [`JsonError`] if the text is not well-formed JSON.
+    /// [`JsonError`] if neither reads the text; the error is this parser's.
     pub fn parse(text: &str) -> Result<Json, JsonError> {
+        Self::parse_strict(text).or_else(|error| {
+            match mc_assets::pack_json::to_strict_json(text.as_bytes()) {
+                Some(strict) => Self::parse_strict(&strict).map_err(|_| error),
+                None => Err(error),
+            }
+        })
+    }
+
+    fn parse_strict(text: &str) -> Result<Json, JsonError> {
         let mut p = Parser::new(text);
         let value = p.parse_value()?;
         p.skip_ws();
@@ -1781,6 +1795,28 @@ mod tests {
             }
             other => panic!("expected a sized target, got {other:?}"),
         }
+    }
+
+    /// Vanilla reads post shader and program files with lenient Gson, so a pack's hand-edited
+    /// file with a UTF-8 byte order mark, CRLF line ends, comments and unquoted names loads.
+    #[test]
+    fn shader_and_program_files_read_lenient_json() {
+        let group = ShaderGroupSpec::parse(
+            "\u{feff}{\r\n  // one pass\r\n  targets: ['swap'],\r\n  passes: [{name: 'blit', intarget: 'minecraft:main', outtarget: 'swap'}]\r\n}\r\n",
+        )
+        .expect("vanilla reads it");
+        assert_eq!(group.targets[0].name(), "swap");
+        assert_eq!(group.passes[0].intarget, MAIN_TARGET);
+        assert_eq!(group.passes[0].outtarget, "swap");
+
+        let program = ProgramSpec::parse(
+            "\u{feff}{vertex: 'sobel', fragment: 'blur', /* one sampler */ samplers: [{name: 'DiffuseSampler'}],\r\n\
+             uniforms: [{name: 'Radius', type: 'float', count: 1, values: [5.0]}]}",
+        )
+        .expect("vanilla reads it");
+        assert_eq!(program.vertex.as_deref(), Some("sobel"));
+        assert_eq!(program.samplers[0].name, "DiffuseSampler");
+        assert_eq!(program.uniforms[0].values, vec![5.0]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Controls, the client half: Toggle Sprint, Zoom, Dynamic FOV, Raw Mouse Input,
-//! Borderless Fullscreen and No Hurt Cam.
+//! Controls, the client half: Toggle Sprint, Zoom, Dynamic FOV, Raw Mouse Input, Aim
+//! Delay Fix, Borderless Fullscreen and No Hurt Cam.
 //!
 //! Every mod here works by changing one *input* to vanilla's own code path, never the path
 //! itself, so the packets and the physics stay vanilla's:
@@ -15,6 +15,11 @@
 //!   everything, as "No Dynamic FOV" at 0 % did.
 //! * `raw_input`: OFF reads the OS pointer instead of `WM_INPUT`
 //!   (`InputState::set_os_pointer_look`).
+//! * `aim_delay_fix` (on by default): in 1.8.9 mode the local player's click pick and block
+//!   outline aim with the yaw the camera shows (`Entity.getLook`)
+//!   instead of last tick's head yaw (`EntityLivingBase.getLook`): Read by
+//!   `update_hit_result` and `update_render_hit_result`. Packets go out when and in the order
+//!   vanilla sends them; only what a click hits can differ.
 //! * `borderless_fullscreen`: OFF asks the shell for an exclusive video mode
 //!   (`ShellApp::wants_exclusive_fullscreen`).
 //! * `no_hurt_cam`: the hurt roll is scaled (world camera and held item).
@@ -45,11 +50,13 @@ use mc_render::{InputState, KeyBindings};
 use mc_ui::modhud::elements::toggle_sprint::SprintStatus;
 
 use super::super::{Client, Ui};
+use crate::session::LocalAimYaw;
 
 const TOGGLE_SPRINT: &str = "toggle_sprint";
 const ZOOM: &str = "zoom";
 const DYNAMIC_FOV: &str = "dynamic_fov";
 const RAW_INPUT: &str = "raw_input";
+const AIM_DELAY_FIX: &str = "aim_delay_fix";
 const BORDERLESS_FULLSCREEN: &str = "borderless_fullscreen";
 const NO_HURT_CAM: &str = "no_hurt_cam";
 const VIEW_BOBBING: &str = "view_bobbing";
@@ -79,8 +86,12 @@ pub(crate) struct M3State {
     /// Dynamic FOV's per-source sliders (`nw_dynamic_fov`), while one of them is not
     /// at 100 % and the mod is on.
     pub(crate) fov_sources: Option<super::nw_dynamic_fov::FovSources>,
-    /// Raw Mouse Input is on (the default, and what mc-rs always did).
+    /// Raw Mouse Input is on: look reads the device counts. Off by default, vanilla's path
+    /// through the OS pointer (`InputState::set_os_pointer_look`).
     pub(crate) raw_input: bool,
+    /// Aim Delay Fix is on (the default): the local player's picks aim with
+    /// the yaw the camera shows, not last tick's head yaw ([`Client::m3_local_aim_yaw`]).
+    pub(crate) aim_with_camera_yaw: bool,
     /// Borderless Fullscreen is **off**: F11 asks the shell for an exclusive video mode.
     pub(crate) exclusive_fullscreen: bool,
     /// No Hurt Cam's roll scale (`intensity / 100`), while the mod is on.
@@ -99,7 +110,8 @@ impl M3State {
             zoom: Zoom::default(),
             fov: None,
             fov_sources: None,
-            raw_input: true,
+            raw_input: false,
+            aim_with_camera_yaw: true,
             exclusive_fullscreen: false,
             hurt_cam: None,
             view_bob: None,
@@ -120,6 +132,7 @@ impl M3State {
         self.fov = StaticFov::from_settings(settings);
         self.fov_sources = super::nw_dynamic_fov::FovSources::from_settings(settings);
         self.raw_input = settings.enabled(RAW_INPUT);
+        self.aim_with_camera_yaw = settings.enabled(AIM_DELAY_FIX);
         self.exclusive_fullscreen = !settings.enabled(BORDERLESS_FULLSCREEN);
         self.hurt_cam = settings
             .enabled(NO_HURT_CAM)
@@ -601,6 +614,19 @@ impl Client {
         input.set_os_pointer_look(!self.m3.raw_input);
     }
 
+    /// The yaw the local player's click pick and block outline aim with in
+    /// 1.8.9 mode. Aim Delay Fix on: the camera's (`Entity.getLook`'s `rotationYaw`); off:
+    /// vanilla's last-tick head yaw (`EntityLivingBase.getLook`'s `rotationYawHead`). One `u64`
+    /// compare.
+    pub(crate) fn m3_local_aim_yaw(&mut self) -> LocalAimYaw {
+        self.m3.sync(&self.mods.settings);
+        if self.m3.aim_with_camera_yaw {
+            LocalAimYaw::Camera
+        } else {
+            LocalAimYaw::Head
+        }
+    }
+
     /// The tick's movement input with Toggle Sprint's keys held.
     pub(crate) fn toggle_sprint_input(&mut self, input: MoveInput) -> MoveInput {
         self.m3.sync(&self.mods.settings);
@@ -790,8 +816,12 @@ mod tests {
     fn defaults_are_todays_behaviour() {
         let state = M3State::new(&ModSettings::new());
         assert!(
-            state.raw_input,
-            "raw input is on by default: the WM_INPUT path"
+            !state.raw_input,
+            "raw input is off by default: vanilla's path through the OS pointer"
+        );
+        assert!(
+            state.aim_with_camera_yaw,
+            "Aim Delay Fix is on by default: picks aim with the camera's yaw"
         );
         assert!(
             !state.exclusive_fullscreen,
@@ -806,14 +836,17 @@ mod tests {
     fn sync_is_generation_gated_and_reads_every_mod() {
         let mut settings = ModSettings::new();
         let mut state = M3State::new(&settings);
-        settings.set_enabled(RAW_INPUT, false);
+        // Every switch away from its default.
+        settings.set_enabled(RAW_INPUT, true);
+        settings.set_enabled(AIM_DELAY_FIX, false);
         settings.set_enabled(BORDERLESS_FULLSCREEN, false);
         settings.set_enabled(DYNAMIC_FOV, true);
         settings.set_f32(DYNAMIC_FOV, "strength", 25.0);
         settings.set_enabled(NO_HURT_CAM, true);
         settings.set_f32(NO_HURT_CAM, "intensity", 40.0);
         state.sync(&settings);
-        assert!(!state.raw_input);
+        assert!(state.raw_input);
+        assert!(!state.aim_with_camera_yaw);
         assert!(state.exclusive_fullscreen);
         assert_eq!(
             state.fov,
@@ -824,9 +857,9 @@ mod tests {
         );
         assert_eq!(state.hurt_cam, Some(0.4));
         // Same generation: a stale field is not re-read.
-        state.raw_input = true;
+        state.raw_input = false;
         state.sync(&settings);
-        assert!(state.raw_input, "no re-read without a generation change");
+        assert!(!state.raw_input, "no re-read without a generation change");
     }
 
     #[test]
@@ -1220,7 +1253,10 @@ mod tests {
         let mut input = InputState::new();
         client.m3_shell_frame(&mut input, &bindings, 0.004);
         let unzoomed = client.fov_modifier(mc_math::DVec3::ZERO, 0.0);
-        assert!(!input.os_pointer_look(), "raw input on by default");
+        assert!(
+            input.os_pointer_look(),
+            "raw input off by default: the OS pointer"
+        );
         assert!(!mc_render::ShellApp::wants_exclusive_fullscreen(&client));
 
         client.mods.settings.set_enabled(ZOOM, true);
@@ -1260,14 +1296,123 @@ mod tests {
             "control: unzoomed, the wheel scrolls"
         );
 
-        client.mods.settings.set_enabled(RAW_INPUT, false);
+        client.mods.settings.set_enabled(RAW_INPUT, true);
         client
             .mods
             .settings
             .set_enabled(BORDERLESS_FULLSCREEN, false);
         client.m3_shell_frame(&mut input, &bindings, 0.004);
-        assert!(input.os_pointer_look());
+        assert!(!input.os_pointer_look(), "raw input on: the device counts");
         assert!(mc_render::ShellApp::wants_exclusive_fullscreen(&client));
+    }
+
+    /// Raw Mouse Input is off by default, so the client asks the shell for the OS-pointer look
+    /// every frame. Wayland lets no program move the pointer, which that look needs: the shell
+    /// marks it unavailable when the window opens (`WindowSystem::moves_pointer`), and the look
+    /// stays on the device counts there, as it always did. Elsewhere the default is vanilla's
+    /// path: the pointer's movement, not the device counts.
+    #[test]
+    fn with_raw_input_off_by_default_wayland_keeps_the_device_counts() {
+        use mc_render::WindowSystem;
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        assert!(!client.mods.settings.enabled(RAW_INPUT), "a first start");
+        client.ui = Ui::InGame;
+        let bindings = KeyBindings::vanilla();
+        for system in [
+            WindowSystem::Windows,
+            WindowSystem::X11,
+            WindowSystem::MacOs,
+            WindowSystem::Wayland,
+        ] {
+            let mut input = InputState::new();
+            // What the shell does when the window opens.
+            input.set_os_pointer_look_available(system.moves_pointer());
+            input.request_cursor(mc_render::CursorMode::Grabbed);
+            for frame in 0..3 {
+                client.m3_shell_frame(&mut input, &bindings, 0.004);
+                // The mouse moved; the pointer did not.
+                input.on_raw_motion(6.0, -4.0);
+                assert!(!input.poll_pointer(None), "{system:?} {frame}: no warp");
+                let look = input.take_mouse_delta();
+                if system == WindowSystem::Wayland {
+                    assert!(!input.os_pointer_look(), "{system:?} {frame}");
+                    assert_eq!(look, (6, -4), "{system:?} {frame}: the device counts");
+                } else {
+                    assert!(input.os_pointer_look(), "{system:?} {frame}");
+                    assert_eq!(look, (0, 0), "{system:?} {frame}: the pointer's movement");
+                }
+            }
+        }
+    }
+
+    /// A saved settings file keeps its Raw Mouse Input switch through the client's own loader:
+    /// on stays on (the device counts), off stays off, and a first start (no file) is off.
+    #[test]
+    fn a_saved_raw_input_switch_is_kept_and_a_first_start_is_off() {
+        let raw_input_after_load = |saved: Option<bool>| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            if let Some(saved) = saved {
+                let mut settings = ModSettings::new();
+                settings.set_enabled(RAW_INPUT, saved);
+                settings
+                    .save(&dir.path().join(mc_mods::SETTINGS_FILE_NAME))
+                    .expect("save");
+            }
+            let runtime = super::super::ModRuntime::load(dir.path());
+            M3State::new(&runtime.settings).raw_input
+        };
+        assert!(!raw_input_after_load(None), "no file: off");
+        assert!(raw_input_after_load(Some(true)), "saved on: on");
+        assert!(!raw_input_after_load(Some(false)), "saved off: off");
+    }
+
+    /// Aim Delay Fix through the client's own loader and hook: a first start, and a settings file
+    /// an earlier build wrote (it has no entry for the mod), aim with the camera's yaw; a saved
+    /// off aims with vanilla's head yaw, a saved on with the camera's.
+    #[test]
+    fn a_saved_aim_delay_fix_switch_is_kept_and_a_first_start_is_on() {
+        let aim_after_load = |file: Option<String>| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            if let Some(file) = file {
+                std::fs::write(dir.path().join(mc_mods::SETTINGS_FILE_NAME), file)
+                    .expect("write the settings file");
+            }
+            let runtime = super::super::ModRuntime::load(dir.path());
+            M3State::new(&runtime.settings).aim_with_camera_yaw
+        };
+        let saved = |on: bool| {
+            let mut settings = ModSettings::new();
+            settings.set_enabled(AIM_DELAY_FIX, on);
+            Some(settings.to_json_string())
+        };
+        assert!(aim_after_load(None), "no file: on");
+        assert!(
+            aim_after_load(Some(
+                r#"{"format":1,"mods":{"raw_input":{"enabled":true}}}"#.to_owned()
+            )),
+            "an earlier build's file, without the entry: on"
+        );
+        assert!(!aim_after_load(saved(false)), "saved off: off");
+        assert!(aim_after_load(saved(true)), "saved on: on");
+    }
+
+    /// Follows the switch at once, with no frame in between.
+    #[test]
+    fn the_aim_hook_follows_the_switch() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        assert_eq!(
+            client.m3_local_aim_yaw(),
+            LocalAimYaw::Camera,
+            "on by default"
+        );
+        client.mods.settings.set_enabled(AIM_DELAY_FIX, false);
+        assert_eq!(client.m3_local_aim_yaw(), LocalAimYaw::Head);
+        client.mods.settings.set_enabled(AIM_DELAY_FIX, true);
+        assert_eq!(client.m3_local_aim_yaw(), LocalAimYaw::Camera);
     }
 
     /// The held item is hidden while zoomed unless "Show held item" is on, through the live

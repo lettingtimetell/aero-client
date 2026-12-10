@@ -365,6 +365,16 @@ impl Checkpoints {
         after.checked_sub(1)
     }
 
+    /// The tick a seek to `target_ticks` could start from through a
+    /// checkpoint (see [`Self::best_for`]), if any.
+    pub(crate) fn start_ticks_for(&self, target_ticks: u64) -> Option<u64> {
+        if !enabled() {
+            return None;
+        }
+        self.best_for(target_ticks)
+            .map(|index| self.list[index].applied_ticks)
+    }
+
     /// Whether a capture is due after a tick record at `time`, and none sits close by already
     /// (a pass over ground an earlier pass covered keeps the earlier checkpoints).
     fn due(&mut self, time: ReplayTime) -> bool {
@@ -446,13 +456,18 @@ struct Restored {
 
 impl Client {
     /// Right after `tw_rb_advance_to` re-ran the tick record at `tick_time`: take a checkpoint
-    /// when one is due.
+    /// when one is due. Never from a world a saved state built: a
+    /// checkpoint is exact, and a restore makes the world exact again.
     pub(crate) fn tw_rc_after_tick(&mut self, tick_time: ReplayTime) {
         let due = self
             .tw_play
             .playback
             .as_deref_mut()
-            .is_some_and(|playback| !playback.packets_pending && playback.rc.due(tick_time));
+            .is_some_and(|playback| {
+                !playback.packets_pending
+                    && !playback.saved.approximate
+                    && playback.rc.due(tick_time)
+            });
         if due {
             self.tw_rc_capture(tick_time);
         }
@@ -590,6 +605,8 @@ impl Client {
             playback.last_keys = restored.last_keys;
             playback.keys = restored.keys;
             playback.gui = restored.gui;
+            // A checkpoint is exact: so is the world from it.
+            playback.saved.approximate = false;
         }
         let generation = mc_assets::model::installed_generation();
         let animator_fits = restored.sim.atlas_animation_generation == generation;
@@ -615,6 +632,9 @@ impl Client {
         self.tw_rc_forget_drawn_frames();
         self.particles.set_density(density);
         self.particles.set_physics(physics);
+        // So does the particles mod's per-group table: the copy holds the one from when it was
+        // taken, and the next sync installs today's.
+        self.m6_invalidate();
         self.session = Some(restored.session);
         // Every chunk column was meshed for the world just torn down: mesh the restored one.
         if let Some(session) = self.session.as_mut() {
@@ -929,6 +949,61 @@ mod tests {
         assert!(
             terrain.section_reached_by_walk(beyond),
             "the control walk should see through absent columns"
+        );
+    }
+
+    /// A restore installs the checkpoint's copy of the particle system, which holds the
+    /// particles mod's per-group table from when it was taken. The mod's sync saw no settings
+    /// change and left that table in place, so a group switched off since then showed again
+    /// after a seek back. The restore has the next sync read the settings again.
+    #[test]
+    fn a_restore_keeps_the_particles_mods_current_table() {
+        use mc_render::particle::tuning::ParticleGroup;
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let hides_rain = |client: &Client| {
+            client
+                .particles
+                .tuning()
+                .is_some_and(|tuning| tuning.hides(ParticleGroup::Rain))
+        };
+        client.mods.settings.set_enabled("particles", true);
+        client.m6_sync();
+        let session = Session::new(
+            crate::net::NetHandle::driven(),
+            crate::session::JoinSettings::default(),
+        );
+        let copy = session
+            .rc_try_clone(&component_cloner())
+            .expect("the session copies");
+        client.session = Some(session);
+        // The checkpoint, taken while rain shows.
+        let restored = Restored {
+            time: 0,
+            cursor: 0,
+            applied_ticks: 0,
+            last_keys: None,
+            keys: KeyBindings::default(),
+            gui: super::super::gui::GuiPlayback::default(),
+            session: copy,
+            sim: ClientSim::capture(&client),
+            render: None,
+            capes: client.appearance.cape_snapshot(),
+        };
+        assert!(!hides_rain(&client));
+        // Rain switched off after it.
+        client
+            .mods
+            .settings
+            .set_text("particles", "table", "rain=0/100");
+        client.m6_sync();
+        assert!(hides_rain(&client));
+        client.tw_rc_install(restored);
+        client.m6_sync();
+        assert!(
+            hides_rain(&client),
+            "the restored copy kept the table from before rain was switched off"
         );
     }
 }

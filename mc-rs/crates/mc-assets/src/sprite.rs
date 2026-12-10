@@ -174,7 +174,7 @@ pub fn parse_texture_metadata(
     let Some(bytes) = metadata else {
         return Ok(TextureMetadata::default());
     };
-    let root: Value = serde_json::from_slice(bytes)
+    let root: Value = crate::pack_json::parse(bytes)
         .map_err(|e| AssetError::json(format!("{location}.png.mcmeta"), e))?;
     let Some(root) = root.as_object() else {
         return Err(AssetError::BadTextureMeta {
@@ -420,7 +420,7 @@ fn mcmeta_int_or(
 /// `interpolate` that `getBoolean` reads, and read a `null` time, width, height or section as
 /// absent where vanilla throws.
 fn parse_animation_metadata(bytes: &[u8]) -> Result<Option<AnimationSection>, String> {
-    let root: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let root: Value = crate::pack_json::parse(bytes).map_err(|error| error.to_string())?;
     let Value::Object(root) = root else {
         return Err("metadata is not a JSON object".to_owned());
     };
@@ -1242,6 +1242,36 @@ mod tests {
         let mut disabled = source;
         apply_anaglyph_rgba(&mut disabled, false);
         assert_eq!(disabled, source);
+    }
+
+    /// Texture `.mcmeta` with a UTF-8 byte order mark, CRLF line ends and a comment. Vanilla
+    /// reads these files in the platform charset; where that is UTF-8 it skips the mark, and
+    /// this reader always does.
+    #[test]
+    fn texture_and_animation_metadata_read_lenient_json() {
+        let location = ResourceLocation::minecraft("textures/entity/test");
+        let texture = b"\xEF\xBB\xBF{\r\n  // smooth\r\n  \"texture\": {\"blur\": true}\r\n}\r\n";
+        assert_eq!(
+            parse_texture_metadata(&location, Some(texture)).expect("lenient metadata"),
+            TextureMetadata {
+                blur: true,
+                ..TextureMetadata::default()
+            }
+        );
+        let animation = b"\xEF\xBB\xBF{animation: {frametime: 2, frames: [0, 1,]}}\r\n";
+        let section = parse_animation_metadata(animation)
+            .expect("lenient metadata")
+            .expect("an animation section");
+        assert_eq!(section.frametime, 2);
+        // Gson reads the trailing comma as a null element, which `parseAnimationFrame` skips.
+        assert_eq!(
+            section
+                .frames
+                .iter()
+                .map(|frame| frame.index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
     }
 
     #[test]

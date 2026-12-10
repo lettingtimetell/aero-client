@@ -13,7 +13,7 @@
 use mc_assets::Language;
 use mc_render::context::BackendOverride;
 use mc_render::settings::{
-    native_render_distance_max, GameSettings, FRAMERATE_UNLIMITED, MAX_FRAMERATE_LIMIT,
+    native_render_distance_max, GameSettings, ViewBobbing, FRAMERATE_UNLIMITED, MAX_FRAMERATE_LIMIT,
 };
 
 // Evenly spaced slider stops keep ordinary caps easy to select while extending to 2000.
@@ -116,7 +116,7 @@ pub enum OptionId {
     Saturation,
     /// `options.renderDistance`, in chunks.
     RenderDistance,
-    /// `options.viewBobbing`
+    /// `options.viewBobbing`: ON, OFF or Hand Only ([`ViewBobbing`]).
     ViewBobbing,
     /// `options.anaglyph`
     Anaglyph,
@@ -229,6 +229,9 @@ pub const GUI_SCALES: [&str; 4] = [
 /// ([`crate::widget::scaled`]), and this is the largest of them. English in every language: no
 /// language file has a word for it.
 pub const GUI_SCALE_EXTRA_LARGE: &str = "Extra Large";
+/// The label of View Bobbing's third state, [`ViewBobbing::HandOnly`], after vanilla's ON and
+/// OFF. English in every language, as [`GUI_SCALE_EXTRA_LARGE`].
+pub const VIEW_BOBBING_HAND_ONLY: &str = "Hand Only";
 /// Vanilla's `PARTICLES`.
 pub const PARTICLES: [&str; 3] = [
     "options.particles.all",
@@ -365,6 +368,9 @@ impl OptionId {
             O::RenderClouds | O::AmbientOcclusion | O::Particles | O::ChatVisibility => {
                 OptionKind::Cycle { count: 3 }
             }
+            O::ViewBobbing => OptionKind::Cycle {
+                count: ViewBobbing::ALL.len() as i32,
+            },
             O::Graphics => OptionKind::Cycle { count: 2 },
             O::GuiScale => OptionKind::Cycle { count: 4 },
             O::GraphicsApi => OptionKind::Cycle {
@@ -472,6 +478,10 @@ impl OptionId {
             O::Particles => s.particles,
             O::ChatVisibility => s.chat_visibility,
             O::Graphics => i32::from(s.fancy_graphics),
+            O::ViewBobbing => ViewBobbing::ALL
+                .iter()
+                .position(|mode| *mode == s.view_bobbing_mode())
+                .map_or(0, |index| index as i32),
             O::GraphicsApi => BackendOverride::ALL
                 .iter()
                 .position(|api| *api == s.graphics_api)
@@ -500,7 +510,12 @@ impl OptionId {
             O::ChatVisibility => s.chat_visibility = (s.chat_visibility + by).rem_euclid(3),
             O::Graphics => s.fancy_graphics = !s.fancy_graphics,
             O::InvertMouse => s.invert_mouse = !s.invert_mouse,
-            O::ViewBobbing => s.view_bobbing = !s.view_bobbing,
+            // java toggles `viewBobbing`; Hand Only joins the round after OFF.
+            O::ViewBobbing => {
+                let count = ViewBobbing::ALL.len() as i32;
+                let next = (self.cycle_value(s) + by).rem_euclid(count);
+                s.set_view_bobbing_mode(ViewBobbing::ALL[next as usize]);
+            }
             O::Anaglyph => s.anaglyph = !s.anaglyph,
             O::FboEnable => s.fbo_enable = !s.fbo_enable,
             O::ChatColor => s.chat_colors = !s.chat_colors,
@@ -719,6 +734,15 @@ impl OptionId {
             // The plain value; Video Settings adds what Auto picks and the recommendation
             // (`super::graphics_api::label`).
             OptionKind::Cycle { .. } if self == O::GraphicsApi => prefix + s.graphics_api.label(),
+            // Vanilla's own ON and OFF, then the Aero state.
+            OptionKind::Cycle { .. } if self == O::ViewBobbing => {
+                prefix
+                    + match s.view_bobbing_mode() {
+                        ViewBobbing::On => lang.tr("options.on"),
+                        ViewBobbing::Off => lang.tr("options.off"),
+                        ViewBobbing::HandOnly => VIEW_BOBBING_HAND_ONLY,
+                    }
+            }
             OptionKind::Cycle { .. } => {
                 let table: &[&str] = match self {
                     O::GuiScale => &GUI_SCALES,
@@ -911,6 +935,11 @@ mod tests {
             OptionId::ViewBobbing.display_string(&s, &l),
             "View Bobbing: OFF"
         );
+        s.view_bobbing_hand_only = true;
+        assert_eq!(
+            OptionId::ViewBobbing.display_string(&s, &l),
+            "View Bobbing: Hand Only"
+        );
 
         s.gui_scale = 2;
         assert_eq!(
@@ -1041,6 +1070,63 @@ mod tests {
         s.clouds = 0;
         OptionId::RenderClouds.cycle(&mut s, -1);
         assert_eq!(s.clouds, 2, "rem_euclid, not the truncating %");
+    }
+
+    /// View Bobbing cycles ON, OFF, Hand Only and round again (`mc_render::settings::ViewBobbing`):
+    /// the first press still turns vanilla's ON off. Backwards goes the other way, no press asks
+    /// for a relayout, and a language that translates ON and OFF does not translate Hand Only.
+    #[test]
+    fn view_bobbing_cycles_on_off_and_hand_only() {
+        use mc_render::settings::ViewBobbing;
+        let l = lang();
+        let mut s = GameSettings::default();
+        assert_eq!(OptionId::ViewBobbing.kind(), OptionKind::Cycle { count: 3 });
+        let mut shown = vec![(
+            s.view_bobbing_mode(),
+            OptionId::ViewBobbing.display_string(&s, &l),
+        )];
+        for _ in 0..3 {
+            assert!(!OptionId::ViewBobbing.cycle(&mut s, 1), "no relayout");
+            shown.push((
+                s.view_bobbing_mode(),
+                OptionId::ViewBobbing.display_string(&s, &l),
+            ));
+        }
+        let expected = [
+            (ViewBobbing::On, "View Bobbing: ON"),
+            (ViewBobbing::Off, "View Bobbing: OFF"),
+            (ViewBobbing::HandOnly, "View Bobbing: Hand Only"),
+            (ViewBobbing::On, "View Bobbing: ON"),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, t)| (*m, (*t).to_owned()))
+            .collect();
+        assert_eq!(shown, expected);
+
+        OptionId::ViewBobbing.cycle(&mut s, -1);
+        assert_eq!(s.view_bobbing_mode(), ViewBobbing::HandOnly, "backwards");
+        assert_eq!(
+            (s.view_bobbing, s.view_bobbing_hand_only),
+            (false, true),
+            "Hand Only is `bobView:false` plus the Aero key"
+        );
+        OptionId::ViewBobbing.cycle(&mut s, -1);
+        assert_eq!(s.view_bobbing_mode(), ViewBobbing::Off);
+        assert_eq!((s.view_bobbing, s.view_bobbing_hand_only), (false, false));
+
+        let mut german = lang();
+        german.insert("options.viewBobbing", "Gehbewegung");
+        german.insert("options.on", "AN");
+        german.insert("options.off", "AUS");
+        for (mode, label) in [
+            (ViewBobbing::On, "Gehbewegung: AN"),
+            (ViewBobbing::Off, "Gehbewegung: AUS"),
+            (ViewBobbing::HandOnly, "Gehbewegung: Hand Only"),
+        ] {
+            s.set_view_bobbing_mode(mode);
+            assert_eq!(OptionId::ViewBobbing.display_string(&s, &german), label);
+        }
     }
 
     #[test]

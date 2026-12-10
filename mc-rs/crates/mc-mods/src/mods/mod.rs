@@ -3,6 +3,8 @@
 
 // The Aero title screen.
 pub mod aero_title;
+// Clicks and the block outline aim where the crosshair points.
+pub mod aim_delay_fix;
 pub mod armor_status;
 pub mod auto_gg;
 // Bed Wars: the resources you carry, and the build limit.

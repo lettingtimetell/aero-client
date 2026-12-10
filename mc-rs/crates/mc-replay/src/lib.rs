@@ -49,6 +49,10 @@
 //!
 //! The part to show is [`ReplayMeta::window`]; what comes before its start is fast-applied.
 //!
+//! A recording written with [`Writer::create_with_states`] also holds **saved
+//! states** among its records: ordinary client records its [`StateSaver`] wrote, which a viewer
+//! can start a seek from (see `states`). A reader that does not know them skips them.
+//!
 //! A clip tagged [`STATE_TAG`] holds instead the **state at its start** (state
 //! prefix blocks at time 0, built by the client's [`SnapshotBuilder`]: the world, the entities,
 //! the player and the HUD as they were then), then only its own records (see `snapshot`).
@@ -74,6 +78,8 @@ pub mod mic;
 mod reader;
 // Clips that start from a saved state.
 mod snapshot;
+// Saved states in a recording, for fast seeks.
+mod states;
 // The viewer's records, packed in memory.
 mod store;
 pub mod voice_out;
@@ -95,6 +101,7 @@ pub use reader::{
 pub use snapshot::{
     cut_file_with, ClipStart, RecordSource, SnapshotBuilder, StateCut, STATE_FALLBACK, STATE_TAG,
 };
+pub use states::{StateSaver, MAX_PENDING_BYTES};
 pub use store::{BlockCache, RecordStore};
 pub use writer::{Finished, Finishing, Snapshot, Writer, WriterOptions, WriterStats};
 

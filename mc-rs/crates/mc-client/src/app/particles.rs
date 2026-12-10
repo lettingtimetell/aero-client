@@ -29,6 +29,7 @@ use mc_data::{BlockId, BlockState, ItemId};
 use mc_math::{DVec3, Facing, Vec3};
 use mc_protocol::play::s2c;
 use mc_render::particle::packet::{self, S2APacketParticles};
+use mc_render::particle::tuning::ParticleGroup;
 use mc_render::particle::{IconLookup, ParticleDensity, ParticleIcon, ParticleSystem};
 use mc_world::World;
 
@@ -396,6 +397,17 @@ pub fn apply_particle_packet(
     );
 }
 
+/// The particles mod's group for a particle an entity spawns: an entity's `EXPLOSION_NORMAL` is
+/// always a mob's death or appearance poof (`Client::spawn_entity_effect_particle`), every other
+/// type is its own type's group.
+fn entity_particle_group(particle_id: i32) -> Option<ParticleGroup> {
+    if particle_id == packet::EXPLOSION_NORMAL {
+        Some(ParticleGroup::Poof)
+    } else {
+        ParticleGroup::of_particle_id(particle_id)
+    }
+}
+
 // -------------------------------------------------------------------------------------------
 // The client-generated spawn path (`RenderGlobal.spawnParticle`, not the packet)
 // -------------------------------------------------------------------------------------------
@@ -432,6 +444,37 @@ impl Client {
         args: &[i32],
         adjust: impl FnMut(&mut mc_render::particle::Particle),
     ) {
+        let group = ParticleGroup::of_particle_id(particle_id);
+        self.spawn_effect_particle_as(group, particle_id, pos, speed, args, adjust);
+    }
+
+    /// A particle an entity spawns for itself (`Entity.worldObj.spawnParticle` in an entity's
+    /// client tick or status handler), through [`Client::spawn_effect_particle`]. The particles
+    /// mod gives an entity's `EXPLOSION_NORMAL` its own group: every one is the poof of a mob
+    /// dying (`EntityLivingBase.onDeathUpdate`) or appearing (`spawnExplosionParticle`, status
+    /// 20), not an explosion.
+    pub(crate) fn spawn_entity_effect_particle(
+        &mut self,
+        particle_id: i32,
+        pos: DVec3,
+        speed: DVec3,
+        args: &[i32],
+    ) {
+        let group = entity_particle_group(particle_id);
+        self.spawn_effect_particle_as(group, particle_id, pos, speed, args, |_| {});
+    }
+
+    /// [`Client::spawn_effect_particle_with`] tuned by the particles mod as `group` rather than
+    /// as the type's own group.
+    pub(crate) fn spawn_effect_particle_as(
+        &mut self,
+        group: Option<ParticleGroup>,
+        particle_id: i32,
+        pos: DVec3,
+        speed: DVec3,
+        args: &[i32],
+        adjust: impl FnMut(&mut mc_render::particle::Particle),
+    ) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -454,11 +497,12 @@ impl Client {
         // EnumParticleTypes id; `adjust` sees the constructed particle). The particles mod's
         // amount/size table lives on `self.particles` and applies inside `spawn_one_with`, which
         // may run `adjust` once per copy it builds.
-        packet::spawn_one_with(
+        packet::spawn_one_as(
             &mut self.particles,
             world,
             view_pos,
             particle_id,
+            group,
             ignore_range,
             pos,
             speed,
@@ -475,12 +519,20 @@ impl Client {
     /// range test, and particle-density setting. Keeping this separate from
     /// [`Self::spawn_effect_particle`] prevents those client-local effects from being culled or
     /// reconstructed as the wrong packet particle.
-    pub(crate) fn spawn_entity_particle(&mut self, particle: mc_render::particle::Particle) {
+    ///
+    /// The particles mod treats the particle as `group`'s (the rocket's sparks and flash are the
+    /// fireworks group): it may drop or resize it, never build it again, since its construction
+    /// drew from the rocket's own random stream.
+    pub(crate) fn spawn_entity_particle(
+        &mut self,
+        group: ParticleGroup,
+        particle: mc_render::particle::Particle,
+    ) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let world = &session.state().world;
-        self.particles.spawn(world, particle);
+        self.particles.spawn_built(world, group, particle);
     }
 
     /// The 64-particle burst a broken block leaves. java:

@@ -84,6 +84,21 @@ pub enum RenderViewTarget {
     },
 }
 
+/// The yaw the local player's picks aim with: the click's ([`Session::tick_pick_ray`]) and the
+/// block outline's (`Client::render_pick_ray`).
+///
+/// java: 1.8.9's `EntityLivingBase.getLook` reads `rotationYawHead`, which the player's tick
+/// copies from `rotationYaw` once per tick (`EntityPlayer.updateEntityActionState`); the plain
+/// `Entity.getLook` reads `rotationYaw`, the yaw the camera shows. The Aim Delay Fix mod
+/// (`aim_delay_fix`, on by default) picks the second. A spectated entity aims as it always did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAimYaw {
+    /// Vanilla 1.8.9: last tick's `rotationYawHead`, so a mouse turn since that tick is not in it.
+    Head,
+    /// `rotationYaw`: where the crosshair points now.
+    Camera,
+}
+
 impl Phase {
     /// Whether packets can still be sent.
     #[must_use]
@@ -652,7 +667,8 @@ impl Session {
     /// `!isMovementBlocked()` (alive and not asleep), and only inside a simulated
     /// `EntityPlayerSP.onUpdate`, riding included. Called once per simulated tick after the
     /// player's movement: nothing in between changes the yaw or reads the head yaw. This is the
-    /// yaw `getLook(1.0F)` gives the next tick's click pick ([`Session::tick_pick_ray`]).
+    /// yaw `getLook(1.0F)` gives the next tick's click pick ([`Session::tick_pick_ray`]) with
+    /// Aim Delay Fix off ([`LocalAimYaw::Head`]).
     fn copy_local_rotation_yaw_head(&mut self) {
         if let Some(predictor) = self.predictor.as_ref() {
             if !predictor.state.movement_blocked {
@@ -976,8 +992,12 @@ impl Session {
     ///   previous tick, so the frames of mouse motion since then turn the camera, the pitch and
     ///   the outline, but not the yaw a click aims with: that stays where the last C03 told the
     ///   server the player was looking. A plain `Entity` view target uses `rotationYaw`.
+    /// * `local_yaw` picks the local player's yaw: [`LocalAimYaw::Head`] is the above, vanilla
+    ///   1.8.9; [`LocalAimYaw::Camera`] is `Entity.getLook(1.0F)`'s `rotationYaw`, the yaw the
+    ///   camera shows (Aim Delay Fix). The eye and the pitch are the same either way, and a
+    ///   spectated entity ignores it.
     #[must_use]
-    pub fn tick_pick_ray(&self) -> Option<(DVec3, f32, f32)> {
+    pub fn tick_pick_ray(&self, local_yaw: LocalAimYaw) -> Option<(DVec3, f32, f32)> {
         match self.render_view_target() {
             RenderViewTarget::Local => self.predictor.as_ref().map(|predictor| {
                 let state = &predictor.state;
@@ -990,13 +1010,17 @@ impl Session {
                 } else {
                     mc_physics::state::PLAYER_EYE_HEIGHT
                 };
+                let yaw = match local_yaw {
+                    LocalAimYaw::Head => self.state.local.head_yaw,
+                    LocalAimYaw::Camera => state.yaw,
+                };
                 (
                     DVec3::new(
                         state.pos.x,
                         state.pos.y + f64::from(eye_height),
                         state.pos.z,
                     ),
-                    self.state.local.head_yaw,
+                    yaw,
                     state.pitch,
                 )
             }),
@@ -1720,7 +1744,7 @@ impl Session {
     /// `LocalPlayer::packet_position` exists so synchronous dispatch can implement Java's
     /// `serverPos*` arithmetic and S18 dead zone without borrowing the predictor. The predictor
     /// itself remains authoritative for all rendered/collidable position state.
-    fn sync_local_entity_packet_shadow(&mut self) {
+    pub(crate) fn sync_local_entity_packet_shadow(&mut self) {
         let Some((position, yaw, pitch, on_ground)) = self.predictor.as_ref().map(|predictor| {
             (
                 predictor.state.pos,
@@ -3911,6 +3935,28 @@ fn resolve_movement_attribute(
     })
 }
 
+/// The sprint attribute entry the local player's attribute packet leaves
+/// on the predictor, as the `EntityProperties` handler sets it: `None` when the packet leaves
+/// the entry alone (it replaces no movement-speed snapshot, or the one it carries does not
+/// resolve).
+pub(crate) fn local_sprint_entry(
+    properties: &[mc_protocol::play::s2c::AttributePropertySnapshot],
+) -> Option<Option<f64>> {
+    let mut store = AttributeStore::default();
+    let mut updated = false;
+    for property in properties {
+        if store.apply(property).is_ok() {
+            updated |= canonical_attribute_key(&property.key) == "generic.movementspeed";
+        }
+    }
+    let snapshot = store
+        .get_any(&["generic.movementSpeed", "Movement Speed"])
+        .filter(|_| updated)?;
+    resolve_movement_attribute(snapshot.base_value, &snapshot.modifiers.in_order())
+        .ok()
+        .map(|resolution| resolution.modifiers.sprint_amount())
+}
+
 /// `BlockBed.FACING` is stored as the low two metadata bits in S-W-N-E order.
 fn bed_facing(world: &World, bed: BlockPos) -> Facing {
     Facing::from_horizontal(i32::from(world.block_at(bed).meta() & 3))
@@ -5086,6 +5132,7 @@ mod tests {
     /// once per tick, and only while `!isMovementBlocked()` (`EntityLivingBase.java:1991-2003`).
     /// A mouse turn between ticks moves the look but not the pick's yaw; the pitch is current.
     /// Negative control: the old per-tick render sync copied the yaw on a dead player's tick too.
+    /// This is vanilla 1.8.9's aim, [`LocalAimYaw::Head`] (Aim Delay Fix off).
     #[test]
     fn the_click_pick_yaw_is_the_head_yaw_copied_only_by_unblocked_ticks() {
         let (mut session, _to_game, _to_net) = joined_and_standing();
@@ -5103,7 +5150,9 @@ mod tests {
             predictor.state.yaw = 50.0;
             predictor.state.pitch = -20.0;
         }
-        let (eye, yaw, pitch) = session.tick_pick_ray().expect("a local pick ray");
+        let (eye, yaw, pitch) = session
+            .tick_pick_ray(LocalAimYaw::Head)
+            .expect("a local pick ray");
         assert_eq!(
             yaw, 30.0,
             "getLook(1.0F) aims with rotationYawHead, last tick's yaw"
@@ -5129,7 +5178,45 @@ mod tests {
             50.0,
             "a movement-blocked tick must not copy rotationYaw into rotationYawHead"
         );
-        assert_eq!(session.tick_pick_ray().expect("still local").1, 50.0);
+        assert_eq!(
+            session
+                .tick_pick_ray(LocalAimYaw::Head)
+                .expect("still local")
+                .1,
+            50.0
+        );
+    }
+
+    /// Aim Delay Fix's aim, [`LocalAimYaw::Camera`]: `Entity.getLook(1.0F)`'s `rotationYaw`, the
+    /// yaw the camera shows, so a mouse turn since the last tick moves the click's yaw. The eye and
+    /// the pitch are vanilla's head-yaw aim's; only the yaw differs.
+    #[test]
+    fn the_camera_aim_takes_the_turn_since_the_last_tick() {
+        let (mut session, _to_game, _to_net) = joined_and_standing();
+        session.tick(&MoveInput {
+            yaw: 30.0,
+            pitch: 10.0,
+            ..MoveInput::default()
+        });
+        // A frame of mouse motion after that tick turns the predictor, not the head.
+        {
+            let predictor = session.predictor_mut().expect("joined");
+            predictor.state.yaw = 50.0;
+            predictor.state.pitch = -20.0;
+        }
+        let head = session
+            .tick_pick_ray(LocalAimYaw::Head)
+            .expect("a local pick ray");
+        let camera = session
+            .tick_pick_ray(LocalAimYaw::Camera)
+            .expect("a local pick ray");
+        assert_eq!(head.1, 30.0, "vanilla: last tick's head yaw");
+        assert_eq!(camera.1, 50.0, "the yaw the camera shows");
+        assert_eq!(
+            (camera.0, camera.2),
+            (head.0, head.2),
+            "the same eye and pitch"
+        );
     }
 
     /// java: `EntityLivingBase.onDeathUpdate` calls `setDead()` on the tick `deathTime` reaches

@@ -594,10 +594,16 @@ impl Client {
         }
         if self.mods.settings.catalog()[index].id == game_version::MENU_MOD_ID {
             self.fill_game_version_row(index);
+            // After it: the "Check for updates" row (`w21_updater.rs`).
+            self.fill_update_row(index);
         }
         // The Crosshair mod's custom image row.
         if self.mods.settings.catalog()[index].id == "crosshair" {
             self.fill_crosshair_rows(index);
+        }
+        // The Particles mod's "All particles" list (`m6_particles.rs`).
+        if self.mods.settings.catalog()[index].id == "particles" {
+            self.fill_particle_rows(index);
         }
     }
 

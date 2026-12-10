@@ -65,6 +65,8 @@ pub mod context;
 // The safe DLL search order, set first thing in the client's `main`.
 pub mod dll_search;
 pub mod upload;
+// What the shell knew when the GPU device was lost (`ShellApp::device_lost_report`).
+pub mod device_loss;
 // #14 step 1b: the frame's finish/submit on the present thread (`Gpu::queue` is a `GatedQueue`).
 pub mod entity;
 // Video export (offscreen capture, NV12, preview).

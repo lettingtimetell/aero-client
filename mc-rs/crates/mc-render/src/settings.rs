@@ -99,6 +99,37 @@ pub const fn native_default_render_distance() -> i32 {
     default_render_distance_for(cfg!(target_pointer_width = "64"))
 }
 
+/// The three states of Video Settings' View Bobbing button, in the order a press cycles through
+/// them: ON, OFF, Hand Only and round again, so the first press still turns ON off as in vanilla.
+///
+/// `options.txt` keeps vanilla's meaning for `bobView`: `true` bobs the world camera
+/// (`EntityRenderer.setupCameraTransform`) and the held item with it (`renderHand`), `false`
+/// keeps the camera still. Hand Only is `bobView:false` plus the non-vanilla
+/// `bobViewHandOnly:true`, a key that can only add the held item's bob:
+///
+/// | `bobView` | `bobViewHandOnly`        | state     |
+/// |-----------|--------------------------|-----------|
+/// | `true`    | anything, or no such key | ON        |
+/// | `false`   | `true`                   | Hand Only |
+/// | `false`   | anything else            | OFF       |
+///
+/// A client that does not know the key therefore reads Hand Only as OFF, whose camera keeps still
+/// as Hand Only's does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewBobbing {
+    /// Vanilla's ON: the world camera and the held item bob.
+    On,
+    /// Vanilla's OFF: neither bobs.
+    Off,
+    /// The held item bobs exactly as with ON; the world camera keeps still.
+    HandOnly,
+}
+
+impl ViewBobbing {
+    /// Every state, in the button's cycle order.
+    pub const ALL: [ViewBobbing; 3] = [ViewBobbing::On, ViewBobbing::Off, ViewBobbing::HandOnly];
+}
+
 /// Everything in `options.txt`, plus the key bindings.
 ///
 /// Field names are the Rust spelling of the vanilla ones; the doc comment on each gives the
@@ -125,8 +156,13 @@ pub struct GameSettings {
     pub gui_scale: i32,
     /// `particles`: 0 = all, 1 = decreased, 2 = minimal.
     pub particles: i32,
-    /// `bobView`.
+    /// `bobView`: `true` bobs the world camera and the held item (ON), `false` keeps the camera
+    /// still (OFF, or Hand Only with [`Self::view_bobbing_hand_only`]). See [`ViewBobbing`].
     pub view_bobbing: bool,
+    /// `bobViewHandOnly` — **not a vanilla key**, default `false`. With `bobView:false` it is
+    /// View Bobbing: Hand Only, the held item bobbing as with ON; with `bobView:true` it means
+    /// nothing. See [`ViewBobbing`].
+    pub view_bobbing_hand_only: bool,
     /// `anaglyph3d`.
     pub anaglyph: bool,
     /// `maxFps`. [`FRAMERATE_UNLIMITED`] means no cap.
@@ -274,6 +310,7 @@ impl Default for GameSettings {
             gui_scale: 0,
             particles: 0,
             view_bobbing: true,
+            view_bobbing_hand_only: false,
             anaglyph: false,
             // Vanilla: 120. Aero Client: Unlimited (menus without a world keep vanilla's 30 FPS
             // cap, the title and loading screens run at the monitor's refresh rate).
@@ -637,6 +674,7 @@ impl GameSettings {
                 }
             }
             // Non-vanilla, default-off render options. A malformed value keeps the default.
+            "bobViewHandOnly" => self.view_bobbing_hand_only = value == "true",
             "fullbright" => self.fullbright = value == "true",
             "playerRenderDistance" => set_i32(&mut self.player_render_distance, value),
             "entityRenderDistance" => set_i32(&mut self.entity_render_distance, value),
@@ -754,10 +792,38 @@ impl GameSettings {
         // Non-vanilla keys this port added after the original set; kept out of the vanilla run.
         put("frameLatency", &self.frame_latency.to_string());
         put("graphicsApi", self.graphics_api.as_str());
+        // Written as the state it stands for, so the file never pairs `bobView:true` with it.
+        put(
+            "bobViewHandOnly",
+            bool_str(self.view_bobbing_mode() == ViewBobbing::HandOnly),
+        );
         for (k, v) in &self.unknown {
             put(k, v);
         }
         out
+    }
+
+    /// The View Bobbing button's state, from `bobView` and `bobViewHandOnly` ([`ViewBobbing`]).
+    #[must_use]
+    pub fn view_bobbing_mode(&self) -> ViewBobbing {
+        match (self.view_bobbing, self.view_bobbing_hand_only) {
+            (true, _) => ViewBobbing::On,
+            (false, true) => ViewBobbing::HandOnly,
+            (false, false) => ViewBobbing::Off,
+        }
+    }
+
+    /// Set the View Bobbing button's state, as `options.txt` stores it ([`ViewBobbing`]).
+    pub fn set_view_bobbing_mode(&mut self, mode: ViewBobbing) {
+        self.view_bobbing = mode == ViewBobbing::On;
+        self.view_bobbing_hand_only = mode == ViewBobbing::HandOnly;
+    }
+
+    /// Whether the held item bobs (`EntityRenderer.renderHand`'s `setupViewBobbing`): with ON and
+    /// with Hand Only. The world camera bobs with ON alone, [`Self::view_bobbing`].
+    #[must_use]
+    pub fn hand_bobs(&self) -> bool {
+        self.view_bobbing_mode() != ViewBobbing::Off
     }
 
     /// Volume for a sound category, defaulting to full. java: `GameSettings.getSoundLevel`
@@ -1729,6 +1795,101 @@ resourcePacks:[broken
                 api.as_str()
             )));
         }
+    }
+
+    /// View Bobbing's three states ([`ViewBobbing`]): `bobView` keeps vanilla's meaning and the
+    /// non-vanilla `bobViewHandOnly` only turns OFF into Hand Only. Every state round-trips, a
+    /// file without the key is ON or OFF as its `bobView` says, and a save writes the pair the
+    /// state stands for.
+    #[test]
+    fn view_bobbing_hand_only_is_bob_view_false_plus_an_aero_key() {
+        let defaults = GameSettings::default();
+        assert_eq!(defaults.view_bobbing_mode(), ViewBobbing::On);
+        assert!(defaults
+            .to_options_txt()
+            .contains(&format!("bobViewHandOnly:false{OPTIONS_LINE_ENDING}")));
+        assert_eq!(
+            GameSettings::parse(VANILLA_SAMPLE).view_bobbing_mode(),
+            ViewBobbing::On
+        );
+
+        // The table on `ViewBobbing`, in either line order.
+        for (text, mode) in [
+            ("bobView:false\n", ViewBobbing::Off),
+            ("bobViewHandOnly:true\n", ViewBobbing::On),
+            ("bobView:true\nbobViewHandOnly:true\n", ViewBobbing::On),
+            ("bobViewHandOnly:true\nbobView:true\n", ViewBobbing::On),
+            ("bobView:true\nbobViewHandOnly:false\n", ViewBobbing::On),
+            (
+                "bobView:false\nbobViewHandOnly:true\n",
+                ViewBobbing::HandOnly,
+            ),
+            (
+                "bobViewHandOnly:true\nbobView:false\n",
+                ViewBobbing::HandOnly,
+            ),
+            ("bobView:false\nbobViewHandOnly:false\n", ViewBobbing::Off),
+            ("bobView:false\nbobViewHandOnly:yes\n", ViewBobbing::Off),
+        ] {
+            let parsed = GameSettings::parse(text);
+            assert_eq!(parsed.view_bobbing_mode(), mode, "{text:?}");
+            assert!(
+                !parsed
+                    .unknown_keys()
+                    .iter()
+                    .any(|(key, _)| key == "bobViewHandOnly"),
+                "a modelled key: {text:?}"
+            );
+        }
+
+        for (mode, bob_view, hand_only, without_the_key) in [
+            (ViewBobbing::On, "true", "false", ViewBobbing::On),
+            (ViewBobbing::Off, "false", "false", ViewBobbing::Off),
+            (ViewBobbing::HandOnly, "false", "true", ViewBobbing::Off),
+        ] {
+            let mut settings = GameSettings::default();
+            settings.set_view_bobbing_mode(mode);
+            assert_eq!(settings.view_bobbing_mode(), mode);
+            let written = settings.to_options_txt();
+            for line in [
+                format!("bobView:{bob_view}{OPTIONS_LINE_ENDING}"),
+                format!("bobViewHandOnly:{hand_only}{OPTIONS_LINE_ENDING}"),
+            ] {
+                assert!(written.contains(&line), "{mode:?}: {line:?}");
+            }
+            assert_eq!(GameSettings::parse(&written).view_bobbing_mode(), mode);
+            // A client that does not know the key reads `bobView` alone.
+            let vanilla: String = written
+                .lines()
+                .filter(|line| !line.starts_with("bobViewHandOnly:"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert_eq!(
+                GameSettings::parse(&vanilla).view_bobbing_mode(),
+                without_the_key,
+                "{mode:?}"
+            );
+        }
+
+        // The world camera bobs with ON alone (`view_bobbing`); the held item with Hand Only too.
+        for (mode, camera, hand) in [
+            (ViewBobbing::On, true, true),
+            (ViewBobbing::Off, false, false),
+            (ViewBobbing::HandOnly, false, true),
+        ] {
+            let mut settings = GameSettings::default();
+            settings.set_view_bobbing_mode(mode);
+            assert_eq!(
+                (settings.view_bobbing, settings.hand_bobs()),
+                (camera, hand),
+                "{mode:?}"
+            );
+        }
+
+        // ON with a stray key saves the pair ON stands for.
+        assert!(GameSettings::parse("bobView:true\nbobViewHandOnly:true\n")
+            .to_options_txt()
+            .contains(&format!("bobViewHandOnly:false{OPTIONS_LINE_ENDING}")));
     }
 
     #[test]

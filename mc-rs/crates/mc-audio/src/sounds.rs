@@ -557,8 +557,9 @@ fn parse_sounds_json(
     bytes: &[u8],
     location: &str,
 ) -> Result<Vec<(String, RawSoundList)>, AudioError> {
+    // java: `SoundHandler` reads the file with lenient Gson (see `mc_assets::pack_json`).
     let root: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| AudioError::InvalidSoundList {
+        mc_assets::pack_json::parse(bytes).map_err(|e| AudioError::InvalidSoundList {
             location: location.to_owned(),
             reason: format!("not valid JSON: {e}"),
         })?;
@@ -929,6 +930,22 @@ mod tests {
         assert_eq!(picked.volume, 1.0);
         assert_eq!(picked.pitch, 1.0);
         assert!(!picked.streaming);
+    }
+
+    /// A `sounds.json` with a UTF-8 byte order mark, CRLF line ends and a comment. Vanilla reads
+    /// it in the platform charset with lenient Gson; where that charset is UTF-8 the mark is
+    /// skipped, and this reader always skips it.
+    #[test]
+    fn a_lenient_sounds_json_with_a_byte_order_mark_loads() {
+        let rm = manager_with(&[(
+            "assets/minecraft/sounds.json",
+            "\u{feff}{\r\n  // edited by hand\r\n  \"random.click\": {category: 'player', sounds: ['random/click']}\r\n}\r\n",
+        )]);
+        let reg = SoundRegistry::load(&rm).unwrap();
+        let event = ResourceLocation::minecraft("random.click");
+        assert_eq!(reg.category_of(&event), Some(SoundCategory::Players));
+        let mut rng = mc_math::JavaRandom::new(1);
+        assert!(reg.pick_variant(&event, &mut rng).is_some());
     }
 
     #[test]
