@@ -29,18 +29,48 @@ struct FogUniform {
     color: vec4<f32>,
     // x = linear start, y = linear end, z = exp density, w = 0 planar / 1 radial distance.
     params: vec4<f32>,
+    // x = a fog distance every fragment nearer than leaves unchanged (`vs_bounded`), with a
+    // margin; 0 when there is none.
+    bound: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> fog: FogUniform;
 @group(1) @binding(1) var depth_tex: texture_depth_2d;
 
-@vertex
-fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+fn corner(index: u32) -> vec2<f32> {
     var corners = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -3.0),
         vec2<f32>(-1.0,  1.0),
         vec2<f32>( 3.0,  1.0),
     );
-    return vec4<f32>(corners[index], 0.0, 1.0);
+    return corners[index];
+}
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(corner(index), 0.0, 1.0);
+}
+
+// The same triangle, placed at the depth of the planar distance below which no fragment can be
+// fogged, for a pipeline whose depth test (`Less`, against the read-only scene depth) passes only
+// where the scene is farther. Nearer pixels are then rejected before `fs` runs, where `fs` would
+// have discarded them: `fs` returns the destination unchanged for every distance up to the start
+// of linear fog, and `bound.x` is that start with a margin far wider than the rounding of either
+// side. A radial distance is longest at the screen's corners, where it is the planar one times
+// `sqrt(1 + 1/proj[0][0]^2 + 1/proj[1][1]^2)` (`fs`'s reconstruction with |ndc| = 1), so dividing
+// by that keeps the bound below the radial start on every pixel. The depth is `fs`'s planar
+// reconstruction solved for depth; past the far plane it clips the triangle away, which is right
+// too: then every fragment is nearer than the start. A bound nearer than twice the near plane is
+// never drawn here (`depth_bound_usable` in `fog.rs` picks `vs`'s pipeline instead).
+@vertex
+fn vs_bounded(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var planar = fog.bound.x;
+    if (fog.params.w > 0.5) {
+        let sx = 1.0 / camera.proj[0][0];
+        let sy = 1.0 / camera.proj[1][1];
+        planar = planar / sqrt(1.0 + sx * sx + sy * sy);
+    }
+    let depth = camera.proj[3][2] / planar - camera.proj[2][2];
+    return vec4<f32>(corner(index), depth, 1.0);
 }
 
 @fragment

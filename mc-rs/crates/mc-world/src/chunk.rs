@@ -50,6 +50,17 @@ pub(crate) fn air_sections_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("MC_W19_O2_AIR_SECTIONS").map_or(true, |v| v != "0"))
 }
 
+/// `MC_W14_SPIN_SKY_MAP=0` turns off the row-wise heightmap scan
+/// ([`Chunk::height_map_rows`]) and the bulk sky fill of
+/// [`Chunk::generate_skylight_map_rows`], restoring the per-column descents (read once).
+pub(crate) fn sky_map_rows_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MC_W14_SPIN_SKY_MAP").map_or(true, |v| v != "0"))
+}
+
+/// A column's entry in the heightmap scans' `tops`: no cell with a non-zero light opacity.
+pub(crate) const NO_TOP: i16 = -1;
+
 #[inline]
 const fn local_index(x: u8, y: u8, z: u8) -> usize {
     // java: ExtendedBlockStorage.get/set, NibbleArray.getCoordinateIndex — `y << 8 | z << 4 | x`
@@ -128,6 +139,31 @@ impl ChunkSection {
         } else {
             BlockState::AIR
         }
+    }
+
+    /// Bit `x` set where row `(y, z)` stores a raw block value other than 0 (air).
+    #[inline]
+    fn non_air_row(&self, y: u8, z: u8) -> u16 {
+        let start = local_index(0, y, z);
+        let row: &[u16; 16] = self.blocks[start..start + 16]
+            .try_into()
+            .expect("a row is 16 cells");
+        let mut bits = 0u16;
+        for (x, &raw) in row.iter().enumerate() {
+            bits |= u16::from(raw != 0) << x;
+        }
+        bits
+    }
+
+    /// Sets to 15 the sky nibbles of row `(y, z)` that `mask` names: nibble `x` is bits
+    /// `4x..4x + 4` (`NibbleArray`'s even index is a byte's low half). Others are kept.
+    #[inline]
+    fn fill_sky_row(&mut self, y: u8, z: u8, mask: u64) {
+        let start = local_index(0, y, z) >> 1;
+        let bytes: &mut [u8; 8] = (&mut self.sky_light[start..start + 8])
+            .try_into()
+            .expect("a row is 8 bytes");
+        *bytes = (u64::from_le_bytes(*bytes) | mask).to_le_bytes();
     }
 
     /// The packed block state before registry validation. Tile-entity scans use this only to
@@ -389,6 +425,18 @@ impl Chunk {
     ///   the values are identical, and the lazy version needs `&mut self` on what is otherwise
     ///   a pure read (`WorldColumns` holds `&World`).
     pub fn generate_height_map(&mut self) {
+        let mut tops = [NO_TOP; 256];
+        if sky_map_rows_enabled() {
+            self.height_map_rows(&mut tops);
+        } else {
+            self.height_map_columns(&mut tops);
+        }
+    }
+
+    /// [`Chunk::generate_height_map`], one column at a time. Also notes in `tops` (indexed
+    /// `z << 4 | x`) the cell each column's heightmap was set from: its highest cell with a
+    /// non-zero light opacity, or [`NO_TOP`] where it found none.
+    pub(crate) fn height_map_columns(&mut self, tops: &mut [i16; 256]) {
         let top = self.top_filled_segment();
         let air_sections = air_sections_enabled();
         self.height_map_minimum = i32::MAX;
@@ -426,6 +474,7 @@ impl Chunk {
                             if y + 1 < self.height_map_minimum {
                                 self.height_map_minimum = y + 1;
                             }
+                            tops[idx] = y as i16;
                             height_done = true;
                         }
                         // `getPrecipitationHeight` stops at y = 1, one short of the heightmap's
@@ -441,6 +490,71 @@ impl Chunk {
                 self.precipitation_height_map[idx] = precipitation;
             }
         }
+    }
+
+    /// [`Chunk::height_map_columns`], one 16-cell row of a section at a time: the same answers
+    /// and the same `tops`.
+    ///
+    /// Both predicates only fire on a cell whose stored value is not 0 (raw 0 is `Blocks.air`:
+    /// opacity 0, `Material.air`), so a row is first reduced to a bit mask of its non-air cells
+    /// in the columns still looking, and only those cells are looked up. Each column still
+    /// takes the highest hit of each predicate: rows are visited top-down, and a column stops
+    /// looking for a predicate once it has its answer. On a sky island most of a section's
+    /// columns are air, so most rows cost one compare.
+    pub(crate) fn height_map_rows(&mut self, tops: &mut [i16; 256]) {
+        let top = self.top_filled_segment();
+        self.height_map_minimum = i32::MAX;
+        // `-1`: nothing that blocks movement or is liquid in the column.
+        let mut precipitation = [-1i32; 256];
+        // Bit `x` of row `z`: that column has not met its predicate yet.
+        let mut need_height = [u16::MAX; 16];
+        let mut need_rain = [u16::MAX; 16];
+        'scan: for si in (0..=(top >> 4) as usize).rev() {
+            let Some(section) = self.sections[si].as_deref() else {
+                continue;
+            };
+            if section.is_raw_air() {
+                continue;
+            }
+            for ly in (0..16u8).rev() {
+                let y = ((si as i32) << 4) | i32::from(ly);
+                for z in 0..16u8 {
+                    let zi = z as usize;
+                    // `getPrecipitationHeight` stops at y = 1, one short of the heightmap's y = 0.
+                    let looking = need_height[zi] | if y > 0 { need_rain[zi] } else { 0 };
+                    if looking == 0 {
+                        continue;
+                    }
+                    let mut cells = section.non_air_row(ly, z) & looking;
+                    while cells != 0 {
+                        let x = cells.trailing_zeros() as u8;
+                        cells &= cells - 1;
+                        let bit = 1u16 << x;
+                        let idx = (zi << 4) | usize::from(x);
+                        let props = section.block(x, ly, z).props();
+                        if need_height[zi] & bit != 0 && props.light_opacity != 0 {
+                            self.height_map[idx] = y + 1;
+                            if y + 1 < self.height_map_minimum {
+                                self.height_map_minimum = y + 1;
+                            }
+                            tops[idx] = y as i16;
+                            need_height[zi] &= !bit;
+                        }
+                        if y > 0
+                            && need_rain[zi] & bit != 0
+                            && (props.material.blocks_movement() || props.material.is_liquid())
+                        {
+                            precipitation[idx] = y + 1;
+                            need_rain[zi] &= !bit;
+                        }
+                    }
+                }
+                if need_height.iter().all(|&m| m == 0) && need_rain.iter().all(|&m| m == 0) {
+                    break 'scan;
+                }
+            }
+        }
+        self.precipitation_height_map = precipitation;
     }
 
     /// The pre-09-relight cell-by-cell [`Chunk::generate_height_map`], kept as the reference the
@@ -581,8 +695,103 @@ impl Chunk {
     /// none — which is the union of the `notifyLightSet` calls vanilla makes one per written
     /// cell, and therefore exactly what the caller has to invalidate.
     pub fn generate_skylight_map(&mut self, has_sky_light: bool) -> Option<(i32, i32)> {
+        if sky_map_rows_enabled() {
+            self.generate_skylight_map_rows(has_sky_light)
+        } else {
+            self.generate_skylight_map_columns(has_sky_light)
+        }
+    }
+
+    /// [`Chunk::generate_skylight_map`] with whole rows of the sky descent written at once.
+    ///
+    /// The descent keeps `k1` at 15 through every cell of opacity 0 (the "costs 1" rule needs
+    /// `k1 != 15`), so above a column's highest cell with a non-zero opacity (its `tops` entry,
+    /// noted by the heightmap scan that runs first anyway) the column writes 15 into every
+    /// present cell, never `y = 0`. Those cells are set 16 columns at a time: one OR per
+    /// section row. From that cell down, where `k1` falls, each column runs the per-cell
+    /// descent exactly as before, entered at that cell with `k1` still 15.
+    ///
+    /// Same nibbles, written range and copy-on-write as the per-column descent: each cell is
+    /// written at most once either way (by one of the two halves here), with the same value,
+    /// and a section is detached iff it is written at all.
+    pub(crate) fn generate_skylight_map_rows(&mut self, has_sky_light: bool) -> Option<(i32, i32)> {
         let top = self.top_filled_segment();
-        self.generate_height_map();
+        let mut tops = [NO_TOP; 256];
+        self.height_map_rows(&mut tops);
+        if !has_sky_light {
+            return None;
+        }
+        let mut written: Option<(i32, i32)> = None;
+        for si in (0..=(top >> 4) as usize).rev() {
+            let Some(slot) = self.sections[si].as_mut() else {
+                continue;
+            };
+            let base = (si as i32) << 4;
+            // The lowest cell of this section the descent can visit: never y = 0.
+            let first = base.max(1);
+            // Per row `z`, the columns that write 15 into every cell `first..=base + 15`, as
+            // nibble masks; columns that start lower in the section go cell by cell.
+            let mut full = [0u64; 16];
+            let mut partial = false;
+            let mut lowest = i32::MAX;
+            for (idx, &cell) in tops.iter().enumerate() {
+                let from = (i32::from(cell) + 1).max(first);
+                if from > base + 15 {
+                    continue;
+                }
+                lowest = lowest.min(from);
+                if from == first {
+                    full[idx >> 4] |= 0xF << (4 * (idx & 15));
+                } else {
+                    partial = true;
+                }
+            }
+            if lowest == i32::MAX {
+                continue;
+            }
+            let section = Arc::make_mut(slot);
+            for ly in (first - base) as u8..16 {
+                for (z, &mask) in full.iter().enumerate() {
+                    if mask != 0 {
+                        section.fill_sky_row(ly, z as u8, mask);
+                    }
+                }
+            }
+            if partial {
+                for (idx, &cell) in tops.iter().enumerate() {
+                    let from = (i32::from(cell) + 1).max(first);
+                    if from == first || from > base + 15 {
+                        continue;
+                    }
+                    let (x, z) = ((idx & 15) as u8, (idx >> 4) as u8);
+                    for y in from..=base + 15 {
+                        section.set_sky_light(x, (y & 15) as u8, z, 15);
+                    }
+                }
+            }
+            written = Some(match written {
+                None => (lowest, base + 15),
+                Some((lo, hi)) => (lo.min(lowest), hi.max(base + 15)),
+            });
+        }
+        for (idx, &cell) in tops.iter().enumerate() {
+            // A top at y = 0 is below every cell the descent visits.
+            if cell >= 1 {
+                let (x, z) = ((idx & 15) as u8, (idx >> 4) as u8);
+                self.sky_descent_column(x, z, i32::from(cell), &mut written);
+            }
+        }
+        written
+    }
+
+    /// [`Chunk::generate_skylight_map`] one column at a time.
+    pub(crate) fn generate_skylight_map_columns(
+        &mut self,
+        has_sky_light: bool,
+    ) -> Option<(i32, i32)> {
+        let top = self.top_filled_segment();
+        let mut tops = [NO_TOP; 256];
+        self.height_map_columns(&mut tops);
         if !has_sky_light {
             return None;
         }
@@ -615,56 +824,61 @@ impl Chunk {
         }
         for x in 0..16u8 {
             for z in 0..16u8 {
-                let mut k1 = 15i32;
-                let mut i1 = start;
-                loop {
-                    // `i1 >= 1` here: the loop exits before it drops lower.
-                    let si = (i1 >> 4) as usize;
-                    if self.sections[si].is_some() {
-                        let (next_i1, next_k1, done) =
-                            self.sky_descent_run(x, z, si, i1, k1, &mut written);
-                        if done {
-                            break;
-                        }
-                        (i1, k1) = (next_i1, next_k1);
-                        continue;
-                    }
-                    // Section-aware skip. While `k1` is still 15, every cell of an absent section
-                    // has opacity 0, so `j1` stays 0 (the "costs 1" rule needs `k1 != 15`), `k1`
-                    // stays 15 and, with no storage, nothing is written: only `i1` moves. Jump it
-                    // to the cell below the section, keeping the loop's `i1 <= 0` exit (so y = 0
-                    // is still never visited). Once `k1 < 15` each air cell costs 1, so at most 14
-                    // more cells run cell by cell below (and none of them can be written).
-                    if k1 == 15 {
-                        i1 = ((si as i32) << 4) - 1;
-                        if i1 <= 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    let mut j1 = self.light_opacity(x, i1, z);
-                    // java: the first transparent cell below an opaque one still costs 1.
-                    if j1 == 0 && k1 != 15 {
-                        j1 = 1;
-                    }
-                    k1 -= j1;
-                    if k1 > 0 {
-                        if let Some(section) = self.section_mut((i1 >> 4) as u8) {
-                            section.set_sky_light(x, (i1 & 15) as u8, z, k1 as u8);
-                            written = Some(match written {
-                                None => (i1, i1),
-                                Some((lo, hi)) => (lo.min(i1), hi.max(i1)),
-                            });
-                        }
-                    }
-                    i1 -= 1;
-                    if i1 <= 0 || k1 <= 0 {
-                        break;
-                    }
-                }
+                self.sky_descent_column(x, z, start, &mut written);
             }
         }
         written
+    }
+
+    /// One column's sky descent from cell `start` (`>= 1`) down, entered with `k1` at 15: the
+    /// per-column loop of [`Chunk::generate_skylight_map`].
+    fn sky_descent_column(&mut self, x: u8, z: u8, start: i32, written: &mut Option<(i32, i32)>) {
+        let mut k1 = 15i32;
+        let mut i1 = start;
+        loop {
+            // `i1 >= 1` here: the loop exits before it drops lower.
+            let si = (i1 >> 4) as usize;
+            if self.sections[si].is_some() {
+                let (next_i1, next_k1, done) = self.sky_descent_run(x, z, si, i1, k1, written);
+                if done {
+                    break;
+                }
+                (i1, k1) = (next_i1, next_k1);
+                continue;
+            }
+            // Section-aware skip. While `k1` is still 15, every cell of an absent section has
+            // opacity 0, so `j1` stays 0 (the "costs 1" rule needs `k1 != 15`), `k1` stays 15
+            // and, with no storage, nothing is written: only `i1` moves. Jump it to the cell
+            // below the section, keeping the loop's `i1 <= 0` exit (so y = 0 is still never
+            // visited). Once `k1 < 15` each air cell costs 1, so at most 14 more cells run cell
+            // by cell below (and none of them can be written).
+            if k1 == 15 {
+                i1 = ((si as i32) << 4) - 1;
+                if i1 <= 0 {
+                    break;
+                }
+                continue;
+            }
+            let mut j1 = self.light_opacity(x, i1, z);
+            // java: the first transparent cell below an opaque one still costs 1.
+            if j1 == 0 && k1 != 15 {
+                j1 = 1;
+            }
+            k1 -= j1;
+            if k1 > 0 {
+                if let Some(section) = self.section_mut((i1 >> 4) as u8) {
+                    section.set_sky_light(x, (i1 & 15) as u8, z, k1 as u8);
+                    *written = Some(match *written {
+                        None => (i1, i1),
+                        Some((lo, hi)) => (lo.min(i1), hi.max(i1)),
+                    });
+                }
+            }
+            i1 -= 1;
+            if i1 <= 0 || k1 <= 0 {
+                break;
+            }
+        }
     }
 
     /// One present section's stretch of [`Chunk::generate_skylight_map`]'s per-column descent,

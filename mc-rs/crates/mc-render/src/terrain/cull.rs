@@ -36,7 +36,7 @@
 // java: client/renderer/RenderGlobal.java:774-940 (setupTerrain, getVisibleFacings,
 //       getRenderChunkOffset) and RenderGlobal.ContainerLocalRenderInformation
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use mc_math::{BlockPos, ChunkSectionPos, DVec3, Facing};
 
@@ -317,9 +317,11 @@ pub struct SectionWalk {
     /// This walk's frustum, tabulated per section coordinate. Bit-identical to
     /// [`Frustum::contains_section`], and the walk asks it once per new neighbour.
     frustum_table: super::frustum::SectionFrustum,
-    /// Each entry carries its section's dense index (or [`NO_INDEX`]), so a neighbour's index is
-    /// one addition instead of a bounds-checked re-derivation per step.
-    queue: VecDeque<(VisibleSection, FaceSet, u32)>,
+    /// The breadth-first queue is [`SectionWalk::out`] itself: every queued section is emitted,
+    /// in queue order, so the walk appends to `out` and reads it from a head index. This is
+    /// each entry's path and dense index (or [`NO_INDEX`]), so a neighbour's index is one
+    /// addition instead of a bounds-checked re-derivation per step.
+    queue: Vec<(FaceSet, u32)>,
     out: Vec<VisibleSection>,
     /// What [`SectionWalk::out`] is the answer to. `None` means "nothing usable is cached".
     key: Option<WalkKey>,
@@ -572,15 +574,12 @@ impl SectionWalk {
             if spectator && source.camera_cell_opaque(start, local_x, local_y, local_z) {
                 smart_culling = false;
             }
-            queue.push_back((
-                VisibleSection {
-                    pos: start,
-                    entered_through: None,
-                    depth: 0,
-                },
-                FaceSet::default(),
-                seen.queue_index(start),
-            ));
+            out.push(VisibleSection {
+                pos: start,
+                entered_through: None,
+                depth: 0,
+            });
+            queue.push((FaceSet::default(), seen.queue_index(start)));
         } else {
             // java: the camera is above or below the world; seed from the top/bottom slab of
             // every column in range instead.
@@ -590,22 +589,25 @@ impl SectionWalk {
                 for dz in -r..=r {
                     let pos = ChunkSectionPos::new(start.x + dx, y, start.z + dz);
                     if section_frustum.contains_section(pos) && seen.insert(pos) {
-                        queue.push_back((
-                            VisibleSection {
-                                pos,
-                                entered_through: None,
-                                depth: 0,
-                            },
-                            FaceSet::default(),
-                            seen.queue_index(pos),
-                        ));
+                        out.push(VisibleSection {
+                            pos,
+                            entered_through: None,
+                            depth: 0,
+                        });
+                        queue.push((FaceSet::default(), seen.queue_index(pos)));
                     }
                 }
             }
         }
 
-        while let Some((info, path, index)) = queue.pop_front() {
-            out.push(info);
+        // `out` is the queue: `head` is the next section to dequeue, and everything at or after
+        // it is still queued. Every queued section is emitted, in queue order, so the list ends
+        // exactly as dequeue-then-emit would leave it.
+        let mut head = 0;
+        while head < out.len() {
+            let info = out[head];
+            let (path, index) = queue[head];
+            head += 1;
             if index == NO_INDEX {
                 reached.insert(info.pos);
             } else {
@@ -673,15 +675,12 @@ impl SectionWalk {
                 if !section_frustum.contains_section(next) {
                     continue;
                 }
-                queue.push_back((
-                    VisibleSection {
-                        pos: next,
-                        entered_through: Some(step),
-                        depth: info.depth + 1,
-                    },
-                    path.with(step),
-                    next_index,
-                ));
+                out.push(VisibleSection {
+                    pos: next,
+                    entered_through: Some(step),
+                    depth: info.depth + 1,
+                });
+                queue.push((path.with(step), next_index));
             }
         }
     }
@@ -691,6 +690,7 @@ impl SectionWalk {
 mod tests {
     use super::*;
     use crate::Camera;
+    use std::collections::VecDeque;
 
     fn camera_at(pos: DVec3, yaw: f32) -> Camera {
         let mut c = Camera {
@@ -1672,5 +1672,60 @@ mod tests {
             "a section well behind the camera was submitted"
         );
         assert!(v.iter().any(|s| s.pos.z > 2), "nothing ahead was submitted");
+    }
+
+    /// Measurement aid, not a check (run with `--ignored --nocapture`): a camera turning a
+    /// little every frame over a void map, so every frame re-walks, as while spinning. Reports
+    /// the fastest and the median of 40 rounds of 100 walks, so a busy machine shows up as a
+    /// spread rather than as a different answer.
+    #[test]
+    #[ignore = "timing; run by hand"]
+    fn walk_timing_turning_camera_on_a_void_map() {
+        let mut walk = SectionWalk::new();
+        for rd in [8u32, 12, 16] {
+            let (rounds, per_round) = (40u32, 100u32);
+            let mut round_us = Vec::new();
+            let mut sections = 0usize;
+            for round in 0..rounds {
+                let mut total = std::time::Duration::ZERO;
+                for step in 0..per_round {
+                    let frame = round * per_round + step;
+                    let mut cam = Camera {
+                        pos: DVec3::new(8.5, 81.6, 8.5),
+                        yaw: frame as f32 * 0.7,
+                        pitch: 10.0,
+                        aspect: 16.0 / 9.0,
+                        ..Camera::default()
+                    };
+                    cam.far = (rd * 16) as f32 * std::f32::consts::SQRT_2;
+                    cam.update();
+                    let f = Frustum::from_camera(&cam);
+                    let started = std::time::Instant::now();
+                    let n = walk
+                        .run_with_view(
+                            &open_world,
+                            &f,
+                            cam.pos,
+                            Some(cam.look_vec()),
+                            rd,
+                            true,
+                            false,
+                            u64::from(frame),
+                        )
+                        .len();
+                    total += started.elapsed();
+                    sections += n;
+                }
+                round_us.push(total.as_secs_f64() * 1e6 / f64::from(per_round));
+            }
+            round_us.sort_by(f64::total_cmp);
+            eprintln!(
+                "walk-timing rd={rd:2}: min {:7.2} us, median {:7.2} us per walk, {:5} sections \
+                 per walk",
+                round_us[0],
+                round_us[round_us.len() / 2],
+                sections / (rounds * per_round) as usize
+            );
+        }
     }
 }

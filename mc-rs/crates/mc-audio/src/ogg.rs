@@ -696,6 +696,16 @@ impl Decoder for VorbisDecoder {
                 ))
             }
         };
+        // A page seek to a point within the first audio page lands on the pages before it, which
+        // hold the comment and setup headers: those packets are no audio and are skipped (an empty
+        // chunk, which kira takes as "decode again"). They used to fail the decode, and kira then
+        // stopped the stream: a stream started anywhere in its first second never played.
+        let packet = match packet {
+            Err(VorbisError::BadAudio(lewton::audio::AudioReadError::AudioIsHeader)) => {
+                return Ok(Vec::new())
+            }
+            packet => packet,
+        };
         match packet.map_err(|e| vorbis_err(&self.location, e))? {
             Some(itl) => {
                 let frames = interleaved_to_frames(&itl, self.channels);

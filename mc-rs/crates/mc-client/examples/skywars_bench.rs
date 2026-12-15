@@ -16,7 +16,7 @@
 //!
 //! ```text
 //! skywars_bench --script <recipe.json> [--lockstepMicros S] [--seed N] [--sidecar <csv>]
-//!               [--screenshots] <ordinary client flags>
+//!               [--screenshots] [--spans MS] <ordinary client flags>
 //! ```
 //!
 //! Wrapper flags are removed before the rest reaches `ClientConfig::parse_args`:
@@ -28,6 +28,7 @@
 //! | `--seed N` | recipe `seed` | client RNG seed: particle system and entity-tracker streams |
 //! | `--sidecar <path>` | `<MC_FRAME_TRACE>.sidecar.csv` | per-frame sidecar CSV. One of the two must exist |
 //! | `--screenshots` | off | take the recipe's `screenshots`. Off by default because a readback frame is a timing outlier; benchmark plans must not pass it |
+//! | `--spans MS` | off | with `MC_PROFILE=1`: every lockstep frame whose game-thread work (start of the draw to the end of its render) took at least `MS` ms gets its profiled scopes' self time written to `<sidecar>.spans.csv` (`step,segment,work_ms,scopes`, the 48 largest as `name:self_us:calls`). Diagnostic: it copies the profiler's totals every frame, so its frame times are not for comparing |
 //!
 //! Required client flags: `--replay <capture>`, `--replayCamera fixed`, `--replayStep S`.
 //! Always pass `--gameDir <scratch>` for manual runs (quick_ab adds its own). Do not pass
@@ -95,7 +96,8 @@
 //!     "look": [{"from": t0, "to": t1, "fixed": [yaw, pitch]},
 //!              {"from": t0, "to": t1, "aim_entity": 17}],
 //!     "look_track": [[tick, yaw, pitch], ...],  // keyframes, linearly interpolated, held after the last
-//!     "approach": [{"from": t0, "to": t1, "entity": 17, "keep_within": 2.6, "sprint": true}]
+//!     "approach": [{"from": t0, "to": t1, "entity": 17, "keep_within": 2.6, "sprint": true}],
+//!     "view": [[tick, yaw_offset, pitch_offset], ...]  // drawn view only; see "Per-frame look"
 //!   }
 //! }
 //! ```
@@ -140,10 +142,23 @@
 //! ## Per-frame look
 //!
 //! Scripted looks are applied in the client tick (shell camera and the predictor, so the tick's
-//! crosshair pick and movement use them) **and** on every rendered frame (shell camera), so the
-//! rendered camera moves smoothly between ticks. A frame `n` evaluates the look at fractional
-//! time `t = n·S/50 000 − 1` and uses the rule of tick `⌈t⌉`: on the frame where tick `T` runs,
-//! `t = T` exactly, and the frames in between move toward the next tick's look.
+//! crosshair pick and movement use them) and written to the shell camera on every rendered
+//! frame. A frame `n` evaluates the look at fractional time `t = n·S/50 000 − 1` and uses the
+//! rule of tick `⌈t⌉`: on the frame where tick `T` runs, `t = T` exactly, and the frames in
+//! between evaluate toward the next tick's look. The client rebuilds the drawn camera from the
+//! local player's look (the predictor) on every frame, though, so that per-frame write does not
+//! reach the picture: `look` and `look_track` turn the drawn view once per tick.
+//!
+//! **`view`** turns the drawn view on every frame without touching the scene. Keyframes
+//! `[tick, yaw_offset, pitch_offset]` (degrees, any finite values, unique ticks) are linearly
+//! interpolated at the frame's time `t` (no short-arc wrap, so `[a, 0, 0], [a+1, 360, 0]` is one
+//! whole turn). On a frame with `t` inside `[first, last]` keyframe tick, the local player's look
+//! is set to the look the ticks left it at plus the offset (pitch clamped to `[-90, 90]`) just
+//! before the client draws, and the next draw puts the ticks' look back (predictor and shell
+//! camera) before any packet or tick runs. Ticks, packets, picks and movement therefore see
+//! exactly the look they see without `view`: positions, hits and every other sidecar column
+//! except `yaw`/`pitch` match a run of the same recipe without it. Outside the keyframe span
+//! the view is the ticks' look. The receipt's `view_frames` counts the frames it turned.
 //!
 //! ## Screenshots
 //!
@@ -166,6 +181,19 @@
 //! `shot` 1 on a screenshot frame. Every column except `frame` (and `shot` when one run took
 //! screenshots) must match between two runs of the same binary, recipe and seed.
 //!
+//! # Game-thread CPU per frame
+//!
+//! `<sidecar>.cycles.csv`, written next to the sidecar: `step,work_cycles,iteration_cycles,
+//! work_ns,present_cycles,process_cycles,upload_writes,upload_bytes`, one row per lockstep frame
+//! that rendered (the last two: the frame's staged GPU writes, each one copy). The cycles
+//! are the game thread's own (`QueryThreadCycleTime`: time it waited or was preempted does not
+//! count): `work` from the start of `before_ticks` to the end of `after_render`, `iteration` to
+//! the start of the next frame (with the hand-off to the present thread and the pacing). Over
+//! the same span as
+//! `iteration`, `present_cycles` are the present thread's (it finishes, submits and presents the
+//! previous frame meanwhile) and `process_cycles` every thread's. Step `n` is the same scene in
+//! every build, so two builds compare frame for frame. Not in the sidecar: it differs per run.
+//!
 //! # Public API surface used
 //!
 //! `Client::{new_deferred, particles, settings, config, ui, hit, session, session_mut,
@@ -187,6 +215,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use mc_client::app::campath::CameraScript;
@@ -384,6 +413,156 @@ fn skin_downloads_allowed() -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Other threads' CPU (the cycles file)
+// ---------------------------------------------------------------------------------------------
+
+/// The present thread's and the whole process's CPU cycles, read from the game thread once per
+/// lockstep frame for `<sidecar>.cycles.csv`. Measurement only; Windows only.
+#[cfg(windows)]
+mod other_cycles {
+    use std::ffi::c_void;
+
+    /// The shell's present thread, by its name.
+    const PRESENT_THREAD: &str = "mc-render present";
+    const TH32CS_SNAPTHREAD: u32 = 0x4;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+        fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+        fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> isize;
+        fn GetThreadDescription(thread: isize, description: *mut *mut u16) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+        fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+        fn GetCurrentProcess() -> isize;
+        fn GetCurrentProcessId() -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    /// A handle to the present thread, looked for once (the shell starts it before the first
+    /// frame; without a pipelined present there is none, and the column stays empty).
+    #[derive(Default)]
+    pub struct Watch {
+        searched: bool,
+        present: Option<isize>,
+    }
+
+    impl Watch {
+        /// The present thread's cycles so far.
+        pub fn present_cycles(&mut self) -> Option<u64> {
+            if !self.searched {
+                self.searched = true;
+                self.present = find_thread(PRESENT_THREAD);
+            }
+            let thread = self.present?;
+            let mut cycles = 0u64;
+            // SAFETY: `thread` is an open thread handle this value owns; `cycles` is writable.
+            (unsafe { QueryThreadCycleTime(thread, &mut cycles) } != 0).then_some(cycles)
+        }
+
+        /// Every thread of this process's cycles so far, the exited ones included.
+        pub fn process_cycles(&self) -> Option<u64> {
+            let mut cycles = 0u64;
+            // SAFETY: the current-process pseudo-handle is always valid; `cycles` is writable.
+            (unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) } != 0)
+                .then_some(cycles)
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            if let Some(thread) = self.present.take() {
+                // SAFETY: the handle was opened by `find_thread` and is closed once.
+                unsafe { CloseHandle(thread) };
+            }
+        }
+    }
+
+    /// An open handle to this process's thread named `name`, if one exists.
+    fn find_thread(name: &str) -> Option<isize> {
+        // SAFETY: plain Toolhelp calls; every handle opened here is closed or returned, and the
+        // description string is freed with `LocalFree` as `GetThreadDescription` requires.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let process = GetCurrentProcessId();
+            let mut entry = ThreadEntry32 {
+                size: std::mem::size_of::<ThreadEntry32>() as u32,
+                usage: 0,
+                thread_id: 0,
+                owner_process_id: 0,
+                base_priority: 0,
+                delta_priority: 0,
+                flags: 0,
+            };
+            let mut found = None;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more && found.is_none() {
+                if entry.owner_process_id == process {
+                    let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.thread_id);
+                    if thread != 0 {
+                        let mut text: *mut u16 = std::ptr::null_mut();
+                        let mut matches = false;
+                        if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+                            let mut len = 0;
+                            while *text.add(len) != 0 {
+                                len += 1;
+                            }
+                            let description =
+                                String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                            matches = description == name;
+                            LocalFree(text.cast());
+                        }
+                        if matches {
+                            found = Some(thread);
+                        } else {
+                            CloseHandle(thread);
+                        }
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            found
+        }
+    }
+}
+
+/// Elsewhere the cycles file has no other threads' columns (left empty).
+#[cfg(not(windows))]
+mod other_cycles {
+    #[derive(Default)]
+    pub struct Watch;
+
+    impl Watch {
+        pub fn present_cycles(&mut self) -> Option<u64> {
+            None
+        }
+
+        pub fn process_cycles(&self) -> Option<u64> {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Recipe
 // ---------------------------------------------------------------------------------------------
 
@@ -512,6 +691,8 @@ struct LocalScript {
     look: Vec<Ranged<LookRule>>,
     look_track: Vec<(u64, f32, f32)>,
     approach: Vec<Ranged<Approach>>,
+    /// Drawn-view offsets `(tick, yaw, pitch)`, sorted by tick.
+    view: Vec<(u64, f32, f32)>,
 }
 
 #[derive(Debug)]
@@ -902,6 +1083,25 @@ fn parse_local(value: &Value, total: u64) -> Result<LocalScript, String> {
         }
         reject_overlaps(&mut script.approach, "local.approach")?;
     }
+
+    if let Some(raw) = present(fields, "view") {
+        let mut seen = BTreeSet::new();
+        for (index, entry) in array(raw, "local.view")?.iter().enumerate() {
+            let what = format!("local.view[{index}]");
+            let triple = tuple(entry, 3, &what)?;
+            let tick = tick_within(&triple[0], total, &what)?;
+            let yaw = finite(&triple[1], &format!("{what} yaw offset"))? as f32;
+            let pitch = finite(&triple[2], &format!("{what} pitch offset"))? as f32;
+            if !yaw.is_finite() || !pitch.is_finite() {
+                return Err(format!("{what}: an offset does not fit a 32-bit float"));
+            }
+            if !seen.insert(tick) {
+                return Err(format!("{what}: duplicate keyframe for tick {tick}"));
+            }
+            script.view.push((tick, yaw, pitch));
+        }
+        script.view.sort_by_key(|keyframe| keyframe.0);
+    }
     Ok(script)
 }
 
@@ -1017,6 +1217,27 @@ fn track_at(track: &[(u64, f32, f32)], time: f64, rule_tick: u64) -> Option<(f32
     ))
 }
 
+/// The `view` offset at fractional tick `time`: `None` outside the keyframes' span, else the
+/// linear interpolation of the two surrounding keyframes (plain numbers: a 360-degree step is a
+/// whole turn, not a standstill).
+fn view_offset_at(track: &[(u64, f32, f32)], time: f64) -> Option<(f32, f32)> {
+    let first = track.first()?;
+    let last = track.last()?;
+    if time < first.0 as f64 || time > last.0 as f64 {
+        return None;
+    }
+    let after = track.partition_point(|keyframe| keyframe.0 as f64 <= time);
+    let (t0, yaw0, pitch0) = track[after - 1];
+    let Some(&(t1, yaw1, pitch1)) = track.get(after) else {
+        return Some((yaw0, pitch0));
+    };
+    let fraction = ((time - t0 as f64) / (t1 - t0) as f64) as f32;
+    Some((
+        yaw0 + (yaw1 - yaw0) * fraction,
+        pitch0 + (pitch1 - pitch0) * fraction,
+    ))
+}
+
 /// Resolve the scripted look for `rule_tick` (ranges) / `time` (track). The yaw is unwrapped
 /// against `current_yaw` so the camera never spins through a 360-degree jump.
 fn resolve_look(
@@ -1122,6 +1343,14 @@ struct Observation {
     pose: Option<(f32, f32, DVec3)>,
 }
 
+/// `--spans`: one slow lockstep frame's profiled scopes, largest self time first.
+struct SpanRow {
+    step: u64,
+    segment: Option<usize>,
+    work_ms: f64,
+    scopes: Vec<(&'static str, u64, u64)>,
+}
+
 struct Bench {
     client: Client,
     recipe: Recipe,
@@ -1156,9 +1385,59 @@ struct Bench {
     attacks_dropped: u64,
     approach_ticks: u64,
     aim_missing_ticks: u64,
+    /// The look the ticks left while this draw shows a `view` offset; put back by the next draw.
+    view_base: Option<(f32, f32)>,
+    view_frames: u64,
+
+    /// `--spans`: the threshold in ms, `None` when off (or the profiler is off).
+    spans: Option<f64>,
+    draw_started: Option<Instant>,
+    /// Every profiled scope's `(self ns, calls)` at the previous draw's end.
+    span_totals: Vec<(&'static str, u64, u64)>,
+    span_rows: Vec<SpanRow>,
 
     rows: Vec<Row>,
     shots_taken: Vec<String>,
+
+    /// The game thread's CPU per lockstep frame (see [`CycleRow`]), for `<sidecar>.cycles.csv`.
+    cycle_rows: Vec<CycleRow>,
+    /// The current lockstep frame's counters at the start of its `before_ticks`.
+    frame_cycles: Option<FrameStart>,
+    /// The present thread's and the process's counters.
+    other_cycles: other_cycles::Watch,
+}
+
+/// The counters at the start of a lockstep frame.
+#[derive(Clone, Copy)]
+struct FrameStart {
+    step: u64,
+    thread: u64,
+    present: Option<u64>,
+    process: Option<u64>,
+    at: Instant,
+}
+
+/// The game thread's own CPU time in one lockstep frame, from `QueryThreadCycleTime` (blind to
+/// time the thread spent waiting or preempted, so it measures work even on a busy machine).
+/// Measurement only: not part of the sidecar, whose rows must match between runs.
+struct CycleRow {
+    step: u64,
+    /// Cycles from the start of `before_ticks` to the end of `after_render`: the ticks, the frame
+    /// build and the render recording.
+    work: u64,
+    /// Cycles from the start of `before_ticks` to the start of the next frame's: `work` plus the
+    /// hand-off to the present thread, the pacing and the event loop. 0 for the last frame.
+    iteration: u64,
+    /// Wall time of `work`, in ns (with `work`, it gives the cycle counter's rate).
+    work_ns: u64,
+    /// The present thread's cycles over the same span as `iteration` (it finishes, submits and
+    /// presents the previous frame meanwhile). `None` before it is found.
+    present: Option<u64>,
+    /// Every thread's cycles over the same span (the mesh workers included).
+    process: Option<u64>,
+    /// Staged GPU writes since the previous frame's `after_render` (one copy each), and bytes.
+    upload_writes: u64,
+    upload_bytes: u64,
 }
 
 impl Bench {
@@ -1171,6 +1450,45 @@ impl Bench {
 
     fn session_open(&self) -> bool {
         !self.client.is_loading() && self.client.session().is_some()
+    }
+
+    /// `--spans`: keep this draw's profiled scopes when its game-thread work reached the
+    /// threshold. Runs at the end of every rendered draw, so the deltas cover exactly one draw.
+    fn note_spans(&mut self) {
+        let Some(threshold_ms) = self.spans else {
+            return;
+        };
+        let work_ms = self
+            .draw_started
+            .take()
+            .map_or(0.0, |started| started.elapsed().as_secs_f64() * 1e3);
+        let totals: Vec<(&'static str, u64, u64)> = mc_core::profile::snapshot()
+            .into_iter()
+            .map(|(name, stats)| (name, stats.self_ns, stats.calls))
+            .collect();
+        if self.draw_is_step && work_ms >= threshold_ms {
+            let mut scopes: Vec<(&'static str, u64, u64)> = totals
+                .iter()
+                .filter_map(|&(name, self_ns, calls)| {
+                    let (before_ns, before_calls) = self
+                        .span_totals
+                        .iter()
+                        .find(|(known, _, _)| std::ptr::eq(*known, name))
+                        .map_or((0, 0), |&(_, ns, calls)| (ns, calls));
+                    let self_ns = self_ns.saturating_sub(before_ns);
+                    (self_ns > 0).then_some((name, self_ns, calls.saturating_sub(before_calls)))
+                })
+                .collect();
+            scopes.sort_by_key(|&(_, self_ns, _)| std::cmp::Reverse(self_ns));
+            scopes.truncate(48);
+            self.span_rows.push(SpanRow {
+                step: self.step,
+                segment: self.current_segment,
+                work_ms,
+                scopes,
+            });
+        }
+        self.span_totals = totals;
     }
 
     /// Replace the session's entity tracker with a seeded one before the first poll.
@@ -1407,9 +1725,50 @@ impl ShellApp for Bench {
     }
 
     fn before_ticks(&mut self, camera: &mut Camera) {
+        let cycles = mc_render::thread_cycles::current_thread_cycles();
+        let present = self.other_cycles.present_cycles();
+        let process = self.other_cycles.process_cycles();
+        if let (Some(start), Some(now)) = (self.frame_cycles.take(), cycles) {
+            if let Some(row) = self
+                .cycle_rows
+                .last_mut()
+                .filter(|row| row.step == start.step)
+            {
+                let since = |now: Option<u64>, then: Option<u64>| {
+                    now.zip(then).map(|(now, then)| now.saturating_sub(then))
+                };
+                row.iteration = now.saturating_sub(start.thread);
+                row.present = since(present, start.present);
+                row.process = since(process, start.process);
+            }
+        }
+        if self.spans.is_some() {
+            self.draw_started = Some(Instant::now());
+        }
+        // Undo the last draw's `view` offset before packets and ticks read the look.
+        if let Some((yaw, pitch)) = self.view_base.take() {
+            if let Some(predictor) = self
+                .client
+                .session_mut()
+                .and_then(|session| session.predictor_mut())
+            {
+                predictor.state.yaw = yaw;
+                predictor.state.pitch = pitch;
+            }
+            // Where the last draw's camera placement leaves a first-person camera.
+            camera.yaw = yaw;
+            camera.pitch = pitch;
+        }
         self.draw_is_step = self.session_open();
         if self.draw_is_step {
             self.step += 1;
+            self.frame_cycles = cycles.map(|thread| FrameStart {
+                step: self.step,
+                thread,
+                present,
+                process,
+                at: Instant::now(),
+            });
             let capture_tick = (self.step - 1) * self.step_micros / TICK_MICROS;
             self.current_segment = self.recipe.segment_index(capture_tick);
             if !self.tracker_seeded {
@@ -1477,6 +1836,19 @@ impl ShellApp for Bench {
                     ctx.camera.yaw = yaw;
                     ctx.camera.pitch = pitch;
                 }
+                if let Some((yaw_offset, pitch_offset)) = view_offset_at(&local.view, time) {
+                    if let Some(predictor) = self
+                        .client
+                        .session_mut()
+                        .and_then(|session| session.predictor_mut())
+                    {
+                        let (yaw, pitch) = (predictor.state.yaw, predictor.state.pitch);
+                        self.view_base = Some((yaw, pitch));
+                        predictor.state.yaw = yaw + yaw_offset;
+                        predictor.state.pitch = (pitch + pitch_offset).clamp(-90.0, 90.0);
+                        self.view_frames += 1;
+                    }
+                }
             }
         }
         ShellApp::frame(&mut self.client, ctx);
@@ -1535,6 +1907,24 @@ impl ShellApp for Bench {
             }
         }
         self.presents += 1;
+        // Taken every frame so each row counts its own frame's writes.
+        let uploads = gpu.take_upload_ring_stats();
+        if let (Some(start), Some(now)) = (
+            self.frame_cycles.filter(|_| self.draw_is_step),
+            mc_render::thread_cycles::current_thread_cycles(),
+        ) {
+            self.cycle_rows.push(CycleRow {
+                step: start.step,
+                work: now.saturating_sub(start.thread),
+                iteration: 0,
+                work_ns: u64::try_from(start.at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                present: None,
+                process: None,
+                upload_writes: uploads.writes,
+                upload_bytes: uploads.bytes,
+            });
+        }
+        self.note_spans();
     }
 
     fn keep_running(&self) -> bool {
@@ -1564,6 +1954,7 @@ struct Options {
     seed: Option<i64>,
     sidecar: Option<PathBuf>,
     screenshots: bool,
+    spans: Option<f64>,
     client_args: Vec<String>,
 }
 
@@ -1575,6 +1966,7 @@ fn split_args(args: Vec<String>) -> Result<Options, String> {
     let mut seed = None;
     let mut sidecar = None;
     let mut screenshots = false;
+    let mut spans = None;
     let mut client_args = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -1610,6 +2002,19 @@ fn split_args(args: Vec<String>) -> Result<Options, String> {
                 }
             }
             Some("screenshots") => screenshots = true,
+            Some("spans") => {
+                let raw = value("spans")?;
+                let parsed = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                    .ok_or_else(|| {
+                        format!("--spans must be a non-negative ms value, got {raw:?}")
+                    })?;
+                if spans.replace(parsed).is_some() {
+                    return Err("duplicate --spans".to_owned());
+                }
+            }
             _ => client_args.push(arg),
         }
     }
@@ -1619,6 +2024,7 @@ fn split_args(args: Vec<String>) -> Result<Options, String> {
         seed,
         sidecar,
         screenshots,
+        spans,
         client_args,
     })
 }
@@ -1631,6 +2037,7 @@ struct Setup {
     seed: i64,
     sidecar: PathBuf,
     shots_dir: Option<PathBuf>,
+    spans: Option<f64>,
 }
 
 fn prepare() -> Result<Setup, String> {
@@ -1733,6 +2140,7 @@ fn prepare() -> Result<Setup, String> {
         seed,
         sidecar,
         shots_dir,
+        spans: options.spans,
     })
 }
 
@@ -1748,6 +2156,31 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Written once, after the run: nothing touches the disk while frames are being measured.
+/// `--spans`: `step,segment,work_ms,scopes`, the scopes as `name:self_us:calls` separated by
+/// spaces. Written once, after the run, like the sidecar.
+fn write_spans(path: &Path, bench: &Bench) -> Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create spans file {}", path.display()))?;
+    let mut out = BufWriter::new(file);
+    writeln!(out, "step,segment,work_ms,scopes (name:self_us:calls)")?;
+    for row in &bench.span_rows {
+        let segment = row
+            .segment
+            .map_or("", |index| bench.recipe.segments[index].name);
+        write!(out, "{},{segment},{:.3},", row.step, row.work_ms)?;
+        for (name, self_ns, calls) in &row.scopes {
+            write!(out, "{name}:{:.1}:{calls} ", *self_ns as f64 / 1e3)?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()
+        .with_context(|| format!("write spans file {}", path.display()))?;
+    Ok(())
+}
+
 fn write_sidecar(path: &Path, bench: &Bench) -> Result<()> {
     let file = OpenOptions::new()
         .write(true)
@@ -1788,6 +2221,45 @@ fn write_sidecar(path: &Path, bench: &Bench) -> Result<()> {
     Ok(())
 }
 
+/// `<sidecar>.cycles.csv`: one row per lockstep frame that rendered, `step,work_cycles,
+/// iteration_cycles,work_ns,present_cycles,process_cycles,upload_writes,upload_bytes` (see
+/// [`CycleRow`]; the present and process columns are empty where they could not be read). Empty
+/// off Windows.
+fn write_cycles(sidecar: &Path, bench: &Bench) -> Result<()> {
+    let mut name = sidecar.as_os_str().to_owned();
+    name.push(".cycles.csv");
+    let path = PathBuf::from(name);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("create {}", path.display()))?;
+    let mut out = BufWriter::with_capacity(1 << 20, file);
+    writeln!(
+        out,
+        "step,work_cycles,iteration_cycles,work_ns,present_cycles,process_cycles,upload_writes,\
+         upload_bytes"
+    )?;
+    let cell = |value: Option<u64>| value.map_or_else(String::new, |value| value.to_string());
+    for row in &bench.cycle_rows {
+        writeln!(
+            out,
+            "{},{},{},{},{},{},{},{}",
+            row.step,
+            row.work,
+            row.iteration,
+            row.work_ns,
+            cell(row.present),
+            cell(row.process),
+            row.upload_writes,
+            row.upload_bytes
+        )?;
+    }
+    out.flush()
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
 fn run(setup: Setup) -> Result<u8> {
     let Setup {
         config,
@@ -1797,6 +2269,7 @@ fn run(setup: Setup) -> Result<u8> {
         seed,
         sidecar,
         shots_dir,
+        spans,
     } = setup;
     let pin_clock = animation_clock_pinned();
     let skin_downloads = skin_downloads_allowed();
@@ -1855,9 +2328,21 @@ fn run(setup: Setup) -> Result<u8> {
         attacks_dropped: 0,
         approach_ticks: 0,
         aim_missing_ticks: 0,
+        view_base: None,
+        view_frames: 0,
+        spans: spans.filter(|_| mc_core::profile::enabled()),
+        draw_started: None,
+        span_totals: Vec::new(),
+        span_rows: Vec::new(),
         rows: Vec::with_capacity(reserved),
         shots_taken: Vec::new(),
+        cycle_rows: Vec::with_capacity(reserved),
+        frame_cycles: None,
+        other_cycles: other_cycles::Watch::default(),
     };
+    if spans.is_some() && bench.spans.is_none() {
+        eprintln!("skywars_bench: --spans needs MC_PROFILE=1; no spans are recorded");
+    }
 
     let summary = Shell::run(shell, settings, &mut bench);
     mc_core::profile::dump();
@@ -1870,7 +2355,17 @@ fn run(setup: Setup) -> Result<u8> {
         }
     }
 
-    let sidecar_result = write_sidecar(&sidecar, &bench);
+    let sidecar_result =
+        write_sidecar(&sidecar, &bench).and_then(|()| write_cycles(&sidecar, &bench));
+    let spans_path = bench.spans.map(|_| {
+        let mut path = sidecar.clone().into_os_string();
+        path.push(".spans.csv");
+        PathBuf::from(path)
+    });
+    let spans_result = match &spans_path {
+        Some(path) => write_spans(path, &bench),
+        None => Ok(()),
+    };
     let skipped: Vec<&String> = if bench.shots_dir.is_some() {
         Vec::new()
     } else {
@@ -1891,6 +2386,9 @@ fn run(setup: Setup) -> Result<u8> {
         "attacks_dropped": bench.attacks_dropped,
         "approach_ticks": bench.approach_ticks,
         "aim_missing_ticks": bench.aim_missing_ticks,
+        "view_frames": bench.view_frames,
+        "spans": spans_path.as_ref().map(|path| path.display().to_string()),
+        "span_rows": bench.span_rows.len(),
         "screenshots_taken": bench.shots_taken,
         "screenshots_skipped": skipped,
         "sidecar": sidecar.display().to_string(),
@@ -1941,7 +2439,10 @@ fn run(setup: Setup) -> Result<u8> {
             code = EXIT_RUNTIME;
         }
     }
-    if let Err(error) = &sidecar_result {
+    for error in [&sidecar_result, &spans_result]
+        .into_iter()
+        .filter_map(|result| result.as_ref().err())
+    {
         eprintln!("skywars_bench: {error:#}");
         if code == 0 {
             code = EXIT_RUNTIME;
@@ -2006,7 +2507,8 @@ mod tests {
                        {"from": 60, "to": 1260, "aim_entity": 17}],
               "look_track": [[1300, 0.0, 0.0], [1260, 10.0, 5.0]],
               "approach": [{"from": 60, "to": 1260, "entity": 17, "keep_within": 2.6,
-                            "sprint": true}]}}"#;
+                            "sprint": true}],
+              "view": [[1300, 0.0, 0.0], [1290, 360.0, -180.0]]}}"#;
         let recipe = parse_recipe(text).expect("documented example parses");
         assert_eq!(recipe.total_ticks(), 1360);
         assert_eq!(recipe.segment_index(59), Some(0));
@@ -2020,6 +2522,15 @@ mod tests {
         assert!(!local.keys[0].value.contains(HeldKey::Jump));
         assert_eq!(local.look_track[0].0, 1260, "keyframes are sorted");
         assert!(matches!(local.look[1].value, LookRule::Aim { entity: 17 }));
+        assert_eq!(local.view, [(1290, 360.0, -180.0), (1300, 0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_recipe_without_view_turns_no_frame() {
+        let recipe = parse_recipe(&with_local(r#"{"entity_id": 1}"#)).expect("parses");
+        let local = recipe.local.expect("local");
+        assert!(local.view.is_empty());
+        assert_eq!(view_offset_at(&local.view, 5.0), None);
     }
 
     #[test]
@@ -2063,6 +2574,13 @@ mod tests {
                 r#"{"entity_id": 1, "look": [{"from": 0, "to": 5}]}"#,
                 "exactly one",
             ),
+            (
+                r#"{"entity_id": 1, "view": [[3, 0, 0], [3, 90, 0]]}"#,
+                "duplicate",
+            ),
+            (r#"{"entity_id": 1, "view": [[30, 0, 0]]}"#, "not before"),
+            (r#"{"entity_id": 1, "view": [[3, 1e40, 0]]}"#, "32-bit"),
+            (r#"{"entity_id": 1, "view": [[3, 0]]}"#, "view[0]"),
             (r#"{"attack_presses": []}"#, "entity_id"),
         ] {
             let error = parse_recipe(&with_local(local)).expect_err(local);
@@ -2106,6 +2624,40 @@ mod tests {
     }
 
     #[test]
+    fn view_offsets_interpolate_inside_their_span_and_never_wrap() {
+        let track = [
+            (10_u64, 0.0_f32, 0.0_f32),
+            (11, 360.0, 0.0),
+            (13, 0.0, -180.0),
+        ];
+        assert_eq!(
+            view_offset_at(&track, 9.98),
+            None,
+            "before the first keyframe"
+        );
+        assert_eq!(view_offset_at(&track, 10.0), Some((0.0, 0.0)));
+        assert_eq!(
+            view_offset_at(&track, 10.5),
+            Some((180.0, 0.0)),
+            "a whole turn, not 0"
+        );
+        assert_eq!(view_offset_at(&track, 11.0), Some((360.0, 0.0)));
+        assert_eq!(view_offset_at(&track, 12.0), Some((180.0, -90.0)));
+        assert_eq!(
+            view_offset_at(&track, 13.0),
+            Some((0.0, -180.0)),
+            "the last keyframe"
+        );
+        assert_eq!(
+            view_offset_at(&track, 13.02),
+            None,
+            "after the last keyframe"
+        );
+        assert_eq!(view_offset_at(&track[..1], 10.0), Some((0.0, 0.0)));
+        assert_eq!(view_offset_at(&track[..1], 10.02), None);
+    }
+
+    #[test]
     fn wrapper_flags_are_removed_and_client_flags_pass_through() {
         let args = [
             "--replay",
@@ -2121,6 +2673,8 @@ mod tests {
             "10",
             "-sidecar",
             "s.csv",
+            "--spans",
+            "1.5",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -2130,10 +2684,17 @@ mod tests {
         assert_eq!(options.seed, Some(-5));
         assert_eq!(options.sidecar, Some(PathBuf::from("s.csv")));
         assert!(options.screenshots);
+        assert_eq!(options.spans, Some(1.5));
         assert_eq!(
             options.client_args,
             ["--replay", "a.mccap", "--frames", "10"]
         );
         assert!(split_args(vec!["--frames".to_owned(), "1".to_owned()]).is_err());
+        for bad in ["-1", "x", "NaN"] {
+            let args = ["--script", "r.json", "--spans", bad]
+                .map(str::to_owned)
+                .to_vec();
+            assert!(split_args(args).is_err(), "--spans {bad}");
+        }
     }
 }

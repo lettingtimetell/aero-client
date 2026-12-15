@@ -12,6 +12,8 @@
 //                 estimator's unoccluded value (Rg16Float), and samples exactly on the slice line
 //                 (`ao_line_point`): together they make every open flat surface exactly 1, where
 //                 the textbook version leaves a few percent of false shading (see below).
+//                 `fs_gtao_gather` is the same pass reading each sample's two distance texels
+//                 with one `textureGather` instead of two loads: the same values, so the same bits.
 //   fs_denoise    AO resolution. 4x4 box that covers exactly one noise period, weighted by each
 //                 neighbour's distance from the centre's tangent plane (so it never blurs across a
 //                 silhouette, and works on surfaces seen at a grazing angle). Outputs the ratio of
@@ -40,6 +42,8 @@ struct AoParams {
 @group(1) @binding(3) var ao_raw: texture_2d<f32>;
 @group(1) @binding(4) var ao_clean: texture_2d<f32>;
 @group(1) @binding(5) var ao_frame_depth: texture_depth_2d;
+// Nearest, clamped to the edge: `textureGather` on `ao_distance` (fs_gtao_gather).
+@group(1) @binding(6) var ao_point: sampler;
 
 const AO_PI: f32 = 3.14159265358979;
 const AO_HALF_PI: f32 = 1.57079632679490;
@@ -65,8 +69,14 @@ fn ao_texel_px(texel: vec2<i32>) -> vec2<f32> {
 // surfaces; the distance falloff makes that harmless (it is more than a radius from one of them,
 // or a plausible horizon between both). Next to sky there is no surface to interpolate and the
 // geometry texel would sit beside the line (a dark rim along every edge against the sky), so the
-// sample counts as empty. `w` = 0 when the point is off screen or empty.
-fn ao_line_point(texel: vec2<i32>, offset: vec2<f32>) -> vec4<f32> {
+// sample counts as empty. `w` = 0 when the point is off screen or empty. `gather` reads the two
+// texels with one `textureGather`; `inv_size` is 1 / the AO size.
+fn ao_line_point(
+    texel: vec2<i32>,
+    offset: vec2<f32>,
+    gather: bool,
+    inv_size: vec2<f32>,
+) -> vec4<f32> {
     let size = vec2<i32>(ao.grid.xy);
     let x_major = abs(offset.x) >= abs(offset.y);
     var delta: vec2<f32>;
@@ -86,10 +96,21 @@ fn ao_line_point(texel: vec2<i32>, offset: vec2<f32>) -> vec4<f32> {
     if (any(t0 < vec2<i32>(0)) || any(t0 >= size)) {
         return vec4<f32>(0.0);
     }
-    let d0 = textureLoad(ao_distance, t0, 0).x;
-    var d1 = d0;
-    if (all(t1 < size)) {
-        d1 = textureLoad(ao_distance, t1, 0).x;
+    var d0: f32;
+    var d1: f32;
+    if (gather) {
+        // The 2x2 texels from t0 (gathered at their shared corner): w = t0, z = t0 + (1, 0),
+        // x = t0 + (0, 1). Past the last column or row the clamped sampler repeats t0, which is
+        // what the loads below keep for d1 there.
+        let quad = textureGather(0, ao_distance, ao_point, (lo + vec2<f32>(1.0)) * inv_size);
+        d0 = quad.w;
+        d1 = select(quad.z, quad.x, x_major);
+    } else {
+        d0 = textureLoad(ao_distance, t0, 0).x;
+        d1 = d0;
+        if (all(t1 < size)) {
+            d1 = textureLoad(ao_distance, t1, 0).x;
+        }
     }
     if (max(d0, d1) >= VG_SKY_LIMIT) {
         return vec4<f32>(0.0);
@@ -98,7 +119,7 @@ fn ao_line_point(texel: vec2<i32>, offset: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(vg_view_position(base * ao.grid.z + vec2<f32>(0.5), dist), 1.0);
 }
 
-// The horizon search below (`ao_arc` and `fs_gtao`'s slice loop) follows a published
+// The horizon search below (`ao_arc` and `ao_gtao`'s slice loop) follows a published
 // implementation of this technique released under the MIT licence. Its notice, word for word, is
 // in `NOTICE-ambient-occlusion.txt` beside this file; the portable zip carries it in
 // THIRD-PARTY-NOTICES.txt.
@@ -111,7 +132,16 @@ fn ao_arc(h: f32, n: f32, cos_n: f32, sin_n: f32) -> f32 {
 
 @fragment
 fn fs_gtao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = vec2<i32>(pos.xy);
+    return ao_gtao(vec2<i32>(pos.xy), false);
+}
+
+@fragment
+fn fs_gtao_gather(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return ao_gtao(vec2<i32>(pos.xy), true);
+}
+
+// The GTAO estimate for AO texel `texel` (see `ao_line_point` for `gather`).
+fn ao_gtao(texel: vec2<i32>, gather: bool) -> vec4<f32> {
     let dist = textureLoad(ao_distance, texel, 0).x;
     if (dist >= VG_SKY_LIMIT) {
         return vec4<f32>(1.0);
@@ -140,6 +170,7 @@ fn fs_gtao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let falloff_add = radius / falloff_range;
     // Never sample the centre texel itself.
     let min_s = 1.3 / radius_px;
+    let inv_size = vec2<f32>(1.0) / ao.grid.xy;
 
     var visibility = 0.0;
     var unoccluded = 0.0;
@@ -167,7 +198,7 @@ fn fs_gtao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let offset = dir * (s * radius_px);
             for (var side = 0; side < 2; side++) {
                 let signed_offset = select(-offset, offset, side == 0);
-                let sample = ao_line_point(texel, signed_offset);
+                let sample = ao_line_point(texel, signed_offset, gather, inv_size);
                 if (sample.w == 0.0) {
                     continue;
                 }
@@ -213,7 +244,7 @@ fn fs_denoise(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Four consecutive texels on each axis always contain each Bayer column/row once; alternate
     // the window between [-2, 1] and [-1, 2] so the average is centred.
     let start = vec2<i32>(-2) + (texel & vec2<i32>(1));
-    // x = weighted visibility, y = weighted unoccluded estimate (see `fs_gtao`).
+    // x = weighted visibility, y = weighted unoccluded estimate (see `ao_gtao`).
     var sum = vec2<f32>(0.0);
     for (var y = 0; y < 4; y++) {
         for (var x = 0; x < 4; x++) {

@@ -609,6 +609,8 @@ struct FogUniform {
     color: [f32; 4],
     /// `x` = linear start, `y` = linear end, `z` = exp density, `w` = [`FogDistance`] flag.
     params: [f32; 4],
+    /// `x` = [`depth_bound`] of the mode, read by `vs_bounded`.
+    bound: [f32; 4],
 }
 
 impl FogUniform {
@@ -620,8 +622,69 @@ impl FogUniform {
         Self {
             color: [state.color.x, state.color.y, state.color.z, kind],
             params,
+            bound: [depth_bound(state.mode), 0.0, 0.0, 0.0],
         }
     }
+}
+
+/// Set to `0` to run the screen-space fog's fragment shader on every pixel again. Read once.
+///
+/// Otherwise, in the read-only-depth pass and without multisampling, the fog's triangle is drawn
+/// at the depth of [`depth_bound`] with a `Less` depth test against the scene, so pixels nearer
+/// than that are rejected by the depth test (in whole tiles, on hardware with a hierarchical
+/// depth buffer) instead of loading their depth and discarding in `fs`. Every rejected pixel is
+/// one `fs` leaves unchanged, so the image is the same; see `vs_bounded` in `fog.wgsl`.
+pub const DEPTH_BOUND_ENV: &str = "MC_W14_GPU_FOG_DEPTH_BOUND";
+
+fn depth_bound_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(DEPTH_BOUND_ENV).is_none_or(|value| value != "0"))
+}
+
+/// How far below the start of linear fog [`depth_bound`] stays, as a fraction of the start. One
+/// step of a 32-bit float depth near 1 is a distance step of about `distance^2 / near * 2^-24`:
+/// 0.02% of the 144-block start at 12 chunks, 0.05% of the 384-block start at 32. The margin is
+/// many times that (and than a GPU's division and square root errors), so the depth test can
+/// never reject a pixel `fs` would fog.
+const DEPTH_BOUND_MARGIN: f32 = 1.0 / 64.0;
+
+/// Linear fog starting nearer than this gets no [`depth_bound`] (`fs` alone decides).
+const DEPTH_BOUND_MIN_START: f32 = 1.0;
+
+/// A fog distance below which `fs` leaves every pixel unchanged: the start of linear fog less
+/// [`DEPTH_BOUND_MARGIN`]. `0` when there is none (exponential fog fogs every distance, and a
+/// linear fog with `end <= start` is handled by `fs` alone).
+fn depth_bound(mode: FogMode) -> f32 {
+    match mode {
+        FogMode::Linear { start, end }
+            if start.is_finite() && end > start && start >= DEPTH_BOUND_MIN_START =>
+        {
+            start * (1.0 - DEPTH_BOUND_MARGIN)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Whether `vs_bounded` may draw at `bound` ([`depth_bound`]) through `proj`: the planar distance
+/// it places the triangle at is at least twice the near plane's. Nearer, its depth would come
+/// out at or below 0 and the near plane would clip the whole triangle, fogging nothing; then the
+/// pass draws the plain triangle. (Past the far plane the triangle is clipped too, and rightly:
+/// then no pixel is fogged.)
+fn depth_bound_usable(bound: f32, distance: FogDistance, proj: &glam::Mat4) -> bool {
+    if bound <= 0.0 {
+        return false;
+    }
+    let planar = match distance {
+        FogDistance::Planar => bound,
+        FogDistance::Radial => {
+            let sx = 1.0 / proj.x_axis.x;
+            let sy = 1.0 / proj.y_axis.y;
+            bound / (1.0 + sx * sx + sy * sy).sqrt()
+        }
+    };
+    // `fs`'s reconstruction at depth 0: the near plane of `proj`.
+    let near = proj.w_axis.z / proj.z_axis.z;
+    planar > 2.0 * near
 }
 
 /// Full-screen distance fog, driven by [`FogState::compute`] and the shared depth buffer.
@@ -668,6 +731,12 @@ pub struct FogPhase {
     /// `pipeline` with a depth state (compare `Always`, no write), for the
     /// shared read-only-depth pass ([`RenderPhase::shares_depth_read_pass`]).
     depth_read_pipeline: wgpu::RenderPipeline,
+    /// `depth_read_pipeline` with its triangle at [`depth_bound`]'s depth and compare `Less`
+    /// (see [`DEPTH_BOUND_ENV`]). `None` with multisampling, whose per-sample depth test could
+    /// keep samples of a pixel `fs` fogs from one sample's depth, or with the switch off.
+    bounded_pipeline: Option<wgpu::RenderPipeline>,
+    /// This frame's [`depth_bound`], as written to the uniform by `prepare_frame`.
+    bound: f32,
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     uniform_write: crate::context::ChangedWrite,
@@ -738,9 +807,10 @@ impl FogPhase {
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("sky fog group1"),
                 entries: &[
+                    // `vs_bounded` reads the uniform's bound too.
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -769,19 +839,19 @@ impl FogPhase {
                 immediate_size: 0,
             });
 
-        let make_pipeline = |label: &str, depth_stencil: Option<wgpu::DepthStencilState>| {
+        let make_pipeline = |label: &str, vs: &str, depth: Option<wgpu::DepthStencilState>| {
             gpu.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&pipeline_layout),
                     vertex: wgpu::VertexState {
                         module: &shader,
-                        entry_point: Some("vs"),
+                        entry_point: Some(vs),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         buffers: &[],
                     },
                     primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil,
+                    depth_stencil: depth,
                     multisample: wgpu::MultisampleState {
                         count: gpu.sample_count(),
                         ..Default::default()
@@ -800,20 +870,29 @@ impl FogPhase {
                     cache: None,
                 })
         };
-        let pipeline = make_pipeline("sky fog", None);
+        let pipeline = make_pipeline("sky fog", "vs", None);
+        let read_only_depth = |compare| wgpu::DepthStencilState {
+            format: crate::DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
         // The same pipeline for the shared read-only-depth pass, where the
         // depth buffer is attached: a test that always passes and no depth write draw exactly the
         // fragments the attachment-less pipeline draws.
         let depth_read_pipeline = make_pipeline(
             "sky fog (read-only depth pass)",
-            Some(wgpu::DepthStencilState {
-                format: crate::DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
+            "vs",
+            Some(read_only_depth(wgpu::CompareFunction::Always)),
         );
+        let bounded_pipeline = (gpu.sample_count() == 1 && depth_bound_enabled()).then(|| {
+            make_pipeline(
+                "sky fog (read-only depth pass, depth bound)",
+                "vs_bounded",
+                Some(read_only_depth(wgpu::CompareFunction::Less)),
+            )
+        });
 
         let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sky fog uniform"),
@@ -831,6 +910,8 @@ impl FogPhase {
             distance: FogDistance::default(),
             pipeline,
             depth_read_pipeline,
+            bounded_pipeline,
+            bound: 0.0,
             layout,
             uniform,
             uniform_write: crate::context::ChangedWrite::default(),
@@ -943,10 +1024,19 @@ impl RenderPhase for FogPhase {
         &mut self,
         gpu: &Gpu,
         pass: &mut wgpu::RenderPass<'static>,
-        _cam: &Camera,
+        cam: &Camera,
     ) {
         self.prepare_frame(gpu);
-        pass.set_pipeline(&self.depth_read_pipeline);
+        let pipeline = match self.bounded_pipeline.as_ref() {
+            Some(bounded)
+                if gpu.sample_count() == 1
+                    && depth_bound_usable(self.bound, self.distance, &cam.proj) =>
+            {
+                bounded
+            }
+            _ => &self.depth_read_pipeline,
+        };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, gpu.camera_bind_group(), &[]);
         pass.set_bind_group(1, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
@@ -965,6 +1055,7 @@ impl FogPhase {
         }
 
         let uniform = FogUniform::from_state(&self.state(), self.distance);
+        self.bound = uniform.bound[0];
         self.uniform_write
             .write(gpu, &self.uniform, bytemuck::bytes_of(&uniform));
     }
@@ -1820,5 +1911,170 @@ mod tests {
         let uniform = FogUniform::from_state(&state, FogDistance::Radial);
         assert_eq!(uniform.params, [1.0e9, 2.0e9, 0.0, 1.0]);
         assert_eq!(uniform.color[3], 0.0, "linear");
+    }
+
+    /// `fog.wgsl`'s `vs_bounded` depth, in the same `f32` operations.
+    fn bounded_depth(proj: &glam::Mat4, bound: f32, radial: bool) -> f32 {
+        let p = proj.to_cols_array_2d();
+        let mut planar = bound;
+        if radial {
+            let sx = 1.0 / p[0][0];
+            let sy = 1.0 / p[1][1];
+            planar /= (1.0 + sx * sx + sy * sy).sqrt();
+        }
+        p[3][2] / planar - p[2][2]
+    }
+
+    /// `fog.wgsl`'s `fs` factor for scene depth `d` at normalised device coordinates `ndc`, in
+    /// the same `f32` operations, with the distance raised by a few units in the last place for
+    /// a GPU's less exact division and square root.
+    fn fs_factor(
+        proj: &glam::Mat4,
+        d: f32,
+        ndc: (f32, f32),
+        start: f32,
+        end: f32,
+        radial: bool,
+    ) -> f32 {
+        let p = proj.to_cols_array_2d();
+        let planar = p[3][2] / (d + p[2][2]);
+        let eye_x = ndc.0 * planar / p[0][0];
+        let eye_y = ndc.1 * planar / p[1][1];
+        let radial_dist = Vec3::new(eye_x, eye_y, planar).length();
+        let dist = if radial { radial_dist } else { planar } * (1.0 + 8.0 * f32::EPSILON);
+        ((end - dist) / (end - start)).clamp(0.0, 1.0)
+    }
+
+    /// Every pixel the bounded pipeline's depth test rejects (scene depth `<=` the triangle's;
+    /// every pixel, when the far plane clips the triangle away) is one `fs` discards
+    /// (`factor >= 1`), so rejecting it changes nothing: over render distances 2-64 chunks,
+    /// fields of view from a zoomed 10 degrees to 170, wide and tall windows, both distance
+    /// metrics and a range of linear fogs, at the screen's centre and its extreme corners, for the
+    /// bound's own depth and every depth below it that `f32` can hold near it, and a sweep of
+    /// nearer ones. Where [`depth_bound_usable`] refuses the bound, the plain triangle is drawn.
+    #[test]
+    fn the_depth_bound_rejects_only_pixels_the_fog_leaves_unchanged() {
+        let mut checked = 0_u64;
+        let mut refused = 0_u64;
+        for chunks in [2_u32, 4, 8, 12, 16, 24, 32, 64] {
+            let far_plane = (chunks * 16) as f32;
+            let far = far_plane * std::f32::consts::SQRT_2;
+            for fov in [10.0_f32, 30.0, 70.0, 110.0, 170.0] {
+                for aspect in [0.25_f32, 1.0, 16.0 / 9.0, 4.0] {
+                    let proj = glam::camera::rh::proj::directx::perspective(
+                        fov.to_radians(),
+                        aspect,
+                        0.05,
+                        far,
+                    );
+                    for (start, end) in [
+                        (far_plane * 0.75, far_plane),
+                        (far_plane * 0.05, far_plane * 0.5),
+                        (1.0, 1.5),
+                        (1.25, 5.0),
+                        (far_plane * 0.999, far_plane),
+                        (far * 0.99, far),
+                        (far * 1.5, far * 2.0),
+                    ] {
+                        let bound = depth_bound(FogMode::Linear { start, end });
+                        assert!(bound > 0.0 && bound < start, "{start} {end}");
+                        for radial in [false, true] {
+                            let distance = if radial {
+                                FogDistance::Radial
+                            } else {
+                                FogDistance::Planar
+                            };
+                            if !depth_bound_usable(bound, distance, &proj) {
+                                refused += 1;
+                                continue;
+                            }
+                            let top = bounded_depth(&proj, bound, radial);
+                            assert!(top > 0.0, "a usable bound is in front of the near plane");
+                            // Clipped by the far plane: no fragment, every pixel rejected.
+                            let top = if top >= 1.0 {
+                                f32::from_bits(1.0_f32.to_bits() - 1)
+                            } else {
+                                top
+                            };
+                            let mut depths = vec![top];
+                            let mut d = top;
+                            for _ in 0..64 {
+                                d = f32::from_bits(d.to_bits() - 1);
+                                depths.push(d);
+                            }
+                            depths.extend((1..=64).map(|i| top * (1.0 - i as f32 / 64.0)));
+                            for &d in depths.iter().filter(|d| (0.0..1.0).contains(*d)) {
+                                for ndc in [(0.0, 0.0), (0.9999, 0.9999), (-0.9999, 0.9999)] {
+                                    let factor = fs_factor(&proj, d, ndc, start, end, radial);
+                                    assert!(
+                                        factor >= 1.0,
+                                        "rejected a fogged pixel: {chunks} chunks, fov {fov}, \
+                                         aspect {aspect}, fog {start}..{end}, radial {radial}, \
+                                         depth {d} (bound depth {top}), ndc {ndc:?}: {factor}"
+                                    );
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+        // Only the tiny fogs under the widest fields of view are refused.
+        assert!(
+            refused > 0 && refused < checked / 1000,
+            "{refused} of {checked}"
+        );
+    }
+
+    /// The bound exists only for linear fog that some distance leaves unchanged.
+    #[test]
+    fn the_depth_bound_is_off_where_fs_alone_decides() {
+        assert_eq!(depth_bound(FogMode::Exp { density: 0.1 }), 0.0);
+        assert_eq!(
+            depth_bound(FogMode::Linear {
+                start: 10.0,
+                end: 10.0
+            }),
+            0.0
+        );
+        assert_eq!(
+            depth_bound(FogMode::Linear {
+                start: 10.0,
+                end: 5.0
+            }),
+            0.0
+        );
+        assert_eq!(
+            depth_bound(FogMode::Linear {
+                start: 0.5,
+                end: 5.0
+            }),
+            0.0
+        );
+        assert_eq!(
+            depth_bound(FogMode::Linear {
+                start: f32::NAN,
+                end: 5.0
+            }),
+            0.0
+        );
+        let bound = depth_bound(FogMode::Linear {
+            start: 144.0,
+            end: 192.0,
+        });
+        assert_eq!(bound, 144.0 * (1.0 - DEPTH_BOUND_MARGIN));
+        let state = FogState {
+            color: Vec3::ONE,
+            mode: FogMode::Linear {
+                start: 144.0,
+                end: 192.0,
+            },
+        };
+        assert_eq!(
+            FogUniform::from_state(&state, FogDistance::Radial).bound[0],
+            bound
+        );
     }
 }

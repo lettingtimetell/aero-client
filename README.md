@@ -65,6 +65,9 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   game starts from a saved state of the world, and a full replay of a 1.8.9 game saves a state
   about once a minute, so a jump far into it starts close by
 - Animated title screens, and a now-playing widget for the music playing on your PC
+- Sound on the output device you choose (Options > Music & Sounds > Device): it moves there at
+  once, and while that device is unplugged the game plays on the default one and goes back when
+  it returns (on Linux, where PipeWire or PulseAudio runs, the desktop's sound settings choose)
 - Discord Rich Presence, off until you switch it on: through the Discord app on your PC, your
   profile shows that you play Aero Client, whether you are in the menus, in game or watching a
   replay (never the server or your player name), and for how long
@@ -187,7 +190,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-version` | The Minecraft version a connection plays: 1.8.9 (the default) or 1.7.10 |
 | `mc-zlib` | Deflate that writes the same bytes as Java's `Deflater` (zlib, built from source) |
 | `mc-assets` | Asset index, resource packs, block models, blockstates, texture atlas, custom item textures |
-| `mc-audio` | Positional audio and music |
+| `mc-audio` | Positional audio and music, on the system's default output device or one the player chooses |
 | `mc-auth` | Microsoft-account authentication, the server-join handshake, and profile textures read the way vanilla reads them |
 | `mc-data` | Static game tables: blocks, items, entities, biomes, potions |
 | `mc-math` | Vectors, AABBs and bit-exact `MathHelper` arithmetic |

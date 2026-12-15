@@ -965,24 +965,18 @@ where
     loop {
         // Not `read_packet`: that splits the id off before we get a look at the buffer, and
         // `PacketBuffer::as_slice` after the split would be missing the id varint the observer
-        // needs. Read the whole payload, hand it to `observe`, *then* split the id off locally.
+        // needs. Read the whole payload, hand it to `observe`, *then* decode it.
         let mut payload = conn.read_payload().await?;
         if let Some(cb) = observe.as_deref_mut() {
             cb(Direction::Clientbound, payload.as_slice());
         }
-        let id = payload.read_varint()?;
-        let mut body = payload;
-        match id {
-            Disconnect::ID => {
-                let packet = Disconnect::read(&mut body)?;
-                ensure_packet_consumed(id, &body)?;
+        match LoginPacket::read(&mut payload)? {
+            LoginPacket::Disconnect(packet) => {
                 return Err(ProtoError::Disconnected {
                     reason: packet.reason,
                 });
             }
-            EncryptionRequest::ID => {
-                let request = EncryptionRequest::read(&mut body)?;
-                ensure_packet_consumed(id, &body)?;
+            LoginPacket::EncryptionRequest(request) => {
                 let join = join.take().ok_or(ProtoError::AlreadyEncrypted)?;
                 let exchange = begin_encryption(&request, SharedSecret::generate())?;
                 if let Err(error) = join(exchange.server_hash).await {
@@ -994,9 +988,7 @@ where
                 // Strictly after the response is on the wire — see hazard H4.
                 conn.enable_encryption(&exchange.secret)?;
             }
-            SetCompression::ID => {
-                let packet = SetCompression::read(&mut body)?;
-                ensure_packet_consumed(id, &body)?;
+            LoginPacket::SetCompression(packet) => {
                 // java: NetHandlerLoginClient.handleEnableCompression -> setCompressionTreshold.
                 // With both handlers already installed, a non-negative threshold reaches the bad
                 // decoder-to-encoder cast; the channel closes before anything else is read.
@@ -1005,9 +997,7 @@ where
                 }
                 conn.set_compression_threshold(packet.threshold);
             }
-            LoginSuccess::ID => {
-                let packet = LoginSuccess::read(&mut body)?;
-                ensure_packet_consumed(id, &body)?;
+            LoginPacket::LoginSuccess(packet) => {
                 conn.set_state(State::Play)?;
                 return Ok(LoginOutcome {
                     uuid: packet.uuid,
@@ -1016,6 +1006,40 @@ where
                     encrypted: conn.is_encrypted(),
                 });
             }
+        }
+    }
+}
+
+/// A clientbound Login-state packet, as [`login`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPacket {
+    /// `0x00`: the server refuses the login.
+    Disconnect(Disconnect),
+    /// `0x01`: the server asks for encryption.
+    EncryptionRequest(EncryptionRequest),
+    /// `0x02`: the login is done.
+    LoginSuccess(LoginSuccess),
+    /// `0x03`: the server turns compression on.
+    SetCompression(SetCompression),
+}
+
+impl LoginPacket {
+    /// Decode one clientbound Login-state payload (the packet id VarInt, then the packet) as
+    /// [`login`] does, without acting on it: what lets a caller name the packet that ended a
+    /// login.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::UnexpectedPacket`] for an id outside `0x00`-`0x03`,
+    /// [`ProtoError::TrailingBytes`] for a packet longer than its fields, and whatever reading
+    /// the id or a field reports.
+    pub fn read(payload: &mut PacketBuffer) -> Result<Self, ProtoError> {
+        let id = payload.read_varint()?;
+        let packet = match id {
+            Disconnect::ID => Self::Disconnect(Disconnect::read(payload)?),
+            EncryptionRequest::ID => Self::EncryptionRequest(EncryptionRequest::read(payload)?),
+            LoginSuccess::ID => Self::LoginSuccess(LoginSuccess::read(payload)?),
+            SetCompression::ID => Self::SetCompression(SetCompression::read(payload)?),
             other => {
                 return Err(ProtoError::UnexpectedPacket {
                     state: State::Login,
@@ -1023,7 +1047,9 @@ where
                     got: other,
                 })
             }
-        }
+        };
+        ensure_packet_consumed(id, payload)?;
+        Ok(packet)
     }
 }
 
@@ -2320,5 +2346,58 @@ mod tests {
             expected,
             "1.7.10: protocol 5"
         );
+    }
+
+    /// `LoginPacket::read` decodes what `login` acts on and fails where `login` fails, so a
+    /// caller holding the last payload can tell whether that payload ended the login.
+    #[test]
+    fn a_login_payload_reads_as_the_login_reads_it() {
+        fn payload<P: Packet>(packet: &P, extra: &[u8]) -> PacketBuffer {
+            let mut buf = PacketBuffer::new();
+            buf.write_varint(P::ID);
+            packet.write(&mut buf);
+            buf.write_bytes(extra);
+            PacketBuffer::from_slice(buf.as_slice())
+        }
+        let kick = Disconnect {
+            reason: r#"{"text":"bye"}"#.to_owned(),
+        };
+        let compression = SetCompression { threshold: 256 };
+        let success = LoginSuccess {
+            uuid: Uuid::from_u128(0x1234),
+            username: "Player".to_owned(),
+        };
+        assert_eq!(
+            LoginPacket::read(&mut payload(&kick, &[])).unwrap(),
+            LoginPacket::Disconnect(kick)
+        );
+        assert_eq!(
+            LoginPacket::read(&mut payload(&compression, &[])).unwrap(),
+            LoginPacket::SetCompression(compression)
+        );
+        assert_eq!(
+            LoginPacket::read(&mut payload(&success, &[])).unwrap(),
+            LoginPacket::LoginSuccess(success.clone())
+        );
+
+        assert!(matches!(
+            LoginPacket::read(&mut payload(&success, &[0xAA])),
+            Err(ProtoError::TrailingBytes {
+                packet_id: LoginSuccess::ID,
+                remaining: 1
+            })
+        ));
+        // 0x40 is a Play id with no meaning in Login.
+        assert!(matches!(
+            LoginPacket::read(&mut PacketBuffer::from_slice(&[0x40, 0x00])),
+            Err(ProtoError::UnexpectedPacket {
+                state: State::Login,
+                got: 0x40,
+                ..
+            })
+        ));
+        let whole = payload(&success, &[]);
+        let cut = &whole.as_slice()[..whole.as_slice().len() - 1];
+        assert!(LoginPacket::read(&mut PacketBuffer::from_slice(cut)).is_err());
     }
 }

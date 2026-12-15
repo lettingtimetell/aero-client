@@ -43,8 +43,9 @@
 //! # Cost
 //!
 //! Off (no consumer, outside a world, or under MSAA): `enabled() == false`, no texture exists,
-//! nothing records. On: one fullscreen pass writing 8 bytes per pixel plus one small instanced
-//! draw; the uniform (384 bytes) and the instance data go through the per-frame upload ring.
+//! nothing records. On: one fullscreen pass writing 8 bytes per pixel (4 while nothing reads
+//! `ba`: the target is then [`VELOCITY_FORMAT_RG`]) plus one small instanced draw; the uniform
+//! (384 bytes) and the instance data go through the per-frame upload ring.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -56,6 +57,17 @@ use crate::{Camera, Gpu, RenderPhase};
 
 /// The motion target's format: two motions of two channels each, fp16.
 pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The motion target's format while the per-pixel blur is off, so nothing reads `ba`: `rg`
+/// alone, the same fp16 values in half the bytes.
+pub const VELOCITY_FORMAT_RG: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// Whether the motion target drops `ba` while nothing reads it ([`VELOCITY_FORMAT_RG`]).
+/// `MC_W14_FX_VELOCITY_RG=0` keeps the four-channel target always. Read once.
+fn rg_only_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_W14_FX_VELOCITY_RG").is_none_or(|value| value != "0"))
+}
 
 /// The most moving entities one frame passes to the object pass. Further ones (rare: a crowded
 /// lobby) keep the camera's motion.
@@ -130,7 +142,8 @@ struct ObjectInstance {
 pub struct VelocityFrame {
     /// The motion target's texture (`COPY_SRC` too, so a test or a debug view can read it).
     pub texture: wgpu::Texture,
-    /// The motion target ([`VELOCITY_FORMAT`], the frame's size).
+    /// The motion target, the frame's size: [`VELOCITY_FORMAT`], or [`VELOCITY_FORMAT_RG`] while
+    /// no reader wants `ba` ([`VelocityConsumers::blur`] off).
     pub view: wgpu::TextureView,
     /// The frame's [`ReprojectionUniform`].
     pub uniform: wgpu::Buffer,
@@ -350,10 +363,19 @@ impl Reprojector {
 /// Pipelines and buffers, built on first use.
 struct Pipelines {
     layout: wgpu::BindGroupLayout,
-    camera: wgpu::RenderPipeline,
-    objects: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// The two draws per target format, each built the first time that format is drawn.
+    draws: Vec<Draws>,
     uniform: wgpu::Buffer,
     instances: wgpu::Buffer,
+}
+
+/// The camera and object pipelines for one target format.
+struct Draws {
+    format: wgpu::TextureFormat,
+    camera: wgpu::RenderPipeline,
+    objects: wgpu::RenderPipeline,
 }
 
 impl Pipelines {
@@ -393,8 +415,36 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post/velocity reprojection"),
+            size: std::mem::size_of::<ReprojectionUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post/velocity objects"),
+            size: (std::mem::size_of::<ObjectInstance>() * MAX_OBJECTS) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Pipelines {
+            layout,
+            shader,
+            pipeline_layout,
+            draws: Vec::new(),
+            uniform,
+            instances,
+        }
+    }
+
+    /// Build the draws for a `format` target unless they exist.
+    fn ensure_draws(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.draws.iter().any(|draws| draws.format == format) {
+            return;
+        }
+        // `velocity.wgsl` always returns both motions; a two-channel target keeps `rg`.
         let target = [Some(wgpu::ColorTargetState {
-            format: VELOCITY_FORMAT,
+            format,
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         })];
@@ -410,9 +460,9 @@ impl Pipelines {
             |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
-                    layout: Some(&pipeline_layout),
+                    layout: Some(&self.pipeline_layout),
                     vertex: wgpu::VertexState {
-                        module: &shader,
+                        module: &self.shader,
                         entry_point: Some(vs),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         buffers,
@@ -421,7 +471,7 @@ impl Pipelines {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &shader,
+                        module: &self.shader,
                         entry_point: Some(fs),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: &target,
@@ -437,25 +487,19 @@ impl Pipelines {
             "fs_object",
             &instance_layout,
         );
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("post/velocity reprojection"),
-            size: std::mem::size_of::<ReprojectionUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("post/velocity objects"),
-            size: (std::mem::size_of::<ObjectInstance>() * MAX_OBJECTS) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Pipelines {
-            layout,
+        self.draws.push(Draws {
+            format,
             camera,
             objects,
-            uniform,
-            instances,
-        }
+        });
+    }
+
+    /// The draws for a `format` target ([`Pipelines::ensure_draws`] built them).
+    fn draws(&self, format: wgpu::TextureFormat) -> &Draws {
+        self.draws
+            .iter()
+            .find(|draws| draws.format == format)
+            .expect("built by ensure_draws")
     }
 }
 
@@ -463,6 +507,7 @@ impl Pipelines {
 struct Target {
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     /// The depth texture `group` reads; a resize replaces it.
@@ -488,6 +533,8 @@ pub struct VelocityPhase {
     output: VelocityOutput,
     generation: u64,
     frames: u64,
+    /// See [`VelocityPhase::set_rg_only`].
+    rg_only: bool,
 }
 
 impl std::fmt::Debug for VelocityPhase {
@@ -526,6 +573,23 @@ impl VelocityPhase {
             output: VelocityOutput::default(),
             generation: 0,
             frames: 0,
+            rg_only: rg_only_default(),
+        }
+    }
+
+    /// Whether the target holds `rg` alone ([`VELOCITY_FORMAT_RG`]) while the blur is off and
+    /// nothing reads `ba`. On by default (`MC_W14_FX_VELOCITY_RG=0` turns it off); TAA reads the
+    /// same `rg` either way. For tests and A/B runs.
+    pub fn set_rg_only(&mut self, on: bool) {
+        self.rg_only = on;
+    }
+
+    /// The target's format this frame.
+    fn format(&self) -> wgpu::TextureFormat {
+        if self.rg_only && !self.consumers.blur {
+            VELOCITY_FORMAT_RG
+        } else {
+            VELOCITY_FORMAT
         }
     }
 
@@ -612,12 +676,19 @@ impl VelocityPhase {
     }
 
     fn prepare(&mut self, gpu: &Gpu) {
+        let format = self.format();
         let pipelines = self.pipelines.get_or_insert_with(|| Pipelines::new(gpu));
+        pipelines.ensure_draws(&gpu.device, format);
         let size = (gpu.config.width.max(1), gpu.config.height.max(1));
-        let stale = self.target.as_ref().is_none_or(|target| {
+        let resized = self.target.as_ref().is_none_or(|target| {
             (target.width, target.height) != size || target.depth != *gpu.depth_texture()
         });
-        if !stale {
+        // The blur turned on or off: a target with or without `ba`, the motion carries on.
+        let reformatted = self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.format != format);
+        if !resized && !reformatted {
             return;
         }
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -630,7 +701,7 @@ impl VelocityPhase {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: VELOCITY_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
@@ -660,14 +731,17 @@ impl VelocityPhase {
         self.target = Some(Target {
             width: size.0,
             height: size.1,
+            format,
             texture,
             view,
             depth,
             group,
         });
         self.generation += 1;
-        // A new size: the previous frame's motion would be in the wrong pixels' terms anyway.
-        self.reprojector.reset();
+        if resized {
+            // A new size: the previous frame's motion would be in the wrong pixels' terms anyway.
+            self.reprojector.reset();
+        }
     }
 
     fn frame_dt(&mut self) -> f32 {
@@ -754,11 +828,12 @@ impl RenderPhase for VelocityPhase {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let draws = pipelines.draws(target.format);
         pass.set_bind_group(0, &target.group, &[]);
-        pass.set_pipeline(&pipelines.camera);
+        pass.set_pipeline(&draws.camera);
         pass.draw(0..3, 0..1);
         if !self.objects.is_empty() {
-            pass.set_pipeline(&pipelines.objects);
+            pass.set_pipeline(&draws.objects);
             pass.set_vertex_buffer(0, pipelines.instances.slice(..));
             pass.draw(0..36, 0..self.objects.len() as u32);
         }

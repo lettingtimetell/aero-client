@@ -78,19 +78,13 @@ where
         if let Some(cb) = observe.as_deref_mut() {
             cb(Direction::Clientbound, payload.as_slice());
         }
-        let id = payload.read_varint()?;
-        let mut body = payload;
-        match id {
-            Disconnect::ID => {
-                let packet = Disconnect::read(&mut body)?;
-                ensure_consumed(id, &body)?;
+        match LoginPacket5::read(&mut payload)? {
+            LoginPacket5::Disconnect(packet) => {
                 return Err(ProtoError::Disconnected {
                     reason: packet.reason,
                 });
             }
-            EncryptionRequest::ID => {
-                let request = EncryptionRequest::read(&mut body)?;
-                ensure_consumed(id, &body)?;
+            LoginPacket5::EncryptionRequest(request) => {
                 let join = join.take().ok_or(ProtoError::AlreadyEncrypted)?;
                 let exchange = begin_encryption(&request.into(), SharedSecret::generate())?;
                 if let Err(error) = join(exchange.server_hash).await {
@@ -108,9 +102,7 @@ where
                 // completion listener.
                 conn.enable_encryption(&exchange.secret)?;
             }
-            LoginSuccess::ID => {
-                let packet = LoginSuccess::read(&mut body)?;
-                ensure_consumed(id, &body)?;
+            LoginPacket5::LoginSuccess(packet) => {
                 conn.set_state(State::Play)?;
                 return Ok(LoginOutcome {
                     uuid: packet.uuid,
@@ -119,6 +111,36 @@ where
                     encrypted: conn.is_encrypted(),
                 });
             }
+        }
+    }
+}
+
+/// A clientbound protocol-5 Login-state packet, as [`login_v5_with_auth_policy`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPacket5 {
+    /// `0x00`: the server refuses the login.
+    Disconnect(Disconnect),
+    /// `0x01`: the server asks for encryption.
+    EncryptionRequest(EncryptionRequest),
+    /// `0x02`: the login is done.
+    LoginSuccess(LoginSuccess),
+}
+
+impl LoginPacket5 {
+    /// Decode one clientbound protocol-5 Login-state payload (the packet id VarInt, then the
+    /// packet) as [`login_v5_with_auth_policy`] does, without acting on it.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::UnexpectedPacket`] for an id outside `0x00`-`0x02` (`0x03` included),
+    /// [`ProtoError::TrailingBytes`] for a packet longer than its fields, and whatever reading
+    /// the id or a field reports.
+    pub fn read(payload: &mut PacketBuffer) -> Result<Self, ProtoError> {
+        let id = payload.read_varint()?;
+        let packet = match id {
+            Disconnect::ID => Self::Disconnect(Disconnect::read(payload)?),
+            EncryptionRequest::ID => Self::EncryptionRequest(EncryptionRequest::read(payload)?),
+            LoginSuccess::ID => Self::LoginSuccess(LoginSuccess::read(payload)?),
             other => {
                 return Err(ProtoError::UnexpectedPacket {
                     state: State::Login,
@@ -126,7 +148,9 @@ where
                     got: other,
                 })
             }
-        }
+        };
+        ensure_consumed(id, payload)?;
+        Ok(packet)
     }
 }
 
@@ -329,5 +353,41 @@ mod tests {
             login_v5_offline(&mut conn, "Steve", None).await,
             Err(ProtoError::IllegalStateTransition { .. })
         ));
+    }
+
+    /// `LoginPacket5::read` decodes what the login acts on and fails where the login fails.
+    #[test]
+    fn a_login_payload_reads_as_the_login_reads_it() {
+        let success = LoginSuccess {
+            uuid: uuid::Uuid::from_u128(7),
+            username: "Player".into(),
+        };
+        let bytes = packet_bytes(&success);
+        assert_eq!(
+            LoginPacket5::read(&mut PacketBuffer::from_slice(&bytes)).unwrap(),
+            LoginPacket5::LoginSuccess(success)
+        );
+
+        let mut long = bytes.clone();
+        long.push(0xAA);
+        assert!(matches!(
+            LoginPacket5::read(&mut PacketBuffer::from_slice(&long)),
+            Err(ProtoError::TrailingBytes {
+                packet_id: LoginSuccess::ID,
+                remaining: 1
+            })
+        ));
+        // 1.8.9's SetCompression id: no such packet in protocol 5.
+        assert!(matches!(
+            LoginPacket5::read(&mut PacketBuffer::from_slice(&[0x03, 0x00])),
+            Err(ProtoError::UnexpectedPacket {
+                state: State::Login,
+                got: 0x03,
+                ..
+            })
+        ));
+        assert!(
+            LoginPacket5::read(&mut PacketBuffer::from_slice(&bytes[..bytes.len() - 1])).is_err()
+        );
     }
 }

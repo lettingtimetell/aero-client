@@ -132,7 +132,7 @@ fn stop_record_at(
 }
 
 /// Stop the backend registry and discard every position-owned record handle for a world swap.
-fn stop_world_audio<B: Backend + mc_audio::OutputHeartbeat>(
+fn stop_world_audio<B: Backend + mc_audio::OutputHeartbeat + mc_audio::OutputDevices>(
     audio: &mut AudioEngine<B>,
     record_sounds: &mut std::collections::HashMap<mc_math::BlockPos, PlayingSound>,
 ) where
@@ -147,7 +147,7 @@ fn stop_world_audio<B: Backend + mc_audio::OutputHeartbeat>(
 ///
 /// Production uses the default backend; tests use `MockBackend` so deleting the production
 /// replacement/eject call cannot hide behind a headless engine that returns no handles.
-fn drive_record_effect_audio<B: Backend + mc_audio::OutputHeartbeat>(
+fn drive_record_effect_audio<B: Backend + mc_audio::OutputHeartbeat + mc_audio::OutputDevices>(
     audio: &mut AudioEngine<B>,
     record_sounds: &mut std::collections::HashMap<mc_math::BlockPos, PlayingSound>,
     listener: &Listener,
@@ -630,10 +630,15 @@ pub(crate) fn build_engine(assets: &GameAssets, settings: &GameSettings) -> Audi
     // The registry is cloned rather than moved: `GameAssets` keeps its copy because
     // `assets.rs` is what a resource-pack reload rebuilds, and `refresh_sound_registry`
     // copies the new one across afterwards. It is a `HashMap` of a few hundred entries.
+    // Aero: the output device chosen in the sound options (`soundDevice`; empty: System
+    // Default). One that is missing now plays on the default device and stays chosen.
+    let device = Some(settings.sound_device.as_str());
     let mut engine = if no_audio_requested() {
-        AudioEngine::silent(assets.sounds.clone(), VARIANT_SEED)
+        let mut engine = AudioEngine::silent(assets.sounds.clone(), VARIANT_SEED);
+        engine.set_output_device(device);
+        engine
     } else {
-        AudioEngine::new(assets.sounds.clone(), VARIANT_SEED)
+        AudioEngine::with_output_device(assets.sounds.clone(), VARIANT_SEED, device)
     };
     apply_volumes(&mut engine, settings);
     if engine.is_silent() {
@@ -645,6 +650,29 @@ pub(crate) fn build_engine(assets: &GameAssets, settings: &GameSettings) -> Audi
         engine.prewarm_static_sounds(&assets.resources, is_prewarmed_sound_event);
     }
     engine
+}
+
+/// How often the open sound options ask for the output devices again, so a device plugged in
+/// while they are open shows up on their Device button.
+const OUTPUT_DEVICES_RELIST: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the sound options' Device button offers, for each drawn frame
+/// (`SoundOptionsScreen::set_output_devices`): the output devices by name, and whether the chosen
+/// one is unavailable (the system's default device plays meanwhile). The list is asked for when
+/// the screen is drawn with none asked for in the last [`OUTPUT_DEVICES_RELIST`] (it opened), and
+/// that often while it stays open. The engine makes it on a thread of its own, so no frame waits
+/// for the system: the first frames show the list from before, or none.
+pub(crate) fn sound_options_devices(
+    audio: &mut AudioEngine,
+    asked: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (Option<Arc<[String]>>, bool) {
+    if asked.is_none_or(|at| now.saturating_duration_since(at) >= OUTPUT_DEVICES_RELIST) {
+        audio.list_output_devices();
+        *asked = Some(now);
+    }
+    let unavailable = audio.output_device_state() == mc_audio::OutputDeviceState::Unavailable;
+    (audio.output_devices(), unavailable)
 }
 
 /// Event-name prefixes whose effects are decoded on a background thread at load and after every
@@ -2482,6 +2510,39 @@ mod tests {
         Some((dir, client))
     }
 
+    /// `soundDevice` in options.txt is the sound engine's output device from the start: a
+    /// device this machine does not have stays chosen and shows as unavailable, whether the
+    /// system's default device plays meanwhile or the engine has no output (`MC_NO_AUDIO`).
+    #[test]
+    fn the_saved_output_device_is_the_engines_from_the_start() {
+        const SPEAKERS: &str = "Speakers (Example Audio)";
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("options.txt"),
+            format!("soundDevice:{SPEAKERS}\n"),
+        )
+        .expect("options.txt");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            login: LoginMode::Offline("Dev".to_owned()),
+            resource_pack_dir: dir.path().join("resourcepacks"),
+            resource_pack_fallback_dir: None,
+            ..ClientConfig::default()
+        }
+        .with_discovered_assets();
+        if !config.version_jar.as_ref().is_some_and(|p| p.is_file()) {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        }
+        let client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+        assert_eq!(client.settings.sound_device, SPEAKERS);
+        assert_eq!(client.audio.output_device(), Some(SPEAKERS));
+        assert_eq!(
+            client.audio.output_device_state(),
+            mc_audio::OutputDeviceState::Unavailable
+        );
+    }
+
     /// A tiny registry/resource stack containing the ambient events used by ticker tests and the
     /// Guardian attack/flop events used by the no-device sound tests.
     /// The OGG bytes are intentionally empty: `AudioEngine::silent` resolves the event and
@@ -2862,6 +2923,44 @@ mod tests {
             .expect("credits force-start must reach the engine");
         assert_eq!(credits.request.event.path, "music.game.end.credits");
         assert_eq!(credits.outcome, PlayOutcome::NoBackend);
+    }
+
+    /// The sound options ask for the output devices when they open and every two seconds while
+    /// they stay open, never per frame; the engine lists on a thread of its own, and the frames
+    /// read its last list (this machine's devices: maybe none).
+    #[test]
+    fn the_sound_options_ask_for_the_devices_on_opening_and_now_and_then() {
+        use std::time::{Duration, Instant};
+
+        let mut engine = AudioEngine::silent(SoundRegistry::empty(), VARIANT_SEED);
+        let mut asked = None;
+        let start = Instant::now();
+        let (_, unavailable) = sound_options_devices(&mut engine, &mut asked, start);
+        assert_eq!(asked, Some(start), "the first frame asks");
+        assert!(!unavailable, "System Default is always met");
+        for ms in [16, 1_000, 1_999] {
+            let _ =
+                sound_options_devices(&mut engine, &mut asked, start + Duration::from_millis(ms));
+            assert_eq!(asked, Some(start), "{ms} ms on: no new list yet");
+        }
+        let later = start + Duration::from_secs(2);
+        let _ = sound_options_devices(&mut engine, &mut asked, later);
+        assert_eq!(asked, Some(later), "two seconds on: a fresh list");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let devices = loop {
+            if let (Some(devices), _) = sound_options_devices(&mut engine, &mut asked, later) {
+                break devices;
+            }
+            assert!(Instant::now() < deadline, "the engine's list never came");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(Some(devices), engine.output_devices(), "the engine's list");
+
+        // An engine with no output plays on no chosen device.
+        engine.set_output_device(Some("Speakers (Example Audio)"));
+        let (_, unavailable) = sound_options_devices(&mut engine, &mut asked, later);
+        assert!(unavailable, "a chosen device the engine does not play on");
     }
 
     #[test]

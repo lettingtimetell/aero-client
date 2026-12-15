@@ -142,6 +142,12 @@ flate2.workspace = true
 # symbols, which are v0-mangled. Test-only, and already in Cargo.lock (no new crate).
 rustc-demangle = "0.1"
 
+# The packaged start's log file when something in the process replaces standard output. Its own
+# `main` (no test harness): standard output is process-wide, so the scenario runs in a child.
+[[test]]
+name = "packaged_logs"
+harness = false
+
 # The F2 chat line's [COPY] puts the screenshot on the clipboard as
 # CF_DIB plus the registered PNG format. `copypasta` above already pulls clipboard-win 5.4.1 in
 # on Windows, so this adds no crate to the build; its safe `raw::set` keeps this crate

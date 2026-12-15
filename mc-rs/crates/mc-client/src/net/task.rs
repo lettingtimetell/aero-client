@@ -29,7 +29,7 @@ use std::{pin::Pin, task::Context, task::Poll};
 
 use mc_protocol::connection::{
     handshake, login_offline, login_with_auth_policy, Connection, ConnectionReader,
-    ConnectionWriter, Direction as LoginDirection, LoginAuthPolicy,
+    ConnectionWriter, Direction as LoginDirection, LoginAuthPolicy, LoginPacket,
 };
 use mc_protocol::handshake::NextState;
 use mc_protocol::play::{c2s, s2c, C2SPlay, S2CPlay};
@@ -308,8 +308,11 @@ async fn connect_and_login_with_timeouts(
 > {
     let connected = match tokio::time::timeout(timeout_budget, open_connection(opts)).await {
         Ok(Ok(connected)) => connected,
-        Ok(Err(error)) => return Err(open_failure_reason(&error, opts)),
-        Err(_) => return Err(timeout_reason()),
+        Ok(Err(error)) => {
+            log_connect_failure(GameVersion::V1_8_9, &error);
+            return Err(open_failure_reason(&error, opts));
+        }
+        Err(_) => return Err(connect_timed_out(GameVersion::V1_8_9, timeout_budget)),
     };
     // java: GuiConnecting switches from `connect.connecting` to `connect.authorizing` as soon
     // as `createNetworkManagerAndConnect` returns. Publish that exact socket-open boundary,
@@ -324,12 +327,20 @@ async fn connect_and_login_with_timeouts(
     // preserves the pristine Handshaking state while letting us observe each successful socket
     // read. This is earlier than framing, exactly where Netty's head-of-pipeline timeout sits.
     let mut conn = Connection::new(ReadActivity::new(connected.into_inner(), activity_tx));
+    // The last payload the server sent: if the login ends on one the decoder rejects, the log
+    // shows it.
+    let mut last_in: Option<Vec<u8>> = None;
     let login_sequence = async {
         handshake(&mut conn, &opts.host, opts.port, NextState::Login).await?;
         capture.set_state(mc_protocol::State::Login);
 
         let mut observe = |direction: LoginDirection, payload: &[u8]| {
             capture.record_login(direction, payload);
+            if direction == LoginDirection::Clientbound {
+                let last = last_in.get_or_insert_with(Vec::new);
+                last.clear();
+                last.extend_from_slice(payload);
+            }
         };
         let outcome = match &opts.credentials {
             Credentials::Online(session) => {
@@ -361,8 +372,15 @@ async fn connect_and_login_with_timeouts(
     };
     let outcome =
         match await_with_read_timeout(login_sequence, &mut activity_rx, timeout_budget).await {
-            Ok(result) => result.map_err(|err| login_failure_reason(&err, opts))?,
-            Err(ReadTimedOut) => return Err(timeout_reason()),
+            Ok(result) => result.map_err(|err| {
+                let last = last_in.as_deref();
+                log_login_failure(GameVersion::V1_8_9, &err, last, LoginPacket::read);
+                login_failure_reason(&err, opts)
+            })?,
+            Err(ReadTimedOut) => {
+                let state = mc_protocol::State::Login;
+                return Err(timed_out(GameVersion::V1_8_9, state, timeout_budget));
+            }
         };
     to_game
         .send(ToGame::Connected(outcome))
@@ -846,15 +864,215 @@ fn login_failed_text(text: &str) -> DisconnectReason {
 /// An error and its sources on one line: reqwest's own message names only the URL, and the
 /// cause (DNS, TLS, timeout) is in its sources. Never contains the access token: `AuthError`
 /// does not carry it and reqwest's errors describe the request, not its body.
+///
+/// A message that already ends with its source's (a `thiserror` `{0}` beside `#[from]`, as in
+/// `ClientError::Protocol`) does not repeat it.
 fn error_chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
+        let cause_text = cause.to_string();
+        if !text.ends_with(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
         source = cause.source();
     }
     text
+}
+
+/// The most characters of one server-sent or error text a log line carries.
+const MAX_LOGGED_CHARS: usize = 512;
+
+/// How many of an unreadable payload's bytes its log line shows.
+const SHOWN_PAYLOAD_BYTES: usize = 64;
+
+/// `text` for a log line: control characters escaped, so that a newline from the server cannot
+/// start a line of its own, and at most [`MAX_LOGGED_CHARS`] characters.
+fn loggable(text: &str) -> String {
+    let mut line = String::with_capacity(text.len().min(MAX_LOGGED_CHARS));
+    for (count, c) in text.chars().enumerate() {
+        if count == MAX_LOGGED_CHARS {
+            line.push_str("...");
+            break;
+        }
+        if c.is_control() {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
+/// The length and first bytes of one payload from the server, kept before the decoder consumes
+/// it: what the log shows of a payload the decoder rejects.
+struct PayloadHead {
+    len: usize,
+    kept: usize,
+    bytes: [u8; SHOWN_PAYLOAD_BYTES],
+}
+
+impl PayloadHead {
+    fn of(payload: &[u8]) -> Self {
+        let kept = payload.len().min(SHOWN_PAYLOAD_BYTES);
+        let mut bytes = [0; SHOWN_PAYLOAD_BYTES];
+        bytes[..kept].copy_from_slice(&payload[..kept]);
+        Self {
+            len: payload.len(),
+            kept,
+            bytes,
+        }
+    }
+
+    /// The packet id the payload starts with, in hex, or "unreadable" if its VarInt is.
+    fn packet_id(&self) -> String {
+        match PacketBuffer::from_slice(&self.bytes[..self.kept]).read_varint() {
+            Ok(id) => format!("{id:#04x}"),
+            Err(_) => "unreadable".to_owned(),
+        }
+    }
+
+    /// The kept bytes in hex, then "..." if the payload goes on.
+    fn hex(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(2 * self.kept + 3);
+        for byte in &self.bytes[..self.kept] {
+            let _ = write!(text, "{byte:02x}");
+        }
+        if self.len > self.kept {
+            text.push_str("...");
+        }
+        text
+    }
+}
+
+/// The WARN line for a payload from the server that the decoder rejected: `error` is the
+/// decoder's error chain. The connection ends on it, so a connection logs at most one, and the
+/// payload's bytes at most once.
+fn warn_undecodable(
+    version: GameVersion,
+    state: mc_protocol::State,
+    head: &PayloadHead,
+    error: &str,
+) {
+    tracing::warn!(
+        version = %version,
+        state = ?state,
+        packet_id = %head.packet_id(),
+        length = head.len,
+        first_bytes = %head.hex(),
+        error = %loggable(error),
+        "a packet from the server could not be read; the connection ends here"
+    );
+}
+
+/// The INFO line for a kick: the server's message, as the JSON it sent.
+fn log_kick(version: GameVersion, state: mc_protocol::State, reason_json: &str) {
+    tracing::info!(
+        version = %version,
+        state = ?state,
+        reason = %loggable(reason_json),
+        "disconnected by the server"
+    );
+}
+
+/// Log why a connection ended without a payload at hand: INFO for what the server or the
+/// network did (a kick, a close, a lost connection), WARN for anything else. No line for a
+/// failed session-server join, which has a WARN line of its own (`login_failure_reason`), or for
+/// a game loop that has gone (`NotConnected`): the client itself is closing.
+fn log_failure(version: GameVersion, state: mc_protocol::State, err: &ClientError) {
+    match err {
+        ClientError::Protocol(ProtoError::Disconnected { reason })
+        | ClientError::Disconnected { reason } => log_kick(version, state, reason),
+        ClientError::Protocol(ProtoError::ConnectionClosed) => {
+            tracing::info!(version = %version, state = ?state, "the server closed the connection");
+        }
+        ClientError::Protocol(ProtoError::Io(error)) | ClientError::Io(error) => tracing::info!(
+            version = %version,
+            state = ?state,
+            error = %loggable(&error_chain(error)),
+            "the connection was lost"
+        ),
+        ClientError::Protocol(ProtoError::Auth(_)) | ClientError::NotConnected => {}
+        other => tracing::warn!(
+            version = %version,
+            state = ?state,
+            error = %loggable(&error_chain(other)),
+            "the connection ended on an error"
+        ),
+    }
+}
+
+/// Log why a login ended. `last` is the last payload the server sent: the login ended on it if
+/// the version's login decoder, `read`, rejects it, or if it is a kick whose message is not a
+/// chat component, and then the line shows it.
+fn log_login_failure<T>(
+    version: GameVersion,
+    err: &ClientError,
+    last: Option<&[u8]>,
+    read: fn(&mut PacketBuffer) -> Result<T, ProtoError>,
+) {
+    let state = mc_protocol::State::Login;
+    if let Some(payload) = last {
+        let rejected = match (read(&mut PacketBuffer::from_slice(payload)), err) {
+            (Err(_), _) => Some(error_chain(err)),
+            (Ok(_), ClientError::Protocol(ProtoError::Disconnected { reason })) => {
+                validate_component(reason)
+                    .err()
+                    .map(|error| error_chain(&error))
+            }
+            (Ok(_), _) => None,
+        };
+        if let Some(error) = rejected {
+            return warn_undecodable(version, state, &PayloadHead::of(payload), &error);
+        }
+    }
+    log_failure(version, state, err);
+}
+
+/// [`disconnect_reason_for`], after logging why.
+fn failed(version: GameVersion, state: mc_protocol::State, err: &ClientError) -> DisconnectReason {
+    log_failure(version, state, err);
+    disconnect_reason_for(err)
+}
+
+/// [`timeout_reason`], after an INFO line: the server sent nothing for `budget`.
+fn timed_out(
+    version: GameVersion,
+    state: mc_protocol::State,
+    budget: Duration,
+) -> DisconnectReason {
+    tracing::info!(
+        version = %version,
+        state = ?state,
+        silent_for = ?budget,
+        "the server sent nothing; the connection timed out"
+    );
+    timeout_reason()
+}
+
+/// The INFO line for a connection that could not be opened.
+fn log_connect_failure(version: GameVersion, error: &OpenError) {
+    let error = match error {
+        OpenError::UnknownHost => "unknown host".to_owned(),
+        OpenError::Connect { error, .. } => error_chain(error),
+    };
+    tracing::info!(
+        version = %version,
+        error = %loggable(&error),
+        "could not connect to the server"
+    );
+}
+
+/// [`timeout_reason`], after an INFO line: the connection could not be opened within `budget`.
+fn connect_timed_out(version: GameVersion, budget: Duration) -> DisconnectReason {
+    tracing::info!(
+        version = %version,
+        waited = ?budget,
+        "could not connect to the server: no answer; timed out"
+    );
+    timeout_reason()
 }
 
 /// Why the launcher's token cannot work, when its own claims say so.
@@ -1109,6 +1327,8 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    const VERSION: GameVersion = GameVersion::V1_8_9;
+    const PLAY: mc_protocol::State = mc_protocol::State::Play;
     // The deadline advances only when the transport adapter observes inbound bytes, before
     // framing or decode. A busy outbound stream cannot reset it, while a slowly arriving frame
     // stays alive exactly like Netty's head-of-pipeline ReadTimeoutHandler.
@@ -1137,7 +1357,7 @@ where
             () = tokio::time::sleep_until(read_deadline) => {
                 // java: NetworkManager installs `new ReadTimeoutHandler(30)`, whose exception
                 // path kicks with `disconnect.timeout`.
-                return timeout_reason();
+                return timed_out(VERSION, PLAY, timeout_budget);
             }
 
             // After timeout bookkeeping, prefer draining the outbound queue: movement packets
@@ -1145,7 +1365,7 @@ where
             command = from_game.recv() => match command {
                 Some(ToNet::Send(packet)) => {
                     if let Err(err) = send(&mut writer, &packet, capture).await {
-                        return disconnect_reason_for(&err);
+                        return failed(VERSION, PLAY, &err);
                     }
                 }
                 // A protocol-5 packet never belongs on a 1.8.9 connection: dropped, never sent.
@@ -1170,7 +1390,7 @@ where
             read = reader.read_payload() => {
                 let mut payload = match read {
                     Ok(payload) => payload,
-                    Err(err) => return disconnect_reason_for(&ClientError::from(err)),
+                    Err(err) => return failed(VERSION, PLAY, &ClientError::from(err)),
                 };
                 // Before `decode`, which advances the read cursor: `PacketBuffer::as_slice` is
                 // the *unread* tail, so recording afterwards would lose the packet id varint.
@@ -1180,11 +1400,17 @@ where
                 // its tap is on (one relaxed load otherwise); they travel with the decoded
                 // packet so the game thread records them when it applies it.
                 let raw = capture.tapped(payload.as_slice());
+                // Before `decode` too: what the log shows if the decoder rejects the payload.
+                let head = PayloadHead::of(payload.as_slice());
                 let packet = match decode(&mut payload) {
                     Ok(packet) => packet,
-                    Err(err) => return disconnect_reason_for(&err),
+                    Err(err) => {
+                        warn_undecodable(VERSION, PLAY, &head, &error_chain(&err));
+                        return disconnect_reason_for(&err);
+                    }
                 };
                 if let Err(error) = validate_play_components(&packet) {
+                    warn_undecodable(VERSION, PLAY, &head, &error_chain(&error));
                     return malformed_component_reason(&error);
                 }
                 precheck_texture_signatures(&packet);
@@ -1195,7 +1421,7 @@ where
                         // java: NetHandlerPlayClient.handleKeepAlive — echo the id straight back.
                         let echo = C2SPlay::KeepAlive(c2s::KeepAlive { key: keep_alive.id });
                         if let Err(err) = send(&mut writer, &echo, capture).await {
-                            return disconnect_reason_for(&err);
+                            return failed(VERSION, PLAY, &err);
                         }
                     }
                     S2CPlay::SetCompression(set) => {
@@ -1206,6 +1432,13 @@ where
                             // cast throws. The channel closes immediately, so the writer keeps
                             // its old threshold until both halves are dropped.
                             reader.set_compression_threshold(set.threshold);
+                            tracing::warn!(
+                                version = %VERSION,
+                                state = ?PLAY,
+                                threshold = set.threshold,
+                                "the server turned compression on a second time; the connection \
+                                 ends here, as in vanilla 1.8.9"
+                            );
                             return compression_reconfiguration_reason();
                         }
                         reader.set_compression_threshold(set.threshold);
@@ -1213,6 +1446,7 @@ where
                     }
                     S2CPlay::Disconnect(s2c::Disconnect { reason }) => {
                         // A Gson-null reason becomes vanilla's "Disconnected" text.
+                        log_kick(VERSION, PLAY, &reason);
                         return server_component_reason(&reason);
                     }
 
@@ -1234,6 +1468,12 @@ where
                             if is_gson_null_component(&header_footer.header)
                                 || is_gson_null_component(&header_footer.footer)
                             {
+                                tracing::warn!(
+                                    version = %VERSION,
+                                    state = ?PLAY,
+                                    "the tab list's header or footer is null; the connection \
+                                     ends here, as in vanilla 1.8.9"
+                                );
                                 return null_pointer_reason();
                             }
                         }
@@ -3192,5 +3432,382 @@ mod tests {
         ));
         handle.disconnect().expect("disconnect");
         let _ = task.await;
+    }
+
+    /// What this thread logs at INFO and above while the guard of [`LogText::capture`] lives,
+    /// formatted as the log file shows it.
+    #[derive(Clone, Default)]
+    struct LogText(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogText {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log text").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogText {
+        /// Capture on this thread, which is also the one a `#[tokio::test]` runs its spawned
+        /// tasks on.
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .finish(),
+            )
+        }
+
+        /// The captured lines at `level` ("INFO" or "WARN").
+        fn lines(&self, level: &str) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().expect("log text").clone()).expect("utf8");
+            let level = format!(" {level} ");
+            text.lines()
+                .filter(|line| line.contains(&level))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn assert_fields(line: &str, fields: &[&str]) {
+        for field in fields {
+            assert!(line.contains(field), "{field:?} missing from: {line}");
+        }
+    }
+
+    /// A Play packet the decoder rejects is logged once, at WARN, with what it takes to find the
+    /// fault: the version, the state, the packet id, the payload's length, the decoder's error
+    /// and the payload's first 64 bytes. The disconnect screen keeps vanilla's text.
+    #[tokio::test]
+    async fn an_unreadable_play_packet_is_logged_with_its_first_bytes() {
+        let log = LogText::default();
+        let _guard = log.capture();
+        let (_handle, mut server, task) = rig();
+        // S26 MapChunkBulk with one column whose header promises far more data than follows.
+        let mut payload = vec![0x26, 0x01, 0x01];
+        payload.extend_from_slice(&[0; 8]);
+        payload.extend_from_slice(&[0x00, 0x01]);
+        payload.extend_from_slice(&[0xab; 70]);
+        server.send_payload(&payload).await.expect("send");
+
+        let reason = task.await.expect("play task");
+        assert_eq!(
+            component_value(&reason)["with"][0],
+            "Internal Exception: io.netty.handler.codec.DecoderException"
+        );
+        let warnings = log.lines("WARN");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let line = &warnings[0];
+        assert_fields(
+            line,
+            &[
+                "version=1.8.9",
+                "state=Play",
+                "packet_id=0x26",
+                "length=83",
+                &format!("first_bytes={}...", hex(&payload[..64])),
+            ],
+        );
+        assert_eq!(
+            line.matches("unexpected end of buffer").count(),
+            1,
+            "the error once, not once per layer: {line}"
+        );
+    }
+
+    /// The same line for a 1.7.10 connection: an id protocol 5 does not have, and a chat
+    /// component 1.7.10's decoder cannot build.
+    #[tokio::test]
+    async fn an_unreadable_1_7_10_play_packet_is_logged_with_its_first_bytes() {
+        let rig_v5 = || {
+            let (a, b) = tokio::io::duplex(1 << 20);
+            let (handle, to_game, _immediate, from_game) = NetHandle::new_live_pair();
+            let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (reader, writer) = Connection::new(ReadActivity::new(a, activity_tx)).split();
+            let task = tokio::spawn(async move {
+                v5::play_loop(
+                    reader,
+                    writer,
+                    &to_game,
+                    from_game,
+                    activity_rx,
+                    v5::READ_TIMEOUT_V5,
+                    &mut CaptureSink::disabled(),
+                )
+                .await
+            });
+            (handle, Connection::new(b), task)
+        };
+        let log = LogText::default();
+        let _guard = log.capture();
+
+        // 0x46 is 1.8.9's SetCompression: no such packet in protocol 5.
+        let (_handle, mut server, task) = rig_v5();
+        server.send_payload(&[0x46, 0x10]).await.expect("send");
+        let reason = task.await.expect("play task");
+        assert_eq!(
+            component_value(&reason)["with"][0],
+            "Internal Exception: io.netty.handler.codec.DecoderException"
+        );
+        let warnings = log.lines("WARN");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_fields(
+            &warnings[0],
+            &[
+                "version=1.7.10",
+                "state=Play",
+                "packet_id=0x46",
+                "length=2",
+                "first_bytes=4610 ",
+                "unknown packet id 0x46",
+            ],
+        );
+
+        // S02 Chat with a selector component.
+        let (_handle, mut server, task) = rig_v5();
+        let mut payload = vec![0x02];
+        let json = br#"{"selector":"@p"}"#;
+        payload.push(json.len() as u8);
+        payload.extend_from_slice(json);
+        server.send_payload(&payload).await.expect("send");
+        let reason = task.await.expect("play task");
+        assert_eq!(
+            component_value(&reason)["with"][0],
+            "Internal Exception: com.google.gson.JsonParseException"
+        );
+        let warnings = log.lines("WARN");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_fields(
+            &warnings[1],
+            &[
+                "version=1.7.10",
+                "state=Play",
+                "packet_id=0x02",
+                &format!("length={}", payload.len()),
+                &format!("first_bytes={} ", hex(&payload)),
+                "selector",
+            ],
+        );
+    }
+
+    /// A loopback server that answers the handshake and Login Start with `payload`, then waits
+    /// for the client to hang up.
+    async fn login_server(payload: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("IPv4 loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept the client");
+            let mut conn = Connection::new(socket);
+            conn.read_payload().await.expect("handshake");
+            conn.read_payload().await.expect("login start");
+            conn.send_payload(&payload).await.expect("send");
+            let _ = conn.read_payload().await;
+        });
+        (port, server)
+    }
+
+    /// Run a whole connection against [`login_server`] and return the disconnect screen's
+    /// component.
+    async fn login_ending(version: GameVersion, payload: Vec<u8>) -> String {
+        let (port, server) = login_server(payload).await;
+        let (mut handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
+        let opts = ConnectOptions::offline("127.0.0.1", port, "Player").with_version(version);
+        let raw_tap = handle.raw_tap_flag();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run(opts, to_game, immediate_to_game, from_game, raw_tap),
+        )
+        .await
+        .expect("the login ends");
+        server.await.expect("server task");
+        let mut reason = None;
+        while let Some(message) = handle.try_recv() {
+            if let ToGame::Disconnected(got) = message {
+                reason = Some(got);
+            }
+        }
+        reason.expect("a disconnect").to_component_json()
+    }
+
+    /// A Login packet the decoder rejects gets the same WARN line, for both versions; a login
+    /// kick whose message is not JSON is one too. The screens keep vanilla's text.
+    #[tokio::test]
+    async fn an_unreadable_login_packet_is_logged_with_its_first_bytes() {
+        let log = LogText::default();
+        let _guard = log.capture();
+        let decoder_exception =
+            generic_exception_reason("io.netty.handler.codec.DecoderException").to_component_json();
+
+        // LoginSuccess (0x02) with a byte after its fields.
+        let mut success = PacketBuffer::new();
+        success.write_varint(0x02);
+        success.write_string("00000000-0000-0000-0000-000000000001");
+        success.write_string("Player");
+        success.write_u8(0xAA);
+        let success = success.as_slice().to_vec();
+        assert_eq!(
+            login_ending(GameVersion::V1_8_9, success.clone()).await,
+            decoder_exception
+        );
+        let warnings = log.lines("WARN");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_fields(
+            &warnings[0],
+            &[
+                "version=1.8.9",
+                "state=Login",
+                "packet_id=0x02",
+                &format!("length={}", success.len()),
+                &format!("first_bytes={} ", hex(&success)),
+                "trailing bytes",
+            ],
+        );
+
+        // 0x03 is 1.8.9's SetCompression: no such packet in protocol 5.
+        assert_eq!(
+            login_ending(GameVersion::V1_7_10, vec![0x03, 0x00]).await,
+            decoder_exception
+        );
+        let warnings = log.lines("WARN");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_fields(
+            &warnings[1],
+            &[
+                "version=1.7.10",
+                "state=Login",
+                "packet_id=0x03",
+                "length=2",
+                "first_bytes=0300 ",
+            ],
+        );
+
+        // A Login Disconnect whose message is not JSON.
+        let kick = vec![0x00, 0x01, b'{'];
+        assert_eq!(
+            login_ending(GameVersion::V1_8_9, kick).await,
+            generic_exception_reason("com.google.gson.JsonSyntaxException").to_component_json()
+        );
+        let warnings = log.lines("WARN");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_fields(
+            &warnings[2],
+            &[
+                "version=1.8.9",
+                "state=Login",
+                "packet_id=0x00",
+                "length=3",
+                "first_bytes=00017b ",
+            ],
+        );
+    }
+
+    /// The other ways a connection ends are INFO lines (a kick with its message, the server
+    /// closing the connection, a timeout); one the player chose leaves no line.
+    #[tokio::test]
+    async fn kicks_closes_and_timeouts_are_logged_at_info() {
+        let log = LogText::default();
+        let _guard = log.capture();
+
+        // A kick in Play. A raw newline between JSON tokens must not start a new log line.
+        let (_handle, mut server, task) = rig();
+        let reason = "{\"text\":\"Server closed\",\n\"bold\":true}";
+        server
+            .send(&s2c::Disconnect {
+                reason: reason.to_owned(),
+            })
+            .await
+            .expect("send");
+        assert_eq!(
+            task.await.expect("play task"),
+            DisconnectReason::Kicked {
+                reason_json: reason.to_owned()
+            }
+        );
+        let info = log.lines("INFO");
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert_fields(
+            &info[0],
+            &[
+                "disconnected by the server",
+                "version=1.8.9",
+                "state=Play",
+                r#""Server closed",\n"bold":true}"#,
+            ],
+        );
+
+        // The server closes the socket.
+        let (_handle, server, task) = rig();
+        drop(server);
+        task.await.expect("play task");
+        let info = log.lines("INFO");
+        assert_eq!(info.len(), 2, "{info:?}");
+        assert_fields(
+            &info[1],
+            &["the server closed the connection", "state=Play"],
+        );
+
+        // The server goes silent.
+        let (a, _server) = tokio::io::duplex(1 << 10);
+        let (_handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
+        let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reader, writer) = Connection::new(ReadActivity::new(a, activity_tx)).split();
+        let reason = play_loop(
+            reader,
+            writer,
+            &to_game,
+            &immediate_to_game,
+            from_game,
+            activity_rx,
+            Duration::from_millis(20),
+            &mut CaptureSink::disabled(),
+        )
+        .await;
+        assert_eq!(reason, timeout_reason());
+        let info = log.lines("INFO");
+        assert_eq!(info.len(), 3, "{info:?}");
+        assert_fields(&info[2], &["timed out", "state=Play"]);
+
+        // A kick during the login.
+        let mut kick = PacketBuffer::new();
+        kick.write_varint(0x00);
+        kick.write_string(r#"{"text":"Whitelist only"}"#);
+        login_ending(GameVersion::V1_7_10, kick.as_slice().to_vec()).await;
+        let info: Vec<_> = log
+            .lines("INFO")
+            .into_iter()
+            .filter(|line| !line.contains("connecting"))
+            .collect();
+        assert_eq!(info.len(), 4, "{info:?}");
+        assert_fields(
+            &info[3],
+            &[
+                "disconnected by the server",
+                "version=1.7.10",
+                "state=Login",
+                "Whitelist only",
+            ],
+        );
+
+        // The player leaves.
+        let (handle, _server, task) = rig();
+        handle.disconnect().expect("disconnect");
+        assert_eq!(
+            task.await.expect("play task"),
+            DisconnectReason::ClosedByClient
+        );
+        assert_eq!(log.lines("INFO").len(), 5, "{:?}", log.lines("INFO"));
+        assert!(log.lines("WARN").is_empty(), "{:?}", log.lines("WARN"));
     }
 }

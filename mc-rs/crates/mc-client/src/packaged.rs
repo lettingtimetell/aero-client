@@ -53,12 +53,17 @@
 //! opened with `xdg-open`. There is no Settings > Apps entry to keep up.
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
+use mc_core::logwriter::Stats;
 use mc_shell::dialog::{Answer, Buttons, Icon};
+use mc_shell::stdio::{self, Stream, Target};
 use mc_update::install::{InstallMarker, APP_DIR, MARKER_FILE};
 
 use crate::app::config::DEFAULT_ASSET_INDEX;
@@ -216,14 +221,21 @@ impl Packaged {
         ))
     }
 
-    /// Step 1: this process's standard output and error go to the two log files from here on.
+    /// Step 1: this process's standard output and error go to the two log files from here on,
+    /// and the log writer writes the log through a handle of its own to `latest-launch.log`
+    /// (`mc_core::logwriter::write_to_file`): standard output is one process-wide setting any
+    /// library in the process can close or point elsewhere, and the log must not go with it.
     /// Call before the log writer starts.
+    ///
+    /// Returns this start's own handles to the two files, `None` when they can't be opened;
+    /// dropped, they write the summary line at the end of `latest-launch.errors.log`
+    /// ([`LogFiles`]).
     ///
     /// # Errors
     ///
     /// The message to show when `game\logs` can't be made (the game couldn't keep its settings
     /// there either). Log files that can't be opened only lose the logs.
-    pub fn open_logs(&self) -> Result<(), String> {
+    pub fn open_logs(&self) -> Result<Option<LogFiles>, String> {
         let logs = self.logs();
         if let Err(error) = std::fs::create_dir_all(&logs) {
             return Err(format!(
@@ -231,11 +243,120 @@ impl Packaged {
                 logs.display()
             ));
         }
-        if let Ok((out, err)) = self.create_logs() {
-            // Without the redirect the game still starts; only its output is lost.
-            let _ = mc_shell::stdio::redirect(out, err);
+        let Ok((out, err)) = self.create_logs() else {
+            return Ok(None);
+        };
+        if let Ok(writer) = out.try_clone() {
+            mc_core::logwriter::write_to_file(writer);
         }
-        Ok(())
+        let kept = out
+            .try_clone()
+            .and_then(|out| Ok((out, err.try_clone()?)))
+            .ok()
+            .map(|(out, err)| LogFiles {
+                out: Arc::new(out),
+                err: Arc::new(err),
+            });
+        // Without the redirect the game still starts; only what is printed directly is lost.
+        let _ = stdio::redirect(out, err);
+        Ok(kept)
+    }
+}
+
+/// The packaged start's own handles to `latest-launch.log` and `latest-launch.errors.log`.
+///
+/// Dropped, after the last log line was flushed, they add one line to the end of
+/// `latest-launch.errors.log` that makes a lost log impossible to miss: how many lines the log
+/// writer wrote and what `latest-launch.log` holds, and where standard output and error point
+/// now. It is written through this handle, so it arrives even when standard error was pointed
+/// elsewhere. `main` drops them before the exit message; on an early return they are dropped
+/// after its log flush.
+#[derive(Debug)]
+pub struct LogFiles {
+    out: Arc<File>,
+    err: Arc<File>,
+}
+
+impl Drop for LogFiles {
+    fn drop(&mut self) {
+        let wait = Duration::from_millis(500);
+        let line = summary_line(
+            &mc_core::logwriter::stats(),
+            self.out.metadata().ok().map(|metadata| metadata.len()),
+            &stdio::target(Stream::Output, &self.out, wait),
+            &stdio::target(Stream::Error, &self.err, wait),
+        );
+        let _ = (&*self.err).write_all(line.as_bytes());
+    }
+}
+
+/// The summary [`LogFiles`] leaves, for example `mc-rs log: 1234 lines written to
+/// latest-launch.log (201345 bytes; the file holds 201345 bytes); standard output:
+/// latest-launch.log; standard error: latest-launch.errors.log`.
+fn summary_line(stats: &Stats, log_size: Option<u64>, out: &Target, err: &Target) -> String {
+    let into = if stats.to_file {
+        LOG_FILE
+    } else {
+        "standard output"
+    };
+    let mut line = if stats.written == stats.logged {
+        format!("mc-rs log: {} lines written to {into}", stats.written)
+    } else {
+        format!(
+            "mc-rs log: {} of {} lines written to {into}",
+            stats.written, stats.logged
+        )
+    };
+    let _ = write!(line, " ({} bytes; ", stats.written_bytes);
+    match log_size {
+        Some(size) => {
+            let _ = write!(line, "the file holds {size} bytes)");
+        }
+        None => line.push_str("the file's size is unknown)"),
+    }
+    if stats.dropped > 0 {
+        let _ = write!(
+            line,
+            "; {} dropped because the writer could not keep up",
+            stats.dropped
+        );
+    }
+    if stats.failed > 0 {
+        let error = stats.first_error.as_deref().unwrap_or("no error given");
+        let _ = write!(
+            line,
+            "; {} could not be written ({})",
+            stats.failed,
+            mc_core::logwriter::redact_for_sharing(error)
+        );
+    }
+    let waiting = stats.waiting();
+    if waiting > 0 {
+        let _ = write!(line, "; {waiting} still waiting to be written");
+    }
+    let _ = writeln!(
+        line,
+        "; standard output: {}; standard error: {}",
+        describe_target(out, LOG_FILE),
+        describe_target(err, ERROR_LOG_FILE)
+    );
+    line
+}
+
+/// Where a standard stream points, in the summary: `file` when it is the log file it was sent to.
+fn describe_target(target: &Target, file: &str) -> String {
+    match target {
+        Target::TheFile => file.to_owned(),
+        Target::OtherFile(Some(path)) => format!(
+            "another file, {}",
+            mc_core::logwriter::redact_for_sharing(&path.display().to_string())
+        ),
+        Target::OtherFile(None) => "another file".to_owned(),
+        Target::Pipe => "a pipe".to_owned(),
+        Target::Device => "a console or the NUL device".to_owned(),
+        Target::Unset => "nothing (no handle set)".to_owned(),
+        Target::Closed => "a closed handle".to_owned(),
+        Target::Unknown => "unknown".to_owned(),
     }
 }
 
@@ -753,6 +874,82 @@ pub fn report_exit(packaged: &Packaged, code: u8, ui: &dyn StartUi) {
     }
     if ui.message(&crashed_message(code), Icon::Error, Buttons::YesNo) == Answer::Yes {
         ui.open_folder(&packaged.logs());
+    }
+}
+
+#[cfg(test)]
+mod log_summary_tests {
+    use super::*;
+
+    /// A log that was kept: the counts, the file's size and both streams on their files.
+    #[test]
+    fn a_kept_log_is_summed_up_in_one_line() {
+        let stats = Stats {
+            logged: 1234,
+            written: 1234,
+            written_bytes: 201_345,
+            to_file: true,
+            ..Stats::default()
+        };
+        assert_eq!(
+            summary_line(&stats, Some(201_345), &Target::TheFile, &Target::TheFile),
+            "mc-rs log: 1234 lines written to latest-launch.log (201345 bytes; the file holds \
+             201345 bytes); standard output: latest-launch.log; standard error: \
+             latest-launch.errors.log\n"
+        );
+    }
+
+    /// A log that was lost says how: lines not written and why, lines dropped or still
+    /// waiting, and a standard output that is no longer the file.
+    #[test]
+    fn a_lost_log_says_how_it_was_lost() {
+        let stats = Stats {
+            logged: 50,
+            written: 10,
+            written_bytes: 900,
+            dropped: 5,
+            failed: 30,
+            first_error: Some("The handle is invalid. (os error 6)".to_owned()),
+            to_file: true,
+        };
+        assert_eq!(
+            summary_line(&stats, Some(0), &Target::Closed, &Target::Pipe),
+            "mc-rs log: 10 of 50 lines written to latest-launch.log (900 bytes; the file holds 0 \
+             bytes); 5 dropped because the writer could not keep up; 30 could not be written \
+             (The handle is invalid. (os error 6)); 5 still waiting to be written; standard \
+             output: a closed handle; standard error: a pipe\n"
+        );
+        let to_stdout = Stats {
+            logged: 3,
+            written: 3,
+            written_bytes: 30,
+            ..Stats::default()
+        };
+        assert_eq!(
+            summary_line(&to_stdout, None, &Target::Unset, &Target::Unknown),
+            "mc-rs log: 3 lines written to standard output (30 bytes; the file's size is \
+             unknown); standard output: nothing (no handle set); standard error: unknown\n"
+        );
+    }
+
+    /// Every other place a stream can point, as the summary names it.
+    #[test]
+    fn every_target_has_a_name() {
+        assert_eq!(
+            describe_target(&Target::OtherFile(None), LOG_FILE),
+            "another file"
+        );
+        assert_eq!(
+            describe_target(
+                &Target::OtherFile(Some(PathBuf::from("elsewhere.txt"))),
+                LOG_FILE
+            ),
+            "another file, elsewhere.txt"
+        );
+        assert_eq!(
+            describe_target(&Target::Device, LOG_FILE),
+            "a console or the NUL device"
+        );
     }
 }
 

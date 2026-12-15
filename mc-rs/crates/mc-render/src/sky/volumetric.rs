@@ -30,18 +30,21 @@
 //!   Until they are ready the caller draws what it drew before (vanilla's clouds, the title's old
 //!   painted clouds). The noise is then generated on the GPU in the next frame (about a
 //!   millisecond once) and the clouds appear.
-//! * Per frame: one low-resolution trace pass, two small texture copies and, in game, one
-//!   full-resolution composite pass that discards every pixel without cloud.
+//! * Per frame: one low-resolution trace pass, two small texture copies (none in game, where the
+//!   outputs ping-pong: [`VolumetricClouds::set_ping_pong`]) and, in game, one full-resolution
+//!   composite pass that discards every pixel without cloud. In game, trace rays that miss the
+//!   layer read no scene depth ([`VolumetricClouds::set_skip_missed`]).
 //! * [`VolumetricClouds::release`] gives everything back (in game: when the mod is turned off).
 //!
 //! # Plugging into a future shader pack
 //!
-//! The trace writes two named, stable textures ([`VolumetricClouds::out_views`]): premultiplied
-//! in-scattered light with transmittance (`Rgba16Float`), and the cloud's distance along each ray
-//! in blocks (`R16Float`), both at the trace resolution and valid after the trace for the rest of
-//! the frame. A pack can composite them its own way (its own tone map, god rays that read the
-//! transmittance, reflections), replace the composite, or call [`VolumetricClouds::trace`] with
-//! another camera (a reflection probe) through another instance. Inputs are explicit:
+//! The trace writes two named textures ([`VolumetricClouds::out_views`]; stable, or alternating
+//! between two slots with ping-pong on): premultiplied in-scattered light with transmittance
+//! (`Rgba16Float`), and the cloud's distance along each ray in blocks (`R16Float`), both at the
+//! trace resolution and valid after the trace for the rest of the frame. A pack can composite
+//! them its own way (its own tone map, god rays that read the transmittance, reflections),
+//! replace the composite, or call [`VolumetricClouds::trace`] with another camera (a reflection
+//! probe) through another instance. Inputs are explicit:
 //! [`CloudFrame`] (camera-relative view-projection, eye, optional scene depth),
 //! [`CloudLayer`] (the layer's shape) and [`CloudLook`] (light and weather). In game the clouds
 //! record at [`EARLY_ORDER`] (the eye is below the clouds: before translucent terrain, particles
@@ -95,6 +98,26 @@ pub const LATE_PHASE_NAME: &str = "sky/volumetric-clouds-late";
 /// How far the eye may jump between two frames before the accumulated clouds are thrown away
 /// (a teleport, a respawn), in blocks.
 const HISTORY_JUMP: f64 = 64.0;
+
+/// Whether the in-game clouds alternate between their two output slots (each trace draws into
+/// one and reads the other as history) instead of drawing into a scratch pair and copying it
+/// into the outputs every frame. Read once; `MC_W14_FX_CLOUD_PINGPONG=0` restores the copy.
+fn ping_pong_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MC_W14_FX_CLOUD_PINGPONG").is_none_or(|value| value != "0")
+    })
+}
+
+/// Whether in-game trace rays that miss the layer skip reading the scene depth under their
+/// footprint (they write "no cloud" whatever it holds). Read once;
+/// `MC_W14_FX_CLOUD_MISS_SKIP=0` reads it for every ray as before.
+fn skip_missed_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MC_W14_FX_CLOUD_MISS_SKIP").is_none_or(|value| value != "0")
+    })
+}
 
 /// How much of each new in-game trace goes into the accumulated clouds: about ten frames of
 /// memory. Camera turns are reprojected exactly (clouds are far away), so this only trades a
@@ -405,6 +428,10 @@ pub struct CloudTraceInfo {
     pub divisor: u32,
     /// Bumped whenever the output textures are replaced: rebuild bind groups when it changes.
     pub generation: u64,
+    /// Which of the two output slots [`VolumetricClouds::out_views`] returns after this trace.
+    /// Always the same slot unless [`VolumetricClouds::set_ping_pong`] is on; then it alternates
+    /// every frame, and a caller caching a bind group over the outputs keeps one per slot.
+    pub slot: usize,
 }
 
 /// Must match `struct Cloud` in `volumetric.wgsl`.
@@ -860,22 +887,30 @@ impl Noise {
     }
 }
 
-/// The trace's render targets and the stable outputs they are copied into.
+/// One output pair of the trace: premultiplied light with transmittance, and the distance.
+struct Slot {
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    distance: wgpu::Texture,
+    distance_view: wgpu::TextureView,
+}
+
+/// The trace's two output slots. A trace draws into one slot and reads the other as history:
+/// with ping-pong, each frame draws into the slot the previous frame read, so the outputs
+/// alternate; without, every frame draws into slot 0 and copies it into slot 1, the stable
+/// output.
 struct Targets {
     frame: (u32, u32),
     trace: (u32, u32),
     divisor: u32,
-    /// The scene depth texture the bind group reads, to notice when the `Gpu` replaced it.
+    /// The scene depth texture the bind groups read, to notice when the `Gpu` replaced it.
     scene_depth: Option<wgpu::Texture>,
-    scratch_color: wgpu::Texture,
-    scratch_color_view: wgpu::TextureView,
-    scratch_distance: wgpu::Texture,
-    scratch_distance_view: wgpu::TextureView,
-    out_color: wgpu::Texture,
-    out_color_view: wgpu::TextureView,
-    out_distance: wgpu::Texture,
-    out_distance_view: wgpu::TextureView,
-    group: wgpu::BindGroup,
+    slots: [Slot; 2],
+    /// `groups[i]` is the trace's group 0 while it draws into `slots[i]`: its history is
+    /// `slots[1 - i]`.
+    groups: [wgpu::BindGroup; 2],
+    /// The slot holding the latest trace.
+    latest: usize,
 }
 
 impl Targets {
@@ -909,78 +944,45 @@ impl Targets {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             (texture, view)
         };
-        let scratch = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let out = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let (scratch_color, scratch_color_view) =
-            make("volumetric clouds trace", COLOR_FORMAT, scratch);
-        let (scratch_distance, scratch_distance_view) =
-            make("volumetric clouds trace distance", DISTANCE_FORMAT, scratch);
-        let (out_color, out_color_view) = make("volumetric clouds", COLOR_FORMAT, out);
-        let (out_distance, out_distance_view) =
-            make("volumetric clouds distance", DISTANCE_FORMAT, out);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let slot = |color_label: &str, distance_label: &str| {
+            let (color, color_view) = make(color_label, COLOR_FORMAT, usage);
+            let (distance, distance_view) = make(distance_label, DISTANCE_FORMAT, usage);
+            Slot {
+                color,
+                color_view,
+                distance,
+                distance_view,
+            }
+        };
+        let slots = [
+            slot(
+                "volumetric clouds trace",
+                "volumetric clouds trace distance",
+            ),
+            slot("volumetric clouds", "volumetric clouds distance"),
+        ];
         let scene_view =
             scene_depth.map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
         let depth_view = scene_view
             .as_ref()
             .or(statics.dummy_depth.as_ref())
             .expect("a scene depth, or the offscreen stand-in");
-        let view = wgpu::BindingResource::TextureView;
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("volumetric clouds trace group0"),
-            layout: &statics.trace_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: statics.trace_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: view(&noise.shape),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: view(&noise.detail),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: view(&noise.weather),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&statics.noise_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: view(&out_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: view(&out_distance_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&statics.clamp_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: view(depth_view),
-                },
-            ],
-        });
+        let groups = [
+            trace_group(device, statics, noise, &slots[1], depth_view),
+            trace_group(device, statics, noise, &slots[0], depth_view),
+        ];
         Targets {
             frame,
             trace,
             divisor,
             scene_depth: scene_depth.cloned(),
-            scratch_color,
-            scratch_color_view,
-            scratch_distance,
-            scratch_distance_view,
-            out_color,
-            out_color_view,
-            out_distance,
-            out_distance_view,
-            group,
+            slots,
+            groups,
+            latest: 1,
         }
     }
 
@@ -992,6 +994,59 @@ impl Targets {
     ) -> bool {
         self.frame == frame && self.divisor == divisor && self.scene_depth.as_ref() == scene_depth
     }
+}
+
+/// The trace's group 0, reading `history` as the previous frames' clouds.
+fn trace_group(
+    device: &wgpu::Device,
+    statics: &Statics,
+    noise: &Noise,
+    history: &Slot,
+    depth_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let view = wgpu::BindingResource::TextureView;
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("volumetric clouds trace group0"),
+        layout: &statics.trace_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: statics.trace_uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: view(&noise.shape),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: view(&noise.detail),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: view(&noise.weather),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&statics.noise_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: view(&history.color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: view(&history.distance_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&statics.clamp_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: view(depth_view),
+            },
+        ],
+    })
 }
 
 /// The previous trace's camera, for reprojection.
@@ -1055,6 +1110,10 @@ pub struct VolumetricClouds {
     history: Option<History>,
     frame: u32,
     generation: u64,
+    /// See [`VolumetricClouds::set_ping_pong`].
+    ping_pong: bool,
+    /// See [`VolumetricClouds::set_skip_missed`].
+    skip_missed: bool,
 }
 
 impl Default for VolumetricClouds {
@@ -1090,6 +1149,27 @@ impl VolumetricClouds {
             history: None,
             frame: 0,
             generation: 0,
+            ping_pong: false,
+            skip_missed: false,
+        }
+    }
+
+    /// Let trace rays that miss the layer skip reading the scene depth under their footprint:
+    /// such a ray writes "no cloud" whatever the depth holds, so the pixels are the same. Only
+    /// matters with [`CloudFrame::scene_depth`]. Off by default.
+    pub fn set_skip_missed(&mut self, on: bool) {
+        self.skip_missed = on;
+    }
+
+    /// Alternate the outputs between two slots, each trace drawing into the slot the previous
+    /// one read as history, instead of copying every trace into one stable pair. Same pixels,
+    /// two texture copies fewer per frame; [`CloudTraceInfo::slot`] then says which slot
+    /// [`VolumetricClouds::out_views`] returns. Off by default (the stable outputs). A change
+    /// drops the accumulated frames, since the newest one may sit in the other slot.
+    pub fn set_ping_pong(&mut self, on: bool) {
+        if self.ping_pong != on {
+            self.ping_pong = on;
+            self.history = None;
         }
     }
 
@@ -1213,17 +1293,19 @@ impl VolumetricClouds {
     }
 
     /// The outputs of the last trace: premultiplied light with transmittance, and the cloud's
-    /// distance. Stable until [`CloudTraceInfo::generation`] changes.
+    /// distance. Stable until [`CloudTraceInfo::generation`] changes, unless ping-pong is on
+    /// ([`VolumetricClouds::set_ping_pong`]): then they alternate with [`CloudTraceInfo::slot`].
     #[must_use]
     pub fn out_views(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
-        self.targets
-            .as_ref()
-            .map(|t| (&t.out_color_view, &t.out_distance_view))
+        self.targets.as_ref().map(|t| {
+            let slot = &t.slots[t.latest];
+            (&slot.color_view, &slot.distance_view)
+        })
     }
 
-    /// Record one frame of clouds: the noise generator the first time, the trace, and the copy
-    /// into [`VolumetricClouds::out_views`]. `None` (and nothing recorded) until the pipelines are
-    /// ready.
+    /// Record one frame of clouds: the noise generator the first time, the trace, and (without
+    /// ping-pong) the copy into [`VolumetricClouds::out_views`]. `None` (and nothing recorded)
+    /// until the pipelines are ready.
     pub fn trace(
         &mut self,
         gpu: &Gpu,
@@ -1263,13 +1345,21 @@ impl VolumetricClouds {
             self.history = None;
             self.generation += 1;
         }
-        let targets = self.targets.as_ref().expect("built above");
+        let targets = self.targets.as_mut().expect("built above");
 
         let history = self
             .history
             .filter(|h| h.trace == targets.trace && (frame.eye - h.eye).length() < HISTORY_JUMP);
-        let uniform = trace_uniform(frame, history, targets, self.frame);
+        let uniform = trace_uniform(frame, history, targets, self.frame, self.skip_missed);
         gpu.write_buffer_staged(&statics.trace_uniform, 0, bytemuck::bytes_of(&uniform));
+        // Ping-pong draws into the slot the last trace did not write and reads the other one as
+        // history. Otherwise the trace draws into slot 0 and is copied into slot 1, which the
+        // next trace reads as history and the caller samples.
+        let write = if self.ping_pong {
+            1 - targets.latest
+        } else {
+            0
+        };
         {
             let attachment = |view| {
                 Some(wgpu::RenderPassColorAttachment {
@@ -1285,8 +1375,8 @@ impl VolumetricClouds {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("volumetric clouds trace"),
                 color_attachments: &[
-                    attachment(&targets.scratch_color_view),
-                    attachment(&targets.scratch_distance_view),
+                    attachment(&targets.slots[write].color_view),
+                    attachment(&targets.slots[write].distance_view),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1294,24 +1384,30 @@ impl VolumetricClouds {
                 multiview_mask: None,
             });
             pass.set_pipeline(&statics.trace_pipeline);
-            pass.set_bind_group(0, &targets.group, &[]);
+            pass.set_bind_group(0, &targets.groups[write], &[]);
             pass.draw(0..3, 0..1);
         }
-        let extent = wgpu::Extent3d {
-            width: targets.trace.0,
-            height: targets.trace.1,
-            depth_or_array_layers: 1,
-        };
-        enc.copy_texture_to_texture(
-            targets.scratch_color.as_image_copy(),
-            targets.out_color.as_image_copy(),
-            extent,
-        );
-        enc.copy_texture_to_texture(
-            targets.scratch_distance.as_image_copy(),
-            targets.out_distance.as_image_copy(),
-            extent,
-        );
+        if self.ping_pong {
+            targets.latest = write;
+        } else {
+            let extent = wgpu::Extent3d {
+                width: targets.trace.0,
+                height: targets.trace.1,
+                depth_or_array_layers: 1,
+            };
+            let [drawn, out] = &targets.slots;
+            enc.copy_texture_to_texture(
+                drawn.color.as_image_copy(),
+                out.color.as_image_copy(),
+                extent,
+            );
+            enc.copy_texture_to_texture(
+                drawn.distance.as_image_copy(),
+                out.distance.as_image_copy(),
+                extent,
+            );
+            targets.latest = 1;
+        }
         self.history = Some(History {
             view_proj: frame.view_proj,
             eye: frame.eye,
@@ -1322,6 +1418,7 @@ impl VolumetricClouds {
             trace_size: targets.trace,
             divisor,
             generation: self.generation,
+            slot: targets.latest,
         })
     }
 
@@ -1338,6 +1435,7 @@ fn trace_uniform(
     history: Option<History>,
     targets: &Targets,
     index: u32,
+    skip_missed: bool,
 ) -> TraceUniform {
     let layer = frame.layer;
     let look = frame.look;
@@ -1447,7 +1545,7 @@ fn trace_uniform(
             frame.ray_z.0,
             frame.ray_z.1,
             look.powder.clamp(0.0, 1.0),
-            0.0,
+            if skip_missed { 1.0 } else { 0.0 },
         ],
     }
 }
@@ -1475,9 +1573,9 @@ pub struct VolumetricCloudsPhase {
     pub quality: CloudQuality,
     core: VolumetricClouds,
     slot: Rc<Cell<u8>>,
-    /// The composite's bind group and what it was built for: the core's output generation and
-    /// the scene depth texture.
-    composite_group: Option<(u64, wgpu::Texture, wgpu::BindGroup)>,
+    /// The composite's bind group per output slot ([`CloudTraceInfo::slot`]) and what it was
+    /// built for: the core's output generation and the scene depth texture.
+    composite_groups: [Option<(u64, wgpu::Texture, wgpu::BindGroup)>; 2],
 }
 
 impl std::fmt::Debug for VolumetricCloudsPhase {
@@ -1496,17 +1594,35 @@ impl Default for VolumetricCloudsPhase {
 }
 
 impl VolumetricCloudsPhase {
-    /// Nothing allocated, nothing drawn.
+    /// Nothing allocated, nothing drawn. The outputs ping-pong unless
+    /// `MC_W14_FX_CLOUD_PINGPONG=0` (see [`VolumetricCloudsPhase::set_ping_pong`]), and rays that
+    /// miss the layer skip the scene depth unless `MC_W14_FX_CLOUD_MISS_SKIP=0`
+    /// ([`VolumetricCloudsPhase::set_skip_missed`]).
     #[must_use]
     pub fn new() -> Self {
+        let mut core = VolumetricClouds::new();
+        core.set_ping_pong(ping_pong_default());
+        core.set_skip_missed(skip_missed_default());
         VolumetricCloudsPhase {
             layer: CloudLayer::in_game(crate::sky::clouds::DEFAULT_CLOUD_HEIGHT),
             look: CloudLook::default(),
             quality: CloudQuality::default(),
-            core: VolumetricClouds::new(),
+            core,
             slot: Rc::new(Cell::new(SLOT_NONE)),
-            composite_group: None,
+            composite_groups: [None, None],
         }
+    }
+
+    /// Whether the trace's outputs alternate between two slots instead of being copied into one
+    /// pair every frame ([`VolumetricClouds::set_ping_pong`]). Same pixels either way.
+    pub fn set_ping_pong(&mut self, on: bool) {
+        self.core.set_ping_pong(on);
+    }
+
+    /// Whether trace rays that miss the layer skip reading the scene depth
+    /// ([`VolumetricClouds::set_skip_missed`]). Same pixels either way.
+    pub fn set_skip_missed(&mut self, on: bool) {
+        self.core.set_skip_missed(on);
     }
 
     /// Register the two slots ([`EARLY_ORDER`], [`LATE_ORDER`]) and return the shared state to
@@ -1597,14 +1713,14 @@ impl VolumetricCloudsPhase {
     /// starts over.
     pub fn release(&mut self) {
         self.slot.set(SLOT_NONE);
-        self.composite_group = None;
+        self.composite_groups = [None, None];
         self.core.release();
     }
 
     /// Whether anything is allocated or being built.
     #[must_use]
     pub fn allocated(&self) -> bool {
-        self.core.allocated() || self.composite_group.is_some()
+        self.core.allocated() || self.composite_groups.iter().any(Option::is_some)
     }
 
     /// Forget the accumulated frames (a world change).
@@ -1650,12 +1766,10 @@ impl VolumetricCloudsPhase {
             return;
         };
         let depth = gpu.depth_texture();
-        let current = self
-            .composite_group
-            .as_ref()
-            .is_some_and(|(generation, texture, _)| {
-                *generation == info.generation && texture == depth
-            });
+        let cached = &mut self.composite_groups[info.slot];
+        let current = cached.as_ref().is_some_and(|(generation, texture, _)| {
+            *generation == info.generation && texture == depth
+        });
         if !current {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
             let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1684,9 +1798,9 @@ impl VolumetricCloudsPhase {
                     },
                 ],
             });
-            self.composite_group = Some((info.generation, depth.clone(), group));
+            *cached = Some((info.generation, depth.clone(), group));
         }
-        let Some((_, _, group)) = self.composite_group.as_ref() else {
+        let Some((_, _, group)) = cached.as_ref() else {
             return;
         };
         let uniform = CompositeUniform {

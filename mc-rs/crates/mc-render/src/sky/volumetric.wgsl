@@ -36,7 +36,8 @@ struct Cloud {
     quality: vec4<f32>,          // x = view steps, y = light steps, z = new-frame weight, w = frame
     size: vec4<f32>,             // xy = trace target size, zw = full frame size
     jitter: vec4<f32>,           // xy = sub-pixel offset (0..1), z = temporal noise, w = divisor
-    ray_z: vec4<f32>,            // x = NDC z of the near plane, y = a farther NDC z, z = powder
+    ray_z: vec4<f32>,            // x = NDC z of the near plane, y = a farther NDC z, z = powder,
+                                 // w = 1: rays that miss the layer skip the scene-depth footprint
 };
 
 @group(0) @binding(0) var<uniform> U: Cloud;
@@ -311,11 +312,15 @@ fn fs_trace(@builtin(position) frag: vec4<f32>) -> TraceOut {
     let ndc = vec2<f32>(sample_px.x / U.size.z * 2.0 - 1.0, 1.0 - sample_px.y / U.size.w * 2.0);
     let ro = unproject(U.inv_view_proj, ndc, U.ray_z.x);
     let rd = normalize(unproject(U.inv_view_proj, ndc, U.ray_z.y) - ro);
+    let seg = slab(U.eye.x + ro.y, rd, U.layer.x, U.layer.y);
 
     // Stop at the world: the farthest depth in the footprint, so a sky pixel next to a
-    // silhouette still sees its clouds (the composite cuts terrain out per full-res pixel).
+    // silhouette still sees its clouds (the composite cuts terrain out per full-res pixel). A ray
+    // that misses the layer writes the same "no cloud" whatever the world's depth (nothing below
+    // reads `t_limit` for it), so with `ray_z.w` set it skips the footprint.
+    let missed = U.ray_z.w > 0.5 && seg.y <= seg.x;
     var t_limit = U.layer.z;
-    if (U.eye.y > 0.5) {
+    if (U.eye.y > 0.5 && !missed) {
         let ki = i32(k);
         let last = vec2<i32>(U.size.zw) - vec2<i32>(1);
         let origin = vec2<i32>(cell) * ki;
@@ -336,7 +341,6 @@ fn fs_trace(@builtin(position) frag: vec4<f32>) -> TraceOut {
         }
     }
 
-    let seg = slab(U.eye.x + ro.y, rd, U.layer.x, U.layer.y);
     let t1 = min(seg.y, t_limit);
     var fresh = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     var fresh_depth = max(seg.x, 0.0);

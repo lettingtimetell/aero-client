@@ -2381,6 +2381,8 @@ pub struct Client {
     /// [`crate::app::audio`] for the whole seam and for why its tests read
     /// `AudioEngine::recent` rather than listening for output.
     pub audio: mc_audio::AudioEngine,
+    /// When the sound options last asked for the list of output devices (their Device button).
+    output_devices_asked: Option<Instant>,
     /// Seed source for GuiOptions' fresh, independent random-category chooser.
     ///
     /// Vanilla constructs a new `Random` for each press. Advancing this private seed produces a
@@ -4578,6 +4580,7 @@ impl Client {
             debug_fps: FpsCounter::default(),
             debug_entities: EntityDebugStats::default(),
             audio,
+            output_devices_asked: None,
             super_secret_sound_seed: 0x5355_5045_5253_4543,
             shader_cycle: mc_render::post::SuperSecretShaderCycle::default(),
             pending_shader_action: None,
@@ -10763,9 +10766,14 @@ impl Client {
             Ui::Controls(screen) => {
                 screen.mouse_clicked(x, y, button, &mut self.settings, &self.assets.language)
             }
-            Ui::SoundOptions(screen) => {
-                screen.mouse_clicked(x, y, button, &mut self.settings, &self.assets.language)
-            }
+            Ui::SoundOptions(screen) => screen.mouse_clicked_with_shift(
+                x,
+                y,
+                button,
+                mods_snapshot.shift,
+                &mut self.settings,
+                &self.assets.language,
+            ),
             Ui::Language(screen) => {
                 screen.mouse_clicked(x, y, button, &mut self.settings, &self.assets.language)
             }
@@ -11004,6 +11012,11 @@ impl Client {
                 }
                 mc_ui::screens::options::sounds::SoundOptionsEvent::PlayReleaseClick => {
                     self.play_button_press();
+                }
+                // Aero: the Device button. The new output opens at once and every sound playing
+                // goes on there; the save follows as the next event.
+                mc_ui::screens::options::sounds::SoundOptionsEvent::ChooseDevice { device } => {
+                    self.audio.set_output_device(Some(&device));
                 }
                 mc_ui::screens::options::sounds::SoundOptionsEvent::SaveSettings => {}
             }
@@ -18167,12 +18180,25 @@ impl Client {
             && render.first_person.with(|phase| phase.anaglyph_enabled()) == anaglyph
             && render.overlay.with(|phase| phase.anaglyph_enabled()) == anaglyph;
         if common_anaglyph {
+            // The entity and GUI copies join the batch only while their own setting matches;
+            // otherwise each keeps its queue write. Their textures are theirs alone, and the
+            // batch submits before any later queue write, so every texture sees the same
+            // writes in the same order either way.
+            let entity_ui = atlas_batch_entity_ui();
+            let entity_sink =
+                entity_ui && render.entities.with(|phase| phase.anaglyph_enabled()) == anaglyph;
+            let ui_sink =
+                entity_ui && render.ui.with(|phase| phase.renderer.anaglyph_enabled()) == anaglyph;
             let staging = self
                 .atlas_staging
                 .get_or_insert_with(|| mc_render::atlas_transfer::AtlasStaging::new(gpu));
-            if let Ok(mut batch) = mc_render::atlas_transfer::AtlasTransferBatch::new_with_staging(
-                gpu, staging, &uploads, anaglyph,
-            ) {
+            let begun = {
+                mc_core::profile_scope!("client.atlas_flush.begin");
+                mc_render::atlas_transfer::AtlasTransferBatch::new_with_staging(
+                    gpu, staging, &uploads, anaglyph,
+                )
+            };
+            if let Ok(mut batch) = begun {
                 // ATLAS_BATCH_TEST_OBSERVER_BEGIN
                 #[cfg(test)]
                 tests::atlas_batch_driver_event("batch");
@@ -18224,23 +18250,47 @@ impl Client {
                     #[cfg(test)]
                     tests::atlas_batch_driver_event("overlay");
                     // ATLAS_BATCH_TEST_OBSERVER_END
+                    mc_core::profile_scope!("client.atlas_flush.entity_ui");
                     render.entities.with(|phase| {
-                        phase.upload_atlas_animation(gpu, BLOCK_ATLAS_TEXTURE, upload)
+                        if entity_sink {
+                            phase.upload_atlas_animation_with_sink(
+                                BLOCK_ATLAS_TEXTURE,
+                                upload,
+                                |texture, enabled| batch.copy_to(index, texture, enabled),
+                            )
+                        } else {
+                            phase.upload_atlas_animation(gpu, BLOCK_ATLAS_TEXTURE, upload)
+                        }
                     });
                     // ATLAS_BATCH_TEST_OBSERVER_BEGIN
                     #[cfg(test)]
                     tests::atlas_batch_driver_event("entities");
                     // ATLAS_BATCH_TEST_OBSERVER_END
-                    render
-                        .ui
-                        .with(|phase| phase.renderer.upload_atlas_animation(gpu, &ui_key, upload));
+                    render.ui.with(|phase| {
+                        if ui_sink {
+                            phase.renderer.upload_atlas_animation_with_sink(
+                                &ui_key,
+                                upload,
+                                |texture, enabled| batch.copy_to(index, texture, enabled),
+                            )
+                        } else {
+                            phase.renderer.upload_atlas_animation(gpu, &ui_key, upload)
+                        }
+                    });
                     // ATLAS_BATCH_TEST_OBSERVER_BEGIN
                     #[cfg(test)]
                     tests::atlas_batch_driver_event("ui");
                     // ATLAS_BATCH_TEST_OBSERVER_END
                 }
                 // Immediate submission preserves ordering against later direct queue writes.
-                let stats = batch.finish(gpu);
+                let stats = {
+                    mc_core::profile_scope!("client.atlas_flush.finish");
+                    batch.finish(gpu)
+                };
+                // ATLAS_BATCH_TEST_OBSERVER_BEGIN
+                #[cfg(test)]
+                tests::atlas_batch_driver_stats(stats);
+                // ATLAS_BATCH_TEST_OBSERVER_END
                 // ATLAS-1 "Verify": the mechanism counts were discarded; keep them observable.
                 tracing::trace!(
                     records = uploads.len(),
@@ -22593,6 +22643,12 @@ impl Client {
                 );
             }
             Ui::SoundOptions(screen) => {
+                let (devices, unavailable) = crate::app::audio::sound_options_devices(
+                    &mut self.audio,
+                    &mut self.output_devices_asked,
+                    Instant::now(),
+                );
+                screen.set_output_devices(devices, unavailable);
                 screen.init(&ctx, &self.settings, &self.assets.language);
                 screen.draw(
                     &mut list,
@@ -25360,6 +25416,15 @@ fn player_body_renderer(uuid: Option<uuid::Uuid>) -> &'static EntityRenderer {
 /// cannot collide with one.
 const BLOCK_ATLAS_TEXTURE: &str = "mc-render/entity/block-atlas";
 
+/// Whether the atlas animation flush records the entity and GUI block-atlas copies into its
+/// transfer batch, so a tick's animated sprites reach all seven owners in one submission.
+/// `MC_W14_SPIN_ATLAS_BATCH=0` gives those two owners one queue write per record, as before.
+/// Read once.
+fn atlas_batch_entity_ui() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_W14_SPIN_ATLAS_BATCH").is_none_or(|value| value != "0"))
+}
+
 fn push_entity_geometry(
     gpu: &Gpu,
     render: &RenderStack,
@@ -27500,6 +27565,20 @@ mod tests {
             .with(|events| events.borrow_mut().take().expect("observer enabled"))
     }
 
+    std::thread_local! {
+        static ATLAS_BATCH_DRIVER_STATS: std::cell::Cell<
+            Option<mc_render::atlas_transfer::BatchStats>,
+        > = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn atlas_batch_driver_stats(stats: mc_render::atlas_transfer::BatchStats) {
+        ATLAS_BATCH_DRIVER_STATS.with(|cell| cell.set(Some(stats)));
+    }
+
+    fn atlas_batch_driver_take_stats() -> mc_render::atlas_transfer::BatchStats {
+        ATLAS_BATCH_DRIVER_STATS.with(|cell| cell.take().expect("a batch finished"))
+    }
+
     // This invokes the real driver and installed owners. Run alone: the asset generation is global.
     // Missing assets or GPU must fail; a silent environment skip would be false evidence.
     #[test]
@@ -27652,6 +27731,35 @@ mod tests {
             assert!(client.atlas_animation_uploads.is_empty());
             assert_eq!(client.atlas_animation_uploads.capacity(), 0);
         }
+
+        // The entity and GUI copies ride in the batch only while their own setting matches the
+        // batch's. A mismatched owner keeps its queue write and never reaches `copy_to` (which
+        // asserts the setting). The events and the GUI upload counts are the same either way.
+        let mut copy_commands = Vec::new();
+        for mismatched in [false, true] {
+            entities.with(|phase| phase.set_anaglyph_with_gpu(&gpu, mismatched));
+            ui.with(|phase| phase.set_anaglyph_with_gpu(&gpu, mismatched));
+            ui.with(|phase| phase.begin_diagnostic_frame());
+            client.atlas_animation_uploads = vec![upload(0, 20), upload(1, 30), upload(0, 40)];
+            atlas_batch_driver_start_events();
+            client.flush_atlas_animation_uploads(&gpu);
+            assert_eq!(atlas_batch_driver_take_events(), expected("batch", 3, true));
+            let stats = ui.with(|phase| phase.diagnostic_stats().unwrap());
+            assert_eq!(
+                (stats.texture_upload_calls, stats.texture_upload_bytes),
+                (2, 8)
+            );
+            assert_eq!(
+                entities.with(|phase| phase.diagnostic_stats().unwrap()),
+                entity_stats
+            );
+            copy_commands.push(atlas_batch_driver_take_stats().copy_commands);
+        }
+        entities.with(|phase| phase.set_anaglyph_with_gpu(&gpu, false));
+        ui.with(|phase| phase.set_anaglyph_with_gpu(&gpu, false));
+        // Two mip-zero records, each copied once to the entity and once to the GUI texture.
+        let joined = if atlas_batch_entity_ui() { 4 } else { 0 };
+        assert_eq!(copy_commands[0], copy_commands[1] + joined);
 
         // Each full-mip owner can independently disagree; every case must execute legacy fanout.
         for different in 0..5 {
@@ -36176,6 +36284,106 @@ mod tests {
                 assert_eq!(click.request.event.path, "gui.button.press");
             }
             client.handle_action(Action::CloseAll);
+        }
+    }
+
+    /// The sound options' Device button as a player uses it, through the live input pump (the
+    /// relayout `build_ui` runs before each draw is called directly, with made-up devices in
+    /// place of the system's): a click chooses the next device, clicks, hands it to the sound
+    /// engine and saves `soundDevice`; Shift+click steps back, to System Default (empty).
+    #[test]
+    fn the_device_button_chooses_the_engines_output_device_and_saves_it() {
+        use mc_ui::screens::options::OptionsPage;
+        use winit::event::MouseButton;
+        use winit::keyboard::KeyCode;
+
+        const SPEAKERS: &str = "Speakers (Example Audio)";
+        const HEADPHONES: &str = "Headphones (Example USB Headset)";
+        let Some((mut client, dir)) = offline_client() else {
+            return;
+        };
+        // An engine that opens no output, so no test run plays on (or moves) a real device.
+        client.audio = mc_audio::AudioEngine::silent(client.assets.sounds.clone(), 1);
+        let options = client.config.options_path();
+        assert!(options.starts_with(dir.path()), "a temp game dir");
+        assert_eq!(client.settings.sound_device, "", "System Default at first");
+        let resolution = client.resolution(854, 480);
+        let ctx = ScreenCtx::new(resolution, 0.0);
+        let devices: std::sync::Arc<[String]> =
+            std::sync::Arc::from([SPEAKERS.to_owned(), HEADPHONES.to_owned()]);
+        client.handle_action(Action::OpenOptions);
+        client.handle_action(Action::OpenOptionsPage(OptionsPage::Sound));
+        let mut sequence = 0;
+        let mut click = |client: &mut Client, shift: bool| {
+            let language = client.assets.language.clone();
+            let unavailable =
+                client.audio.output_device_state() == mc_audio::OutputDeviceState::Unavailable;
+            let rect = match &mut client.ui {
+                Ui::SoundOptions(screen) => {
+                    screen.set_output_devices(Some(std::sync::Arc::clone(&devices)), unavailable);
+                    screen.init(&ctx, &client.settings, &language);
+                    screen.device_button_rect()
+                }
+                _ => panic!("unexpected screen {}", client.ui.name()),
+            };
+            if shift {
+                client.shell_key_event(KeyCode::ShiftLeft, true, false, None, sequence);
+                sequence += 1;
+            }
+            let mut input = InputState::new();
+            input.on_cursor_moved(
+                f64::from(rect.x + rect.width / 2) * 854.0 / f64::from(resolution.scaled_width())
+                    + 0.5,
+                f64::from(rect.y + rect.height / 2) * 480.0 / f64::from(resolution.scaled_height())
+                    + 0.5,
+            );
+            let _ = std::fs::remove_file(&options);
+            client.audio.clear_recent();
+            input.on_mouse_button(MouseButton::Left, true);
+            client.handle_screen_input(&mut input, 854, 480);
+            input.on_mouse_button(MouseButton::Left, false);
+            client.handle_screen_input(&mut input, 854, 480);
+            if shift {
+                client.shell_key_event(KeyCode::ShiftLeft, false, false, None, sequence);
+                sequence += 1;
+            }
+            let click = client.audio.last_play().expect("the button clicks");
+            assert_eq!(click.request.event.path, "gui.button.press");
+            let saved = std::fs::read_to_string(&options).expect("the click saved options.txt");
+            saved
+                .lines()
+                .find_map(|line| line.strip_prefix("soundDevice:"))
+                .expect("options.txt has soundDevice")
+                .to_owned()
+        };
+
+        // System Default, then each device in the system's order, then round to the start.
+        for (shift, device) in [
+            (false, SPEAKERS),
+            (false, HEADPHONES),
+            (true, SPEAKERS),
+            (true, ""),
+            (true, HEADPHONES),
+            (false, ""),
+        ] {
+            let saved = click(&mut client, shift);
+            assert_eq!(client.settings.sound_device, device, "shift {shift}");
+            assert_eq!(saved, device, "options.txt keeps the choice");
+            assert_eq!(
+                client.audio.output_device(),
+                (!device.is_empty()).then_some(device),
+                "the engine plays on the choice"
+            );
+            assert_eq!(
+                client.audio.output_device_state(),
+                if device.is_empty() {
+                    mc_audio::OutputDeviceState::SystemDefault
+                } else {
+                    // This engine has no output: a chosen device is not the one playing.
+                    mc_audio::OutputDeviceState::Unavailable
+                }
+            );
+            assert!(matches!(client.ui, Ui::SoundOptions(_)), "the screen stays");
         }
     }
 

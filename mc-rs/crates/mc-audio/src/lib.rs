@@ -16,6 +16,8 @@
 //!   the registry/categories/listener ([`compute_playback`], fully pure and unit-testable), then
 //!   decodes and hands the result to `kira` for mixing/output.
 //! - [`music`] — [`MusicTicker`], vanilla's menu/game/biome track-selection timing.
+//! - `output_device` — [`OutputDevices`], the output device the engine plays on: System Default
+//!   or one device by its name, listed off the game thread.
 //! - `gains` — [`EventGains`], the Sounds mod's per-event volume table, applied by
 //!   [`AudioEngine`] on top of vanilla's maths; empty = vanilla.
 //! - [`packet`] — the documented, decoded shape of `S29PacketSoundEffect` and
@@ -47,6 +49,7 @@ mod error;
 mod gains;
 mod music;
 pub mod ogg;
+mod output_device;
 // The output thread dying after a device change is not a crash.
 mod output_recovery;
 pub mod packet;
@@ -63,6 +66,7 @@ pub use engine::{
 pub use error::AudioError;
 pub use gains::{EventGains, MAX_EVENT_GAIN};
 pub use music::{MusicPlayback, MusicTicker, MusicType};
+pub use output_device::{OutputDeviceState, OutputDevices};
 pub use output_recovery::{is_output_backend_panic, OutputHeartbeat};
 pub use sounds::{ResolvedVariant, SoundRegistry};
 

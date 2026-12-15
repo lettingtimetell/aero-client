@@ -129,7 +129,8 @@ pub fn init_tracing() {
     }
 }
 
-/// Wait (at most two seconds) until every log line emitted so far has reached stdout.
+/// Wait (at most two seconds) until every log line emitted so far has reached stdout (or the
+/// file given to [`logwriter::write_to_file`]).
 ///
 /// `mc-client`'s `main` calls this before a crash report is printed (that report goes to
 /// stdout too, and must come after the lines that led to it) and before returning, because

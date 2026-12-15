@@ -9,6 +9,7 @@ use kira::backend::{Backend, DefaultBackend};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundSettings};
 use kira::sound::streaming::StreamingSoundData;
 use kira::sound::PlaybackState;
+use kira::track::MainTrackBuilder;
 use kira::{AudioManager, AudioManagerSettings, Decibels, Frame, Tween};
 use mc_assets::{ResourceLocation, ResourceManager};
 use mc_math::{DVec3, JavaRandom};
@@ -17,6 +18,7 @@ use crate::attenuation::{attenuate, pan, AttenuationType, Listener};
 use crate::category::{CategoryVolumes, SoundCategory};
 use crate::gains::EventGains;
 use crate::ogg::{decode_all, frames_from_last_page, VorbisDecoder};
+use crate::output_device::{DeviceLister, OutputDeviceState, OutputDevices};
 use crate::output_recovery::{Look, OutputHeartbeat, OutputWatch};
 use crate::sounds::{ResolvedVariant, SoundRegistry};
 use crate::AudioError;
@@ -287,6 +289,36 @@ fn static_settings(computed: &ComputedPlayback, db: Decibels) -> StaticSoundSett
     } else {
         settings
     }
+}
+
+/// `bytes` as a kira stream with `computed`'s volume, pitch, pan and loop.
+fn stream_data(
+    bytes: Arc<[u8]>,
+    computed: &ComputedPlayback,
+    db: Decibels,
+) -> Result<StreamingSoundData<AudioError>, AudioError> {
+    let decoder = VorbisDecoder::new(bytes, computed.file.to_string())?;
+    let data = StreamingSoundData::from_decoder(decoder)
+        .volume(db)
+        .playback_rate(computed.pitch as f64)
+        .panning(computed.pan);
+    Ok(if backend_loops(computed) {
+        data.loop_region(0.0..)
+    } else {
+        data
+    })
+}
+
+/// A change with no fade: the mixer applies it at its next period.
+const AT_ONCE: Tween = Tween {
+    start_time: kira::StartTime::Immediate,
+    duration: std::time::Duration::ZERO,
+    easing: kira::Easing::Linear,
+};
+
+/// A chosen device's name as the engine keeps it: `None` for System Default (none, or empty).
+fn chosen_name(device: Option<&str>) -> Option<String> {
+    device.filter(|name| !name.is_empty()).map(str::to_owned)
 }
 
 /// Converts a linear amplitude in `[0.0, 1.0]` to the decibels kira's volume settings expect —
@@ -875,6 +907,25 @@ struct ActiveSound {
     /// after this absolute client tick. This avoids dropping a channel while its backend command
     /// is still being accepted.
     stop_time: u64,
+    /// What the channel plays, so it can go on from where it is on another output
+    /// ([`AudioEngine::set_output_device`]).
+    source: SoundSource,
+}
+
+/// What a channel plays, shared with the effect cache or the stream's decoder, never copied.
+#[derive(Clone)]
+enum SoundSource {
+    /// Decoded frames at their sample rate: a static sound.
+    Frames(u32, Arc<[Frame]>),
+    /// The compressed file: a stream.
+    Encoded(Arc<[u8]>),
+}
+
+/// How a channel moved to another output goes on there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoesOn {
+    Playing,
+    Paused,
 }
 
 /// One delayed `ISound` play/replay, keyed by the client tick on which it becomes eligible.
@@ -1086,6 +1137,14 @@ pub struct AudioEngine<B: Backend = DefaultBackend> {
     /// When to look whether the output still renders, and reopen it
     /// once a device is back ([`Self::watch_output`]).
     output_watch: OutputWatch,
+    /// Lists the output devices off the game thread ([`Self::list_output_devices`]).
+    device_lister: DeviceLister,
+    /// The output device the player chose, by name (`soundDevice`); `None`: System Default.
+    chosen_device: Option<String>,
+    /// Whether the chosen device is the one playing ([`Self::output_device_state`]).
+    device_state: OutputDeviceState,
+    /// While the chosen device is not the one playing: when to try it again.
+    device_return: DeviceReturn,
     /// Unit tests drive kira's mock backend here while [`Self::finish_streams`] waits: unlike a
     /// real backend it has no audio thread of its own.
     #[cfg(test)]
@@ -1096,6 +1155,81 @@ pub struct AudioEngine<B: Backend = DefaultBackend> {
     /// Unit tests: outputs a sound-system reload had to open (it keeps an open one).
     #[cfg(test)]
     outputs_opened: u32,
+    /// Unit tests: the output devices the system has, instead of asking it.
+    #[cfg(test)]
+    device_test: DeviceTest,
+}
+
+/// While the chosen output device is not the one playing (it is missing, or it would not open):
+/// each look at the output reads the newest device list, and once the device is listed again the
+/// engine opens it. A device that is listed but does not open (a sound server holding it) is
+/// tried again after ever longer waits: one look, then two, four... up to about a minute.
+#[derive(Debug)]
+struct DeviceReturn {
+    /// The device list (by its number) the last look read.
+    seen_list: u64,
+    /// Looks to let pass before the next attempt.
+    skip: u32,
+    /// Looks to let pass after the next failed attempt.
+    after_failure: u32,
+}
+
+/// Looks let pass at most between two attempts to open a listed device that does not open
+/// (20 looks of 3 s: a minute).
+const DEVICE_RETURN_MAX_SKIP: u32 = 20;
+
+impl DeviceReturn {
+    /// Watching from the first list on.
+    fn new() -> Self {
+        Self::since(0)
+    }
+
+    /// Watching from the list after `list_number` on: a list made before the choice changed or
+    /// the device left says nothing about it now.
+    fn since(list_number: u64) -> Self {
+        Self {
+            seen_list: list_number,
+            skip: 0,
+            after_failure: 1,
+        }
+    }
+
+    /// Whether to try opening the chosen device now, from whether the newest list has it.
+    fn try_now(&mut self, listed: bool) -> bool {
+        if !listed {
+            // Gone again: once it is back, try at once.
+            self.skip = 0;
+            self.after_failure = 1;
+            return false;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// The attempt failed: wait longer before the next one.
+    fn failed(&mut self) {
+        self.skip = self.after_failure;
+        self.after_failure = (self.after_failure * 2).min(DEVICE_RETURN_MAX_SKIP);
+    }
+}
+
+/// What a unit test makes the engine see of the system's output devices.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct DeviceTest {
+    /// The devices the system has, shared with the device lister; `None`: ask the backend.
+    devices: Option<Arc<Mutex<Vec<String>>>>,
+    /// Devices that are listed but do not open.
+    refusing: Vec<String>,
+    /// The next look finds that the output lost its device.
+    lost: bool,
+    /// Outputs opened, in order: the device's name, or `None` for the default device.
+    opened: Vec<Option<String>>,
+    /// The tick of each attempt to open a device by its name.
+    tried: Vec<u64>,
 }
 
 /// What a unit test makes the output watch see.
@@ -1147,7 +1281,7 @@ pub struct CapturedSound {
     pub variant: Option<ResolvedVariant>,
 }
 
-impl<B: Backend + OutputHeartbeat> AudioEngine<B>
+impl<B: Backend + OutputHeartbeat + OutputDevices> AudioEngine<B>
 where
     B::Settings: Default,
     B::Error: std::fmt::Debug,
@@ -1157,10 +1291,25 @@ where
     /// for this same purpose, and reusing our bit-exact port costs nothing and keeps every
     /// randomness source in the client on one implementation).
     pub fn new(registry: SoundRegistry, seed: i64) -> Self {
-        let manager = Self::start_backend("audio backend unavailable; running with sound disabled");
+        Self::with_output_device(registry, seed, None)
+    }
+
+    /// [`Self::new`] playing on the output device called `device` (`soundDevice`; `None` or empty:
+    /// System Default). When that device is not there, or does not open, the system's default
+    /// device plays and the choice is kept: the engine moves to the device once it is there
+    /// ([`Self::output_device_state`]).
+    pub fn with_output_device(registry: SoundRegistry, seed: i64, device: Option<&str>) -> Self {
+        let mut engine = Self::without_output(registry, seed, false);
+        engine.chosen_device = chosen_name(device);
+        engine.open_output("audio backend unavailable; running with sound disabled");
+        engine
+    }
+
+    /// An engine with no output yet; `output_disabled` makes it [`Self::silent`].
+    fn without_output(registry: SoundRegistry, seed: i64, output_disabled: bool) -> Self {
         Self {
-            manager,
-            output_disabled: false,
+            manager: None,
+            output_disabled,
             registry,
             categories: CategoryVolumes::new(),
             rng: JavaRandom::new(seed),
@@ -1179,12 +1328,18 @@ where
             streams: Vec::new(),
             seen_output_panics: crate::output_recovery::output_backend_panics(),
             output_watch: OutputWatch::new(),
+            device_lister: Self::system_device_lister(),
+            chosen_device: None,
+            device_state: OutputDeviceState::SystemDefault,
+            device_return: DeviceReturn::new(),
             #[cfg(test)]
             backend_pump: None,
             #[cfg(test)]
             watch_test: WatchTest::default(),
             #[cfg(test)]
             outputs_opened: 0,
+            #[cfg(test)]
+            device_test: DeviceTest::default(),
         }
     }
 
@@ -1197,40 +1352,121 @@ where
     /// behaviour on a machine that *does* have speakers. java: `SoundManager` after
     /// `loadSoundSystem` catches its `RuntimeException` and leaves `loaded == false`.
     pub fn silent(registry: SoundRegistry, seed: i64) -> Self {
-        Self {
-            manager: None,
-            output_disabled: true,
-            registry,
-            categories: CategoryVolumes::new(),
-            rng: JavaRandom::new(seed),
-            listener: Listener::origin(),
-            recent: VecDeque::with_capacity(RECENT_PLAY_CAPACITY),
-            playing_sounds: HashMap::new(),
-            category_sounds: HashMap::new(),
-            tickable_sounds: HashSet::new(),
-            delayed_sounds: Vec::new(),
-            play_time: 0,
-            next_channel_id: 0,
-            decoded_sounds: DecodedSoundCache::default(),
-            event_gains: EventGains::new(),
-            capture: None,
-            suppressed: false,
-            streams: Vec::new(),
-            seen_output_panics: crate::output_recovery::output_backend_panics(),
-            output_watch: OutputWatch::new(),
-            #[cfg(test)]
-            backend_pump: None,
-            #[cfg(test)]
-            watch_test: WatchTest::default(),
-            #[cfg(test)]
-            outputs_opened: 0,
-        }
+        Self::without_output(registry, seed, true)
     }
 
     /// Whether the real backend failed to start (no output device). Sound math still runs;
     /// nothing audible happens.
     pub fn is_silent(&self) -> bool {
         self.manager.is_none()
+    }
+
+    /// The output device the player chose, by name; `None`: System Default.
+    pub fn output_device(&self) -> Option<&str> {
+        self.chosen_device.as_deref()
+    }
+
+    /// Whether the chosen output device is the one playing, for the sound options: a chosen
+    /// device that is missing, or did not open, is [`OutputDeviceState::Unavailable`] while the
+    /// system's default device plays. An engine with no output at all (built silent, or no
+    /// device) shows a chosen device as unavailable too.
+    pub fn output_device_state(&self) -> OutputDeviceState {
+        self.device_state
+    }
+
+    /// Play on the output device called `device` from now on, or on System Default (`None` or
+    /// empty): the player's choice in the sound options (`soundDevice`).
+    ///
+    /// The new output opens first; every sound playing then goes on there from where it was
+    /// (music and records too), with its volume, pitch and pan, and the master volume is kept.
+    /// Opening an output takes the game thread 5-35 ms, a click's worth, never a frame's worth
+    /// per frame. A device that is not there, or does not open, keeps the choice: the system's
+    /// default device plays until the device is back, and the engine moves to it then (at a look
+    /// every few seconds). System Default needs no new output when the default device already
+    /// plays. An engine built silent only notes the choice.
+    pub fn set_output_device(&mut self, device: Option<&str>) {
+        let device = chosen_name(device);
+        if device == self.chosen_device {
+            return;
+        }
+        self.chosen_device = device;
+        self.device_return = DeviceReturn::since(self.device_list_number());
+        if self.output_disabled {
+            self.device_state = self.state_without_chosen_device();
+            return;
+        }
+        let Some(name) = self.chosen_device.clone() else {
+            // System Default. An output opened on the default device follows it already (also
+            // the one the output library moved to when a chosen device left), so only an output
+            // on a chosen device, or none at all, needs a new one.
+            if self.device_state == OutputDeviceState::Chosen || self.manager.is_none() {
+                match self
+                    .open_default_output("audio output could not be opened on the default device")
+                {
+                    Some(manager) => self.move_to_output(manager),
+                    None if self.manager.is_some() => tracing::warn!(
+                        "the default audio output device did not open; still playing on the \
+                         device chosen before"
+                    ),
+                    None => {}
+                }
+            }
+            self.device_state = OutputDeviceState::SystemDefault;
+            return;
+        };
+        if let Some(manager) = self.open_named_output(&name) {
+            self.move_to_output(manager);
+            self.device_state = OutputDeviceState::Chosen;
+            return;
+        }
+        // Not there, or it did not open: the default device plays until it is back. An output on
+        // the default device can stay; one on the device chosen before cannot.
+        if self.device_state == OutputDeviceState::Chosen || self.manager.is_none() {
+            if let Some(manager) =
+                self.open_default_output("audio output could not be opened on the default device")
+            {
+                self.move_to_output(manager);
+            }
+        }
+        self.device_state = OutputDeviceState::Unavailable;
+        self.device_lister.request();
+    }
+
+    /// [`Self::output_device_state`] when the chosen device is not playing: a choice of System
+    /// Default is always met.
+    fn state_without_chosen_device(&self) -> OutputDeviceState {
+        if self.chosen_device.is_some() {
+            OutputDeviceState::Unavailable
+        } else {
+            OutputDeviceState::SystemDefault
+        }
+    }
+
+    /// Ask for a fresh list of the output devices ([`Self::output_devices`]). It is made on a
+    /// thread of its own and is there a few milliseconds later; asking the system on the game
+    /// thread took 1-2 ms each time, more the first time. Call it when a list is about to be
+    /// shown (the sound options open), not per frame. An engine without an output lists too:
+    /// listing opens nothing.
+    pub fn list_output_devices(&mut self) {
+        self.device_lister.request();
+    }
+
+    /// The output devices by name, in the system's order, from the last list
+    /// ([`Self::list_output_devices`]); `None` until the first list is done. System Default is
+    /// not in it.
+    pub fn output_devices(&self) -> Option<Arc<[String]>> {
+        self.device_lister.latest().map(|(_, list)| list)
+    }
+
+    /// The number of the newest device list (0: none yet).
+    fn device_list_number(&self) -> u64 {
+        self.device_lister.latest().map_or(0, |(number, _)| number)
+    }
+
+    /// A lister that asks the system through the backend ([`OutputDevices`]).
+    fn system_device_lister() -> DeviceLister {
+        let list: fn() -> Vec<String> = B::output_device_names;
+        DeviceLister::new(Box::new(list))
     }
 
     /// Start (`true`) or stop (`false`) copying
@@ -1700,15 +1936,16 @@ where
         self.reopen_output("audio output could not be restarted; running with sound disabled");
     }
 
-    /// Drop the output (if any) and open a new one on the device that is the default now: every
-    /// playing sound stops, as on any sound-system reload; decoded sounds, the category volumes
-    /// and the registry are kept.
+    /// Drop the output (if any) and open a new one for the player's choice ([`Self::open_output`]:
+    /// the chosen device when it is there, else the one that is the default now): every playing
+    /// sound stops, as on any sound-system reload; decoded sounds, the category volumes and the
+    /// registry are kept.
     fn reopen_output(&mut self, failure: &'static str) {
         self.stop_all_sounds();
         // Bounded (`STREAM_FINISH_TIMEOUT`): the dead output may never mark a stream stopped.
         self.finish_streams();
         drop(self.manager.take());
-        self.manager = Self::start_backend(failure);
+        self.open_output(failure);
         if self.manager.is_some() {
             let master = self.categories.get(SoundCategory::Master);
             self.set_master_volume(master);
@@ -1738,6 +1975,71 @@ where
             }
             self.reopen_output("audio output could not be reopened; running with sound disabled");
         }
+        self.watch_chosen_device();
+    }
+
+    /// The chosen output device at each look ([`Self::watch_output`]). When it leaves, the
+    /// output library moves the output to the system's default device by itself and every sound
+    /// goes on there: the engine notes that it is unavailable. While it is unavailable, each look
+    /// reads the device list made since the last one and asks for the next; once the device is
+    /// listed, the engine moves to it ([`DeviceReturn`]). No device's name is logged: a
+    /// device can be named after its owner.
+    fn watch_chosen_device(&mut self) {
+        let Some(name) = self.chosen_device.clone() else {
+            return;
+        };
+        match self.device_state {
+            OutputDeviceState::SystemDefault => {}
+            OutputDeviceState::Chosen => {
+                if self.output_lost_its_device() {
+                    tracing::warn!(
+                        "the chosen audio output device is gone; playing on the default device \
+                         until it is back"
+                    );
+                    self.device_state = OutputDeviceState::Unavailable;
+                    self.device_return = DeviceReturn::since(self.device_list_number());
+                    self.device_lister.request();
+                }
+            }
+            OutputDeviceState::Unavailable => {
+                if let Some((list_number, list)) = self.device_lister.latest() {
+                    if list_number != self.device_return.seen_list {
+                        self.device_return.seen_list = list_number;
+                        let listed = list.contains(&name);
+                        if self.device_return.try_now(listed) {
+                            self.return_to_chosen_device(&name);
+                        }
+                    }
+                }
+                if self.device_state == OutputDeviceState::Unavailable {
+                    self.device_lister.request();
+                }
+            }
+        }
+    }
+
+    /// Open the chosen device, listed again, and move every sound to it.
+    fn return_to_chosen_device(&mut self, name: &str) {
+        match self.open_named_output(name) {
+            Some(manager) => {
+                tracing::info!("the chosen audio output device is back; playing on it again");
+                self.move_to_output(manager);
+                self.device_state = OutputDeviceState::Chosen;
+                self.device_return = DeviceReturn::new();
+            }
+            None => self.device_return.failed(),
+        }
+    }
+
+    /// Whether the output lost its device since the last look (see [`OutputDevices`]).
+    fn output_lost_its_device(&mut self) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.device_test.lost) {
+            return true;
+        }
+        self.manager
+            .as_mut()
+            .is_some_and(|manager| manager.backend_mut().lost_device_since_last_look())
     }
 
     /// What the output rendered since the last look; `None`: there is no output.
@@ -1778,7 +2080,7 @@ where
         self.finish_streams();
 
         if self.manager.is_none() && !self.output_disabled {
-            self.manager = Self::start_backend(
+            self.open_output(
                 "audio backend unavailable during sound reload; running with sound disabled",
             );
             #[cfg(test)]
@@ -1852,8 +2154,27 @@ where
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 
-    fn start_backend(message: &'static str) -> Option<AudioManager<B>> {
-        match AudioManager::<B>::new(AudioManagerSettings::default()) {
+    /// Open the output for the player's choice and note which device plays: the chosen device
+    /// when it is there and opens, otherwise the system's default device (`failure` is logged
+    /// when that does not open either).
+    fn open_output(&mut self, failure: &'static str) {
+        if let Some(name) = self.chosen_device.clone() {
+            if let Some(manager) = self.open_named_output(&name) {
+                self.manager = Some(manager);
+                self.device_state = OutputDeviceState::Chosen;
+                return;
+            }
+            // Watch for it from the first look on.
+            self.device_lister.request();
+        }
+        self.manager = self.open_default_output(failure);
+        self.device_state = self.state_without_chosen_device();
+    }
+
+    fn open_default_output(&mut self, failure: &'static str) -> Option<AudioManager<B>> {
+        #[cfg(test)]
+        self.device_test.opened.push(None);
+        match AudioManager::<B>::new(self.output_settings(B::Settings::default())) {
             Ok(manager) => {
                 // Each failure says so below; a success says so too, so a log shows when the
                 // game became (or became again) an audio source the system and other programs
@@ -1862,10 +2183,157 @@ where
                 Some(manager)
             }
             Err(error) => {
-                tracing::warn!(?error, "{message}");
+                tracing::warn!(?error, "{failure}");
                 None
             }
         }
+    }
+
+    /// An output on the device called `name`; `None` when it is not there or does not open.
+    /// Looks the device up (1-2 ms) and opens it (5-25 ms) on this thread.
+    fn open_named_output(&mut self, name: &str) -> Option<AudioManager<B>> {
+        #[cfg(test)]
+        if let Some(devices) = &self.device_test.devices {
+            self.device_test.tried.push(self.play_time);
+            let listed = devices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|listed| listed == name);
+            if !listed
+                || self
+                    .device_test
+                    .refusing
+                    .iter()
+                    .any(|refusing| refusing == name)
+            {
+                return None;
+            }
+            self.device_test.opened.push(Some(name.to_owned()));
+            return AudioManager::<B>::new(self.output_settings(B::Settings::default())).ok();
+        }
+        let Some(backend_settings) = B::settings_for_device(name) else {
+            tracing::info!(
+                "the chosen audio output device is not there; the default device plays until \
+                 it is back"
+            );
+            return None;
+        };
+        match AudioManager::<B>::new(self.output_settings(backend_settings)) {
+            Ok(manager) => {
+                tracing::info!("audio output opened on the chosen device");
+                Some(manager)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "the chosen audio output device did not open; the default device plays \
+                     until it does"
+                );
+                None
+            }
+        }
+    }
+
+    /// Settings for a new output whose main track starts at the master volume: a sound moved to
+    /// it is never louder than the master fader allows, not even for its first period.
+    fn output_settings(&self, backend_settings: B::Settings) -> AudioManagerSettings<B> {
+        let master = self.categories.get(SoundCategory::Master);
+        AudioManagerSettings {
+            main_track_builder: MainTrackBuilder::new().volume(amplitude_to_decibels(master)),
+            backend_settings,
+            ..AudioManagerSettings::default()
+        }
+    }
+
+    /// Play on `manager` from now on. Every sound playing goes on there from where it was, with
+    /// its volume, pitch, pan and loop; a paused one stays paused. The old output stops its
+    /// sounds and lets the mixer end its streams first (one audio period), then closes. A sound
+    /// that was fading out, or that does not start again, ends as if it had finished now.
+    fn move_to_output(&mut self, manager: AudioManager<B>) {
+        let mut moving = Vec::with_capacity(self.playing_sounds.len());
+        let mut ending = Vec::new();
+        for (&channel_id, active) in &self.playing_sounds {
+            let goes_on = match active.sound.state() {
+                PlaybackState::Playing
+                | PlaybackState::Resuming
+                | PlaybackState::WaitingToResume => GoesOn::Playing,
+                PlaybackState::Pausing | PlaybackState::Paused => GoesOn::Paused,
+                PlaybackState::Stopping => {
+                    ending.push(channel_id);
+                    continue;
+                }
+                // Already ended: the stop grace handles it as before.
+                PlaybackState::Stopped => continue,
+            };
+            moving.push((channel_id, goes_on, active.sound.position()));
+        }
+        for active in self.playing_sounds.values_mut() {
+            active.sound.stop(AT_ONCE);
+        }
+        self.finish_streams();
+        drop(self.manager.replace(manager));
+        let master = self.categories.get(SoundCategory::Master);
+        self.set_master_volume(master);
+        for (channel_id, goes_on, position) in moving {
+            if !self.restart_channel(channel_id, goes_on, position) {
+                ending.push(channel_id);
+            }
+        }
+        for channel_id in ending {
+            if let Some(active) = self.remove_active(channel_id) {
+                self.queue_completed_repeat(active.request);
+            }
+        }
+    }
+
+    /// Start a moved channel's sound again on the current output at `position` seconds, its
+    /// kira handle swapped inside the [`PlayingSound`] the game holds, so every clone of it
+    /// follows. `false` when it could not start.
+    fn restart_channel(&mut self, channel_id: u64, goes_on: GoesOn, position: f64) -> bool {
+        let (Some(active), Some(manager)) = (
+            self.playing_sounds.get_mut(&channel_id),
+            self.manager.as_mut(),
+        ) else {
+            return false;
+        };
+        let computed = &active.computed;
+        let db = amplitude_to_decibels(computed.linear_gain);
+        match (&active.sound, &active.source) {
+            (PlayingSound::Static(handle), SoundSource::Frames(sample_rate, frames)) => {
+                let data = StaticSoundData {
+                    sample_rate: *sample_rate,
+                    frames: Arc::clone(frames),
+                    settings: static_settings(computed, db).start_position(position),
+                    slice: None,
+                };
+                let Ok(mut restarted) = manager.play(data) else {
+                    return false;
+                };
+                if goes_on == GoesOn::Paused {
+                    // Before the mixer's next period: not one sample is heard.
+                    restarted.pause(AT_ONCE);
+                }
+                *handle.lock().expect("static sound handle mutex poisoned") = restarted;
+            }
+            (PlayingSound::Streaming(handle), SoundSource::Encoded(bytes)) => {
+                let Ok(data) = stream_data(Arc::clone(bytes), computed, db) else {
+                    return false;
+                };
+                let Ok(mut restarted) = manager.play(data.start_position(position)) else {
+                    return false;
+                };
+                if goes_on == GoesOn::Paused {
+                    restarted.pause(AT_ONCE);
+                }
+                *handle
+                    .lock()
+                    .expect("streaming sound handle mutex poisoned") = restarted;
+                self.streams.push(Arc::clone(handle));
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Sets the master fader (`SoundCategory::MASTER`). Mapped onto kira's main mixer track —
@@ -2160,7 +2628,7 @@ where
         }
 
         match self.play_resolved(&computed, resources) {
-            Ok(sound) => {
+            Ok((sound, source)) => {
                 self.record(&request, Some(computed.clone()), PlayOutcome::Played);
                 let channel_id = self.next_channel_id;
                 self.next_channel_id = self.next_channel_id.wrapping_add(1);
@@ -2177,6 +2645,7 @@ where
                         tickable,
                         event_gain,
                         stop_time: self.play_time.saturating_add(20),
+                        source,
                     },
                 );
                 if category != SoundCategory::Master {
@@ -2247,17 +2716,19 @@ where
         &mut self,
         computed: &ComputedPlayback,
         resources: &ResourceManager,
-    ) -> Result<PlayingSound, AudioError> {
+    ) -> Result<(PlayingSound, SoundSource), AudioError> {
         let db = amplitude_to_decibels(computed.linear_gain);
 
         if computed.streaming {
-            let bytes = resources
+            let bytes: Arc<[u8]> = resources
                 .load(&computed.file)
                 .map_err(|source| AudioError::Asset {
                     location: computed.file.to_string(),
                     source,
-                })?;
-            return self.play_stream(Arc::from(bytes), computed, db);
+                })?
+                .into();
+            let sound = self.play_stream(Arc::clone(&bytes), computed, db)?;
+            return Ok((sound, SoundSource::Encoded(bytes)));
         }
         match self.decoded_sounds.prepare(&computed.file, resources)? {
             Prepared::Decoded(sample_rate, frames) => {
@@ -2267,14 +2738,17 @@ where
                     .expect("play() returns NoBackend before reaching here");
                 let data = StaticSoundData {
                     sample_rate,
-                    frames,
+                    frames: Arc::clone(&frames),
                     settings: static_settings(computed, db),
                     slice: None,
                 };
                 let handle = manager
                     .play(data)
                     .map_err(|e| AudioError::Playback(e.to_string()))?;
-                Ok(PlayingSound::Static(Arc::new(Mutex::new(handle))))
+                Ok((
+                    PlayingSound::Static(Arc::new(Mutex::new(handle))),
+                    SoundSource::Frames(sample_rate, frames),
+                ))
             }
             // Not decoded yet: this play streams with the same volume, pitch, pan and loop the
             // static sound would have had. kira's stream thread has the first frames about
@@ -2282,7 +2756,10 @@ where
             // build), the same work the old inline decode did here before the sound could start,
             // so the sound starts as it did, usually in the same mixer block; vanilla's paulscode
             // starts it only after the whole clip is decoded.
-            Prepared::Stream(bytes) => self.play_stream(bytes, computed, db),
+            Prepared::Stream(bytes) => {
+                let sound = self.play_stream(Arc::clone(&bytes), computed, db)?;
+                Ok((sound, SoundSource::Encoded(bytes)))
+            }
         }
     }
 
@@ -2293,20 +2770,11 @@ where
         computed: &ComputedPlayback,
         db: Decibels,
     ) -> Result<PlayingSound, AudioError> {
-        let decoder = VorbisDecoder::new(bytes, computed.file.to_string())?;
+        let data = stream_data(bytes, computed, db)?;
         let manager = self
             .manager
             .as_mut()
             .expect("play() returns NoBackend before reaching here");
-        let data = StreamingSoundData::from_decoder(decoder)
-            .volume(db)
-            .playback_rate(computed.pitch as f64)
-            .panning(computed.pan);
-        let data = if backend_loops(computed) {
-            data.loop_region(0.0..)
-        } else {
-            data
-        };
         let handle = manager
             .play(data)
             .map_err(|e| AudioError::Playback(e.to_string()))?;
@@ -3095,6 +3563,30 @@ mod tests {
         assert!(engine.streams.is_empty());
     }
 
+    /// A stream that starts a little way into its file plays: kira seeks it there first, the
+    /// page seek lands on the pages that hold the headers, and those packets are skipped. They
+    /// used to fail the first decode, which stopped the stream, so a start anywhere in the first
+    /// audio page never played. Further in, the seek lands on audio. Needs the vanilla assets
+    /// (`MC_JARS_DIR`); skipped without them.
+    #[test]
+    fn a_stream_decoder_started_within_its_first_page_plays() {
+        use kira::sound::streaming::Decoder;
+        let Some(song) = vanilla_ogg("sounds/records/13.ogg") else {
+            return;
+        };
+        // 0.58 s and 22.7 s in, at 44.1 kHz.
+        for start in [25_470, 1_000_000] {
+            let mut decoder =
+                crate::ogg::VorbisDecoder::new(Arc::clone(&song), "records/13").unwrap();
+            decoder.seek(start).unwrap();
+            let mut frames = 0;
+            for _ in 0..8 {
+                frames += decoder.decode().expect("it decodes after the seek").len();
+            }
+            assert!(frames > 0, "{start}: audio after the seek");
+        }
+    }
+
     /// A real vanilla `.ogg` from the jars directory (`MC_JARS_DIR`, or the checkout's own),
     /// read straight from the object store. `None` (and a SKIP line) when it is not there.
     fn vanilla_ogg(path: &str) -> Option<Arc<[u8]>> {
@@ -3126,6 +3618,16 @@ mod tests {
         request: PlayRequest,
         tickable: Option<Box<dyn TickableSound>>,
     ) -> PlayingSound {
+        insert_mock_channel_of(engine, request, tickable, 128)
+    }
+
+    /// [`insert_mock_channel`] with a clip `frames` long, at 44.1 kHz.
+    fn insert_mock_channel_of(
+        engine: &mut AudioEngine<MockBackend>,
+        request: PlayRequest,
+        tickable: Option<Box<dyn TickableSound>>,
+        frames: usize,
+    ) -> PlayingSound {
         let variant = engine
             .registry
             .pick_variant(&request.event, &mut engine.rng)
@@ -3145,11 +3647,12 @@ mod tests {
         let decoded = crate::ogg::DecodedAudio {
             sample_rate: 44_100,
             channels: 1,
-            samples: vec![8_192; 128],
+            samples: vec![8_192; frames],
         };
+        let frames: Arc<[Frame]> = Arc::from(decoded.to_frames());
         let data = StaticSoundData {
             sample_rate: decoded.sample_rate,
-            frames: Arc::from(decoded.to_frames()),
+            frames: Arc::clone(&frames),
             settings: StaticSoundSettings::new(),
             slice: None,
         };
@@ -3175,6 +3678,7 @@ mod tests {
                 tickable,
                 event_gain,
                 stop_time: engine.play_time.saturating_add(20),
+                source: SoundSource::Frames(decoded.sample_rate, frames),
             },
         );
         if category != SoundCategory::Master {
@@ -4470,6 +4974,403 @@ mod tests {
         silent.reload_registry(registry_with(json));
         assert!(silent.is_silent());
         assert_eq!(silent.outputs_opened, 0);
+    }
+
+    // ---- The output device the player chose (`soundDevice`) --------------------------------
+    //
+    // Made-up device names. The mock backend stands in for every device; `DeviceTest` says which
+    // devices the system has, which of them open, and when the output loses its device.
+
+    const SPEAKERS: &str = "Speakers (Example Audio)";
+    const HEADPHONES: &str = "Headphones (Example USB Headset)";
+    const CLICK_JSON: &str =
+        r#"{"random.click": {"category": "player", "sounds": ["random/click"]}}"#;
+
+    /// An engine on kira's mock backend that chose `chosen` and sees `devices` as the system's
+    /// output devices, `refusing` of them not opening; opened as `with_output_device` opens. The
+    /// device list follows the returned list, which a test changes between looks; each list is
+    /// made at once when asked for.
+    fn engine_with_devices(
+        chosen: Option<&str>,
+        devices: &[&str],
+        refusing: &[&str],
+    ) -> (AudioEngine<MockBackend>, Arc<Mutex<Vec<String>>>) {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let system = Arc::new(Mutex::new(names(devices)));
+        let mut engine =
+            AudioEngine::<MockBackend>::without_output(registry_with(CLICK_JSON), 0, false);
+        engine.device_test.devices = Some(Arc::clone(&system));
+        engine.device_test.refusing = names(refusing);
+        let listed = Arc::clone(&system);
+        engine.device_lister =
+            DeviceLister::inline(Box::new(move || listed.lock().unwrap().clone()));
+        engine.chosen_device = chosen_name(chosen);
+        engine.open_output("the test output did not open");
+        (engine, system)
+    }
+
+    /// A two-second clip playing on the engine's output.
+    fn two_second_sound(engine: &mut AudioEngine<MockBackend>) -> PlayingSound {
+        let request = PlayRequest::ambient(ResourceLocation::minecraft("random.click"));
+        insert_mock_channel_of(engine, request, None, 88_200)
+    }
+
+    /// `periods` mixer periods on the engine's output at 44.1 kHz (128 frames, 2.9 ms each).
+    fn mix(engine: &mut AudioEngine<MockBackend>, periods: usize) {
+        let backend = engine.backend_mut().expect("an output");
+        backend.set_sample_rate(44_100);
+        for _ in 0..periods {
+            pump_mock(backend);
+        }
+    }
+
+    /// Ticks up to and including the engine's next look at its output (3 s of ticks).
+    fn next_look(engine: &mut AudioEngine<MockBackend>) {
+        let resources = ResourceManager::new();
+        for _ in 0..crate::output_recovery::WATCH_TICKS {
+            let _ = engine.update_all_sounds(&Listener::origin(), &resources);
+        }
+    }
+
+    fn named(name: &str) -> Option<String> {
+        Some(name.to_owned())
+    }
+
+    /// The chosen device plays when it is there and opens. When it is not there, or does not
+    /// open, the default device plays and the choice is kept for when it is back. No choice, or
+    /// an empty one (`soundDevice:`), is System Default.
+    #[test]
+    fn the_chosen_device_plays_and_a_missing_one_leaves_the_default_device_playing() {
+        let (engine, _) = engine_with_devices(Some(HEADPHONES), &[SPEAKERS, HEADPHONES], &[]);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+        assert_eq!(engine.device_test.opened, [named(HEADPHONES)]);
+        assert_eq!(engine.output_device(), Some(HEADPHONES));
+        assert!(!engine.is_silent());
+
+        let (engine, _) = engine_with_devices(Some(HEADPHONES), &[SPEAKERS], &[]);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(
+            engine.device_test.opened,
+            [None],
+            "the default device plays"
+        );
+        assert_eq!(
+            engine.output_device(),
+            Some(HEADPHONES),
+            "the choice is kept"
+        );
+        assert!(!engine.is_silent());
+
+        let (engine, _) =
+            engine_with_devices(Some(HEADPHONES), &[SPEAKERS, HEADPHONES], &[HEADPHONES]);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(engine.device_test.opened, [None]);
+        assert_eq!(engine.output_device(), Some(HEADPHONES));
+
+        for chosen in [None, Some("")] {
+            let (engine, _) = engine_with_devices(chosen, &[SPEAKERS, HEADPHONES], &[]);
+            assert_eq!(
+                engine.output_device_state(),
+                OutputDeviceState::SystemDefault
+            );
+            assert_eq!(engine.device_test.opened, [None]);
+            assert_eq!(engine.output_device(), None);
+        }
+    }
+
+    /// Choosing another device moves every sound playing to it, from where it was: the handle the
+    /// game holds follows (the music ticker and the record map keep clones), a paused sound stays
+    /// paused, and the master volume stays.
+    #[test]
+    fn a_new_device_takes_every_playing_sound_on_from_where_it_was() {
+        let (mut engine, _) = engine_with_devices(None, &[SPEAKERS, HEADPHONES], &[]);
+        engine.set_master_volume(0.6);
+        let playing = two_second_sound(&mut engine);
+        let mut paused = two_second_sound(&mut engine);
+        mix(&mut engine, 100);
+        paused.pause();
+        mix(&mut engine, 10);
+        assert_eq!(paused.state(), PlaybackState::Paused);
+        let (where_playing, where_paused) = (playing.position(), paused.position());
+        assert!(where_playing > 0.25, "{where_playing}");
+
+        engine.set_output_device(Some(HEADPHONES));
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+        assert_eq!(engine.device_test.opened, [None, named(HEADPHONES)]);
+        assert_eq!(engine.active_sound_count(), 2);
+        assert!(engine.is_sound_playing(&playing));
+        assert!(engine.is_sound_playing(&paused));
+        assert_eq!(engine.categories.get(SoundCategory::Master), 0.6);
+
+        // On the new output, from where it was (not from the start), and on.
+        mix(&mut engine, 1);
+        let resumed_at = playing.position();
+        assert!(
+            (resumed_at - where_playing).abs() < 0.01,
+            "{where_playing} -> {resumed_at}"
+        );
+        mix(&mut engine, 30);
+        assert!(playing.position() > resumed_at + 0.05, "it plays on");
+        assert_eq!(playing.state(), PlaybackState::Playing);
+        assert_eq!(paused.state(), PlaybackState::Paused);
+        assert!((paused.position() - where_paused).abs() < 0.01);
+    }
+
+    /// A device that is not there, or does not open: the choice is kept and the default device
+    /// plays. An output on the default device stays (no new one, the sounds untouched); one on
+    /// the device chosen before moves to the default device, sounds and all.
+    #[test]
+    fn choosing_a_device_that_is_not_there_keeps_the_default_device_playing() {
+        let (mut engine, _) = engine_with_devices(None, &[SPEAKERS], &[]);
+        let sound = two_second_sound(&mut engine);
+        mix(&mut engine, 50);
+        let before = sound.position();
+        engine.set_output_device(Some(HEADPHONES));
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(engine.output_device(), Some(HEADPHONES));
+        assert_eq!(engine.device_test.opened, [None], "the output stays");
+        mix(&mut engine, 10);
+        assert!(sound.position() > before, "the same output plays on");
+
+        let (mut engine, _) =
+            engine_with_devices(Some(SPEAKERS), &[SPEAKERS, HEADPHONES], &[HEADPHONES]);
+        let sound = two_second_sound(&mut engine);
+        mix(&mut engine, 50);
+        let before = sound.position();
+        engine.set_output_device(Some(HEADPHONES));
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(engine.device_test.opened, [named(SPEAKERS), None]);
+        assert!(engine.is_sound_playing(&sound));
+        mix(&mut engine, 1);
+        assert!(
+            (sound.position() - before).abs() < 0.01,
+            "moved, not restarted"
+        );
+    }
+
+    /// System Default after a chosen device: the sounds move to an output on the default device.
+    /// After a chosen device that was unavailable, the default device plays already: nothing
+    /// moves.
+    #[test]
+    fn system_default_moves_the_sound_off_a_chosen_device_only() {
+        let (mut engine, _) = engine_with_devices(Some(HEADPHONES), &[SPEAKERS, HEADPHONES], &[]);
+        let sound = two_second_sound(&mut engine);
+        mix(&mut engine, 50);
+        let before = sound.position();
+        engine.set_output_device(None);
+        assert_eq!(
+            engine.output_device_state(),
+            OutputDeviceState::SystemDefault
+        );
+        assert_eq!(engine.output_device(), None);
+        assert_eq!(engine.device_test.opened, [named(HEADPHONES), None]);
+        mix(&mut engine, 1);
+        assert!((sound.position() - before).abs() < 0.01);
+
+        let (mut engine, _) = engine_with_devices(Some(HEADPHONES), &[SPEAKERS], &[]);
+        engine.set_output_device(Some(""));
+        assert_eq!(
+            engine.output_device_state(),
+            OutputDeviceState::SystemDefault
+        );
+        assert_eq!(engine.device_test.opened, [None], "no second output");
+    }
+
+    /// The chosen device leaving while it plays: the output library moves the output to the
+    /// default device by itself (the sounds go on), and the engine notes the device unavailable at
+    /// its next look. While the device is not listed nothing is tried; once a list has it again,
+    /// the look that reads that list moves every sound back to it.
+    #[test]
+    fn the_chosen_device_leaving_and_coming_back_takes_the_sound_with_it() {
+        let (mut engine, system) =
+            engine_with_devices(Some(HEADPHONES), &[SPEAKERS, HEADPHONES], &[]);
+        let sound = two_second_sound(&mut engine);
+        next_look(&mut engine);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+
+        // Unplugged.
+        system.lock().unwrap().retain(|device| device != HEADPHONES);
+        engine.device_test.lost = true;
+        next_look(&mut engine);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(
+            engine.device_test.opened,
+            [named(HEADPHONES)],
+            "none opened"
+        );
+        assert!(engine.is_sound_playing(&sound));
+        for _ in 0..5 {
+            next_look(&mut engine);
+        }
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(engine.device_test.tried.len(), 1, "not listed: not tried");
+
+        // Plugged in again: the list made at the next look has it; the look after moves.
+        system.lock().unwrap().push(HEADPHONES.to_owned());
+        mix(&mut engine, 50);
+        let before = sound.position();
+        next_look(&mut engine);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        next_look(&mut engine);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+        assert_eq!(
+            engine.device_test.opened,
+            [named(HEADPHONES), named(HEADPHONES)]
+        );
+        assert!(engine.is_sound_playing(&sound));
+        mix(&mut engine, 1);
+        assert!((sound.position() - before).abs() < 0.01);
+    }
+
+    /// A device that is listed but does not open (a sound server can hold a card) is tried again
+    /// after one look, then two, four... at most about a minute apart; when it leaves the list
+    /// and comes back it is tried at once, and once it opens the sound moves to it.
+    #[test]
+    fn a_listed_device_that_does_not_open_is_tried_ever_less_often() {
+        use crate::output_recovery::WATCH_TICKS;
+        let (mut engine, system) =
+            engine_with_devices(Some(HEADPHONES), &[SPEAKERS, HEADPHONES], &[HEADPHONES]);
+        let looks = |engine: &AudioEngine<MockBackend>| -> Vec<u64> {
+            engine
+                .device_test
+                .tried
+                .iter()
+                .map(|tick| tick / u64::from(WATCH_TICKS))
+                .collect()
+        };
+        for _ in 0..80 {
+            next_look(&mut engine);
+        }
+        // At the start, then 6 s, 9 s, 15 s, 27 s, 51 s and 63 s apart.
+        assert_eq!(looks(&engine), [0, 1, 3, 6, 11, 20, 37, 58, 79]);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+
+        // It leaves, comes back and opens: tried at the first look whose list has it.
+        system.lock().unwrap().retain(|device| device != HEADPHONES);
+        next_look(&mut engine);
+        next_look(&mut engine);
+        system.lock().unwrap().push(HEADPHONES.to_owned());
+        engine.device_test.refusing.clear();
+        next_look(&mut engine);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        next_look(&mut engine);
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+        assert_eq!(looks(&engine), [0, 1, 3, 6, 11, 20, 37, 58, 79, 84]);
+        assert_eq!(engine.device_test.opened, [None, named(HEADPHONES)]);
+    }
+
+    /// An engine built silent opens nothing: it only notes the choice, which is unavailable.
+    #[test]
+    fn a_silent_engine_notes_the_choice_and_opens_nothing() {
+        let mut silent = AudioEngine::<MockBackend>::silent(registry_with(CLICK_JSON), 0);
+        silent.device_test.devices = Some(Arc::new(Mutex::new(vec![HEADPHONES.to_owned()])));
+        silent.set_output_device(Some(HEADPHONES));
+        assert_eq!(silent.output_device(), Some(HEADPHONES));
+        assert_eq!(silent.output_device_state(), OutputDeviceState::Unavailable);
+        assert!(silent.is_silent());
+        silent.set_output_device(None);
+        assert_eq!(
+            silent.output_device_state(),
+            OutputDeviceState::SystemDefault
+        );
+        assert!(silent.device_test.tried.is_empty());
+        assert!(silent.device_test.opened.is_empty());
+    }
+
+    /// Every output the engine opens by itself (a reload with no output, a dead output reopened
+    /// once a device is back) opens on the chosen device when it is there, else on the default.
+    #[test]
+    fn an_output_the_engine_reopens_is_on_the_chosen_device() {
+        let (mut engine, system) =
+            engine_with_devices(Some(HEADPHONES), &[SPEAKERS, HEADPHONES], &[]);
+        drop(engine.manager.take());
+        engine.reload_registry(registry_with(CLICK_JSON));
+        assert_eq!(
+            engine.device_test.opened,
+            [named(HEADPHONES), named(HEADPHONES)]
+        );
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+
+        // A dead output, a device there: reopened on the chosen one.
+        engine.watch_test.periods = Some(Some(0));
+        engine.watch_test.device = Some(true);
+        next_look(&mut engine);
+        assert_eq!(engine.watch_test.reopened, 1);
+        assert_eq!(engine.device_test.opened.last(), Some(&named(HEADPHONES)));
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+
+        // The chosen device gone: the default device, the choice unavailable.
+        system.lock().unwrap().retain(|device| device != HEADPHONES);
+        drop(engine.manager.take());
+        engine.reload_registry(registry_with(CLICK_JSON));
+        assert_eq!(engine.device_test.opened.last(), Some(&None));
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Unavailable);
+        assert_eq!(engine.output_device(), Some(HEADPHONES));
+    }
+
+    /// A sound fading out when the output moves ends there, as if it had finished (its repeat is
+    /// queued as usual), instead of hanging on in the dropped output's last state.
+    #[test]
+    fn a_sound_fading_out_when_the_output_moves_ends() {
+        let (mut engine, _) = engine_with_devices(None, &[SPEAKERS, HEADPHONES], &[]);
+        let request =
+            PlayRequest::ambient(ResourceLocation::minecraft("random.click")).with_repeat(true, 5);
+        let mut fading = insert_mock_channel_of(&mut engine, request, None, 88_200);
+        mix(&mut engine, 10);
+        fading.stop(Tween {
+            duration: std::time::Duration::from_secs(1),
+            ..Tween::default()
+        });
+        mix(&mut engine, 2);
+        assert_eq!(fading.state(), PlaybackState::Stopping);
+
+        engine.set_output_device(Some(HEADPHONES));
+        assert!(!engine.is_sound_playing(&fading));
+        assert_eq!(engine.active_sound_count(), 0);
+        assert_eq!(engine.delayed_sound_count(), 1, "its repeat is queued");
+    }
+
+    /// Music and records are streams: a stream moves to the new output from where it was, as a
+    /// new stream the engine tracks (so a reload still waits for it). Needs the vanilla assets
+    /// (`MC_JARS_DIR`); skipped without them.
+    #[test]
+    fn a_stream_moves_to_the_new_output_from_where_it_was() {
+        let Some((mut engine, rm, _registry, _dir)) = song_engine() else {
+            return;
+        };
+        engine.backend_pump = Some(pump_mock);
+        engine.device_test.devices = Some(Arc::new(Mutex::new(vec![HEADPHONES.to_owned()])));
+        let request = PlayRequest::ambient(ResourceLocation::minecraft("test.song"));
+        let song = engine
+            .play(&request, &Listener::origin(), &rm)
+            .unwrap()
+            .expect("audible");
+        assert!(matches!(song, PlayingSound::Streaming(_)));
+        // Play a while, giving kira's decode thread time to keep its ring filled.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            mix(&mut engine, 10);
+        }
+        let before = song.position();
+        assert!(before > 0.1, "{before}");
+
+        engine.set_output_device(Some(HEADPHONES));
+        assert_eq!(engine.output_device_state(), OutputDeviceState::Chosen);
+        assert!(engine.is_sound_playing(&song));
+        assert_eq!(engine.streams.len(), 1, "the new stream is tracked");
+        let after = song.position();
+        assert!((after - before).abs() < 0.05, "{before} -> {after}");
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            mix(&mut engine, 10);
+        }
+        assert!(song.position() > after, "it plays on");
+
+        engine.stop_all_sounds();
+        engine.finish_streams();
+        assert!(engine.streams.is_empty());
     }
 
     #[test]

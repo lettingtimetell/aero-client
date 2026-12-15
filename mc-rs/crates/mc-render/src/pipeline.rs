@@ -3152,23 +3152,16 @@ impl FirstPersonPhase {
                     self.item_gui_3d,
                     &model.transforms.first_person,
                 );
-            emit_first_person_item_model(
+            emit_first_person_item_with_glint(
                 model,
                 model_transform,
                 &self.item_tint_snapshot,
+                self.item_glint_enabled.then_some(system_time_ms),
+                crate::w14_cpu::fp_glint_copy_enabled(),
                 &mut self.item_vertices,
+                &mut self.item_glint_vertices,
             );
-            // Only the drawn bow's pose is not a similarity.
-            apply_gl_rescale_normals(model_transform, &mut self.item_vertices);
             self.item_cull_face = Some(first_person_item_cull_face(&model.transforms.first_person));
-            if self.item_glint_enabled {
-                emit_baked_model_glint(
-                    model,
-                    model_transform,
-                    system_time_ms,
-                    &mut self.item_glint_vertices,
-                );
-            }
         } else if self.render_empty_arm {
             let arm_matrix = first_person_arm_matrix(equip, swing);
             let player = &self.player_model;
@@ -3276,6 +3269,35 @@ fn emit_first_person_item_model(
             .copied()
             .unwrap_or(0xFF_FF_FF)
     });
+}
+
+/// The held baked item: its base pass into `out` and, with `glint_time_ms`, both
+/// `RenderItem.renderEffect` foil passes into `glint_out`. The base normals are then re-derived
+/// with [`apply_gl_rescale_normals`]; the foil is drawn unlit and keeps the emitter's normals.
+///
+/// With `copy_glint` the foil is copied from the base pass ([`emit_item_glint_from_base`]) before
+/// those normals change: the same quads under the same composed matrix, so only UV and colour
+/// differ and the copy is bit-identical to replaying the model twice more
+/// ([`emit_baked_model_glint`], the path without `copy_glint`).
+fn emit_first_person_item_with_glint(
+    model: &BakedModel,
+    model_transform: Mat4,
+    tint_snapshot: &[u32],
+    glint_time_ms: Option<u64>,
+    copy_glint: bool,
+    out: &mut Vec<EntityVertex>,
+    glint_out: &mut Vec<EntityVertex>,
+) {
+    let start = out.len();
+    emit_first_person_item_model(model, model_transform, tint_snapshot, out);
+    if let (Some(time), true) = (glint_time_ms, copy_glint) {
+        crate::entity::item::emit_item_glint_from_base(&out[start..], 1, time, glint_out);
+    }
+    // Only the drawn bow's pose is not a similarity.
+    apply_gl_rescale_normals(model_transform, out);
+    if let (Some(time), false) = (glint_time_ms, copy_glint) {
+        emit_baked_model_glint(model, model_transform, time, glint_out);
+    }
 }
 
 /// Select the first-person builtin texture key and the already-normalized player-skull pixels.
@@ -3908,6 +3930,26 @@ struct Readback {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU32>,
     labels: Vec<&'static str>,
+    /// [`GpuFrameTimer::recorded`] when these queries were recorded, for the trace.
+    frame: u64,
+}
+
+/// A measurement aid next to `MC_GPU_TIMING`: a file that receives one line per timed frame,
+/// `<frame> <scope>=<ns> <scope>=<ns> ...`, in the order the frames are read back. `<frame>`
+/// counts the frames this list recorded from its first one, so a run's lines can be cut to a
+/// window of its frames (the totals mix in loading frames). Read once; unset, nothing is written.
+pub const GPU_TIMING_TRACE_ENV: &str = "MC_GPU_TIMING_TRACE";
+
+/// Where [`GPU_TIMING_TRACE_ENV`] asks the timer to write, if it can be created.
+fn gpu_timing_trace() -> Option<std::io::BufWriter<std::fs::File>> {
+    let path = std::env::var_os(GPU_TIMING_TRACE_ENV)?;
+    match std::fs::File::create(&path) {
+        Ok(file) => Some(std::io::BufWriter::new(file)),
+        Err(error) => {
+            tracing::warn!(%error, "{GPU_TIMING_TRACE_ENV}: cannot create the trace; not tracing");
+            None
+        }
+    }
 }
 
 /// Writes a begin/end timestamp pair around each phase and reads the results back a few frames
@@ -3927,6 +3969,10 @@ struct GpuFrameTimer {
     frames: u64,
     untimed: u64,
     discarded: u64,
+    /// Frames begun so far ([`Self::begin_frame`]); the trace's frame number.
+    recorded: u64,
+    /// [`GPU_TIMING_TRACE_ENV`]'s file, when set.
+    trace: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl GpuFrameTimer {
@@ -3957,6 +4003,7 @@ impl GpuFrameTimer {
                 }),
                 state: Arc::new(AtomicU32::new(readback_state::FREE)),
                 labels: Vec::new(),
+                frame: 0,
             })
             .collect::<Vec<_>>();
         Some(Self {
@@ -3970,6 +4017,8 @@ impl GpuFrameTimer {
             frames: 0,
             untimed: 0,
             discarded: 0,
+            recorded: 0,
+            trace: gpu_timing_trace(),
         })
     }
 
@@ -3991,6 +4040,7 @@ impl GpuFrameTimer {
             }
         }
         self.labels.clear();
+        self.recorded += 1;
     }
 
     fn harvest(&mut self, index: usize) {
@@ -4019,6 +4069,21 @@ impl GpuFrameTimer {
             return;
         }
         self.frames += 1;
+        if let Some(trace) = self.trace.as_mut() {
+            use std::io::Write as _;
+            let mut line = self.slots[index].frame.to_string();
+            for (name, ticks) in &samples {
+                let ns = (*ticks as f64 * self.period_ns) as u64;
+                line.push_str(&format!(" {name}={ns}"));
+            }
+            line.push('\n');
+            // A failed write ends the trace; the frame loop goes on.
+            if trace.write_all(line.as_bytes()).is_err()
+                || (self.frames.is_multiple_of(256) && trace.flush().is_err())
+            {
+                self.trace = None;
+            }
+        }
         for (name, ticks) in samples {
             let ns = (ticks as f64 * self.period_ns) as u64;
             let entry = self.totals.entry(name).or_default();
@@ -4064,6 +4129,7 @@ impl GpuFrameTimer {
         enc.copy_buffer_to_buffer(&self.resolve, 0, &self.slots[index].buffer, 0, bytes);
         self.slots[index].labels.clear();
         self.slots[index].labels.extend_from_slice(&self.labels);
+        self.slots[index].frame = self.recorded;
         Some(index)
     }
 
@@ -6025,6 +6091,96 @@ mod tests {
             glint[base.len()].uv,
             "the independent 3000/4873 ms matrices must not collapse"
         );
+    }
+
+    /// The held item's foil copied from its base pass ([`crate::w14_cpu::FP_GLINT_ENV`] on) is
+    /// the replay's foil bit for bit, and the base pass is untouched by the choice: tinted face
+    /// quads, general quads and an oblique quad, under a similarity pose and under a bow-like
+    /// pose that is not one (where the base normals are re-derived after the copy).
+    #[test]
+    fn first_person_glint_copy_matches_the_replay_bit_for_bit() {
+        use mc_math::Facing;
+        let quad = |y: f32, face: Option<Facing>, tint_index: Option<u8>, seed: f32| {
+            let corner = |k: usize, x: f32, z: f32| mc_assets::Vertex {
+                pos: [x, y, z],
+                uv: [
+                    0.312_5 + 0.023 * k as f32 + seed,
+                    0.5 - 0.061 * seed + 0.011 * k as f32,
+                ],
+            };
+            mc_assets::BakedQuad {
+                verts: [
+                    corner(0, 0.0, 0.0),
+                    corner(1, 1.0, 0.0),
+                    corner(2, 1.0, 1.0),
+                    corner(3, 0.0, 1.0),
+                ],
+                face,
+                shade_face: face,
+                tint_index,
+                shade: false,
+            }
+        };
+        let mut model = BakedModel::default();
+        model.face_quads[Facing::South.index() as usize].push(quad(
+            0.468_75,
+            Some(Facing::South),
+            None,
+            0.0,
+        ));
+        model.face_quads[Facing::North.index() as usize].push(quad(
+            0.531_25,
+            Some(Facing::North),
+            Some(0),
+            0.1,
+        ));
+        model
+            .general_quads
+            .push(quad(0.1, Some(Facing::Up), Some(1), 0.2));
+        model
+            .general_quads
+            .push(quad(0.9, Some(Facing::Down), None, 0.3));
+        let mut oblique = quad(0.25, None, None, 0.4);
+        oblique.verts[2].pos[1] = 0.75;
+        model.general_quads.push(oblique);
+        let tints = [0x48_B5_18, 0x3F_7F_BF];
+        let similarity = Mat4::from_translation(Vec3::new(-0.4, 1.3, 2.2))
+            * Mat4::from_rotation_x(-1.1)
+            * Mat4::from_rotation_y(0.3)
+            * Mat4::from_scale(Vec3::splat(0.375));
+        let bow_like = Mat4::from_translation(Vec3::new(0.56, -0.52, -0.72))
+            * Mat4::from_rotation_y(-0.6)
+            * Mat4::from_scale(Vec3::new(1.0, 1.0, 1.0 + 0.4))
+            * Mat4::from_rotation_z(0.25)
+            * Mat4::from_scale(Vec3::new(0.4, 0.4, 0.4));
+        assert!(
+            gl_rescale_normal_matrix(bow_like).is_some(),
+            "the bow-like pose must take the re-derivation path"
+        );
+        let bits = |verts: &[EntityVertex]| -> Vec<u32> { bytemuck::cast_slice(verts).to_vec() };
+        for transform in [similarity, bow_like] {
+            for time in [0_u64, 1_500, 1_730_000_123_456] {
+                let emit = |glint: Option<u64>, copy: bool| {
+                    let mut base = Vec::new();
+                    let mut foil = Vec::new();
+                    emit_first_person_item_with_glint(
+                        &model, transform, &tints, glint, copy, &mut base, &mut foil,
+                    );
+                    (base, foil)
+                };
+                let (replay_base, replay_foil) = emit(Some(time), false);
+                let (copy_base, copy_foil) = emit(Some(time), true);
+                assert_eq!(replay_base.len(), 5 * 6);
+                assert_eq!(replay_foil.len(), 2 * 5 * 6);
+                assert_eq!(bits(&copy_base), bits(&replay_base), "base at {time}");
+                assert_eq!(bits(&copy_foil), bits(&replay_foil), "foil at {time}");
+                for copy in [false, true] {
+                    let (base, foil) = emit(None, copy);
+                    assert_eq!(bits(&base), bits(&replay_base), "no foil, base at {time}");
+                    assert!(foil.is_empty(), "no foil without a glint");
+                }
+            }
+        }
     }
 
     #[test]

@@ -723,11 +723,40 @@ fn emit_model_quads_with_uv_and_cull(
     model: &BakedModel,
     m: Mat4,
     out: &mut Vec<EntityVertex>,
+    color_for: impl FnMut(&BakedQuad) -> [f32; 4],
+    uv_for: impl FnMut([f32; 2]) -> [f32; 2],
+    cull_view: Option<Mat4>,
+) {
+    emit_model_quads_reusing_normals(
+        model,
+        m,
+        out,
+        color_for,
+        uv_for,
+        cull_view,
+        crate::w14_cpu::item_normals_enabled(),
+    );
+}
+
+/// [`emit_model_quads_with_uv_and_cull`], computing the transformed normal of every quad with a
+/// baked facing once per facing when `reuse_face_normals` is set, instead of once per quad.
+///
+/// Such a quad's normal is its facing's unit vector ([`quad_normal`]), so under one matrix all
+/// quads facing one way get the same normal from the same expression: computing it on first use
+/// and reusing it is bit-identical. It matters because a generated item model (a sword, an arrow)
+/// is a front, a back and dozens of one-pixel edge quads, all in six facings, and the normalise
+/// (a square root and a division) was most of the cost of emitting one.
+fn emit_model_quads_reusing_normals(
+    model: &BakedModel,
+    m: Mat4,
+    out: &mut Vec<EntityVertex>,
     mut color_for: impl FnMut(&BakedQuad) -> [f32; 4],
     mut uv_for: impl FnMut([f32; 2]) -> [f32; 2],
     cull_view: Option<Mat4>,
+    reuse_face_normals: bool,
 ) {
     let cull_matrix = cull_view.map(|view| view * m);
+    let mut face_normals: [Option<Vec3>; 6] = [None; 6];
     let mut push = |quad: &BakedQuad| {
         if let Some(cull_matrix) = cull_matrix {
             let points: [Vec3; 4] = core::array::from_fn(|i| {
@@ -738,7 +767,13 @@ fn emit_model_quads_with_uv_and_cull(
                 return;
             }
         }
-        let n = m.transform_vector3(quad_normal(quad)).normalize_or_zero();
+        let transformed = || m.transform_vector3(quad_normal(quad)).normalize_or_zero();
+        let n = match quad.face {
+            Some(facing) if reuse_face_normals => {
+                *face_normals[usize::from(facing.index())].get_or_insert_with(transformed)
+            }
+            _ => transformed(),
+        };
         let p: [Vec3; 4] = core::array::from_fn(|i| {
             let v = quad.verts[i].pos;
             m.transform_point3(Vec3::new(v[0], v[1], v[2]))
@@ -1923,5 +1958,106 @@ mod tests {
         let ya = a.base_matrix(0.0).transform_point3(Vec3::ZERO).y;
         let yb = b.base_matrix(0.0).transform_point3(Vec3::ZERO).y;
         assert!((yb - ya - 0.25).abs() < 1e-6, "{ya} vs {yb}");
+    }
+
+    /// `MC_W14_CPU_ITEM_NORMALS`: one transformed normal per facing emits exactly what the
+    /// per-quad normalise did, for matrices that rotate, mirror, flatten, underflow, overflow or
+    /// carry NaN and infinities, with and without the item frame's back-face test.
+    #[test]
+    fn face_normal_reuse_matches_the_per_quad_normal_bit_for_bit() {
+        let facings = [
+            Facing::Down,
+            Facing::Up,
+            Facing::North,
+            Facing::South,
+            Facing::West,
+            Facing::East,
+        ];
+        let mut model = BakedModel::default();
+        for (i, facing) in facings.into_iter().cycle().take(30).enumerate() {
+            let mut quad = unit_quad(0.03 * i as f32, facing);
+            quad.verts[1].pos[2] += 0.01 * i as f32;
+            quad.verts[3].uv[0] = 0.0625 * (i % 16) as f32;
+            quad.tint_index = (i % 4 == 0).then_some((i % 3) as u8);
+            if i % 2 == 0 {
+                model.face_quads[usize::from(facing.index())].push(quad);
+            } else {
+                model.general_quads.push(quad);
+            }
+        }
+        for k in 0..3 {
+            let mut oblique = unit_quad(0.2 + 0.1 * k as f32, Facing::Up);
+            oblique.face = None;
+            oblique.verts[2].pos[1] += 0.4;
+            model.general_quads.push(oblique);
+        }
+        let column_major = |diagonal: [f32; 3]| {
+            Mat4::from_cols_array(&[
+                diagonal[0],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                diagonal[1],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                diagonal[2],
+                0.0,
+                0.25,
+                -0.5,
+                1.0,
+                1.0,
+            ])
+        };
+        let matrices = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(-0.4, 1.3, 2.2))
+                * Mat4::from_rotation_x(-1.1)
+                * Mat4::from_rotation_y(0.3)
+                * Mat4::from_scale(Vec3::new(0.375, -0.375, -0.375)),
+            Mat4::from_rotation_z(2.5) * Mat4::from_scale(Vec3::new(0.25, 0.25, 0.0)),
+            Mat4::from_scale(Vec3::new(-1.0, 1.0, -1.0)),
+            Mat4::from_scale(Vec3::ZERO),
+            Mat4::from_scale(Vec3::splat(1e-30)),
+            Mat4::from_scale(Vec3::splat(3e38)),
+            column_major([f32::NAN, 1.0, 1.0]),
+            column_major([1.0, f32::INFINITY, -0.0]),
+            column_major([f32::NEG_INFINITY, 1e-40, 2.0]),
+        ];
+        let view = Mat4::from_rotation_x(0.4) * Mat4::from_rotation_y(-0.9);
+        let tint = |index: u8| 0x3F_7F_BF ^ u32::from(index);
+        for (i, m) in matrices.into_iter().enumerate() {
+            for cull_view in [None, Some(view)] {
+                let emit = |reuse_face_normals: bool| {
+                    let mut out = Vec::new();
+                    emit_model_quads_reusing_normals(
+                        &model,
+                        m,
+                        &mut out,
+                        |quad| {
+                            quad.tint_index
+                                .map_or(EntityVertex::WHITE, |index| rgb_to_color(tint(index)))
+                        },
+                        |uv| [uv[1], uv[0]],
+                        cull_view,
+                        reuse_face_normals,
+                    );
+                    out
+                };
+                let reused = emit(true);
+                let per_quad = emit(false);
+                assert_eq!(
+                    bits(&reused),
+                    bits(&per_quad),
+                    "matrix {i}, back-face test {}",
+                    cull_view.is_some()
+                );
+                if cull_view.is_none() {
+                    assert_eq!(reused.len(), 33 * 6, "matrix {i}: every quad emitted");
+                }
+            }
+        }
     }
 }

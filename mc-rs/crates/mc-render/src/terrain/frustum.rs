@@ -136,6 +136,13 @@ pub struct SectionFrustum {
     pz: Vec<[f32; 12]>,
     /// `p[k][3]`.
     d: [f32; 6],
+    /// Per section x, y and z: plane `k`'s larger product of the two corners (`max(lo, hi)`).
+    mx: Vec<[f32; 6]>,
+    my: Vec<[f32; 6]>,
+    mz: Vec<[f32; 6]>,
+    /// Whether [`SectionFrustum::contains_section`] may test each plane at its largest corner
+    /// only: every tabulated product and `d` is finite (and the switch is on).
+    max_corner: bool,
 }
 
 impl SectionFrustum {
@@ -180,6 +187,26 @@ impl SectionFrustum {
             let origin = ChunkSectionPos::new(0, y, 0).origin();
             self.py.push(products(1, f64::from(origin.y), eye.y));
         }
+        // Each plane's larger corner product per axis entry. A corner's value is
+        // `((x + y) + z) + d` over these products, and rounded `f32` addition never decreases
+        // when an operand grows, so the corner built from the three larger products has the
+        // largest value of the eight: all eight are `<= 0` exactly when it is. That holds while
+        // everything is finite (no NaN, no `inf - inf`); otherwise the eight corners are tested.
+        let larger = |products: &[f32; 12]| -> [f32; 6] {
+            std::array::from_fn(|k| products[2 * k].max(products[2 * k + 1]))
+        };
+        self.mx.clear();
+        self.my.clear();
+        self.mz.clear();
+        self.mx.extend(self.px.iter().map(larger));
+        self.my.extend(self.py.iter().map(larger));
+        self.mz.extend(self.pz.iter().map(larger));
+        let finite = |table: &[[f32; 12]]| table.iter().flatten().all(|v| v.is_finite());
+        self.max_corner = crate::w14_cpu::frustum_max_corner_enabled()
+            && self.d.iter().all(|d| d.is_finite())
+            && finite(&self.px)
+            && finite(&self.py)
+            && finite(&self.pz);
     }
 
     /// Exactly [`Frustum::contains_section`] of the frustum last passed to
@@ -198,6 +225,16 @@ impl SectionFrustum {
                 .as_ref()
                 .expect("SectionFrustum::rebuild before use")
                 .contains_section(pos);
+        }
+        if self.max_corner {
+            let (ax, by, cz) = (
+                &self.mx[ix as usize],
+                &self.my[pos.y as usize],
+                &self.mz[iz as usize],
+            );
+            // The same additions, in the same order, as one corner below: that corner is the
+            // largest of the eight (see `rebuild`).
+            return (0..6).all(|k| ax[k] + by[k] + cz[k] + self.d[k] > 0.0);
         }
         let (ax, by, cz) = (
             &self.px[ix as usize],
@@ -321,6 +358,38 @@ mod tests {
             }
         }
         assert!(inside > 10_000 && outside > 10_000, "{inside} / {outside}");
+        // A finite camera takes the one-corner path; a camera with no finite position cannot
+        // (its products are NaN or infinite) and must still answer exactly.
+        let cam = camera_at(DVec3::new(8.0, 70.0, 8.0), 30.0, 10.0);
+        let f = Frustum::from_camera(&cam);
+        table.rebuild(&f, ChunkSectionPos::new(0, 4, 0), 4);
+        assert_eq!(
+            table.max_corner,
+            crate::w14_cpu::frustum_max_corner_enabled()
+        );
+        for pos in [
+            DVec3::splat(f64::NAN),
+            DVec3::new(f64::INFINITY, 70.0, 8.0),
+            DVec3::new(8.0, f64::NEG_INFINITY, 1.0e300),
+        ] {
+            let mut cam = camera_at(DVec3::ZERO, 30.0, 10.0);
+            cam.pos = pos;
+            let f = Frustum::from_camera(&cam);
+            table.rebuild(&f, ChunkSectionPos::new(0, 4, 0), 4);
+            assert!(!table.max_corner, "{pos:?}");
+            for dx in -5..=5 {
+                for dz in -5..=5 {
+                    for y in -1..=16 {
+                        let section = ChunkSectionPos::new(dx, y, dz);
+                        assert_eq!(
+                            table.contains_section(section),
+                            f.contains_section(section),
+                            "{section:?} from {pos:?}"
+                        );
+                    }
+                }
+            }
+        }
         // Above the table bound it is not built, and still answers.
         let cam = camera_at(DVec3::new(8.0, 70.0, 8.0), 0.0, 0.0);
         let f = Frustum::from_camera(&cam);

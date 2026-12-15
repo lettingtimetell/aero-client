@@ -17,7 +17,8 @@
 //! | `exclude` | seconds after a join, a respawn or a teleport whose frames are excluded | 10 |
 //! | `teleport` | blocks a position correction must move the player to count as a teleport | 16 |
 //! | `flicks` | a seed: scripted flicks added to the recorded look (absent: none) | none |
-//! | `flick_every` | mean seconds between two flicks | 1.6 |
+//! | `spins` | a seed: scripted spins added to the recorded look instead (see below) | none |
+//! | `flick_every` | mean seconds between two flicks, or between the end of one spin and the next | 1.6 |
 //! | `out` | a CSV with one row per traced frame, and `<out>.events.csv` | none |
 //! | `exit` | `1`: quit once the window is done | 0 |
 //! | `spans` | with `MC_PROFILE` on: every profiled scope's self time in each window frame whose game-thread work took at least this many ms, into `<out>.spans.csv` (diagnostic: it copies the profiler's totals every frame) | none |
@@ -25,7 +26,15 @@
 //! The trace's `phase` column then reads: `bench_load` before the warm-up, `bench_warm` during
 //! it, `bench_mid` in the window, `bench_flick` in the window while a flick is under way,
 //! `bench_excl` in the window within `exclude` seconds of an excluding event, `bench_done` after
-//! the window. The CSV's `frame_index` is the trace's, and each row also has the game thread's
+//! the window.
+//!
+//! `spins` turns the camera hard instead, each move ending where it started, one kind after the
+//! other, each labelled while it runs: `bench_spin360` (one or two whole turns one way at 1-4
+//! turns a second, then back as fast), `bench_swing180` (four or six 180-degree swings, out and
+//! back, 150 ms each), `bench_snap90` (four 90-degree snaps of 50 ms one way, then four back,
+//! each held 100-200 ms), `bench_vflip` (straight up to straight down and back, two to four
+//! times, 200 ms each way), `bench_sky` and `bench_ground` (straight up or down, one turn at two
+//! turns a second and back). The CSV's `frame_index` is the trace's, and each row also has the game thread's
 //! work in the frame (wall µs and CPU cycles from the frame's start to the end of its render):
 //! on a machine other programs keep busy, the cycles say how much work a slow frame was.
 //!
@@ -70,6 +79,7 @@ pub(crate) struct Spec {
     exclude: f64,
     teleport_blocks: f64,
     flicks: Option<u64>,
+    spins: Option<u64>,
     flick_every: f64,
     out: Option<PathBuf>,
     exit: bool,
@@ -86,6 +96,7 @@ impl Spec {
             exclude: 10.0,
             teleport_blocks: 16.0,
             flicks: None,
+            spins: None,
             flick_every: 1.6,
             out: None,
             exit: false,
@@ -115,6 +126,13 @@ impl Spec {
                             .map_err(|_| format!("{ENV}: `flicks` must be a whole number"))?,
                     );
                 }
+                "spins" => {
+                    spec.spins = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("{ENV}: `spins` must be a whole number"))?,
+                    );
+                }
                 "flick_every" => spec.flick_every = number(key, value)?.max(0.2),
                 "out" => spec.out = Some(PathBuf::from(value)),
                 "exit" => spec.exit = value == "1",
@@ -124,6 +142,9 @@ impl Spec {
         }
         if spec.file.as_os_str().is_empty() {
             return Err(format!("{ENV}: `file` is required"));
+        }
+        if spec.flicks.is_some() && spec.spins.is_some() {
+            return Err(format!("{ENV}: `flicks` and `spins` exclude each other"));
         }
         Ok(spec)
     }
@@ -191,6 +212,8 @@ struct Bench {
     /// Excluding events, absolute replay time, in order.
     events: Vec<(ReplayTime, EventKind)>,
     flicks: Vec<Flick>,
+    /// `spins`: the scripted moves, in order.
+    moves: Vec<Move>,
     /// This frame's label and flick offset (set by the frame hook).
     label: &'static str,
     flick: (f32, f32),
@@ -260,6 +283,7 @@ impl Bench {
             base: 0,
             events: Vec::new(),
             flicks: Vec::new(),
+            moves: Vec::new(),
             label: "bench_load",
             flick: (0.0, 0.0),
             replay: 0,
@@ -287,7 +311,7 @@ impl Bench {
             .into_iter()
             .map(|(name, stats)| (name, stats.self_ns, stats.calls))
             .collect();
-        let in_window = matches!(self.label, "bench_mid" | "bench_flick" | "bench_excl");
+        let in_window = in_window(self.label);
         let work_ms = self.work.0 / 1e3;
         if let (Some(trace_index), true, true) =
             (trace_index, in_window, f64::from(work_ms) >= threshold_ms)
@@ -314,6 +338,11 @@ impl Bench {
         }
         self.span_totals = totals;
     }
+}
+
+/// Whether a frame with this label lies in the measured window.
+fn in_window(label: &str) -> bool {
+    !matches!(label, "bench_load" | "bench_warm" | "bench_done")
 }
 
 /// Run `f` on the harness's state (made on first use) while `MC_REPLAY_BENCH` is set.
@@ -370,9 +399,9 @@ pub(crate) fn note_traced_frame() {
     });
 }
 
-/// The scripted flick's offset to the recorded look at replay time `time` (yaw, pitch degrees):
-/// `None` while no flick is under way (and always while the harness is off), so the recorded
-/// look is then used exactly as it is.
+/// The scripted flick's (or spin's) offset to the recorded look at replay time `time` (yaw,
+/// pitch degrees): `None` while none is under way (and always while the harness is off), so the
+/// recorded look is then used exactly as it is.
 pub(crate) fn flick_offset(time: ReplayTime) -> Option<(f32, f32)> {
     requested()?;
     BENCH.with(|bench| {
@@ -380,9 +409,23 @@ pub(crate) fn flick_offset(time: ReplayTime) -> Option<(f32, f32)> {
         let bench = bench
             .as_ref()
             .filter(|bench| bench.stage == Stage::Playing)?;
-        let offset = offset_at(&bench.flicks, time);
+        let offset = bench.scripted_at(time).0;
         (offset != (0.0, 0.0)).then_some(offset)
     })
+}
+
+impl Bench {
+    /// The scripted offset at `time` and, while a spin is under way, its label.
+    fn scripted_at(&self, time: ReplayTime) -> ((f32, f32), Option<&'static str>) {
+        if self.moves.is_empty() {
+            (offset_at(&self.flicks, time), None)
+        } else {
+            match move_at(&self.moves, time) {
+                Some((offset, kind)) => (offset, Some(kind.label())),
+                None => ((0.0, 0.0), None),
+            }
+        }
+    }
 }
 
 impl Client {
@@ -447,6 +490,14 @@ impl Client {
                         bench.spec.flick_every,
                     );
                 }
+                if let Some(seed) = bench.spec.spins {
+                    bench.moves = spin_script(
+                        seed,
+                        window_start(bench),
+                        window_end(bench),
+                        bench.spec.flick_every,
+                    );
+                }
                 bench.stage = Stage::Seeking;
             }
             Stage::Seeking => {
@@ -475,13 +526,16 @@ impl Client {
                     return;
                 }
                 bench.replay = now;
-                bench.flick = offset_at(&bench.flicks, now);
+                let (offset, spin) = bench.scripted_at(now);
+                bench.flick = offset;
                 bench.label = if now < start {
                     "bench_warm"
                 } else if now >= end || !self.replay_is_playing() {
                     "bench_done"
                 } else if excluded(&bench.events, now, bench.spec.exclude) {
                     "bench_excl"
+                } else if let Some(spin) = spin {
+                    spin
                 } else if bench.flick != (0.0, 0.0) {
                     "bench_flick"
                 } else {
@@ -779,6 +833,187 @@ fn offset_at(flicks: &[Flick], time: ReplayTime) -> (f32, f32) {
     // Never exactly zero inside a flick, so the frame is labelled as one.
     let amount = amount.max(1e-6);
     (flick.yaw * amount, flick.pitch * amount)
+}
+
+// ---- scripted spins ---------------------------------------------------------------------------
+
+/// The kinds of move [`spin_script`] takes in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveKind {
+    /// One or two whole turns one way at 1-4 turns a second, then back as fast.
+    Spin360,
+    /// Four or six 180-degree swings, out and back, 150 ms each.
+    Swing180,
+    /// Four 90-degree snaps of 50 ms one way, each held 100-200 ms, then four back.
+    Snap90,
+    /// Straight up to straight down and back, two to four times, 200 ms each way.
+    VFlip,
+    /// Straight up, one turn at two turns a second, and back.
+    Sky,
+    /// Straight down, one turn at two turns a second, and back.
+    Ground,
+}
+
+impl MoveKind {
+    const ALL: [MoveKind; 6] = [
+        Self::Spin360,
+        Self::Swing180,
+        Self::Snap90,
+        Self::VFlip,
+        Self::Sky,
+        Self::Ground,
+    ];
+
+    /// The trace label of a frame while this move runs.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Spin360 => "bench_spin360",
+            Self::Swing180 => "bench_swing180",
+            Self::Snap90 => "bench_snap90",
+            Self::VFlip => "bench_vflip",
+            Self::Sky => "bench_sky",
+            Self::Ground => "bench_ground",
+        }
+    }
+}
+
+/// One stretch of a move: the offset goes from where the stretch before left it to `(yaw,
+/// pitch)` over `duration` µs, at a steady rate or eased like a hand's turn (half a cosine).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Leg {
+    duration: ReplayTime,
+    yaw: f32,
+    pitch: f32,
+    eased: bool,
+}
+
+/// One scripted spin: stretches that start and end at no offset. A pitch offset of 180 degrees
+/// either way looks straight up or down from any recorded pitch (the look clamps it).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Move {
+    kind: MoveKind,
+    start: ReplayTime,
+    legs: Vec<Leg>,
+}
+
+impl Move {
+    fn end(&self) -> ReplayTime {
+        self.start + self.legs.iter().map(|leg| leg.duration).sum::<ReplayTime>()
+    }
+
+    /// The offset `into` µs after the start; `None` once the move is over.
+    fn offset(&self, into: ReplayTime) -> Option<(f32, f32)> {
+        let mut from = (0.0_f32, 0.0_f32);
+        let mut at: ReplayTime = 0;
+        for leg in &self.legs {
+            if into < at + leg.duration {
+                let u = (into - at) as f64 / leg.duration.max(1) as f64;
+                let u = if leg.eased {
+                    0.5 - 0.5 * (std::f64::consts::PI * u).cos()
+                } else {
+                    u
+                } as f32;
+                return Some((
+                    from.0 + (leg.yaw - from.0) * u,
+                    from.1 + (leg.pitch - from.1) * u,
+                ));
+            }
+            at += leg.duration;
+            from = (leg.yaw, leg.pitch);
+        }
+        None
+    }
+}
+
+/// The spins of a window: the kinds of [`MoveKind`] in turn, each from and back to the recorded
+/// look, `every` seconds apart on average (0.5x-1.5x, from the end of one to the start of the
+/// next), never overlapping, each inside the window.
+pub(crate) fn spin_script(seed: u64, start: ReplayTime, end: ReplayTime, every: f64) -> Vec<Move> {
+    let mut rng = SplitMix(seed ^ 0x5350_494E_5321_2121);
+    let ms = |value: f64| (value * 1e3) as ReplayTime;
+    let leg = |duration: ReplayTime, yaw: f32, pitch: f32, eased: bool| Leg {
+        duration,
+        yaw,
+        pitch,
+        eased,
+    };
+    let mut moves = Vec::new();
+    let mut at = start + ms(rng.range(0.2, 1.0) * every * 1e3);
+    let mut index = 0;
+    while at < end {
+        let kind = MoveKind::ALL[index % MoveKind::ALL.len()];
+        index += 1;
+        let sign = if rng.next() & 1 == 0 { 1.0 } else { -1.0 };
+        let legs = match kind {
+            MoveKind::Spin360 => {
+                let rate = rng.range(1.0, 4.0);
+                let turns = 1 + rng.next() % 2;
+                let each = ms(turns as f64 / rate * 1e3);
+                let yaw = sign * 360.0 * turns as f32;
+                vec![leg(each, yaw, 0.0, false), leg(each, 0.0, 0.0, false)]
+            }
+            MoveKind::Swing180 => {
+                let pairs = 2 + rng.next() % 2;
+                (0..pairs)
+                    .flat_map(|_| {
+                        [
+                            leg(ms(150.0), sign * 180.0, 0.0, true),
+                            leg(ms(150.0), 0.0, 0.0, true),
+                        ]
+                    })
+                    .collect()
+            }
+            MoveKind::Snap90 => {
+                let mut legs = Vec::new();
+                for step in (1..=4).chain((0..4).rev()) {
+                    let yaw = sign * 90.0 * step as f32;
+                    legs.push(leg(ms(50.0), yaw, 0.0, true));
+                    if step != 0 {
+                        legs.push(leg(ms(rng.range(100.0, 200.0)), yaw, 0.0, false));
+                    }
+                }
+                legs
+            }
+            MoveKind::VFlip => {
+                let flips = 2 + rng.next() % 3;
+                let mut legs = vec![leg(ms(150.0), 0.0, -180.0, true)];
+                for flip in 0..flips {
+                    let pitch = if flip % 2 == 0 { 180.0 } else { -180.0 };
+                    legs.push(leg(ms(200.0), 0.0, pitch, true));
+                }
+                legs.push(leg(ms(150.0), 0.0, 0.0, true));
+                legs
+            }
+            MoveKind::Sky | MoveKind::Ground => {
+                let pitch = if kind == MoveKind::Sky { -180.0 } else { 180.0 };
+                vec![
+                    leg(ms(150.0), 0.0, pitch, true),
+                    leg(ms(500.0), sign * 360.0, pitch, false),
+                    leg(ms(500.0), 0.0, pitch, false),
+                    leg(ms(150.0), 0.0, 0.0, true),
+                ]
+            }
+        };
+        let spin = Move {
+            kind,
+            start: at,
+            legs,
+        };
+        let gap = ms(rng.range(0.5, 1.5) * every * 1e3);
+        at = spin.end() + gap;
+        if spin.end() <= end {
+            moves.push(spin);
+        }
+    }
+    moves
+}
+
+/// The offset and kind of the move under way at `time` (`None` between moves).
+fn move_at(moves: &[Move], time: ReplayTime) -> Option<((f32, f32), MoveKind)> {
+    let index = moves.partition_point(|spin| spin.start <= time);
+    let spin = &moves[index.checked_sub(1)?];
+    spin.offset(time - spin.start)
+        .map(|offset| (offset, spin.kind))
 }
 
 // ---- a replay's contents, for choosing windows ------------------------------------------------
@@ -1104,6 +1339,82 @@ mod tests {
         let (yaw, _) = offset_at(&flicks, 1_300_000);
         assert!((yaw - 90.0).abs() < 0.01, "half way back: {yaw}");
         assert_eq!(offset_at(&flicks, 1_350_000), (0.0, 0.0));
+    }
+
+    #[test]
+    fn spins_read_their_seed_and_exclude_flicks() {
+        let spec = Spec::parse("file=a;spins=3;flick_every=1").unwrap();
+        assert_eq!(
+            (spec.spins, spec.flicks, spec.flick_every),
+            (Some(3), None, 1.0)
+        );
+        assert!(Spec::parse("file=a;spins=3;flicks=7").is_err());
+        assert!(Spec::parse("file=a;spins=x").is_err());
+    }
+
+    #[test]
+    fn a_seed_always_gives_the_same_spins_and_each_ends_on_the_recorded_look() {
+        let start = 10_000_000;
+        let end = 70_000_000;
+        let a = spin_script(5, start, end, 1.6);
+        assert_eq!(a, spin_script(5, start, end, 1.6));
+        assert_ne!(a, spin_script(6, start, end, 1.6));
+        for kind in MoveKind::ALL {
+            assert!(
+                a.iter().any(|spin| spin.kind == kind),
+                "{kind:?} is in a 60 s window"
+            );
+        }
+        for pair in a.windows(2) {
+            assert!(pair[0].end() <= pair[1].start, "moves never overlap");
+        }
+        for spin in &a {
+            assert!((start..end).contains(&spin.start) && spin.end() <= end);
+            let last = spin.legs.last().unwrap();
+            assert_eq!(
+                (last.yaw, last.pitch),
+                (0.0, 0.0),
+                "{:?} ends where it started",
+                spin.kind
+            );
+            assert_eq!(spin.offset(0), Some((0.0, 0.0)));
+            assert_eq!(spin.offset(spin.end() - spin.start), None);
+            // Smooth: at most 3 degrees between two frames 1 ms apart (the fastest stretches,
+            // a 90-degree snap in 50 ms and a 360-degree flip offset in 200 ms, peak at 2.83).
+            let mut previous = (0.0_f32, 0.0_f32);
+            for into in (0..spin.end() - spin.start).step_by(1_000) {
+                let now = spin.offset(into).unwrap();
+                assert!(
+                    (now.0 - previous.0).abs() <= 3.0 && (now.1 - previous.1).abs() <= 3.0,
+                    "{:?} jumps at {into} us: {previous:?} -> {now:?}",
+                    spin.kind
+                );
+                previous = now;
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_inside_a_spin_gets_its_kind_and_the_sky_looks_straight_up() {
+        let moves = spin_script(5, 0, 60_000_000, 1.6);
+        let first = &moves[0];
+        let middle = first.start + (first.end() - first.start) / 2;
+        let (_, kind) = move_at(&moves, middle).unwrap();
+        assert_eq!((kind, kind.label()), (MoveKind::Spin360, "bench_spin360"));
+        assert!(move_at(&moves, first.start - 1).is_none());
+        assert!(move_at(&moves, first.end()).is_none());
+        let sky = moves
+            .iter()
+            .find(|spin| spin.kind == MoveKind::Sky)
+            .unwrap();
+        let ((_, pitch), kind) = move_at(&moves, sky.start + 400_000).unwrap();
+        assert_eq!((pitch, kind.label()), (-180.0, "bench_sky"));
+        let ground = moves
+            .iter()
+            .find(|spin| spin.kind == MoveKind::Ground)
+            .unwrap();
+        let ((_, pitch), _) = move_at(&moves, ground.start + 400_000).unwrap();
+        assert_eq!(pitch, 180.0);
     }
 
     #[test]

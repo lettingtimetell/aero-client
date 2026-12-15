@@ -279,6 +279,11 @@ pub struct GameSettings {
     /// positive value hides every other entity at or beyond it, except projectiles, the fishing
     /// hook and primed TNT, which keep vanilla's range because they can hit the player.
     pub entity_render_distance: i32,
+    /// `soundDevice` — **not a 1.8.9 key**; newer vanilla's key for the same choice. The name of
+    /// the output device the game plays on, as the system names it; empty (the default) is
+    /// System Default, which follows the system's default device. A device that is not there
+    /// keeps its name here, so the game uses it again once it is back.
+    pub sound_device: String,
     /// Rebindable actions, persisted as `key_key.forward:17` lines.
     pub keys: KeyBindings,
 
@@ -368,6 +373,7 @@ impl Default for GameSettings {
             fullbright: false,
             player_render_distance: 0,
             entity_render_distance: 0,
+            sound_device: String::new(),
             keys: KeyBindings::vanilla(),
             unknown: Vec::new(),
         }
@@ -480,7 +486,8 @@ impl GameSettings {
             // Java uses `String.split(":")`, whose default limit drops trailing empty fields.
             // The branches below deliberately recover the whole remainder with
             // `substring(indexOf(':') + 1)`: Gson owns both resource-pack arrays, and the
-            // lastServer/streamPreferredServer values can contain colons too.
+            // lastServer/streamPreferredServer values can contain colons too, as can a sound
+            // device's name (`soundDevice`, not a 1.8.9 key).
             let mut fields: Vec<&str> = line.split(':').collect();
             while fields.last() == Some(&"") {
                 fields.pop();
@@ -498,7 +505,8 @@ impl GameSettings {
                 "resourcePacks"
                 | "incompatibleResourcePacks"
                 | "lastServer"
-                | "streamPreferredServer" => remainder,
+                | "streamPreferredServer"
+                | "soundDevice" => remainder,
                 _ => fields[1],
             };
 
@@ -678,6 +686,8 @@ impl GameSettings {
             "fullbright" => self.fullbright = value == "true",
             "playerRenderDistance" => set_i32(&mut self.player_render_distance, value),
             "entityRenderDistance" => set_i32(&mut self.entity_render_distance, value),
+            // Newer vanilla's key, with its meaning: a device's name, empty for System Default.
+            "soundDevice" => self.sound_device = value.to_owned(),
             _ => self.unknown.push((key.to_owned(), value.to_owned())),
         }
     }
@@ -797,6 +807,7 @@ impl GameSettings {
             "bobViewHandOnly",
             bool_str(self.view_bobbing_mode() == ViewBobbing::HandOnly),
         );
+        put("soundDevice", &self.sound_device);
         for (k, v) in &self.unknown {
             put(k, v);
         }
@@ -2177,5 +2188,62 @@ resourcePacks:[broken
         second.save(&path).expect("save");
         assert_eq!(GameSettings::load(&path).expect("load").gui_scale, 3);
         assert!(!blocker.exists(), "no temporary left behind");
+    }
+
+    /// `soundDevice` (newer vanilla's key): the output device's name, empty for System Default.
+    /// A first run and a file without the key mean System Default; the name is kept whole, colons
+    /// included, and written back as it was read; it is a modelled key, not an unknown one.
+    #[test]
+    fn the_sound_device_is_a_name_and_empty_means_system_default() {
+        assert_eq!(GameSettings::default().sound_device, "");
+        assert_eq!(GameSettings::parse(VANILLA_SAMPLE).sound_device, "");
+        let written = GameSettings::default().to_options_txt();
+        assert!(
+            written.contains(&format!(
+                "{OPTIONS_LINE_ENDING}soundDevice:{OPTIONS_LINE_ENDING}"
+            )),
+            "System Default is written as an empty value: {written}"
+        );
+        assert_eq!(GameSettings::parse(&written).sound_device, "");
+
+        for name in [
+            "Headphones (Example USB Headset)",
+            "Speakers (2: Example Audio)",
+            "Example Card, Analog Output",
+        ] {
+            let s = GameSettings::parse(&format!("soundDevice:{name}\n"));
+            assert_eq!(s.sound_device, name);
+            assert!(
+                !s.unknown_keys().iter().any(|(key, _)| key == "soundDevice"),
+                "a modelled key, not an unknown one"
+            );
+            let written = s.to_options_txt();
+            assert!(written.contains(&format!("soundDevice:{name}{OPTIONS_LINE_ENDING}")));
+            assert_eq!(GameSettings::parse(&written).sound_device, name);
+        }
+        let s = GameSettings::parse("soundDevice:Example Speakers\nsoundDevice:\n");
+        assert_eq!(
+            s.sound_device, "Example Speakers",
+            "an empty line is no value at all (Java's split), as for every key"
+        );
+    }
+
+    /// The new key leaves everything else as it was: unknown keys still round-trip in their
+    /// order, and a file written with a device chosen reads back byte for byte.
+    #[test]
+    fn a_chosen_sound_device_leaves_unknown_keys_and_the_round_trip_alone() {
+        let text = format!(
+            "{VANILLA_SAMPLE}soundDevice:Headphones (Example: Wireless)\nfutureOption:a:b\nanotherOne:1\n"
+        );
+        let s = GameSettings::parse(&text);
+        assert_eq!(s.sound_device, "Headphones (Example: Wireless)");
+        let unknown: Vec<(&str, &str)> = s
+            .unknown_keys()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(unknown.ends_with(&[("futureOption", "a:b"), ("anotherOne", "1")]));
+        let first = s.to_options_txt();
+        assert_eq!(GameSettings::parse(&first).to_options_txt(), first);
     }
 }

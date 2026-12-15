@@ -17,6 +17,15 @@
 //! number dropped is reported in-band once the console catches up. [`flush`] drains the queue;
 //! `mc-client`'s `main` calls it before printing a crash report and before exiting.
 //!
+//! A process whose standard output is a file it opened itself (the packaged start's
+//! `latest-launch.log`) gives the writer its own handle to that file ([`write_to_file`]), and
+//! the lines go there rather than through standard output. Standard output is one process-wide
+//! setting that any library in the process can close or point elsewhere: a DLL whose C runtime
+//! starts after the file became standard output takes it for its own `stdout`, and closing or
+//! reopening that closes the file's handle. Rust's standard library treats a write to a closed
+//! standard handle as a success, so a writer that went through standard output would lose every
+//! line from then on without a trace. [`stats`] counts what was written, for a summary at exit.
+//!
 //! One deliberate change to the bytes: the current user's home folder (`C:\Users\<account>` on
 //! Windows) is written as `%USERPROFILE%` (`~` elsewhere). These lines are meant to be shared:
 //! the zip's launcher saves them as `latest-launch.log` and asks players to send it, and a shared
@@ -28,6 +37,7 @@
 //! `time`/`crossbeam` dependencies) for ~100 lines of channel plumbing.
 
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -51,10 +61,146 @@ enum Message {
 
 /// The installed writer's queue, kept so [`flush`] can reach it.
 static QUEUE: OnceLock<SyncSender<Message>> = OnceLock::new();
-/// Lines dropped because the queue was full; reported in-band by the worker.
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// What the installed writer has done ([`stats`]).
+static COUNTERS: Counters = Counters::new();
+/// The file lines go to instead of standard output ([`write_to_file`]).
+static FILE: OnceLock<File> = OnceLock::new();
 /// The current user's home folder, read from the environment once (see the module docs).
 static HOME: OnceLock<Option<HomeRedaction>> = OnceLock::new();
+
+/// The writer's counts. One set for the installed writer; tests give the worker their own.
+#[derive(Debug)]
+struct Counters {
+    /// Lines handed to the writer: queued, dropped, or written at once.
+    logged: AtomicU64,
+    /// Lines dropped because the queue was full; reported in-band by the worker.
+    dropped: AtomicU64,
+    /// Lines written without an error.
+    written: AtomicU64,
+    /// Bytes written without an error.
+    written_bytes: AtomicU64,
+    /// Lines whose write failed.
+    failed: AtomicU64,
+    /// The first failed write's error.
+    first_error: OnceLock<String>,
+}
+
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            logged: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            first_error: OnceLock::new(),
+        }
+    }
+
+    /// Count `lines` lines, `bytes` long as written, by how their write went.
+    fn record(&self, lines: u64, bytes: usize, result: &io::Result<()>) {
+        match result {
+            Ok(()) => {
+                self.written.fetch_add(lines, Ordering::Relaxed);
+                self.written_bytes
+                    .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
+            Err(error) => {
+                self.failed.fetch_add(lines, Ordering::Relaxed);
+                let _ = self.first_error.set(error.to_string());
+            }
+        }
+    }
+
+    fn stats(&self) -> Stats {
+        Stats {
+            logged: self.logged.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            written_bytes: self.written_bytes.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            first_error: self.first_error.get().cloned(),
+            to_file: FILE.get().is_some(),
+        }
+    }
+}
+
+/// What the log writer has done since the process started ([`stats`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Lines handed to the writer.
+    pub logged: u64,
+    /// Lines written without an error.
+    pub written: u64,
+    /// Bytes written without an error: the lines as written (sign-in tokens and the home
+    /// folder replaced) and the writer's own notices.
+    pub written_bytes: u64,
+    /// Lines dropped because the queue was full.
+    pub dropped: u64,
+    /// Lines whose write failed.
+    pub failed: u64,
+    /// The first failed write's error.
+    pub first_error: Option<String>,
+    /// Whether the lines go to the file given to [`write_to_file`] (else to standard output).
+    pub to_file: bool,
+}
+
+impl Stats {
+    /// Lines handed to the writer and not yet written, failed or dropped: still queued, or in a
+    /// write that has not returned.
+    #[must_use]
+    pub fn waiting(&self) -> u64 {
+        self.logged.saturating_sub(
+            self.written
+                .saturating_add(self.failed)
+                .saturating_add(self.dropped),
+        )
+    }
+}
+
+/// What the log writer has done since the process started: for a summary at exit, after
+/// [`flush`].
+#[must_use]
+pub fn stats() -> Stats {
+    COUNTERS.stats()
+}
+
+/// Write log lines to `file` from now on instead of standard output: for a process whose
+/// standard output is a file it opened itself. Give the writer its own handle to that file
+/// (`File::try_clone`), so code that closes or replaces the process's standard output cannot
+/// silence the log (see the module docs). Lines already queued go to the file too.
+///
+/// Only the first call counts; it returns whether this one did.
+pub fn write_to_file(file: File) -> bool {
+    FILE.set(file).is_ok()
+}
+
+/// Where the lines go: the file given to [`write_to_file`], else standard output.
+struct Output;
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match FILE.get() {
+            Some(mut file) => file.write(buf),
+            None => io::stdout().write(buf),
+        }
+    }
+
+    /// One call to standard output's own `write_all`, which holds its lock for the whole batch.
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match FILE.get() {
+            Some(mut file) => file.write_all(buf),
+            None => io::stdout().write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match FILE.get() {
+            Some(mut file) => file.flush(),
+            None => io::stdout().flush(),
+        }
+    }
+}
 
 fn home() -> Option<&'static HomeRedaction> {
     HOME.get_or_init(HomeRedaction::from_env).as_ref()
@@ -194,7 +340,7 @@ impl NonBlockingStdout {
         let (queue, receiver) = mpsc::sync_channel(CAPACITY);
         let spawned = std::thread::Builder::new()
             .name("mc-log-writer".to_owned())
-            .spawn(move || run(&receiver, &mut io::stdout(), &DROPPED, home()));
+            .spawn(move || run(&receiver, &mut Output, &COUNTERS, home()));
         match spawned {
             Ok(_) => {
                 let queue = QUEUE.get_or_init(|| queue).clone();
@@ -226,9 +372,12 @@ impl Write for EventWriter<'_> {
             return write_now(buf);
         };
         match queue.try_send(Message::Line(buf.to_vec())) {
-            Ok(()) => {}
+            Ok(()) => {
+                COUNTERS.logged.fetch_add(1, Ordering::Relaxed);
+            }
             Err(TrySendError::Full(_)) => {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
+                COUNTERS.logged.fetch_add(1, Ordering::Relaxed);
+                COUNTERS.dropped.fetch_add(1, Ordering::Relaxed);
             }
             // The worker is gone (it only exits when every sender is dropped, which the
             // process-wide subscriber never does); keep the line rather than lose it.
@@ -244,23 +393,27 @@ impl Write for EventWriter<'_> {
 
 /// The synchronous fallback when the worker is not running: the bytes the worker would write.
 fn write_now(buf: &[u8]) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
     // Registered secrets first, then the home folder, as the worker does.
     let scrubbed = crate::secrets::scrub_bytes(buf);
     let text = scrubbed.as_deref().unwrap_or(buf);
-    match home().and_then(|home| home.apply(text)) {
-        Some(redacted) => io::stdout().write_all(&redacted).map(|()| buf.len()),
-        None if scrubbed.is_some() => io::stdout().write_all(text).map(|()| buf.len()),
-        None => io::stdout().write(buf),
-    }
+    let redacted = home().and_then(|home| home.apply(text));
+    let bytes = redacted.as_deref().unwrap_or(text);
+    COUNTERS.logged.fetch_add(1, Ordering::Relaxed);
+    let result = Output.write_all(bytes);
+    COUNTERS.record(1, bytes.len(), &result);
+    result.map(|()| buf.len())
 }
 
-/// The worker: write queued lines in order, coalescing whatever is already waiting. `dropped`
-/// is the counter the writers bump on a full queue (a parameter so tests can isolate it), and
-/// `home` the folder written as its stand-in (see the module docs).
+/// The worker: write queued lines in order, coalescing whatever is already waiting.
+/// `counters` are the counts the writers and the worker keep (a parameter so tests can isolate
+/// them), and `home` the folder written as its stand-in (see the module docs).
 fn run(
     receiver: &Receiver<Message>,
     out: &mut dyn Write,
-    dropped_lines: &AtomicU64,
+    counters: &Counters,
     home: Option<&HomeRedaction>,
 ) {
     let mut batch: Vec<u8> = Vec::with_capacity(BATCH_BYTES);
@@ -268,16 +421,20 @@ fn run(
     let mut reported = 0u64;
     while let Ok(first) = receiver.recv() {
         let mut next = Some(first);
+        let mut lines = 0u64;
         while let Some(message) = next.take() {
             match message {
-                Message::Line(line) => batch.extend_from_slice(&line),
+                Message::Line(line) => {
+                    batch.extend_from_slice(&line);
+                    lines += 1;
+                }
                 Message::Flush(ack) => acks.push(ack),
             }
             if batch.len() < BATCH_BYTES {
                 next = receiver.try_recv().ok();
             }
         }
-        let dropped = dropped_lines.load(Ordering::Relaxed);
+        let dropped = counters.dropped.load(Ordering::Relaxed);
         if dropped != reported {
             let _ = writeln!(
                 batch,
@@ -297,10 +454,10 @@ fn run(
                 batch.clear();
                 batch.extend_from_slice(&redacted);
             }
-            // Errors are ignored exactly as `fmt` ignores them for its default stdout writer:
-            // there is nowhere better to report a broken console.
-            let _ = out.write_all(&batch);
-            let _ = out.flush();
+            // A failed write is only counted ([`stats`]), as `fmt` ignores errors for its
+            // default stdout writer: there is nowhere better to report a broken console.
+            let result = out.write_all(&batch).and_then(|()| out.flush());
+            counters.record(lines, batch.len(), &result);
             batch.clear();
         }
         for ack in acks.drain(..) {
@@ -355,12 +512,74 @@ mod tests {
         drop(queue);
 
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &AtomicU64::new(0), None);
+        run(&receiver, &mut out, &Counters::new(), None);
         done.try_recv().expect("flush acknowledged");
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "line 0\nline 1\nline 2\nline 3\nline 4\nafter\n"
         );
+    }
+
+    /// Written lines and their bytes are counted as written; nothing is left waiting.
+    #[test]
+    fn the_worker_counts_what_it_wrote() {
+        let counters = Counters::new();
+        let (queue, receiver) = mpsc::sync_channel(8);
+        for line in ["one\n", "two\n", "three\n"] {
+            counters.logged.fetch_add(1, Ordering::Relaxed);
+            queue.send(Message::Line(line.as_bytes().to_vec())).unwrap();
+        }
+        drop(queue);
+        let mut out: Vec<u8> = Vec::new();
+        run(&receiver, &mut out, &counters, None);
+        let stats = counters.stats();
+        assert_eq!((stats.logged, stats.written, stats.failed), (3, 3, 0));
+        assert_eq!(stats.written_bytes, 14);
+        assert_eq!((stats.waiting(), stats.first_error), (0, None));
+    }
+
+    /// An output that refuses every write: the lines are counted as failed with the first
+    /// error, never as written.
+    #[test]
+    fn a_failing_output_is_counted_with_its_first_error() {
+        struct Refuses;
+        impl Write for Refuses {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("the output is gone"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let counters = Counters::new();
+        let (queue, receiver) = mpsc::sync_channel(8);
+        for line in ["one\n", "two\n"] {
+            counters.logged.fetch_add(1, Ordering::Relaxed);
+            queue.send(Message::Line(line.as_bytes().to_vec())).unwrap();
+        }
+        drop(queue);
+        run(&receiver, &mut Refuses, &counters, None);
+        let stats = counters.stats();
+        assert_eq!(
+            (stats.written, stats.written_bytes, stats.failed),
+            (0, 0, 2)
+        );
+        assert_eq!(stats.first_error.as_deref(), Some("the output is gone"));
+        assert_eq!(stats.waiting(), 0);
+    }
+
+    /// Lines handed over and not yet written, failed or dropped are waiting.
+    #[test]
+    fn lines_not_accounted_for_are_waiting() {
+        let stats = Stats {
+            logged: 10,
+            written: 4,
+            failed: 1,
+            dropped: 2,
+            ..Stats::default()
+        };
+        assert_eq!(stats.waiting(), 3);
+        assert_eq!(Stats::default().waiting(), 0);
     }
 
     /// A writer whose worker could not start writes straight through instead of losing lines.
@@ -376,11 +595,11 @@ mod tests {
     fn a_full_queue_drops_instead_of_blocking() {
         let (queue, _receiver) = mpsc::sync_channel(1);
         let writer = NonBlockingStdout { queue: Some(queue) };
-        let before = DROPPED.load(Ordering::Relaxed);
+        let before = COUNTERS.dropped.load(Ordering::Relaxed);
         let mut event = writer.make_writer();
         assert_eq!(event.write(b"kept\n").unwrap(), 5);
         assert_eq!(event.write(b"dropped\n").unwrap(), 8);
-        assert!(DROPPED.load(Ordering::Relaxed) > before);
+        assert!(COUNTERS.dropped.load(Ordering::Relaxed) > before);
     }
 
     fn redacted(home: &HomeRedaction, text: &str) -> String {
@@ -462,7 +681,7 @@ mod tests {
             .unwrap();
         drop(queue);
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &AtomicU64::new(0), Some(&home));
+        run(&receiver, &mut out, &Counters::new(), Some(&home));
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "saved %USERPROFILE%\\a.png\nnext %USERPROFILE%/b\n"
@@ -491,7 +710,7 @@ mod tests {
             .unwrap();
         drop(queue);
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &AtomicU64::new(0), Some(&home));
+        run(&receiver, &mut out, &Counters::new(), Some(&home));
         let out = String::from_utf8(out).unwrap();
         assert!(!out.contains(token), "{out}");
         assert_eq!(

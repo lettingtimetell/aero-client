@@ -94,6 +94,8 @@ pub mod sky;
 pub mod terrain;
 // A thread's CPU cycles, for frame-time measurements on a busy machine.
 pub mod thread_cycles;
+// Steady per-frame CPU savings: their switches (each `=0` restores the earlier path).
+pub mod w14_cpu;
 // Within-run A/B interleave of its switches (measurement).
 pub mod w18_ob_ab;
 // Render-side memory (switches, measurement aid).

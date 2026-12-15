@@ -64,6 +64,9 @@ GOOD TO KNOW
     "Replays" button on the title screen. Videos you export go to your Videos\Aero Client folder.
   - Your settings, screenshots, replays and logs are in the "game" folder next to this file.
   - Texture packs go in  game\resourcepacks  (it appears after the first start).
+  - Sound: to hear the game on other speakers or headphones, open Options > Music & Sounds and
+    click "Device" until it shows them (Shift+click goes back). "System Default" plays where
+    Windows' sound settings say.
   - Accounts: add, switch or remove them on the Accounts screen. Your sign-in is kept for your
     Windows user, outside the "Aero Client" folder, so a copy of the folder never contains it.
   - To move Aero Client, move the whole "Aero Client" folder.
@@ -103,7 +106,8 @@ IF SOMETHING GOES WRONG
 
   The game closed with an error
       Send the two files in  game\logs  named latest-launch.log and latest-launch.errors.log
-      to whoever gave you Aero Client.
+      to whoever gave you Aero Client. They can contain your Minecraft name and the servers
+      you joined, so don't post them in public.
 
   Nothing happens at all
       Your antivirus may have blocked it. Allow the "Aero Client" folder, extract the zip

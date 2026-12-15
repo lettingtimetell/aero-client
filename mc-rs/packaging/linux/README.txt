@@ -7,10 +7,11 @@ This is the first Linux version of Aero Client. It is newer and less tested than
 one.
 @TEST@
 @TEST@
-@TEST@THIS IS A TEST BUILD (TEST 4)
+@TEST@THIS IS A TEST BUILD (TEST 5)
 @TEST@-----------------------------
-@TEST@What's new in test 4: the answers to your report on test 3, and what to tell us about
-@TEST@each.
+@TEST@Test 5 is Aero Client 1.1.3 for Linux. Items 1 to 4 answer your report on test 3; test 4
+@TEST@had them first, so if you already told us how test 4 did on them, you don't need to answer
+@TEST@them again. Item 5 is what's new since test 4.
 @TEST@
 @TEST@  1. Menu text. The mod menu and Aero's other menus (the title screen's labels, the replay
 @TEST@     screens, Now Playing's Aero style) no longer use the Minecraft font. They use the
@@ -39,10 +40,10 @@ one.
 @TEST@     Tell us: which player you used, whether its cover shows, and if it doesn't, what the
 @TEST@     log's line "a cover download from ... failed" says.
 @TEST@  4. The crash with exit code 255 ("the GPU device was lost"). The log doesn't say why
-@TEST@     the graphics card's device was lost, so nothing is fixed for it yet. Test 4 records
-@TEST@     more: the crash report (in game/crash-reports) gets a part "GPU device lost" with how
-@TEST@     long the game ran, the present mode, and what happened to the window (resized, a
-@TEST@     scale change, focus) in the minute before.
+@TEST@     the graphics card's device was lost, so nothing is fixed for it yet. Since test 4 the
+@TEST@     game records more: the crash report (in game/crash-reports) gets a part "GPU device
+@TEST@     lost" with how long the game ran, the present mode, and what happened to the window
+@TEST@     (resized, a scale change, focus) in the minute before.
 @TEST@     Tell us, if it happens again: what this prints right after it, before you restart the
 @TEST@     computer (your graphics driver's messages; put sudo in front if it says you have no
 @TEST@     access):
@@ -51,15 +52,33 @@ one.
 @TEST@     screen, or only in a world (after joining or switching servers, changing texture
 @TEST@     packs, switching windows or fullscreen). And whether other games have ever crashed
 @TEST@     like this on this computer.
-@TEST@  5. Also in test 4: the changes of Aero Client 1.1.2 (see "Updates" below for where the
-@TEST@     releases are) and a few fixes made since. From test 3, if you didn't get to them:
-@TEST@     does looking around work with Raw Mouse Input off and on, did a replay export finish
-@TEST@     and play, and does "Record desktop audio" record what other programs play.
+@TEST@  5. New since test 4, from Aero Client 1.1.3 (its release notes, with more detail, are on
+@TEST@     the releases page: see "Updates" below):
+@TEST@       - Particle settings: Options > Video Settings > "Particle Settings..." (or the mod
+@TEST@         menu's Particles) switches off, turns down or turns up 21 groups of particles.
+@TEST@       - Aim Delay Fix (mod menu > Controls > Mouse & window, on by default): in 1.8.9
+@TEST@         mode, clicks and the block outline go exactly where the crosshair points, even in
+@TEST@         a fast turn, instead of where you looked at the end of the last game tick.
+@TEST@       - With 1.7 Animations' "Using items stops mining" on, eating, drinking or drawing a
+@TEST@         bow while mining now stops the mining every time.
+@TEST@       - Raw Mouse Input starts off for new players, as in vanilla (on Wayland the switch
+@TEST@         changes nothing, see "GOOD TO KNOW").
+@TEST@       - 1.7.10 mode sends packets at once, as 1.8.9 mode does, and its block outline no
+@TEST@         longer trails a fast turn.
+@TEST@       - The sign editor shows the whole sign again.
+@TEST@     Tell us: whether aiming and clicking in fast turns feel right, with Aim Delay Fix on
+@TEST@     and off; whether looking around feels like it does in other games on this computer;
+@TEST@     and whether Particle Settings opens and its changes show in game.
+@TEST@  6. From test 3, if you didn't get to them: does looking around work with Raw Mouse Input
+@TEST@     off and on, did a replay export finish and play, and does "Record desktop audio"
+@TEST@     record what other programs play.
 @TEST@
-@TEST@Thank you for testing. Everything new in test 4 has only run in a Linux virtual machine on
-@TEST@Windows, with a software Vulkan driver and no real Linux desktop, so whatever you find
-@TEST@helps, even "it didn't start". What to send back is at the end of this file ("WHAT TO
-@TEST@REPORT BACK").
+@TEST@This test build won't offer updates: the releases page has no Linux download yet, and the
+@TEST@updater looks only for one.
+@TEST@
+@TEST@Thank you for testing. On Linux, test 5 has only run in a Linux virtual machine on Windows,
+@TEST@with a software Vulkan driver and no real Linux desktop, so whatever you find helps, even
+@TEST@"it didn't start". What to send back is at the end of this file ("WHAT TO REPORT BACK").
 
 
 WHAT YOUR COMPUTER NEEDS
@@ -231,7 +250,8 @@ IF SOMETHING GOES WRONG
 @TEST@     names your graphics card and driver. A photo or screenshot of the F3 screen is ideal.
 @TEST@  4. Anything wrong: graphics glitches, no sound, keys or the mouse misbehaving, the window
 @TEST@     or fullscreen acting oddly, a crash.
-@TEST@  5. For each item of "What's new in test 4" at the top of this file: what it asks.
+@TEST@  5. For each item of "THIS IS A TEST BUILD (TEST 5)" at the top of this file: what it
+@TEST@     asks.
 @TEST@  6. The files in  game/logs  (latest-launch.log and latest-launch.errors.log), and the
 @TEST@     newest file in  game/crash-reports  if it crashed. The logs name the servers you
 @TEST@     joined and your Minecraft name.

@@ -27,18 +27,25 @@
 //!
 //! # Limits beyond Java's
 //!
-//! Java allocates `196864 * count` bytes for S26 before looking at the data (6.4 GB for the
-//! largest count), and a bulk whose stream is empty still decodes to zero-filled columns: a frame
-//! of a few hundred bytes can demand megabytes. A vanilla 1.7.10 server sends at most five
-//! columns per bulk (`S26PacketMapChunkBulk.func_149258_c`, used by
-//! `EntityPlayerMP.onUpdate`), a 1.8 server at most ten (java18 `EntityPlayerMP.onUpdate`), which
-//! a protocol translator in front of it can pass on. Here a bulk may carry at most
-//! [`MAX_BULK_COLUMNS`] (64) columns, so its column data never exceeds [`MAX_BULK_COLUMN_BYTES`]
-//! (64 full columns, about 12 MiB, the array Java itself would allocate for 64): six times the
-//! largest vanilla bulk, for servers that pack more, and still bounded per packet. The columns are
-//! inflated straight into their own buffers (no second copy), and the part of Java's array nobody
-//! slices is inflated through a small scratch buffer, so a corrupt stream there is still rejected
-//! without being stored.
+//! Java allocates `196864 * count` bytes for S26 before looking at the data (2 GiB for 10908
+//! columns; the `int` product wraps from 10909 up, which the decoder reproduces), and a bulk whose
+//! stream is empty still decodes to zero-filled columns: 130 KB of column headers can demand
+//! 2 GiB. Here the columns' slices together ([`bulk_column_len`] each, everything the decoder
+//! allocates) may be at most [`MAX_BULK_COLUMN_BYTES`] (32 MiB), checked before anything is
+//! allocated, and the stream is inflated at most that far.
+//!
+//! The bound is on bytes, not columns. A vanilla 1.7.10 server sends at most five columns per bulk
+//! (`S26PacketMapChunkBulk.func_149258_c`, used by `EntityPlayerMP.onUpdate`), but a 1.8 server
+//! behind a protocol translator can pack columns until the 1.8 packet nears that protocol's 2 MiB
+//! limit, so a bulk of nearly empty columns at the edge of the view carries dozens or hundreds of
+//! them (one seen in real traffic: 65 columns, 1.6 MiB of slices). 32 MiB is sixteen times the
+//! most such a bulk can carry, and still bounded per packet.
+//!
+//! The columns are inflated straight into their own buffers (no second copy), and the part of
+//! Java's array nobody slices is inflated through a small scratch buffer, so a corrupt stream
+//! there is still rejected without being stored. A stream still running after 32 MiB of output is
+//! not followed further: Java would inflate on to the end of its array and reject the packet if
+//! that part is corrupt, while here the columns decode. Real streams end with the last column.
 //!
 //! java17: `network/play/server/S21PacketChunkData.java`, `S26PacketMapChunkBulk.java`,
 //! `world/chunk/Chunk.java` (`fillChunk`), `world/chunk/NibbleArray.java`
@@ -59,14 +66,18 @@ pub const BULK_COLUMN_BYTES: usize = 196_864;
 /// Biome bytes in a ground-up column.
 pub const BIOME_BYTES: usize = 256;
 
-/// Most columns accepted in one S26 (vanilla 1.7.10 sends at most 5, 1.8 at most 10). See the
-/// module docs.
-pub const MAX_BULK_COLUMNS: usize = 64;
+/// The most column data one S26 may decode to: the sum of its columns' [`bulk_column_len`],
+/// which is everything the decoder allocates, 32 MiB. Also how far its stream is inflated. See
+/// the module docs.
+pub const MAX_BULK_COLUMN_BYTES: usize = 32 << 20;
 
-/// The most column data one S26 can decode to: [`MAX_BULK_COLUMNS`] full columns (every section
-/// and every add array present), 12,599,296 bytes. Implied by the column cap, never checked on
-/// its own.
-pub const MAX_BULK_COLUMN_BYTES: usize = MAX_BULK_COLUMNS * BULK_COLUMN_BYTES;
+/// java17: `new byte[S21PacketChunkData.func_149275_c() * count]`, an `int` product. From 10909
+/// columns up it wraps: a negative length is `NegativeArraySizeException`, and a positive one
+/// shorter than the columns' slices makes `System.arraycopy` throw.
+fn java_bulk_array_len(count: usize) -> Result<usize, ProtoError> {
+    let len = (BULK_COLUMN_BYTES as i32).wrapping_mul(count as i32);
+    usize::try_from(len).map_err(|_| ProtoError::InvalidByteArrayLen(len))
+}
 
 const NIBBLES: usize = 2048;
 const BLOCKS: usize = 4096;
@@ -369,19 +380,38 @@ impl MapChunkBulk {
         compressed: Vec<u8>,
         headers: &[(i32, i32, u16, u16)],
     ) -> Result<MapChunkBulk, ProtoError> {
-        if headers.len() > MAX_BULK_COLUMNS {
+        // The count goes out as a short (`writeShort`): no packet has more columns.
+        let max_count = i16::MAX as usize;
+        if headers.len() > max_count {
             return Err(ProtoError::PayloadTooLong {
                 len: headers.len(),
-                max: MAX_BULK_COLUMNS,
+                max: max_count,
             });
         }
-        // Each column's slice of Java's array, inflated in place; at most 64 full columns
-        // (MAX_BULK_COLUMN_BYTES) by the cap above.
-        let mut slices: Vec<Vec<u8>> = headers
+        let java_len = java_bulk_array_len(headers.len())?;
+        let lens: Vec<usize> = headers
             .iter()
-            .map(|&(_, _, primary, add)| vec![0; bulk_column_len(primary, add, has_sky_light)])
+            .map(|&(_, _, primary, add)| bulk_column_len(primary, add, has_sky_light))
             .collect();
-        inflate_java(&compressed, BULK_COLUMN_BYTES * headers.len(), &mut slices)?;
+        let total: usize = lens.iter().sum();
+        if total > MAX_BULK_COLUMN_BYTES {
+            return Err(ProtoError::PayloadTooLong {
+                len: total,
+                max: MAX_BULK_COLUMN_BYTES,
+            });
+        }
+        if total > java_len {
+            // java17: System.arraycopy runs off the end of the wrapped array.
+            return Err(ProtoError::Eof("chunk bulk column data"));
+        }
+        // Each column's slice of Java's array, inflated in place; at most MAX_BULK_COLUMN_BYTES
+        // together by the check above.
+        let mut slices: Vec<Vec<u8>> = lens.into_iter().map(|len| vec![0; len]).collect();
+        inflate_java(
+            &compressed,
+            java_len.min(MAX_BULK_COLUMN_BYTES),
+            &mut slices,
+        )?;
         let columns = headers
             .iter()
             .zip(slices)
@@ -420,13 +450,9 @@ impl Packet for MapChunkBulk {
         let compressed = buf.read_bytes(len as usize)?;
         // The headers follow the data; java reads them after inflating, and only an inflate
         // failure comes first, which reading them early does not change.
+        // A short: at most 32767 headers of 12 bytes. What their columns may cost is checked
+        // in `assemble`, before anything is allocated for them.
         let count = count as usize;
-        if count > MAX_BULK_COLUMNS {
-            return Err(ProtoError::PayloadTooLong {
-                len: count,
-                max: MAX_BULK_COLUMNS,
-            });
-        }
         let mut headers = Vec::with_capacity(count);
         for _ in 0..count {
             let chunk_x = buf.read_i32()?;
@@ -747,21 +773,94 @@ mod tests {
     }
 
     #[test]
-    fn bulk_rejects_negative_and_oversized_counts() {
+    fn bulk_rejects_negative_counts() {
         let mut buf = PacketBuffer::new();
         buf.write_i16(-1);
         buf.write_i32(0);
         buf.write_bool(true);
-        assert!(MapChunkBulk::read(&mut PacketBuffer::from_slice(buf.as_slice())).is_err());
-
-        let mut buf = PacketBuffer::new();
-        buf.write_i16((MAX_BULK_COLUMNS + 1) as i16);
-        buf.write_i32(0);
-        buf.write_bool(true);
         assert!(matches!(
             MapChunkBulk::read(&mut PacketBuffer::from_slice(buf.as_slice())),
+            Err(ProtoError::NegativeLength(-1))
+        ));
+    }
+
+    /// A 1.8 server behind a protocol translator packs a bulk by bytes, not by columns: at the
+    /// edge of the view, where columns are nearly empty, a real one carried 65. Java has no
+    /// column cap.
+    #[test]
+    fn bulk_of_many_nearly_empty_columns_decodes() {
+        let raw = raw_column(0b11, 0, true, true);
+        let columns: Vec<RawBulkColumn<'_>> = (0..65)
+            .map(|i| (i % 17 - 8, i / 17 - 8, 0b11u16, 0u16, &raw[..]))
+            .collect();
+        let bulk = MapChunkBulk::from_raw(true, &columns).expect("65 two-section columns");
+        assert_eq!(bulk.columns.len(), 65);
+        assert!(bulk.columns.iter().all(|column| column.data == raw));
+        let bytes = round_trip(&bulk);
+        assert_eq!(&bytes[..2], &[0, 65]);
+
+        // Thousands of columns without sections (biomes only) are still a small bulk.
+        let biomes = raw_column(0, 0, true, true);
+        let edge: Vec<RawBulkColumn<'_>> =
+            (0..8000).map(|i| (i, 0, 0u16, 0u16, &biomes[..])).collect();
+        let bulk = MapChunkBulk::from_raw(true, &edge).expect("8000 columns without sections");
+        assert_eq!(bulk.columns.len(), 8000);
+        assert!(bulk.columns.iter().all(|column| column.data == biomes));
+        round_trip(&bulk);
+    }
+
+    /// The bound is on the bytes the columns slice, checked before anything is allocated, and
+    /// Java's `int` array length (`196864 * count`) wraps from 10909 columns up.
+    #[test]
+    fn bulk_limits_bytes_and_wraps_javas_array_length() {
+        // Headers and no stream at all: Java decodes that to zero-filled columns.
+        let headers_only = |count: usize, mask: u16| {
+            let mut buf = PacketBuffer::new();
+            buf.write_i16(count as i16);
+            buf.write_i32(0);
+            buf.write_bool(true);
+            for i in 0..count {
+                buf.write_i32(i as i32);
+                buf.write_i32(0);
+                buf.write_u16(mask);
+                buf.write_u16(mask);
+            }
+            MapChunkBulk::read(&mut PacketBuffer::from_slice(buf.as_slice()))
+        };
+        let full = MAX_BULK_COLUMN_BYTES / BULK_COLUMN_BYTES;
+        let at_cap = headers_only(full, 0xFFFF).expect("full columns up to the cap");
+        assert!(at_cap
+            .columns
+            .iter()
+            .all(|c| c.data.iter().all(|&b| b == 0)));
+        assert!(matches!(
+            headers_only(full + 1, 0xFFFF),
             Err(ProtoError::PayloadTooLong { .. })
         ));
+        // 196864 * 10908 still fits an int; 196864 * 10909 is negative there
+        // (NegativeArraySizeException).
+        assert_eq!(
+            headers_only(10_908, 0)
+                .expect("10908 columns")
+                .columns
+                .len(),
+            10_908
+        );
+        assert!(matches!(
+            headers_only(10_909, 0),
+            Err(ProtoError::InvalidByteArrayLen(_))
+        ));
+        // From 21817 up the product is positive again but small: 14592 bytes, too short for
+        // the columns' slices (System.arraycopy throws) ...
+        assert!(matches!(headers_only(21_817, 0), Err(ProtoError::Eof(_))));
+        // ... until it covers them: 6,511,104 bytes for 21850 columns of 256.
+        assert_eq!(
+            headers_only(21_850, 0)
+                .expect("21850 columns")
+                .columns
+                .len(),
+            21_850
+        );
     }
 
     /// Columns are inflated straight into their own buffers: a stream spanning several columns

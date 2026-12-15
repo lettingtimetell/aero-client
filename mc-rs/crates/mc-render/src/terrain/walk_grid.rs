@@ -45,6 +45,22 @@ const MAX_RADIUS: u32 = 64;
 /// column). Clear means `None`, the DUMMY hard stop. The low 15 bits are the pair mask.
 pub(crate) const CELL_PRESENT: u16 = 1 << 15;
 
+/// Section flag: the renderer holds a record for the section (`chunks` has it).
+pub(crate) const FLAG_RESIDENT: u8 = 1;
+/// Section flag: that record has geometry in some layer (its layer mask is not zero).
+pub(crate) const FLAG_DRAWABLE: u8 = 2;
+
+/// The flags of one section from its resident record's layer mask (`None`: not resident).
+#[inline]
+#[must_use]
+pub(crate) fn section_flags(layer_mask: Option<u8>) -> u8 {
+    match layer_mask {
+        None => 0,
+        Some(0) => FLAG_RESIDENT,
+        Some(_) => FLAG_RESIDENT | FLAG_DRAWABLE,
+    }
+}
+
 /// One cell for an authoritative answer.
 #[inline]
 #[must_use]
@@ -79,19 +95,23 @@ pub(crate) fn authoritative(
     None
 }
 
-/// Fill one column's 16 cells from the authoritative maps. `resident` is the renderer's
-/// section lookup. The world-column probe is made once per column rather than per section.
+/// Fill one column's 16 cells and [`section_flags`] from the authoritative maps. `resident` is
+/// the renderer's section lookup: a resident record's visibility and layer mask. The
+/// world-column probe is made once per column rather than per section.
 pub(crate) fn fill_column(
     col: ChunkPos,
     cells: &mut [u16],
+    flags: &mut [u8],
     world_columns: Option<&HashSet<ChunkPos>>,
-    resident: impl Fn(ChunkSectionPos) -> Option<SetVisibility>,
+    resident: impl Fn(ChunkSectionPos) -> Option<(SetVisibility, u8)>,
 ) {
     let absent_column = world_columns.is_some_and(|columns| !columns.contains(&col));
-    for (y, cell) in cells.iter_mut().enumerate() {
+    for (y, (cell, flag)) in cells.iter_mut().zip(flags.iter_mut()).enumerate() {
         let pos = ChunkSectionPos::new(col.x, y as i32, col.z);
-        *cell = encode(match resident(pos) {
-            Some(vis) => Some(vis),
+        let record = resident(pos);
+        *flag = section_flags(record.map(|(_, layer_mask)| layer_mask));
+        *cell = encode(match record {
+            Some((vis, _)) => Some(vis),
             None if absent_column => Some(SetVisibility::all(true)),
             None => None,
         });
@@ -113,6 +133,9 @@ pub(crate) struct WalkGrid {
     owners: Vec<Option<ChunkPos>>,
     /// [`COLUMN_SECTIONS`] cells per slot, `y` fastest.
     cells: Vec<u16>,
+    /// [`section_flags`] beside each cell, same layout: what the draw list reads of each section
+    /// the walk returns, so it does not probe the hashed map per section.
+    flags: Vec<u8>,
     /// Columns filled from the hashed maps so far: what recentring has cost.
     column_fills: u64,
 }
@@ -155,14 +178,31 @@ impl WalkGrid {
         Some(self.cells[slot * COLUMN_SECTIONS + pos.y as usize])
     }
 
+    /// The cached [`section_flags`] for `pos`, or `None` when the grid does not cover it (as
+    /// [`WalkGrid::get`]).
+    #[inline]
+    #[must_use]
+    pub(crate) fn flags(&self, pos: ChunkSectionPos) -> Option<u8> {
+        let col = pos.chunk_pos();
+        if !(0..16).contains(&pos.y) || !self.covers(col) {
+            return None;
+        }
+        let slot = self.slot(pos.x, pos.z);
+        if self.owners[slot] != Some(col) {
+            return None;
+        }
+        Some(self.flags[slot * COLUMN_SECTIONS + pos.y as usize])
+    }
+
     /// Centre the window on `center` with half-width `radius`, filling every column of it the
-    /// ring does not already hold. `fill(col, cells)` must write the authoritative cells of all
-    /// 16 sections of `col` (see [`fill_column`]). O(1) when nothing moved.
+    /// ring does not already hold. `fill(col, cells, flags)` must write the authoritative cells
+    /// (see [`fill_column`]) and the [`section_flags`] of all 16 sections of `col`. O(1) when
+    /// nothing moved.
     pub(crate) fn recenter(
         &mut self,
         center: ChunkPos,
         radius: u32,
-        mut fill: impl FnMut(ChunkPos, &mut [u16]),
+        mut fill: impl FnMut(ChunkPos, &mut [u16], &mut [u8]),
     ) {
         if radius > MAX_RADIUS {
             *self = Self {
@@ -183,6 +223,8 @@ impl WalkGrid {
             self.owners.resize(slots, None);
             self.cells.clear();
             self.cells.resize(slots * COLUMN_SECTIONS, 0);
+            self.flags.clear();
+            self.flags.resize(slots * COLUMN_SECTIONS, 0);
         }
         self.center = Some(center);
         let r = radius as i32;
@@ -192,7 +234,11 @@ impl WalkGrid {
                 let slot = self.slot(col.x, col.z);
                 if self.owners[slot] != Some(col) {
                     let base = slot * COLUMN_SECTIONS;
-                    fill(col, &mut self.cells[base..base + COLUMN_SECTIONS]);
+                    fill(
+                        col,
+                        &mut self.cells[base..base + COLUMN_SECTIONS],
+                        &mut self.flags[base..base + COLUMN_SECTIONS],
+                    );
                     self.owners[slot] = Some(col);
                     self.column_fills += 1;
                 }
@@ -200,23 +246,25 @@ impl WalkGrid {
         }
     }
 
-    /// Re-derive one section's cell after the renderer inserted or removed it. A section whose
-    /// column no slot holds is ignored: it is filled fresh when its column enters the window.
-    pub(crate) fn set_section(&mut self, pos: ChunkSectionPos, cell: u16) {
+    /// Re-derive one section's cell and [`section_flags`] after the renderer inserted or removed
+    /// it. A section whose column no slot holds is ignored: it is filled fresh when its column
+    /// enters the window.
+    pub(crate) fn set_section(&mut self, pos: ChunkSectionPos, cell: u16, flags: u8) {
         if self.owners.is_empty() || !(0..16).contains(&pos.y) {
             return;
         }
         let slot = self.slot(pos.x, pos.z);
         if self.owners[slot] == Some(pos.chunk_pos()) {
             self.cells[slot * COLUMN_SECTIONS + pos.y as usize] = cell;
+            self.flags[slot * COLUMN_SECTIONS + pos.y as usize] = flags;
         }
     }
 
-    /// Re-derive one column's cells after its world membership changed.
+    /// Re-derive one column's cells (and flags) after its world membership changed.
     pub(crate) fn refresh_column(
         &mut self,
         col: ChunkPos,
-        fill: impl FnOnce(ChunkPos, &mut [u16]),
+        fill: impl FnOnce(ChunkPos, &mut [u16], &mut [u8]),
     ) {
         if self.owners.is_empty() {
             return;
@@ -224,7 +272,11 @@ impl WalkGrid {
         let slot = self.slot(col.x, col.z);
         if self.owners[slot] == Some(col) {
             let base = slot * COLUMN_SECTIONS;
-            fill(col, &mut self.cells[base..base + COLUMN_SECTIONS]);
+            fill(
+                col,
+                &mut self.cells[base..base + COLUMN_SECTIONS],
+                &mut self.flags[base..base + COLUMN_SECTIONS],
+            );
             self.column_fills += 1;
         }
     }
@@ -263,39 +315,43 @@ mod tests {
         }
     }
 
-    /// What the renderer holds: resident sections and, optionally, authoritative membership.
+    /// What the renderer holds: resident sections (visibility and layer mask) and, optionally,
+    /// authoritative membership.
     #[derive(Default)]
     struct Model {
-        resident: HashMap<ChunkSectionPos, SetVisibility>,
+        resident: HashMap<ChunkSectionPos, (SetVisibility, u8)>,
         world_columns: Option<HashSet<ChunkPos>>,
     }
 
     impl Model {
         fn answer(&self, pos: ChunkSectionPos) -> u16 {
             encode(authoritative(
-                self.resident.get(&pos).copied(),
+                self.resident.get(&pos).map(|&(vis, _)| vis),
                 self.world_columns.as_ref(),
                 pos,
             ))
         }
+        fn flags(&self, pos: ChunkSectionPos) -> u8 {
+            section_flags(self.resident.get(&pos).map(|&(_, layer_mask)| layer_mask))
+        }
         fn recenter(&self, grid: &mut WalkGrid, center: ChunkPos, radius: u32) {
-            grid.recenter(center, radius, |col, cells| {
-                fill_column(col, cells, self.world_columns.as_ref(), |pos| {
+            grid.recenter(center, radius, |col, cells, flags| {
+                fill_column(col, cells, flags, self.world_columns.as_ref(), |pos| {
                     self.resident.get(&pos).copied()
                 });
             });
         }
         fn refresh_column(&self, grid: &mut WalkGrid, col: ChunkPos) {
-            grid.refresh_column(col, |col, cells| {
-                fill_column(col, cells, self.world_columns.as_ref(), |pos| {
+            grid.refresh_column(col, |col, cells, flags| {
+                fill_column(col, cells, flags, self.world_columns.as_ref(), |pos| {
                     self.resident.get(&pos).copied()
                 });
             });
         }
     }
 
-    /// Every covered cell equals the authoritative answer, and the grid covers exactly the
-    /// window (so the walk, which never leaves it, never falls back).
+    /// Every covered cell and flag byte equals the authoritative answer, and the grid covers
+    /// exactly the window (so the walk, which never leaves it, never falls back).
     fn assert_exact(grid: &WalkGrid, model: &Model, center: ChunkPos, radius: u32, step: usize) {
         let r = radius as i32;
         for dx in -r - 2..=r + 2 {
@@ -303,11 +359,13 @@ mod tests {
                 for y in -1..=16 {
                     let pos = ChunkSectionPos::new(center.x + dx, y, center.z + dz);
                     let inside = dx.abs() <= r && dz.abs() <= r && (0..16).contains(&y);
-                    let got = grid.get(pos);
+                    let (got, got_flags) = (grid.get(pos), grid.flags(pos));
                     if inside {
                         assert_eq!(got, Some(model.answer(pos)), "step {step}: {pos:?}");
+                        assert_eq!(got_flags, Some(model.flags(pos)), "step {step}: {pos:?}");
                     } else {
                         assert_eq!(got, None, "step {step}: {pos:?} is outside the window");
+                        assert_eq!(got_flags, None, "step {step}: {pos:?} is outside");
                     }
                 }
             }
@@ -328,18 +386,37 @@ mod tests {
     fn fill_column_is_the_authoritative_rule_cell_by_cell() {
         let mut model = Model::default();
         let col = ChunkPos::new(-3, 7);
-        model
-            .resident
-            .insert(ChunkSectionPos::new(-3, 5, 7), SetVisibility::all(false));
+        model.resident.insert(
+            ChunkSectionPos::new(-3, 5, 7),
+            (SetVisibility::all(false), 0b0101),
+        );
+        model.resident.insert(
+            ChunkSectionPos::new(-3, 9, 7),
+            (SetVisibility::all(true), 0),
+        );
         let mut cells = [0xffffu16; 16];
+        let mut flags = [0xffu8; 16];
         for world_columns in [None, Some(HashSet::new()), Some(HashSet::from([col]))] {
             model.world_columns = world_columns;
-            fill_column(col, &mut cells, model.world_columns.as_ref(), |pos| {
-                model.resident.get(&pos).copied()
-            });
-            for (y, &cell) in cells.iter().enumerate() {
-                assert_eq!(cell, model.answer(ChunkSectionPos::new(-3, y as i32, 7)));
+            fill_column(
+                col,
+                &mut cells,
+                &mut flags,
+                model.world_columns.as_ref(),
+                |pos| model.resident.get(&pos).copied(),
+            );
+            for (y, (&cell, &flag)) in cells.iter().zip(&flags).enumerate() {
+                let pos = ChunkSectionPos::new(-3, y as i32, 7);
+                assert_eq!(cell, model.answer(pos));
+                assert_eq!(flag, model.flags(pos));
             }
+            assert_eq!(
+                flags[5],
+                FLAG_RESIDENT | FLAG_DRAWABLE,
+                "geometry: drawable"
+            );
+            assert_eq!(flags[9], FLAG_RESIDENT, "an all-air record: resident only");
+            assert_eq!(flags[0], 0, "no record");
         }
     }
 
@@ -384,8 +461,14 @@ mod tests {
                             v
                         }
                     };
-                    model.resident.insert(pos, vis);
-                    grid.set_section(pos, model.answer(pos));
+                    // An all-air record (no layer) as often as one with geometry.
+                    let layer_mask = if rng.next().is_multiple_of(2) {
+                        0
+                    } else {
+                        (rng.next() % 15 + 1) as u8
+                    };
+                    model.resident.insert(pos, (vis, layer_mask));
+                    grid.set_section(pos, model.answer(pos), model.flags(pos));
                 }
                 // Remove a resident section.
                 4 | 5 => {
@@ -393,7 +476,7 @@ mod tests {
                     let victim = model.resident.keys().nth(n).copied();
                     if let Some(pos) = victim {
                         model.resident.remove(&pos);
-                        grid.set_section(pos, model.answer(pos));
+                        grid.set_section(pos, model.answer(pos), model.flags(pos));
                     }
                 }
                 // A column loads or unloads in the world.
@@ -476,7 +559,7 @@ mod tests {
         let mut grid = WalkGrid::new();
         model.recenter(&mut grid, ChunkPos::new(0, 0), MAX_RADIUS + 1);
         assert_eq!(grid.get(ChunkSectionPos::new(0, 4, 0)), None);
-        grid.set_section(ChunkSectionPos::new(0, 4, 0), CELL_PRESENT);
+        grid.set_section(ChunkSectionPos::new(0, 4, 0), CELL_PRESENT, FLAG_RESIDENT);
         model.recenter(&mut grid, ChunkPos::new(0, 0), 2);
         assert_exact(&grid, &model, ChunkPos::new(0, 0), 2, 0);
     }

@@ -32,7 +32,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use mc_protocol::connection::{handshake_for, Connection, ConnectionReader, ConnectionWriter};
-use mc_protocol::connection_v5::{login_v5_offline, login_v5_with_auth_policy};
+use mc_protocol::connection_v5::{login_v5_offline, login_v5_with_auth_policy, LoginPacket5};
 use mc_protocol::handshake::NextState;
 use mc_protocol::play::C2SPlay;
 use mc_protocol::v5::{c2s, s2c, C2SPlay5, NotInProtocol5, S2CPlay5, V5Ctx};
@@ -43,10 +43,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use super::{
-    await_with_read_timeout, component_reason, deadline_after_activity, disconnect_reason_for,
-    enqueue_scheduled, generic_exception_reason, login_failure_reason, malformed_component_reason,
-    open_failure_reason, timeout_reason, ActivityInstant, ConnectOptions, Credentials, OpenError,
-    ReadActivity, ReadTimedOut, READ_TIMEOUT,
+    await_with_read_timeout, component_reason, connect_timed_out, deadline_after_activity,
+    disconnect_reason_for, enqueue_scheduled, error_chain, failed, generic_exception_reason,
+    log_connect_failure, log_kick, log_login_failure, login_failure_reason,
+    malformed_component_reason, open_failure_reason, timed_out, warn_undecodable, ActivityInstant,
+    ConnectOptions, Credentials, OpenError, PayloadHead, ReadActivity, ReadTimedOut, READ_TIMEOUT,
 };
 use crate::error::ClientError;
 use crate::net::capture::CaptureSink;
@@ -129,8 +130,11 @@ async fn connect_and_login(
 > {
     let connected = match tokio::time::timeout(connect_budget, open_connection(opts)).await {
         Ok(Ok(connected)) => connected,
-        Ok(Err(error)) => return Err(open_failure_reason(&error, opts)),
-        Err(_) => return Err(timeout_reason()),
+        Ok(Err(error)) => {
+            log_connect_failure(GameVersion::V1_7_10, &error);
+            return Err(open_failure_reason(&error, opts));
+        }
+        Err(_) => return Err(connect_timed_out(GameVersion::V1_7_10, connect_budget)),
     };
     to_game
         .send(ToGame::SocketConnected)
@@ -139,6 +143,8 @@ async fn connect_and_login(
 
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut conn = Connection::new(ReadActivity::new(connected, activity_tx));
+    // The last payload the server sent, for the log of a login that ends on it.
+    let mut last_in: Option<Vec<u8>> = None;
     let login_sequence = async {
         handshake_for(
             &mut conn,
@@ -152,6 +158,11 @@ async fn connect_and_login(
 
         let mut observe = |direction: mc_protocol::connection::Direction, payload: &[u8]| {
             capture.record_login(direction, payload);
+            if direction == mc_protocol::connection::Direction::Clientbound {
+                let last = last_in.get_or_insert_with(Vec::new);
+                last.clear();
+                last.extend_from_slice(payload);
+            }
         };
         let outcome = match &opts.credentials {
             Credentials::Online(session) => {
@@ -179,8 +190,15 @@ async fn connect_and_login(
     };
     let outcome = match await_with_read_timeout(login_sequence, &mut activity_rx, read_budget).await
     {
-        Ok(result) => result.map_err(|err| login_failure_reason(&err, opts))?,
-        Err(ReadTimedOut) => return Err(timeout_reason()),
+        Ok(result) => result.map_err(|err| {
+            let last = last_in.as_deref();
+            log_login_failure(GameVersion::V1_7_10, &err, last, LoginPacket5::read);
+            login_failure_reason(&err, opts)
+        })?,
+        Err(ReadTimedOut) => {
+            let state = mc_protocol::State::Login;
+            return Err(timed_out(GameVersion::V1_7_10, state, read_budget));
+        }
     };
     to_game
         .send(ToGame::Connected(outcome))
@@ -246,6 +264,8 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    const VERSION: GameVersion = GameVersion::V1_7_10;
+    const PLAY: mc_protocol::State = mc_protocol::State::Play;
     let mut pending_to_game = VecDeque::new();
     let mut read_deadline = deadline_after_activity(ActivityInstant::now(), timeout_budget);
     // The dimension's sky flag chunk columns are laid out with (an overworld until a JoinGame
@@ -264,18 +284,20 @@ where
                 read_deadline = deadline_after_activity(latest_activity, timeout_budget);
             }
 
-            () = tokio::time::sleep_until(read_deadline) => return timeout_reason(),
+            () = tokio::time::sleep_until(read_deadline) => {
+                return timed_out(VERSION, PLAY, timeout_budget);
+            }
 
             command = from_game.recv() => match command {
                 Some(ToNet::SendV5(packet)) => {
                     if let Err(err) = send(&mut writer, &packet, capture).await {
-                        return disconnect_reason_for(&err);
+                        return failed(VERSION, PLAY, &err);
                     }
                 }
                 Some(ToNet::Send(packet)) => match from_v47_here(&packet) {
                     Ok(packet) => {
                         if let Err(err) = send(&mut writer, &packet, capture).await {
-                            return disconnect_reason_for(&err);
+                            return failed(VERSION, PLAY, &err);
                         }
                     }
                     Err(refused) => {
@@ -297,16 +319,22 @@ where
             read = reader.read_payload() => {
                 let mut payload = match read {
                     Ok(payload) => payload,
-                    Err(err) => return disconnect_reason_for(&ClientError::from(err)),
+                    Err(err) => return failed(VERSION, PLAY, &ClientError::from(err)),
                 };
                 capture.record(mc_parity::Direction::Clientbound, payload.as_slice());
                 let raw = capture.tapped(payload.as_slice());
+                // Before `decode`, which consumes it: what the log shows of a rejected payload.
+                let head = PayloadHead::of(payload.as_slice());
                 let packet = match decode(&mut payload) {
                     Ok(packet) => packet,
-                    Err(err) => return disconnect_reason_for(&err),
+                    Err(err) => {
+                        warn_undecodable(VERSION, PLAY, &head, &error_chain(&err));
+                        return disconnect_reason_for(&err);
+                    }
                 };
-                if let Err(reason) = validate_components(&packet) {
-                    return reason;
+                if let Err(rejected) = check_components(&packet) {
+                    warn_undecodable(VERSION, PLAY, &head, &rejected.error);
+                    return rejected.reason;
                 }
 
                 match packet {
@@ -315,10 +343,11 @@ where
                         // java17: NetHandlerPlayClient.handleKeepAlive (:1368-1371).
                         let echo = C2SPlay5::KeepAlive(c2s::KeepAlive { key: keep_alive.id });
                         if let Err(err) = send(&mut writer, &echo, capture).await {
-                            return disconnect_reason_for(&err);
+                            return failed(VERSION, PLAY, &err);
                         }
                     }
                     S2CPlay5::Disconnect(s2c::Disconnect { reason }) => {
+                        log_kick(VERSION, PLAY, &reason);
                         return disconnect_reason(&reason);
                     }
 
@@ -397,29 +426,48 @@ fn decode(payload: &mut PacketBuffer) -> Result<S2CPlay5, ClientError> {
     Ok(packet)
 }
 
+/// A chat field 1.7.10's decoder rejects: the decoder's error, for the log, and the reason the
+/// connection closes with.
+struct RejectedComponent {
+    error: String,
+    reason: DisconnectReason,
+}
+
 /// The protocol-5 fields read with `IChatComponent.Serializer` while decoding: only `S02`'s
 /// message and `S40`'s reason (java17 `S02PacketChat.java:33`, `S40PacketDisconnect`). Every
 /// other text field of protocol 5 is a plain string. A field the deserializer rejects is a
-/// decoder exception, which closes the connection; the reason it closes with is returned.
+/// decoder exception, which closes the connection.
 ///
 /// Malformed JSON fails as in 1.8.9. Beyond that, java17's deserializer
 /// (`util/IChatComponent.java:44-144`) builds only text and translation components: an object
 /// with neither `text` nor `translate`, such as 1.8's `score` and `selector` components, throws
 /// `JsonParseException` ("Don't know how to turn ... into a Component"), also inside
 /// translation arguments, `extra` siblings and hover texts, which it deserializes the same way.
-fn validate_components(packet: &S2CPlay5) -> Result<(), DisconnectReason> {
+fn check_components(packet: &S2CPlay5) -> Result<(), RejectedComponent> {
     let json = match packet {
         S2CPlay5::Chat(chat) => &chat.component,
         S2CPlay5::Disconnect(disconnect) => &disconnect.reason,
         _ => return Ok(()),
     };
     match ChatComponent::from_json_nullable(json) {
-        Err(error) => Err(malformed_component_reason(&error)),
-        Ok(Some(component)) if !is_component_v5(&component) => Err(generic_exception_reason(
-            "com.google.gson.JsonParseException",
-        )),
+        Err(error) => Err(RejectedComponent {
+            error: error_chain(&error),
+            reason: malformed_component_reason(&error),
+        }),
+        Ok(Some(component)) if !is_component_v5(&component) => Err(RejectedComponent {
+            error: "a component that is neither text nor a translation (a score or a selector), \
+                    which 1.7.10 cannot read"
+                .to_owned(),
+            reason: generic_exception_reason("com.google.gson.JsonParseException"),
+        }),
         Ok(_) => Ok(()),
     }
+}
+
+/// [`check_components`]'s verdict as the reason alone.
+#[cfg(test)]
+fn validate_components(packet: &S2CPlay5) -> Result<(), DisconnectReason> {
+    check_components(packet).map_err(|rejected| rejected.reason)
 }
 
 /// Whether java17's `IChatComponent.Serializer` could have built `component`: text and
@@ -745,6 +793,68 @@ mod tests {
             [0x09, 0, 3],
             "no C0A before it"
         );
+        handle.disconnect().expect("disconnect");
+        assert_eq!(task.await.expect("pump"), DisconnectReason::ClosedByClient);
+    }
+
+    /// A bulk is bounded by its bytes, not its columns: a 1.8 server behind a protocol translator
+    /// packs nearly empty columns at the edge of the view into one bulk, 65 in real traffic. The
+    /// connection used to end there ("DecoderException"); now every column reaches the game and
+    /// the keep-alive after the bulk is still answered.
+    #[tokio::test]
+    async fn a_bulk_of_65_columns_arrives_whole_and_the_connection_lives_on() {
+        let (mut handle, _login, mut server, task) = rig();
+        let join = S2CPlay5::JoinGame(s2c::JoinGame {
+            entity_id: 42,
+            hardcore_mode: false,
+            game_mode: 0,
+            dimension: 0,
+            difficulty: 1,
+            max_players: 20,
+            level_type: "default".to_owned(),
+        });
+        server.send_payload(&payload(&join)).await.expect("send");
+        // Two sections of stone per column, with sky light and biomes.
+        let mut raw = vec![1u8; 2 * 4096];
+        raw.extend(std::iter::repeat_n(0u8, 2 * 2048)); // metadata
+        raw.extend(std::iter::repeat_n(0u8, 2 * 2048)); // block light
+        raw.extend(std::iter::repeat_n(0xFFu8, 2 * 2048)); // sky light
+        raw.extend(std::iter::repeat_n(1u8, 256)); // biomes
+        let columns: Vec<_> = (0..65)
+            .map(|i| (i % 17 - 8, i / 17 - 8, 0b11u16, 0u16, &raw[..]))
+            .collect();
+        let bulk = MapChunkBulk::from_raw(true, &columns).expect("65 columns");
+        server
+            .send_payload(&payload(&S2CPlay5::MapChunkBulk(bulk)))
+            .await
+            .expect("send");
+        let keep_alive = S2CPlay5::KeepAlive(s2c::KeepAlive { id: 7 });
+        server
+            .send_payload(&payload(&keep_alive))
+            .await
+            .expect("send");
+        assert_eq!(
+            next_frame_with_id(&mut server, 0x00).await,
+            [0x00, 0, 0, 0, 7]
+        );
+
+        // In 1.8.9 form a column is two sections of blocks (8192 bytes each), their block and
+        // sky light, and the biomes.
+        let column_bytes = 2 * 8192 + 2 * 2048 + 2 * 2048 + 256;
+        let columns = loop {
+            match handle.try_recv() {
+                Some(ToGame::ChunkPacketV5(_, bytes)) => break bytes / column_bytes,
+                Some(ToGame::PacketV5(packet)) => {
+                    if let S2CPlay5::MapChunkBulk(bulk) = *packet {
+                        break bulk.columns.len();
+                    }
+                }
+                Some(ToGame::Disconnected(reason)) => panic!("disconnected: {reason:?}"),
+                Some(_) => {}
+                None => tokio::task::yield_now().await,
+            }
+        };
+        assert_eq!(columns, 65);
         handle.disconnect().expect("disconnect");
         assert_eq!(task.await.expect("pump"), DisconnectReason::ClosedByClient);
     }

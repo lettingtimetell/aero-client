@@ -355,7 +355,10 @@ The client, started with no arguments next to its updater marker `app\aero-insta
 itself the way a player expects: it finds the player's own Minecraft 1.8.9 files (the folder
 chosen last time, then the official launcher's, else it asks once with a folder picker and keeps
 the answer for the Windows user), keeps its logs in `game\logs`, and shows a plain message when
-something goes wrong. Players sign in on the client's Accounts screen. The package holds no
+something goes wrong. The log writer writes `latest-launch.log` through a file handle of its own,
+so a library that closes or redirects standard output cannot empty it, and at exit
+`latest-launch.errors.log` gets one line that counts what was written and says where standard
+output and error pointed. Players sign in on the client's Accounts screen. The package holds no
 script of any kind (no PowerShell, no `.cmd` or `.bat`). Build it with `AERO_MSA_CLIENT_ID` set
 (section 10): the zip's players can sign in only there, so a zip built without it cannot sign in
 at all, and the script warns about it. Compared with the client

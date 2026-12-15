@@ -1159,15 +1159,18 @@ impl<S: BuildHasher> SectionSource for GridSectionSource<'_, S> {
     }
 }
 
-/// Fill one [`WalkGrid`] column from the renderer's maps.
+/// Fill one [`WalkGrid`] column (cells and section flags) from the renderer's maps.
 fn fill_walk_column<S: BuildHasher>(
     chunks: &HashMap<ChunkSectionPos, ChunkBuffers, S>,
     world_columns: Option<&HashSet<ChunkPos>>,
     col: ChunkPos,
     cells: &mut [u16],
+    flags: &mut [u8],
 ) {
-    walk_grid::fill_column(col, cells, world_columns, |pos| {
-        chunks.get(&pos).map(|chunk| chunk.visibility)
+    walk_grid::fill_column(col, cells, flags, world_columns, |pos| {
+        chunks
+            .get(&pos)
+            .map(|chunk| (chunk.visibility, chunk.layer_mask()))
     });
 }
 
@@ -1565,8 +1568,12 @@ pub struct TerrainRenderer {
     draw_plans: [Option<LayerDrawPlan>; LAYER_COUNT],
     draw_plan_rebuilds: u64,
     draw_plan_cache_hits: u64,
-    /// Hash of the selected section order and instance slots from the last begin-frame walk.
+    /// Hash of the selected section order and instance slots from the last begin-frame walk;
+    /// with [`crate::w14_cpu::EXACT_SIGNATURE_ENV`] on, a version that moves exactly when they
+    /// change (see [`TerrainRenderer::next_visible_signature`]).
     visible_signature: u64,
+    /// The section order and instance slots [`Self::visible_signature`] was last moved for.
+    signature_list: Vec<(ChunkSectionPos, u32)>,
     /// At most one bounded translucent CPU resort is in flight. The receiver is polled from the
     /// render thread; the worker never receives a [`Gpu`] and therefore cannot write GPU state.
     translucent_resort: Option<Receiver<TranslucentResortResult>>,
@@ -1925,22 +1932,27 @@ impl TerrainRenderer {
         }
     }
 
-    /// Re-derive the walk grid's cell for `pos` after `chunks` changed there (#7).
+    /// Re-derive the walk grid's cell and section flags for `pos` after `chunks` changed there
+    /// (#7).
     fn note_walk_section(&mut self, pos: ChunkSectionPos) {
-        let resident = self.chunks.get(&pos).map(|chunk| chunk.visibility);
+        let resident = self
+            .chunks
+            .get(&pos)
+            .map(|chunk| (chunk.visibility, chunk.layer_mask()));
         let cell = walk_grid::encode(walk_grid::authoritative(
-            resident,
+            resident.map(|(visibility, _)| visibility),
             self.world_columns.as_ref(),
             pos,
         ));
-        self.walk_grid.set_section(pos, cell);
+        let flags = walk_grid::section_flags(resident.map(|(_, layer_mask)| layer_mask));
+        self.walk_grid.set_section(pos, cell, flags);
     }
 
     /// Re-derive the walk grid's cells for `col` after its world membership changed (#7).
     fn note_walk_column(&mut self, col: ChunkPos) {
         let (chunks, world_columns) = (&self.chunks, self.world_columns.as_ref());
-        self.walk_grid.refresh_column(col, |col, cells| {
-            fill_walk_column(chunks, world_columns, col, cells);
+        self.walk_grid.refresh_column(col, |col, cells, flags| {
+            fill_walk_column(chunks, world_columns, col, cells, flags);
         });
     }
 
@@ -2332,6 +2344,7 @@ impl TerrainRenderer {
             draw_plan_rebuilds: 0,
             draw_plan_cache_hits: 0,
             visible_signature: 0,
+            signature_list: Vec::new(),
             translucent_resort: None,
             translucent_resort_cancel: None,
             translucent_resort_sections: Vec::new(),
@@ -3322,6 +3335,28 @@ impl TerrainRenderer {
         hasher.finish()
     }
 
+    /// The signature of the freshly rebuilt `visible` for the draw plans. With
+    /// [`crate::w14_cpu::EXACT_SIGNATURE_ENV`] on (default) the list is compared with the one the
+    /// signature was last moved for, and the signature moves (a new value, never an earlier one)
+    /// exactly when the section order or a slot differs: equal signatures then mean equal lists,
+    /// with no hash in between. Off: [`Self::compute_visible_signature`], as before.
+    fn next_visible_signature(&mut self) -> u64 {
+        if !crate::w14_cpu::exact_signature_enabled() {
+            return self.compute_visible_signature();
+        }
+        let same = self.signature_list.len() == self.visible.len()
+            && self.signature_list.iter().zip(&self.visible).all(
+                |(&(pos, slot), (info, visible_slot))| pos == info.pos && slot == *visible_slot,
+            );
+        if !same {
+            self.signature_list.clear();
+            self.signature_list
+                .extend(self.visible.iter().map(|(info, slot)| (info.pos, *slot)));
+            self.visible_signature = self.visible_signature.wrapping_add(1);
+        }
+        self.visible_signature
+    }
+
     /// The visibility matrix of a resident section, for the culling walk.
     #[must_use]
     pub fn visibility(&self, pos: ChunkSectionPos) -> Option<SetVisibility> {
@@ -3612,6 +3647,7 @@ impl TerrainRenderer {
             self.walk_reached_resident = false;
             self.offset_scratch.clear();
             self.offset_scratch.reserve(selected.len());
+            let grid_flags = crate::w14_cpu::walk_flags_enabled();
             for info in selected {
                 // #2: an all-air record stays resident for the walk, which has already read its
                 // visibility matrix to get here, but it can never produce a draw. Keeping it out
@@ -3619,11 +3655,29 @@ impl TerrainRenderer {
                 // rebuild and the resort scan. The relative order of the sections that remain is
                 // unchanged, and each keeps its own offset through its own slot, so the submitted
                 // draws (including the reversed translucent order) are identical.
-                let Some(chunk) = self.chunks.get(&info.pos) else {
-                    continue;
+                //
+                // Whether the section is resident and has geometry comes from the walk grid,
+                // which keeps both beside its cells: one load per section instead of a hashed
+                // probe into `chunks` and a read of the record (most of a void-map walk is air).
+                let flags = match grid_flags.then(|| self.walk_grid.flags(info.pos)) {
+                    Some(Some(flags)) => flags,
+                    _ => walk_grid::section_flags(
+                        self.chunks.get(&info.pos).map(ChunkBuffers::layer_mask),
+                    ),
                 };
+                debug_assert_eq!(
+                    flags,
+                    walk_grid::section_flags(
+                        self.chunks.get(&info.pos).map(ChunkBuffers::layer_mask)
+                    ),
+                    "walk grid flags out of date at {:?}",
+                    info.pos
+                );
+                if flags & walk_grid::FLAG_RESIDENT == 0 {
+                    continue;
+                }
                 self.walk_reached_resident = true;
-                if chunk.layer_mask() == 0 {
+                if flags & walk_grid::FLAG_DRAWABLE == 0 {
                     continue;
                 }
                 let origin = info.pos.origin();
@@ -3672,10 +3726,13 @@ impl TerrainRenderer {
         // centring the dense index there makes every per-section query an array load. O(1)
         // unless the camera changed column (one strip) or the render distance changed.
         let (chunks, world_columns) = (&self.chunks, self.world_columns.as_ref());
-        self.walk_grid
-            .recenter(camera_section.chunk_pos(), render_distance, |col, cells| {
-                fill_walk_column(chunks, world_columns, col, cells);
-            });
+        self.walk_grid.recenter(
+            camera_section.chunk_pos(),
+            render_distance,
+            |col, cells, flags| {
+                fill_walk_column(chunks, world_columns, col, cells, flags);
+            },
+        );
         let source = GridSectionSource {
             grid: &self.walk_grid,
             inner: AuthoritativeSectionSource {
@@ -3709,7 +3766,7 @@ impl TerrainRenderer {
     /// uploaded offsets are then still exact.
     fn finish_begin_frame(&mut self, gpu: &Gpu, cam: &Camera, rebuilt: bool) {
         if rebuilt {
-            self.visible_signature = self.compute_visible_signature();
+            self.visible_signature = self.next_visible_signature();
 
             let offsets_len = self.offset_scratch.len() as u32;
             if offsets_len > self.offsets_capacity {
@@ -7125,6 +7182,7 @@ mod walk_grid_source_tests {
                 grid.set_section(
                     pos,
                     walk_grid::encode(walk_grid::authoritative(resident, Some(&columns), pos)),
+                    walk_grid::section_flags(chunks.get(&pos).map(ChunkBuffers::layer_mask)),
                 );
             }
             if step % 11 == 10 {
@@ -7135,8 +7193,8 @@ mod walk_grid_source_tests {
                     columns.remove(&col)
                 };
                 if changed {
-                    grid.refresh_column(col, |col, cells| {
-                        fill_walk_column(&chunks, Some(&columns), col, cells)
+                    grid.refresh_column(col, |col, cells, flags| {
+                        fill_walk_column(&chunks, Some(&columns), col, cells, flags)
                     });
                 }
             }
@@ -7154,8 +7212,8 @@ mod walk_grid_source_tests {
             let frustum = Frustum::from_camera(&cam);
             let rd = [4u32, 8, 12][(step % 3) as usize];
             let start = BlockPos::from_vec3(cam.pos).section_pos();
-            grid.recenter(start.chunk_pos(), rd, |col, cells| {
-                fill_walk_column(&chunks, Some(&columns), col, cells);
+            grid.recenter(start.chunk_pos(), rd, |col, cells, flags| {
+                fill_walk_column(&chunks, Some(&columns), col, cells, flags);
             });
             let hashed = AuthoritativeSectionSource {
                 chunks: &chunks,
@@ -7183,6 +7241,18 @@ mod walk_grid_source_tests {
                 generation,
             );
             assert_eq!(got, expected.as_slice(), "step {step}");
+            // What the draw list reads of every walked section: the grid's flags are the map's
+            // answer (resident or not; these records have no layers, so never drawable).
+            for section in got {
+                assert_eq!(
+                    grid.flags(section.pos),
+                    Some(walk_grid::section_flags(
+                        chunks.get(&section.pos).map(ChunkBuffers::layer_mask)
+                    )),
+                    "step {step}: {:?}",
+                    section.pos
+                );
+            }
             if expected.len() > 1 {
                 nontrivial += 1;
             }

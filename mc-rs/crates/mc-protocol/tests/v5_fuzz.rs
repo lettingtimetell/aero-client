@@ -4,9 +4,7 @@
 //! expanding without bound).
 
 use mc_nbt::{Nbt, NbtCompound};
-use mc_protocol::v5::chunk::{
-    MapChunkBulk, BULK_COLUMN_BYTES, MAX_BULK_COLUMNS, MAX_BULK_COLUMN_BYTES,
-};
+use mc_protocol::v5::chunk::{MapChunkBulk, BULK_COLUMN_BYTES, MAX_BULK_COLUMN_BYTES};
 use mc_protocol::v5::login::{EncryptionRequest, EncryptionResponse};
 use mc_protocol::v5::nbt::{read_gzip_compound, write_gzip_compound, NbtBudget};
 use mc_protocol::v5::{metadata, s2c, C2SPlay5, PacketBufferV5, S2CPlay5};
@@ -153,8 +151,8 @@ fn hostile_lengths_do_not_allocate() {
 }
 
 /// Java allocates `196864 * count` bytes for S26 before reading anything else, so a frame of a
-/// few hundred bytes with an empty stream demands megabytes of zero-filled columns. The column
-/// cap bounds that before anything is allocated.
+/// few kilobytes with an empty stream demands that many bytes of zero-filled columns. The cap on
+/// the columns' slices bounds what is allocated before anything is.
 #[test]
 fn bulk_caps_hold_before_inflating() {
     let bulk = |count: u16, primary: u16| {
@@ -174,9 +172,10 @@ fn bulk_caps_hold_before_inflating() {
             MapChunkBulk::read(&mut PacketBuffer::from_slice(&wire)),
         )
     };
-    let over_count = u16::try_from(MAX_BULK_COLUMNS + 1).unwrap();
+    // The most full columns whose slices fit under the cap.
+    let at_cap = u16::try_from(MAX_BULK_COLUMN_BYTES / BULK_COLUMN_BYTES).unwrap();
     assert!(matches!(
-        bulk(over_count, 1).1,
+        bulk(at_cap + 1, 0xFFFF).1,
         Err(ProtoError::PayloadTooLong { .. })
     ));
     assert!(matches!(
@@ -185,16 +184,20 @@ fn bulk_caps_hold_before_inflating() {
     ));
     // At the cap, the worst case: every column full, no stream at all. Java decodes it to
     // zero-filled columns too; this is the most one bulk can cost.
-    let at_cap = u16::try_from(MAX_BULK_COLUMNS).unwrap();
     let (wire_len, full) = bulk(at_cap, 0xFFFF);
-    let full = full.expect("64 full columns");
+    let full = full.expect("full columns up to the cap");
     let total: usize = full.columns.iter().map(|c| c.data.len()).sum();
-    assert_eq!(total, MAX_BULK_COLUMN_BYTES);
-    assert_eq!(MAX_BULK_COLUMN_BYTES, MAX_BULK_COLUMNS * BULK_COLUMN_BYTES);
+    assert_eq!(total, usize::from(at_cap) * BULK_COLUMN_BYTES);
+    assert!(total <= MAX_BULK_COLUMN_BYTES);
     assert!(
-        wire_len < 1024 && total < 13 << 20,
+        wire_len < 4096 && total <= 32 << 20,
         "{wire_len} bytes -> {total}"
     );
+    // Columns without sections cost their 256 biome bytes: the most columns Java can allocate
+    // for (10908) stay small.
+    let edge = bulk(10_908, 0).1.expect("10908 columns without sections");
+    let edge_total: usize = edge.columns.iter().map(|c| c.data.len()).sum();
+    assert_eq!(edge_total, 10_908 * 256);
     // A modest bulk with no data at all decodes to zero-filled columns, as in Java.
     let small = bulk(2, 1).1.expect("two one-section columns");
     assert!(small.columns.iter().all(|c| c.data.iter().all(|&b| b == 0)));

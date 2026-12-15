@@ -1128,10 +1128,12 @@ fn fused_compact_requested() -> bool {
 }
 
 /// Bitwise vertex identity, as `indexed_experiment`'s quad test uses it: float equality would
-/// collapse signed zero and reject identical NaN payloads.
+/// collapse signed zero and reject identical NaN payloads. Compared as six 64-bit words, which
+/// stays inline; the 48-byte slice comparison it replaces was a `memcmp` call per vertex pair.
 #[inline]
 fn same_vertex(a: &EntityVertex, b: &EntityVertex) -> bool {
-    bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
+    let (a, b): ([u64; 6], [u64; 6]) = (bytemuck::cast(*a), bytemuck::cast(*b));
+    a.iter().zip(&b).fold(0, |differ, (x, y)| differ | (x ^ y)) == 0
 }
 
 /// The light [`extend_vertex_lights`] would store for vertex `index` of a push.
@@ -1148,6 +1150,81 @@ fn pushed_light(packed_lights: Option<&[u32]>, combined_light: u32, index: usize
 /// `indexed_experiment::compact` applies in `finish`. Returns `false` and leaves both streams as
 /// they were when any group fails.
 fn try_append_compact(
+    verts: &mut Vec<EntityVertex>,
+    vertex_lights: &mut Vec<u32>,
+    new_verts: &[EntityVertex],
+    packed_lights: Option<&[u32]>,
+    combined_light: u32,
+) -> bool {
+    if crate::w14_cpu::quad_append_enabled() {
+        try_append_compact_tested_first(
+            verts,
+            vertex_lights,
+            new_verts,
+            packed_lights,
+            combined_light,
+        )
+    } else {
+        try_append_compact_per_group(
+            verts,
+            vertex_lights,
+            new_verts,
+            packed_lights,
+            combined_light,
+        )
+    }
+}
+
+/// [`try_append_compact`] testing every group before it appends any: a push that fails leaves
+/// the streams alone without a rollback, and the append is one pass of whole vertices (no copy
+/// call per group). Without per-vertex lights every light is `combined_light`, so only the
+/// vertices are compared and the lights are one fill. Same streams and answer as
+/// [`try_append_compact_per_group`] (test `quad_append_tested_first_matches_per_group`).
+fn try_append_compact_tested_first(
+    verts: &mut Vec<EntityVertex>,
+    vertex_lights: &mut Vec<u32>,
+    new_verts: &[EntityVertex],
+    packed_lights: Option<&[u32]>,
+    combined_light: u32,
+) -> bool {
+    let (groups, _) = new_verts.as_chunks::<6>();
+    let quad_pattern =
+        |g: &[EntityVertex; 6]| same_vertex(&g[0], &g[3]) && same_vertex(&g[2], &g[4]);
+    match packed_lights {
+        None => {
+            if !groups.iter().all(quad_pattern) {
+                return false;
+            }
+            vertex_lights.resize(vertex_lights.len() + groups.len() * 4, combined_light);
+        }
+        Some(lights) => {
+            let light = |l: u32| {
+                if l != NO_VERTEX_LIGHT {
+                    l
+                } else {
+                    combined_light
+                }
+            };
+            let (light_groups, _) = lights[..new_verts.len()].as_chunks::<6>();
+            if !groups.iter().zip(light_groups).all(|(g, l)| {
+                quad_pattern(g) && light(l[0]) == light(l[3]) && light(l[2]) == light(l[4])
+            }) {
+                return false;
+            }
+            vertex_lights.extend(
+                light_groups
+                    .iter()
+                    .flat_map(|l| [light(l[0]), light(l[1]), light(l[2]), light(l[5])]),
+            );
+        }
+    }
+    verts.extend(groups.iter().flat_map(|g| [g[0], g[1], g[2], g[5]]));
+    true
+}
+
+/// [`try_append_compact`] as first written: appends group by group and rolls back when one fails
+/// (`MC_W14_CPU_QUAD_APPEND=0`).
+fn try_append_compact_per_group(
     verts: &mut Vec<EntityVertex>,
     vertex_lights: &mut Vec<u32>,
     new_verts: &[EntityVertex],
@@ -2927,7 +3004,48 @@ impl EntityPhase {
         key: &str,
         upload: &AtlasAnimationUpload,
     ) -> bool {
-        let anaglyph = self.anaglyph;
+        self.upload_atlas_animation_with_sink(key, upload, |texture, anaglyph| {
+            // Atlas animator records are raw CPU pixels.  Convert this dirty rectangle at the
+            // same upload boundary as the initial atlas copy; never mutate the shared animation
+            // record.
+            let upload_rgba = mc_assets::sprite::anaglyph_rgba(&upload.rgba, anaglyph);
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.x,
+                        y: upload.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &upload_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(upload.width * 4),
+                    rows_per_image: Some(upload.height),
+                },
+                wgpu::Extent3d {
+                    width: upload.width,
+                    height: upload.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        })
+    }
+
+    /// [`Self::upload_atlas_animation`] with the GPU copy left to `sink`: validate the record
+    /// and update the retained raw pixels first, then hand `sink` this key's texture and the
+    /// current anaglyph setting. The client's atlas animation flush passes a sink that records
+    /// the copy into its shared transfer batch (`mc_render::atlas_transfer`).
+    #[doc(hidden)]
+    pub fn upload_atlas_animation_with_sink(
+        &self,
+        key: &str,
+        upload: &AtlasAnimationUpload,
+        sink: impl FnOnce(&wgpu::Texture, bool),
+    ) -> bool {
         let Some(entry) = self.texture_entry(key) else {
             return false;
         };
@@ -2943,32 +3061,7 @@ impl EntityPhase {
             entry.source_rgba.borrow_mut()[dst_start..dst_start + count]
                 .copy_from_slice(&upload.rgba[src_start..src_start + count]);
         }
-        // Atlas animator records are raw CPU pixels.  Convert this dirty rectangle at the same
-        // upload boundary as the initial atlas copy; never mutate the shared animation record.
-        let upload_rgba = mc_assets::sprite::anaglyph_rgba(&upload.rgba, anaglyph);
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &entry.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: upload.x,
-                    y: upload.y,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &upload_rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(upload.width * 4),
-                rows_per_image: Some(upload.height),
-            },
-            wgpu::Extent3d {
-                width: upload.width,
-                height: upload.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        sink(&entry.texture, self.anaglyph);
         true
     }
 
@@ -5123,6 +5216,106 @@ mod tests {
         assert_eq!(phase.diagnostic_stats(), None);
     }
 
+    /// The transfer seam the atlas animation flush uses: a record is accepted or rejected, and
+    /// the retained raw atlas updated, exactly as by the queue-write path, all before the sink
+    /// sees this key's own texture and the current anaglyph setting. A rejected record never
+    /// reaches the sink.
+    #[test]
+    fn atlas_animation_sink_accepts_and_retains_like_the_queue_write() {
+        use crate::context::GpuOptions;
+
+        let gpu = match crate::context::Gpu::headless(
+            8,
+            8,
+            GpuOptions {
+                vsync: false,
+                sample_count: 1,
+                low_power: false,
+            },
+        ) {
+            Ok(g) => g,
+            Err(crate::RenderError::NoAdapter) => {
+                eprintln!("SKIP: no wgpu adapter on this machine");
+                return;
+            }
+            Err(e) => panic!("headless context creation failed: {e}"),
+        };
+        let key = "test/block-atlas";
+        let sheet: Vec<u8> = (0..4 * 4 * 4).map(|i| i as u8).collect();
+        let mut direct = EntityPhase::new(&gpu);
+        let mut captured = EntityPhase::new(&gpu);
+        direct.upload_texture(&gpu, key, &sheet, 4, 4);
+        captured.upload_texture(&gpu, key, &sheet, 4, 4);
+        let record = |mip_level, x, y, width: u32, height: u32, seed: u8| AtlasAnimationUpload {
+            mip_level,
+            x,
+            y,
+            width,
+            height,
+            rgba: (0..width * height * 4)
+                .map(|i| seed.wrapping_add(i as u8))
+                .collect(),
+        };
+        // Accepted, a level this single-level copy lacks, out of bounds, accepted.
+        let stream = [
+            record(0, 1, 1, 2, 2, 10),
+            record(1, 0, 0, 1, 1, 20),
+            record(0, 3, 3, 2, 1, 30),
+            record(0, 0, 3, 4, 1, 40),
+        ];
+        let mut expected = sheet.clone();
+        let mut receipts = Vec::new();
+        for enabled in [false, true, false] {
+            direct.set_anaglyph_with_gpu(&gpu, enabled);
+            captured.set_anaglyph_with_gpu(&gpu, enabled);
+            for (index, upload) in stream.iter().enumerate() {
+                let accepted = matches!(index, 0 | 3);
+                if accepted {
+                    for row in 0..upload.height {
+                        let start = (((upload.y + row) * 4 + upload.x) * 4) as usize;
+                        let from = (row * upload.width * 4) as usize;
+                        let count = (upload.width * 4) as usize;
+                        expected[start..start + count]
+                            .copy_from_slice(&upload.rgba[from..from + count]);
+                    }
+                }
+                let sunk = captured.upload_atlas_animation_with_sink(key, upload, |texture, on| {
+                    let entry = captured.texture_entry(key).expect("resident key");
+                    assert_eq!(texture, &entry.texture, "the sink gets this key's texture");
+                    assert_eq!(on, enabled, "the sink gets the current setting");
+                    assert_eq!(*entry.source_rgba.borrow(), expected, "raw copy first");
+                    receipts.push((enabled, index));
+                });
+                assert_eq!(sunk, accepted, "sink acceptance at record {index}");
+                assert_eq!(
+                    direct.upload_atlas_animation(&gpu, key, upload),
+                    accepted,
+                    "queue-write acceptance at record {index}"
+                );
+                for phase in [&direct, &captured] {
+                    let entry = phase.texture_entry(key).expect("resident key");
+                    assert_eq!(*entry.source_rgba.borrow(), expected, "record {index}");
+                }
+            }
+        }
+        assert_eq!(
+            receipts,
+            [
+                (false, 0),
+                (false, 3),
+                (true, 0),
+                (true, 3),
+                (false, 0),
+                (false, 3)
+            ]
+        );
+        assert!(
+            !captured.upload_atlas_animation_with_sink("absent", &stream[0], |_, _| {
+                panic!("an absent key reached the sink")
+            })
+        );
+    }
+
     /// The live horse path must decode every selected sheet, compose transparent pixels, cache
     /// the generated binding, and permit a same-key replacement after a resource reload. This is
     /// intentionally headless: the GPU upload itself is the lifecycle boundary under test.
@@ -5521,6 +5714,100 @@ mod nw_f1_fused_compact_tests {
             uv: [tag * 0.25, 1.0 - tag * 0.125],
             ..EntityVertex::default()
         }
+    }
+
+    /// `same_vertex` answers exactly what comparing the 48 bytes answers: every single-bit
+    /// change in any byte is seen, signed zeros differ, a NaN matches only its own bits, and
+    /// random vertices (half of them equal pairs) agree with the byte comparison.
+    #[test]
+    fn same_vertex_is_byte_identity() {
+        let bytes_equal =
+            |a: &EntityVertex, b: &EntityVertex| bytemuck::bytes_of(a) == bytemuck::bytes_of(b);
+        let base = vertex(3.0);
+        let mut cases = vec![(base, base)];
+        for byte in 0..core::mem::size_of::<EntityVertex>() {
+            for bit in [0x01_u8, 0x80] {
+                let mut other = base;
+                bytemuck::bytes_of_mut(&mut other)[byte] ^= bit;
+                cases.push((base, other));
+            }
+        }
+        let with_x = |x: f32| EntityVertex {
+            pos: [x, 0.0, 0.0],
+            ..base
+        };
+        let (nan_a, nan_b) = (f32::from_bits(0x7FC0_0001), f32::from_bits(0x7FC0_0002));
+        cases.extend([
+            (with_x(0.0), with_x(-0.0)),
+            (with_x(nan_a), with_x(nan_a)),
+            (with_x(nan_a), with_x(nan_b)),
+        ]);
+        let mut g = Gen(0x5EED_1234_ABCD);
+        for _ in 0..4000 {
+            let words: [u64; 6] = core::array::from_fn(|_| g.next());
+            let a: EntityVertex = bytemuck::cast(words);
+            let mut b = a;
+            if g.below(2) == 0 {
+                let byte = g.below(48) as usize;
+                bytemuck::bytes_of_mut(&mut b)[byte] ^= 1 << g.below(8);
+            }
+            cases.push((a, b));
+        }
+        for (a, b) in &cases {
+            assert_eq!(same_vertex(a, b), bytes_equal(a, b), "{a:?} vs {b:?}");
+        }
+        let equal = cases.iter().filter(|(a, b)| bytes_equal(a, b)).count();
+        assert!(
+            equal > 1000 && cases.len() - equal > 1000,
+            "{equal} equal pairs"
+        );
+    }
+
+    /// `MC_W14_CPU_QUAD_APPEND`: testing every group before appending any gives the same answer
+    /// and the same streams as appending group by group with a rollback: quad-shaped and broken
+    /// pushes, odd tails, no lights, per-vertex lights and the no-light sentinel, onto streams
+    /// that already hold the earlier pushes.
+    #[test]
+    fn quad_append_tested_first_matches_per_group() {
+        let (mut appended, mut refused) = (0, 0);
+        for seed in 0..64_u64 {
+            let pushes = random_pushes(0x0A11_7E57 ^ (seed << 20), 40);
+            let (mut first_verts, mut first_lights) = (Vec::new(), Vec::new());
+            let (mut group_verts, mut group_lights) = (Vec::new(), Vec::new());
+            for (i, p) in pushes.iter().enumerate() {
+                let lights = p.lights.as_deref();
+                let first = try_append_compact_tested_first(
+                    &mut first_verts,
+                    &mut first_lights,
+                    &p.verts,
+                    lights,
+                    p.light,
+                );
+                let per_group = try_append_compact_per_group(
+                    &mut group_verts,
+                    &mut group_lights,
+                    &p.verts,
+                    lights,
+                    p.light,
+                );
+                assert_eq!(first, per_group, "seed {seed}, push {i}");
+                assert_eq!(
+                    bytemuck::cast_slice::<EntityVertex, u32>(&first_verts),
+                    bytemuck::cast_slice::<EntityVertex, u32>(&group_verts),
+                    "seed {seed}, push {i}"
+                );
+                assert_eq!(first_lights, group_lights, "seed {seed}, push {i}");
+                if first {
+                    appended += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        assert!(
+            appended > 500 && refused > 100,
+            "{appended} appended, {refused} refused"
+        );
     }
 
     /// One push's geometry: `quads` GL_QUADS faces as the model emitters write them, optionally

@@ -496,9 +496,10 @@ pub struct UiFrameStats {
     pub vertex_upload_bytes: u64,
     /// Parallel depth payload bytes written to the UI depth buffer.
     pub depth_upload_bytes: u64,
-    /// Number of texture queue writes made by the UI renderer.
+    /// Number of texture uploads made by the UI renderer: queue writes, and the atlas animation
+    /// copies the client records for it into a shared transfer batch.
     pub texture_upload_calls: u64,
-    /// RGBA payload bytes supplied to texture queue writes.
+    /// RGBA payload bytes of those uploads.
     pub texture_upload_bytes: u64,
     /// Actual non-empty `RenderPass::draw` calls.
     pub draw_calls: u64,
@@ -1323,6 +1324,46 @@ impl UiRenderer {
         key: &UiTexture,
         upload: &AtlasAnimationUpload,
     ) -> bool {
+        self.upload_atlas_animation_with_sink(key, upload, |texture, anaglyph| {
+            let upload_rgba = mc_assets::sprite::anaglyph_rgba(&upload.rgba, anaglyph);
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.x,
+                        y: upload.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &upload_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(upload.width * 4),
+                    rows_per_image: Some(upload.height),
+                },
+                wgpu::Extent3d {
+                    width: upload.width,
+                    height: upload.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        })
+    }
+
+    /// [`Self::upload_atlas_animation`] with the GPU copy left to `sink`: validate the record
+    /// and update the raw source cache first, then hand `sink` this key's texture and the current
+    /// anaglyph setting. The upload is counted in the frame statistics either way. The client's
+    /// atlas animation flush passes a sink that records the copy into its shared transfer batch
+    /// (`mc_render::atlas_transfer`).
+    #[doc(hidden)]
+    pub fn upload_atlas_animation_with_sink(
+        &mut self,
+        key: &UiTexture,
+        upload: &AtlasAnimationUpload,
+        sink: impl FnOnce(&wgpu::Texture, bool),
+    ) -> bool {
         let anaglyph = self.anaglyph;
         let Some(entry) = self.textures.get(key) else {
             return false;
@@ -1352,31 +1393,9 @@ impl UiRenderer {
             entry.source_rgba.borrow_mut()[dst_start..dst_start + count]
                 .copy_from_slice(&upload.rgba[src_start..src_start + count]);
         }
-        let upload_rgba = mc_assets::sprite::anaglyph_rgba(&upload.rgba, anaglyph);
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &entry.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: upload.x,
-                    y: upload.y,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &upload_rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(upload.width * 4),
-                rows_per_image: Some(upload.height),
-            },
-            wgpu::Extent3d {
-                width: upload.width,
-                height: upload.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.record_texture_upload(upload_rgba.len());
+        sink(&entry.texture, anaglyph);
+        // The anaglyph transform keeps the length, so this is the uploaded byte count.
+        self.record_texture_upload(upload.rgba.len());
         true
     }
 
@@ -2704,5 +2723,117 @@ mod panorama_contract_tests {
             (256, 256)
         );
         assert_eq!(resolution.scale_factor(), 1);
+    }
+}
+
+#[cfg(test)]
+mod atlas_animation_sink_tests {
+    use super::*;
+
+    /// The transfer seam the atlas animation flush uses: acceptance, the raw source cache and
+    /// the upload counts match the queue-write path, and the sink gets this key's texture and
+    /// the current anaglyph setting. A rejected record never reaches the sink.
+    #[test]
+    fn atlas_animation_sink_accepts_retains_and_counts_like_the_queue_write() {
+        use mc_render::{Gpu, GpuOptions, RenderError};
+
+        let gpu = match Gpu::headless(
+            8,
+            8,
+            GpuOptions {
+                vsync: false,
+                sample_count: 1,
+                low_power: false,
+            },
+        ) {
+            Ok(gpu) => gpu,
+            Err(RenderError::NoAdapter) => {
+                eprintln!("SKIP: no wgpu adapter available on this machine");
+                return;
+            }
+            Err(error) => panic!("headless context creation failed: {error}"),
+        };
+        let key = UiTexture::gui("textures/gui/test_atlas.png");
+        let sheet: Vec<u8> = (0..4 * 4 * 4).map(|i| i as u8).collect();
+        let mut direct = UiRenderer::new(&gpu);
+        let mut captured = UiRenderer::new(&gpu);
+        for renderer in [&mut direct, &mut captured] {
+            renderer.upload(&gpu, key.clone(), &sheet, 4, 4);
+            renderer.set_diagnostics_enabled(true);
+            renderer.begin_diagnostic_frame();
+        }
+        let record = |mip_level, x, y, width: u32, height: u32, seed: u8| AtlasAnimationUpload {
+            mip_level,
+            x,
+            y,
+            width,
+            height,
+            rgba: (0..width * height * 4)
+                .map(|i| seed.wrapping_add(i as u8))
+                .collect(),
+        };
+        // Accepted, a level this single-level copy lacks, out of bounds, accepted.
+        let stream = [
+            record(0, 1, 1, 2, 2, 10),
+            record(1, 0, 0, 1, 1, 20),
+            record(0, 3, 3, 2, 1, 30),
+            record(0, 0, 3, 4, 1, 40),
+        ];
+        let mut expected = sheet.clone();
+        let mut receipts = Vec::new();
+        for enabled in [false, true, false] {
+            direct.set_anaglyph_with_gpu(&gpu, enabled);
+            captured.set_anaglyph_with_gpu(&gpu, enabled);
+            for (index, upload) in stream.iter().enumerate() {
+                let accepted = matches!(index, 0 | 3);
+                if accepted {
+                    for row in 0..upload.height {
+                        let start = (((upload.y + row) * 4 + upload.x) * 4) as usize;
+                        let from = (row * upload.width * 4) as usize;
+                        let count = (upload.width * 4) as usize;
+                        expected[start..start + count]
+                            .copy_from_slice(&upload.rgba[from..from + count]);
+                    }
+                }
+                // A toggle re-creates the texture: the sink gets the one the entry has now.
+                let texture = captured.textures[&key].texture.clone();
+                let sunk = captured.upload_atlas_animation_with_sink(&key, upload, |sink, on| {
+                    assert_eq!(sink, &texture, "the sink gets this key's texture");
+                    assert_eq!(on, enabled, "the sink gets the current setting");
+                    receipts.push((enabled, index));
+                });
+                assert_eq!(sunk, accepted, "sink acceptance at record {index}");
+                assert_eq!(
+                    direct.upload_atlas_animation(&gpu, &key, upload),
+                    accepted,
+                    "queue-write acceptance at record {index}"
+                );
+                for renderer in [&direct, &captured] {
+                    assert_eq!(
+                        *renderer.textures[&key].source_rgba.borrow(),
+                        expected,
+                        "record {index}"
+                    );
+                }
+                assert_eq!(direct.diagnostic_stats(), captured.diagnostic_stats());
+            }
+        }
+        assert_eq!(
+            receipts,
+            [
+                (false, 0),
+                (false, 3),
+                (true, 0),
+                (true, 3),
+                (false, 0),
+                (false, 3)
+            ]
+        );
+        let absent = UiTexture::gui("textures/gui/absent.png");
+        assert!(
+            !captured.upload_atlas_animation_with_sink(&absent, &stream[0], |_, _| {
+                panic!("an absent key reached the sink")
+            })
+        );
     }
 }

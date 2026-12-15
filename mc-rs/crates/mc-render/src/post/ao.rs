@@ -16,7 +16,9 @@
 //!    per slice, march both ways in screen space, keep each side's highest horizon (with a
 //!    distance falloff so far-away geometry does not shade), clamp to the normal's hemisphere and
 //!    integrate the cosine-weighted visible arc analytically. 4x4 ordered-dither rotation and
-//!    step offsets.
+//!    step offsets. By default (`fs_gtao_gather`) each sample's two distance texels come from
+//!    one `textureGather` instead of two loads: the same values, so the same bits
+//!    ([`AoPhase::set_gather`]; `MC_W14_FX_AO_GATHER=0` keeps the loads).
 //! 3. `fs_denoise` (AO resolution): a 4x4 box covering exactly one dither period, weighted by
 //!    distance from the centre's tangent plane, so it never blurs across a silhouette.
 //! 4. `fs_composite` (full resolution, into the frame): edge-aware upsample, strength curve,
@@ -162,6 +164,14 @@ pub const RAW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// The denoised, normalised visibility the composite upsamples.
 pub const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
+/// Whether the GTAO pass reads each sample's two distance texels with one `textureGather`
+/// (`ao.wgsl`, `fs_gtao_gather`) instead of two loads. Same values, fewer fetches.
+/// `MC_W14_FX_AO_GATHER=0` keeps the loads. Read once.
+fn gather_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_W14_FX_AO_GATHER").is_none_or(|value| value != "0"))
+}
+
 /// `ao.wgsl`'s `AoParams`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -208,6 +218,8 @@ pub fn shader_source(sample_count: u32) -> String {
 struct Pipelines {
     format: wgpu::TextureFormat,
     sample_count: u32,
+    /// The GTAO pass gathers ([`AoPhase::set_gather`]).
+    gather: bool,
     gtao_layout: wgpu::BindGroupLayout,
     denoise_layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::BindGroupLayout,
@@ -215,10 +227,12 @@ struct Pipelines {
     denoise: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     params: wgpu::Buffer,
+    /// Nearest, clamped to the edge (`ao_point`).
+    point: wgpu::Sampler,
 }
 
 impl Pipelines {
-    fn new(gpu: &Gpu) -> Pipelines {
+    fn new(gpu: &Gpu, gather: bool) -> Pipelines {
         let device = &gpu.device;
         let sample_count = gpu.sample_count();
         let format = gpu.config.format;
@@ -234,7 +248,17 @@ impl Pipelines {
                 entries,
             })
         };
-        let gtao_layout = layout("post/ao gtao", &[texture(0), texture(1), uniform(2)]);
+        // `ao_point`: a non-filtering sampler, so it may gather the unfilterable R32Float.
+        let point_entry = wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            count: None,
+        };
+        let gtao_layout = layout(
+            "post/ao gtao",
+            &[texture(0), texture(1), uniform(2), point_entry],
+        );
         let denoise_layout = layout(
             "post/ao denoise",
             &[texture(0), texture(1), uniform(2), texture(3)],
@@ -296,7 +320,8 @@ impl Pipelines {
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         };
-        let gtao = build("fs_gtao", &gtao_layout, single(RAW_FORMAT), 1);
+        let gtao_entry = if gather { "fs_gtao_gather" } else { "fs_gtao" };
+        let gtao = build(gtao_entry, &gtao_layout, single(RAW_FORMAT), 1);
         let denoise = build("fs_denoise", &denoise_layout, single(AO_FORMAT), 1);
         let composite = build(
             "fs_composite",
@@ -314,9 +339,15 @@ impl Pipelines {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // The default sampler: nearest everywhere, every axis clamped to the edge.
+        let point = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post/ao point"),
+            ..Default::default()
+        });
         Pipelines {
             format,
             sample_count,
+            gather,
             gtao_layout,
             denoise_layout,
             composite_layout,
@@ -324,6 +355,7 @@ impl Pipelines {
             denoise,
             composite,
             params,
+            point,
         }
     }
 }
@@ -370,6 +402,7 @@ pub struct AoPhase {
     targets: Option<Targets>,
     composite: Option<CompositeBinding>,
     uploaded: Option<Params>,
+    gather: bool,
     passes: u64,
 }
 
@@ -407,7 +440,21 @@ impl AoPhase {
             targets: None,
             composite: None,
             uploaded: None,
+            gather: gather_default(),
             passes: 0,
+        }
+    }
+
+    /// Whether the GTAO pass reads each sample's two distance texels with one gather (`true`,
+    /// the default unless `MC_W14_FX_AO_GATHER=0`) or two loads. The picture is the same either
+    /// way; tests compare the two.
+    pub fn set_gather(&mut self, on: bool) {
+        if on != self.gather {
+            self.gather = on;
+            self.pipelines = None;
+            self.targets = None;
+            self.composite = None;
+            self.uploaded = None;
         }
     }
 
@@ -484,12 +531,12 @@ impl AoPhase {
 
     /// Build or rebuild what this frame needs. Returns `false` when there is nothing to draw with.
     fn prepare(&mut self, gpu: &Gpu) -> bool {
-        if self
-            .pipelines
-            .as_ref()
-            .is_none_or(|p| p.format != gpu.config.format || p.sample_count != gpu.sample_count())
-        {
-            self.pipelines = Some(Pipelines::new(gpu));
+        if self.pipelines.as_ref().is_none_or(|p| {
+            p.format != gpu.config.format
+                || p.sample_count != gpu.sample_count()
+                || p.gather != self.gather
+        }) {
+            self.pipelines = Some(Pipelines::new(gpu, self.gather));
             self.targets = None;
             self.composite = None;
             self.uploaded = None;
@@ -520,6 +567,7 @@ impl AoPhase {
                     entry(0, view(distance)),
                     entry(1, view(normal)),
                     entry(2, pipelines.params.as_entire_binding()),
+                    entry(6, wgpu::BindingResource::Sampler(&pipelines.point)),
                 ],
             });
             let denoise_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -998,3 +998,169 @@ fn jumping_keeps_cloud_history_above_the_horizon() {
         );
     }
 }
+
+// ------------------------------------------------- outputs alternating between two slots
+
+/// With ping-pong on, each trace draws into the slot the previous one read as history, so the
+/// output slot alternates; without it the trace is copied into the same slot every frame.
+#[test]
+fn ping_pong_alternates_the_output_slot() {
+    let size = (64, 36);
+    let Some(gpu) = headless(size.0, size.1, 1) else {
+        return;
+    };
+    let env = environment(5000, 0.0);
+    let cam = camera(DVec3::new(0.0, 72.0, 0.0), 300.0, -20.0, size);
+    for (ping_pong, expected) in [(false, [1, 1, 1, 1, 1]), (true, [0, 1, 0, 1, 0])] {
+        let mut core = volumetric::VolumetricClouds::new();
+        core.set_ping_pong(ping_pong);
+        core.request(&gpu, volumetric::CloudTarget::Offscreen);
+        assert!(core.wait_ready(READY));
+        let mut slots = Vec::new();
+        for _ in 0..expected.len() {
+            let frame = volumetric::CloudFrame {
+                view_proj: cam.view_proj(),
+                eye: cam.pos,
+                ray_z: (0.0, 1.0),
+                frame_size: size,
+                layer: CloudLayer::in_game(128.0),
+                look: in_game_look(&env, 0.8, 0.0, 0.6),
+                quality: CloudQuality::Medium,
+                scene_depth: None,
+                history_weight: 0.1,
+            };
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let info = core.trace(&gpu, &mut enc, &frame).expect("pipelines ready");
+            gpu.submit_frame(enc.finish());
+            slots.push(info.slot);
+        }
+        assert_eq!(slots, expected, "ping-pong {ping_pong}");
+    }
+}
+
+/// Alternating the outputs (no copies) draws exactly the frames that copying them into one
+/// stable pair draws: still frames while the history converges, a turn and a walk, a quality
+/// change (new targets) and back, a climb through the layer (the late slot), and a jump far
+/// enough to drop the history.
+#[test]
+fn ping_pong_outputs_draw_the_same_bytes_as_copied_ones() {
+    let size = (320, 180);
+    let Some(mut gpu) = headless(size.0, size.1, 1) else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.adapter_info().name);
+    let env = environment(5000, 0.0);
+    let mut plain = world(&gpu, env, None);
+    let mut copied_world = world(&gpu, env, None);
+    let copied = VolumetricCloudsPhase::install(&mut copied_world);
+    let mut pinged_world = world(&gpu, env, None);
+    let pinged = VolumetricCloudsPhase::install(&mut pinged_world);
+    copied.borrow_mut().set_ping_pong(false);
+    pinged.borrow_mut().set_ping_pong(true);
+    for clouds in [&copied, &pinged] {
+        clouds.borrow_mut().request(&gpu);
+        assert!(clouds.borrow_mut().wait_ready(READY));
+    }
+    let frames = 64u32;
+    let mut with_clouds = 0;
+    for i in 0..frames {
+        let t = f64::from(i);
+        let quality = if (24..36).contains(&i) {
+            CloudQuality::High
+        } else {
+            CloudQuality::Medium
+        };
+        let eye = match i {
+            0..=11 => DVec3::new(10.5, 72.0, -3.25),
+            12..=39 => DVec3::new(10.5 + (t - 11.0) * 0.4, 72.0, -3.25 + (t - 11.0) * 0.15),
+            40..=51 => DVec3::new(21.7, 72.0 + (t - 39.0) * 16.0, 0.95),
+            _ => DVec3::new(900.0, 80.0, -640.0),
+        };
+        let pitch = if eye.y > 200.0 { 30.0 } else { -25.0 };
+        let cam = camera(eye, 200.0 + i as f32 * 1.5, pitch, size);
+        assert!(drive(&copied, &env, &cam, 0.65, quality));
+        let a = render(&mut gpu, &mut copied_world, &cam);
+        assert!(drive(&pinged, &env, &cam, 0.65, quality));
+        let b = render(&mut gpu, &mut pinged_world, &cam);
+        let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(
+            differing, 0,
+            "frame {i}: ping-pong changed {differing} bytes"
+        );
+        if a != render(&mut gpu, &mut plain, &cam) {
+            with_clouds += 1;
+        }
+    }
+    assert!(
+        with_clouds > frames * 3 / 4,
+        "the clouds drew in most frames ({with_clouds} of {frames})"
+    );
+}
+
+/// Trace rays that miss the layer skip reading the scene depth under their footprint: the same
+/// bytes as reading it, with terrain on screen, looking along the horizon from below the layer,
+/// down at the ground, through the layer and from above it.
+#[test]
+fn skipping_the_depth_of_rays_that_miss_draws_the_same_bytes() {
+    let size = (320, 180);
+    let Some(mut gpu) = headless(size.0, size.1, 1) else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.adapter_info().name);
+    let env = environment(5000, 0.0);
+    // Terrain over the lower half and up the left side, 40 blocks away.
+    let rect = [-1.0, -1.0, 0.3, 0.2];
+    let depth = ndc_depth(&camera(DVec3::ZERO, 0.0, 0.0, size), 40.0);
+    let terrain = |gpu: &Gpu| probe::Probe::new(gpu, rect, depth, [0.42, 0.31, 0.2]);
+    let mut plain = world(&gpu, env, Some(terrain(&gpu)));
+    let mut reading_world = world(&gpu, env, Some(terrain(&gpu)));
+    let reading = VolumetricCloudsPhase::install(&mut reading_world);
+    let mut skipping_world = world(&gpu, env, Some(terrain(&gpu)));
+    let skipping = VolumetricCloudsPhase::install(&mut skipping_world);
+    reading.borrow_mut().set_skip_missed(false);
+    skipping.borrow_mut().set_skip_missed(true);
+    for clouds in [&reading, &skipping] {
+        clouds.borrow_mut().request(&gpu);
+        assert!(clouds.borrow_mut().wait_ready(READY));
+    }
+    let frames = 64u32;
+    let mut with_clouds = 0;
+    for i in 0..frames {
+        let t = f64::from(i);
+        let (eye, pitch) = match i {
+            0..=15 => (
+                DVec3::new(10.5, 72.0, -3.25),
+                [0.0, 12.0, -8.0, 35.0][i as usize % 4],
+            ),
+            16..=39 => (DVec3::new(10.5, 72.0 + (t - 15.0) * 9.0, -3.25), 0.0),
+            _ => (
+                DVec3::new(10.5, 300.0, -3.25),
+                [0.0, -12.0, 8.0][i as usize % 3],
+            ),
+        };
+        let quality = if (24..36).contains(&i) {
+            CloudQuality::High
+        } else {
+            CloudQuality::Medium
+        };
+        let cam = camera(eye, 140.0 + i as f32 * 2.5, pitch, size);
+        assert!(drive(&reading, &env, &cam, 0.65, quality));
+        let a = render(&mut gpu, &mut reading_world, &cam);
+        assert!(drive(&skipping, &env, &cam, 0.65, quality));
+        let b = render(&mut gpu, &mut skipping_world, &cam);
+        let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(
+            differing, 0,
+            "frame {i}: skipping the depth of missed rays changed {differing} bytes"
+        );
+        if a != render(&mut gpu, &mut plain, &cam) {
+            with_clouds += 1;
+        }
+    }
+    assert!(
+        with_clouds > frames * 3 / 4,
+        "the clouds drew in most frames ({with_clouds} of {frames})"
+    );
+}

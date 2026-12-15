@@ -5,6 +5,12 @@
 //! Vanilla's `GuiScreenOptionsSounds.Button` is a slider that draws no track — it reuses
 //! `GuiButton`'s art with `getHoverState` pinned to 0 — which is exactly what S15's
 //! [`Slider`] already does, so the only thing this file adds is the layout and the `"<name>: <n>%"` label rule.
+//!
+//! Aero adds one row vanilla 1.8.9 does not have: the output device ("Device: System Default",
+//! newer vanilla's Device button), full width on the row after the last volumes, where vanilla
+//! leaves the screen empty. Everything vanilla has stays where vanilla puts it.
+
+use std::sync::Arc;
 
 use mc_assets::Language;
 use mc_render::settings::{GameSettings, SOUND_CATEGORIES};
@@ -14,7 +20,7 @@ use crate::screen_stack::ScreenCtx;
 use crate::screens::common::{draw_world_background, TITLE_COLOR};
 use crate::screens::Action;
 use crate::widget::draw::DrawList;
-use crate::widget::{draw_centered_string, Button, Slider};
+use crate::widget::{draw_centered_string, Button, Rect, Slider};
 
 /// Side effects that the sound-options screen cannot perform itself.
 ///
@@ -35,6 +41,11 @@ pub enum SoundOptionsEvent {
     SaveSettings,
     /// Play `gui.button.press` once, at the end of a slider drag.
     PlayReleaseClick,
+    /// Play on this output device from now on (the settings' `sound_device`, already set).
+    ChooseDevice {
+        /// The device's name; empty for System Default.
+        device: String,
+    },
 }
 
 /// The sound options screen.
@@ -48,7 +59,30 @@ pub struct SoundOptionsScreen {
     events: Vec<SoundOptionsEvent>,
     /// The slider pressed last: the arrow keys move it when none is hovered (X1, item 33).
     last_slider: Option<usize>,
+    /// The output device button.
+    device: Button,
+    /// The chosen output device's name as of the last layout or click; empty: System Default.
+    chosen_device: String,
+    /// The output devices the game can play on, by name; `None` until the game has listed them.
+    devices: Option<Arc<[String]>>,
+    /// Whether the chosen device is not the one playing (missing, or it did not open).
+    device_unavailable: bool,
+    /// The device button's tooltip, made when it is drawn.
+    device_tooltip: Vec<String>,
 }
+
+/// The output device button's id (vanilla's ids here are the categories' and Done's 200).
+const DEVICE_BUTTON_ID: i32 = 201;
+/// What the device button says when no device is chosen.
+pub const SYSTEM_DEFAULT: &str = "System Default";
+/// The device button's label before the device.
+const DEVICE_PREFIX: &str = "Device: ";
+/// After a chosen device that is not the one playing.
+const UNAVAILABLE: &str = " (unavailable)";
+/// What ends a cut name, as in vanilla's resource pack list.
+const ELLIPSIS: &str = "...";
+/// Pixels the device label keeps from each end of its button.
+const LABEL_MARGIN: i32 = 4;
 
 /// A volume slider's label resolution: whole percent.
 const VOLUME_STEPS: f32 = 100.0;
@@ -86,7 +120,27 @@ impl SoundOptionsScreen {
             done: Button::new(200, 0, 0, "Done"),
             events: Vec::new(),
             last_slider: None,
+            device: Button::sized(DEVICE_BUTTON_ID, 0, 0, 310, 20, String::new()),
+            chosen_device: String::new(),
+            devices: None,
+            device_unavailable: false,
+            device_tooltip: Vec::new(),
         }
+    }
+
+    /// What the device button offers: the output devices the game can play on, by name, in the
+    /// system's order (`None` until the game has listed them), and whether the chosen device is
+    /// unavailable (missing, or it did not open: the system's default device plays meanwhile).
+    /// The host sets it before every [`Self::init`].
+    pub fn set_output_devices(&mut self, devices: Option<Arc<[String]>>, chosen_unavailable: bool) {
+        self.devices = devices;
+        self.device_unavailable = chosen_unavailable;
+    }
+
+    /// Where the device button is, as last laid out.
+    #[must_use]
+    pub fn device_button_rect(&self) -> Rect {
+        self.device.rect
     }
 
     /// Drain side effects produced by the most recent input callbacks.
@@ -132,6 +186,11 @@ impl SoundOptionsScreen {
             self.sliders.push(((*name).to_owned(), s));
             slot += if master { 2 } else { 1 };
         }
+        // Aero: the output device, full width at the start of the next row of the slot grid
+        // (row 5), where vanilla leaves the screen empty; Done stays at vanilla's place below.
+        let (x, y) = place((slot + 1) / 2 * 2);
+        self.device = Button::sized(DEVICE_BUTTON_ID, x, y, 310, 20, String::new());
+        self.chosen_device.clone_from(&settings.sound_device);
         // An unchanged layout keeps the grabbed slider; a resize builds fresh buttons, as
         // `initGui` does.
         if let Some((index, rect, position)) = drag {
@@ -159,6 +218,20 @@ impl SoundOptionsScreen {
         settings: &mut GameSettings,
         lang: &Language,
     ) -> Action {
+        self.mouse_clicked_with_shift(x, y, button, false, settings, lang)
+    }
+
+    /// [`Self::mouse_clicked`], knowing whether Shift is held: Shift steps the device button
+    /// back instead of on, as newer vanilla's cycling buttons do.
+    pub fn mouse_clicked_with_shift(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: i32,
+        shift: bool,
+        settings: &mut GameSettings,
+        lang: &Language,
+    ) -> Action {
         if button != 0 {
             return Action::None;
         }
@@ -168,6 +241,15 @@ impl SoundOptionsScreen {
         if self.done.mouse_pressed(x, y) {
             self.events.push(SoundOptionsEvent::SaveSettings);
             return Action::Back;
+        }
+        // Aero: an ordinary button (it clicks); each press chooses the next device.
+        if self.device.mouse_pressed(x, y) {
+            let device = step_device(self.devices.as_deref(), &settings.sound_device, shift);
+            settings.sound_device.clone_from(&device);
+            self.chosen_device.clone_from(&device);
+            self.events.push(SoundOptionsEvent::ChooseDevice { device });
+            self.events.push(SoundOptionsEvent::SaveSettings);
+            return Action::None;
         }
         for (index, (name, s)) in self.sliders.iter_mut().enumerate() {
             // java: this slider overrides `playPressSound` with an empty body; its only click
@@ -276,8 +358,105 @@ impl SoundOptionsScreen {
         for (_, s) in &mut self.sliders {
             s.draw(d, font, mouse.0, mouse.1);
         }
+        let width = self.device.rect.width - 2 * LABEL_MARGIN;
+        let (label, cut) = device_label(font, &self.chosen_device, self.device_unavailable, width);
+        self.device.text = label;
+        self.device_tooltip = device_tooltip(&self.chosen_device, self.device_unavailable, cut);
+        self.device.draw(d, font, mouse.0, mouse.1);
         self.done.draw(d, font, mouse.0, mouse.1);
+        // The device button's tooltip, over everything.
+        if self.device.is_mouse_over() {
+            use crate::screens::container::tooltip_box;
+            let lines = &self.device_tooltip;
+            if let Some(mut layout) =
+                tooltip_box::layout(font, lines, mouse.0, mouse.1, ctx.width, ctx.height)
+            {
+                layout.x = super::tooltip_left(layout.x, layout.width, ctx.width);
+                tooltip_box::draw_layout(d, font, lines, &layout);
+            }
+        }
     }
+}
+
+/// The choices the device button steps through, in order: System Default (empty), then the
+/// chosen device when the list lacks it (it is missing: it stays in reach until another is
+/// chosen), then every listed device.
+fn device_choices<'a>(devices: Option<&'a [String]>, chosen: &'a str) -> Vec<&'a str> {
+    let listed = devices.unwrap_or_default();
+    let mut choices = Vec::with_capacity(listed.len() + 2);
+    choices.push("");
+    if !chosen.is_empty() && !listed.iter().any(|name| name == chosen) {
+        choices.push(chosen);
+    }
+    choices.extend(
+        listed
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.is_empty()),
+    );
+    choices
+}
+
+/// The device choice after `chosen` (empty: System Default) among `devices`, or the one before
+/// it with `back`, round the list's end.
+#[must_use]
+pub fn step_device(devices: Option<&[String]>, chosen: &str, back: bool) -> String {
+    let choices = device_choices(devices, chosen);
+    let at = choices
+        .iter()
+        .position(|choice| *choice == chosen)
+        .unwrap_or(0);
+    let count = choices.len();
+    let next = if back {
+        (at + count - 1) % count
+    } else {
+        (at + 1) % count
+    };
+    choices[next].to_owned()
+}
+
+/// The device button's label: "Device: " and the chosen device's name, or "System Default" when
+/// none is chosen, and " (unavailable)" after a chosen device that is not the one playing. A name
+/// too long for `width` pixels is cut with "..." the way vanilla cuts a resource pack's name, the
+/// rest of the label kept whole. Also whether the name was cut.
+#[must_use]
+pub fn device_label(
+    font: &FontRenderer,
+    chosen: &str,
+    unavailable: bool,
+    width: i32,
+) -> (String, bool) {
+    if chosen.is_empty() {
+        return (format!("{DEVICE_PREFIX}{SYSTEM_DEFAULT}"), false);
+    }
+    let marker = if unavailable { UNAVAILABLE } else { "" };
+    let whole = format!("{DEVICE_PREFIX}{chosen}{marker}");
+    if font.string_width(&whole) <= width {
+        return (whole, false);
+    }
+    let room = width - font.string_width_of_parts(&[DEVICE_PREFIX, ELLIPSIS, marker]);
+    let cut = font.trim_to_width(chosen, room.max(0));
+    (format!("{DEVICE_PREFIX}{cut}{ELLIPSIS}{marker}"), true)
+}
+
+/// The device button's tooltip: what System Default does; for a chosen device, its whole name
+/// when the label had to cut it, and what "unavailable" means.
+fn device_tooltip(chosen: &str, unavailable: bool, cut: bool) -> Vec<String> {
+    if chosen.is_empty() {
+        return vec![
+            "Plays on the device your system's sound settings use,".to_owned(),
+            "and follows them when they change.".to_owned(),
+        ];
+    }
+    let mut lines = Vec::new();
+    if cut {
+        lines.push(chosen.to_owned());
+    }
+    if unavailable {
+        lines.push("Not connected, or another program holds it:".to_owned());
+        lines.push("the system's default device plays until it is back.".to_owned());
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -544,5 +723,214 @@ mod tests {
         );
         s.slider_key(crate::widget::keys::LEFT, true, &mut settings, &l);
         assert_eq!(settings.sound_level("master"), 0.9);
+    }
+
+    // ---- Aero: the output device button. Made-up device names. ----------------------------
+
+    const SPEAKERS: &str = "Speakers (Example Audio)";
+    const HEADPHONES: &str = "Headphones (Example USB Headset)";
+    /// Longer than the button at any font: a monitor's name with its driver's, and then some.
+    const LONG_NAME: &str =
+        "Digital Output (Example Display Audio Driver for Monitors with Very Long Model Names 4000)";
+
+    fn devices(names: &[&str]) -> Option<Arc<[String]>> {
+        Some(names.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    /// Every GUI size (Small, Normal, Large, Extra Large) in full screen at 1920x1080 and
+    /// 2560x1440 and in smaller windows: the device button is the full-width row right under the
+    /// volumes (vanilla's slot grid, row 5), clear of every volume and of Done, inside the
+    /// screen; the volumes and Done stay exactly where vanilla 1.8.9 puts them.
+    #[test]
+    fn the_device_button_sits_under_the_volumes_at_every_gui_size() {
+        let l = Language::new("en_US");
+        let settings = GameSettings::default();
+        let screens = [
+            (1920, 1080, 1080),
+            (2560, 1440, 1440),
+            (1280, 720, 1080),
+            (854, 480, 1080),
+            (640, 480, 1080),
+        ];
+        for (width, height, monitor) in screens {
+            for gui_scale in [1, 2, 3, 0] {
+                let resolution =
+                    ScaledResolution::on_monitor(width, height, gui_scale, false, monitor);
+                let ctx = ScreenCtx::new(resolution, 0.0);
+                let (w, h) = (ctx.width, ctx.height);
+                let at = format!("{width}x{height}, guiScale {gui_scale}: {w}x{h}");
+                let mut s = SoundOptionsScreen::new(false);
+                s.init(&ctx, &settings, &l);
+
+                let device = s.device.rect;
+                assert_eq!(
+                    (device.x, device.y, device.width, device.height),
+                    (w / 2 - 155, h / 6 - 12 + 24 * 5, 310, 20),
+                    "{at}"
+                );
+                assert!(device.x >= 0 && device.right() <= w, "{at}: inside, across");
+                assert!(device.bottom() <= h, "{at}: inside, down");
+                // Vanilla's own places, untouched.
+                assert_eq!(s.sliders[0].1.button.rect.y, h / 6 - 12, "{at}");
+                let last = s.sliders.last().unwrap().1.button.rect;
+                assert_eq!(last.y, h / 6 - 12 + 24 * 4, "{at}");
+                assert_eq!(
+                    (s.done.rect.x, s.done.rect.y),
+                    (w / 2 - 100, h / 6 + 168),
+                    "{at}"
+                );
+                // Clear of every volume and of Done.
+                assert!(device.y >= last.bottom() + 4, "{at}: under the volumes");
+                assert!(device.bottom() + 4 <= s.done.rect.y, "{at}: over Done");
+            }
+        }
+    }
+
+    /// The label always fits its button: a long name is cut with "..." (vanilla's resource pack
+    /// list does it so) and " (unavailable)" stays whole; a name that fits is not touched.
+    #[test]
+    fn the_device_label_fits_its_button_and_keeps_the_unavailable_marker() {
+        let width = 310 - 2 * LABEL_MARGIN;
+        for font in [
+            crate::widget::test_support::uniform_font(),
+            crate::widget::test_support::ragged_font(),
+        ] {
+            assert_eq!(
+                device_label(&font, "", false, width),
+                ("Device: System Default".to_owned(), false)
+            );
+            assert_eq!(
+                device_label(&font, SPEAKERS, false, width),
+                (format!("Device: {SPEAKERS}"), false)
+            );
+            assert_eq!(
+                device_label(&font, SPEAKERS, true, width),
+                (format!("Device: {SPEAKERS} (unavailable)"), false)
+            );
+            for unavailable in [false, true] {
+                let (label, cut) = device_label(&font, LONG_NAME, unavailable, width);
+                assert!(cut, "{label}");
+                assert!(font.string_width(&label) <= width, "{label}");
+                assert!(label.starts_with("Device: Digital Output"), "{label}");
+                let end = if unavailable {
+                    "... (unavailable)"
+                } else {
+                    "..."
+                };
+                assert!(label.ends_with(end), "{label}");
+                // As much of the name as fits: one more character would not.
+                let kept = label.len() - "Device: ".len() - end.len();
+                let longer = format!("Device: {}{end}", &LONG_NAME[..kept + 1]);
+                assert!(font.string_width(&longer) > width, "{label}");
+            }
+        }
+    }
+
+    /// One click chooses the next device: System Default, then each listed device, then round
+    /// again; Shift steps back. A chosen device that is not listed (unplugged) stays in reach
+    /// right after System Default until another is chosen. Each choice is set in the settings
+    /// and reported, then saved; the button clicks like any button.
+    #[test]
+    fn clicks_step_through_system_default_and_every_device_and_shift_steps_back() {
+        let l = Language::new("en_US");
+        let mut settings = GameSettings::default();
+        let mut s = SoundOptionsScreen::new(false);
+        s.set_output_devices(devices(&[SPEAKERS, HEADPHONES]), false);
+        s.init(&ctx(), &settings, &l);
+        let rect = s.device.rect;
+        let click = |s: &mut SoundOptionsScreen, settings: &mut GameSettings, shift| {
+            let (action, clicked) = crate::widget::capture_button_press(|| {
+                s.mouse_clicked_with_shift(rect.x + 5, rect.y + 5, 0, shift, settings, &l)
+            });
+            assert_eq!(action, Action::None);
+            assert!(clicked, "an ordinary button's press sound");
+            let events = s.take_events();
+            assert_eq!(
+                events,
+                [
+                    SoundOptionsEvent::ChooseDevice {
+                        device: settings.sound_device.clone()
+                    },
+                    SoundOptionsEvent::SaveSettings,
+                ]
+            );
+            settings.sound_device.clone()
+        };
+        assert_eq!(click(&mut s, &mut settings, false), SPEAKERS);
+        assert_eq!(click(&mut s, &mut settings, false), HEADPHONES);
+        assert_eq!(
+            click(&mut s, &mut settings, false),
+            "",
+            "round to System Default"
+        );
+        assert_eq!(
+            click(&mut s, &mut settings, true),
+            HEADPHONES,
+            "Shift: back"
+        );
+        assert_eq!(click(&mut s, &mut settings, true), SPEAKERS);
+
+        // The headphones are chosen but unplugged: listed after System Default while chosen.
+        settings.sound_device = HEADPHONES.to_owned();
+        s.set_output_devices(devices(&[SPEAKERS]), true);
+        s.init(&ctx(), &settings, &l);
+        assert_eq!(click(&mut s, &mut settings, false), SPEAKERS);
+        assert_eq!(click(&mut s, &mut settings, true), "", "gone from the list");
+        assert_eq!(click(&mut s, &mut settings, true), SPEAKERS);
+
+        // No list yet: System Default and the chosen device.
+        settings.sound_device = HEADPHONES.to_owned();
+        s.set_output_devices(None, false);
+        s.init(&ctx(), &settings, &l);
+        assert_eq!(click(&mut s, &mut settings, false), "");
+        assert_eq!(
+            click(&mut s, &mut settings, false),
+            "",
+            "nothing else to choose"
+        );
+
+        // Another button leaves the device alone.
+        settings.sound_device = SPEAKERS.to_owned();
+        let volume = s.sliders[1].1.button.rect;
+        s.mouse_clicked_with_shift(volume.x + 5, volume.y + 5, 0, true, &mut settings, &l);
+        assert_eq!(settings.sound_device, SPEAKERS);
+        assert!(!s
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, SoundOptionsEvent::ChooseDevice { .. })));
+    }
+
+    /// Drawn, the button shows its label; hovered, its tooltip: the whole name of a cut one and
+    /// what "unavailable" means; for System Default, what it does.
+    #[test]
+    fn the_device_button_draws_its_label_and_explains_itself() {
+        let l = Language::new("en_US");
+        let mut font = crate::widget::test_support::uniform_font();
+        let mut settings = GameSettings {
+            sound_device: LONG_NAME.to_owned(),
+            ..GameSettings::default()
+        };
+        let mut s = SoundOptionsScreen::new(false);
+        s.set_output_devices(devices(&[SPEAKERS]), true);
+        s.init(&ctx(), &settings, &l);
+        let rect = s.device.rect;
+        let mut d = DrawList::new();
+        s.draw(&mut d, &mut font, &ctx(), (rect.x + 5, rect.y + 5), &l);
+        assert!(s.device.is_mouse_over());
+        assert!(
+            s.device.text.ends_with("... (unavailable)"),
+            "{}",
+            s.device.text
+        );
+        assert_eq!(s.device_tooltip[0], LONG_NAME);
+        assert_eq!(s.device_tooltip.len(), 3);
+
+        settings.sound_device.clear();
+        s.set_output_devices(devices(&[SPEAKERS]), false);
+        s.init(&ctx(), &settings, &l);
+        s.draw(&mut d, &mut font, &ctx(), (0, 0), &l);
+        assert_eq!(s.device.text, "Device: System Default");
+        assert!(!s.device.is_mouse_over());
+        assert_eq!(s.device_tooltip.len(), 2);
     }
 }

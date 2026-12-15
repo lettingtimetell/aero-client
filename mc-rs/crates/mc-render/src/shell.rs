@@ -1394,6 +1394,13 @@ impl<A: ShellApp> Runner<'_, A> {
         // While a video export renders offscreen, frames come from (and stay
         // in) the offscreen target; the present thread is left idle.
         let offscreen = state.gpu.render_override().is_some();
+        // While the GPU sets the frame rate, the image path (see `GPU_BOUND_IMAGE_PATH_ENV`).
+        let refresh_wait = present_mode_waits_for_refresh(state.gpu.config.present_mode);
+        let gpu_bound = !offscreen
+            && self
+                .present_thread
+                .as_mut()
+                .is_some_and(|thread| thread.gpu_bound_frame(refresh_wait));
         // Record this frame now, into the decoupled target, and wait for its
         // image afterwards (see `W18_OB_DECOUPLE_ENV`). Not with GPU timestamps, whose frames are
         // submitted on this thread as soon as they are recorded.
@@ -1409,6 +1416,7 @@ impl<A: ShellApp> Runner<'_, A> {
                 .usage
                 .contains(wgpu::TextureUsages::COPY_DST)
             && !crate::context::gpu_timing_requested()
+            && !gpu_bound
         {
             let target = match self.decouple_target.take() {
                 Some(target) if target.matches(&state.gpu) => target,
@@ -1425,9 +1433,10 @@ impl<A: ShellApp> Runner<'_, A> {
             }
             self.decouple_target = Some(target);
             trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::Render);
-        } else if !crate::w18_ob_ab::off(crate::w18_ob_ab::DECOUPLE) {
+        } else if !crate::w18_ob_ab::off(crate::w18_ob_ab::DECOUPLE) && !gpu_bound {
             // The path is off: nothing keeps the target alive. (The measurement aid's off
-            // frames keep it, so its on frames do not rebuild it.)
+            // frames keep it, and so do GPU-bound frames, so the frames after them do not
+            // rebuild it.)
             self.decouple_target = None;
         }
         // Hand the recorded frame to the present thread now, without waiting
@@ -3108,7 +3117,8 @@ fn pipelined_pace_requested() -> bool {
 /// format) before the main thread waits for the image, and the image only receives one copy of
 /// it, appended to the same command encoder. Recording overlaps the present thread's work on the
 /// previous frame. Every pass writes the same bytes into the same format, and the copy is exact,
-/// so the image is byte-for-byte what it was.
+/// so the image is byte-for-byte what it was. While the GPU sets the frame rate, frames are
+/// recorded straight into their image instead ([`GPU_BOUND_IMAGE_PATH_ENV`]).
 pub const W18_OB_DECOUPLE_ENV: &str = "MC_W18_OB_DECOUPLE";
 
 /// Whether pipelined frames are recorded before their image exists: the
@@ -3178,6 +3188,128 @@ pub const W19_O1_HANDOFF_QUEUE_ENV: &str = "MC_W19_O1_HANDOFF_QUEUE";
 
 fn handoff_queue_requested() -> bool {
     std::env::var_os(W19_O1_HANDOFF_QUEUE_ENV).is_none_or(|value| value != "0")
+}
+
+/// Set to `0` to keep recording pipelined frames into [`DecoupleTarget`] while the GPU sets the
+/// frame rate, as before. Read once.
+///
+/// The decoupled recording ([`W18_OB_DECOUPLE_ENV`]) lets the main thread record a frame while
+/// the present thread still works on the one before, which is what counts while the CPU sets the
+/// frame rate. While the GPU does, the main thread waits for the GPU either way, and the copy of
+/// each recorded frame into its swap-chain image is GPU work of its own (a read and a write of
+/// the whole frame), which a slow GPU pays for in frame time. So while the present thread spends
+/// most of each frame blocked in the swap chain's present and acquire calls ([`GpuBoundGate`])
+/// and the swap chain does not wait for the refresh (whose waits look the same), frames are
+/// recorded straight into their swap-chain image (the image path), without the copy. The image
+/// holds the same bytes either way.
+pub const GPU_BOUND_IMAGE_PATH_ENV: &str = "MC_W14_SPIN_GPU_BOUND";
+
+/// Whether a GPU-bound present thread may switch pipelined frames to the image path: the
+/// decoupled recording is on ([`decouple_requested`]) and [`GPU_BOUND_IMAGE_PATH_ENV`] is not
+/// `0`. Read once.
+fn gpu_bound_image_path_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        decouple_requested()
+            && std::env::var_os(GPU_BOUND_IMAGE_PATH_ENV).is_none_or(|value| value != "0")
+    })
+}
+
+/// Whether `mode` waits for the display's refresh: the present thread's waits then say nothing
+/// about the GPU.
+fn present_mode_waits_for_refresh(mode: wgpu::PresentMode) -> bool {
+    matches!(
+        mode,
+        wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed | wgpu::PresentMode::AutoVsync
+    )
+}
+
+/// Whether the GPU sets the frame rate ([`GPU_BOUND_IMAGE_PATH_ENV`]), judged from the time the
+/// present thread spends blocked in the swap chain's present and acquire calls per presented
+/// frame, as a running mean ([`PresentThread::fold`]). It turns on once that mean has stayed
+/// above [`Self::ENTER`] for [`Self::FRAMES`] frames in a row, and off once it has stayed below
+/// [`Self::LEAVE`] as long, so a load near either line does not switch paths back and forth.
+#[derive(Debug, Default)]
+struct GpuBoundGate {
+    /// The running mean, in seconds.
+    mean: Option<f64>,
+    /// Frames in a row past the line that would switch the state.
+    run: u32,
+    on: bool,
+    /// Switches so far.
+    switches: u32,
+}
+
+impl GpuBoundGate {
+    /// Twice [`PresentThread::PACE_LIMIT`]. While the GPU keeps up, a present and an acquire
+    /// take tens of microseconds.
+    const ENTER: f64 = 1.0e-3;
+    /// [`PresentThread::PACE_LIMIT`].
+    const LEAVE: f64 = 0.5e-3;
+    const FRAMES: u32 = 60;
+    /// Switches that are logged; later ones are only counted.
+    const LOGGED: u32 = 16;
+
+    /// Fold in one presented frame's blocked time. Returns the new state when it changes.
+    fn observe(&mut self, blocked: Duration) -> Option<bool> {
+        PresentThread::fold(&mut self.mean, blocked);
+        let mean = self.mean.unwrap_or_default();
+        let past = if self.on {
+            mean < Self::LEAVE
+        } else {
+            mean > Self::ENTER
+        };
+        if !past {
+            self.run = 0;
+            return None;
+        }
+        self.run += 1;
+        if self.run < Self::FRAMES {
+            return None;
+        }
+        self.run = 0;
+        self.on = !self.on;
+        self.switches = self.switches.saturating_add(1);
+        log_gpu_bound_switch(self, "blocked time");
+        Some(self.on)
+    }
+
+    /// Start over, not GPU-bound and with no samples (the swap chain waits for the refresh).
+    fn reset(&mut self) {
+        self.mean = None;
+        self.run = 0;
+        if std::mem::take(&mut self.on) {
+            self.switches = self.switches.saturating_add(1);
+            log_gpu_bound_switch(self, "vsync");
+        }
+    }
+}
+
+/// Log a switch of [`GpuBoundGate`], the first [`GpuBoundGate::LOGGED`] times.
+fn log_gpu_bound_switch(gate: &GpuBoundGate, cause: &str) {
+    if gate.switches > GpuBoundGate::LOGGED {
+        return;
+    }
+    let blocked_ms = gate.mean.unwrap_or_default() * 1e3;
+    let switches = gate.switches;
+    if gate.on {
+        tracing::info!(
+            blocked_ms,
+            switches,
+            cause,
+            "present path: GPU-bound, frames are recorded straight into their swap-chain images"
+        );
+    } else {
+        tracing::info!(
+            blocked_ms,
+            switches,
+            cause,
+            "present path: not GPU-bound, frames are recorded into the decoupled target"
+        );
+    }
+    if switches == GpuBoundGate::LOGGED {
+        tracing::info!("present path: later switches are not logged");
+    }
 }
 
 /// The work a hand-off brings the present thread.
@@ -3367,6 +3499,9 @@ struct Answer {
     presented: Option<Duration>,
     /// How long the thread worked on this command (submit, present, acquire).
     busy: Duration,
+    /// How much of `busy` the thread spent blocked in the swap chain's present and acquire calls
+    /// ([`GpuBoundGate`]).
+    blocked: Duration,
     /// When it answered.
     answered: Instant,
     /// For a hand-off: when the thread was free minus when the frame was
@@ -3426,6 +3561,10 @@ struct PresentThread {
     /// image after reading input, shrinks while the thread sits idle waiting for the frame.
     pace_correction: f64,
     pacing: bool,
+    /// [`GPU_BOUND_IMAGE_PATH_ENV`] (`None`: off, or no decoupled recording).
+    gpu_bound: Option<GpuBoundGate>,
+    /// The swap chain waits for the refresh, as of the last [`Self::gpu_bound_frame`].
+    refresh_wait: bool,
 }
 
 impl PresentThread {
@@ -3452,13 +3591,17 @@ impl PresentThread {
                     }
                 }
                 let _abandon = AbandonOnExit(Arc::clone(&pipe));
-                let acquire = || match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Acquired::Frame(tex),
-                    wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                        Acquired::Reconfigure
-                    }
-                    _ => Acquired::Unavailable,
+                let acquire = |blocked: &mut Duration| {
+                    let asked = Instant::now();
+                    let next = match surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(tex)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Acquired::Frame(tex),
+                        wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Lost => Acquired::Reconfigure,
+                        _ => Acquired::Unavailable,
+                    };
+                    *blocked += asked.elapsed();
+                    next
                 };
                 // The image kept after a hand-off, and when this thread last
                 // answered (a hand-off's queue error is measured from it).
@@ -3469,13 +3612,14 @@ impl PresentThread {
                     let mut presented = None;
                     let mut queue_error = None;
                     let mut skipped = false;
+                    let mut blocked = Duration::ZERO;
                     let next = match command {
                         // An image kept after a hand-off is the next image.
                         PresentCmd::Acquire => match held.take() {
                             Some(texture) => Acquired::Frame(texture),
                             None => {
                                 mc_core::profile_scope!("present_thread.acquire");
-                                acquire()
+                                acquire(&mut blocked)
                             }
                         },
                         PresentCmd::Present {
@@ -3490,11 +3634,13 @@ impl PresentThread {
                             {
                                 mc_core::profile_scope!("present_thread.present");
                                 window.pre_present_notify();
+                                let presenting = Instant::now();
                                 queue.present(texture);
+                                blocked += presenting.elapsed();
                                 presented = Some(started.elapsed());
                             }
                             mc_core::profile_scope!("present_thread.acquire");
-                            acquire()
+                            acquire(&mut blocked)
                         }
                         PresentCmd::Handoff {
                             frame,
@@ -3508,7 +3654,7 @@ impl PresentThread {
                                 Some(texture) => Acquired::Frame(texture),
                                 None => {
                                     mc_core::profile_scope!("present_thread.acquire");
-                                    acquire()
+                                    acquire(&mut blocked)
                                 }
                             };
                             match image {
@@ -3543,12 +3689,14 @@ impl PresentThread {
                                     {
                                         mc_core::profile_scope!("present_thread.present");
                                         window.pre_present_notify();
+                                        let presenting = Instant::now();
                                         queue.present(texture);
+                                        blocked += presenting.elapsed();
                                         presented = Some(started.elapsed());
                                     }
                                     let next = {
                                         mc_core::profile_scope!("present_thread.acquire");
-                                        acquire()
+                                        acquire(&mut blocked)
                                     };
                                     match next {
                                         Acquired::Frame(texture) => {
@@ -3591,6 +3739,7 @@ impl PresentThread {
                         next,
                         presented,
                         busy: answered - began,
+                        blocked,
                         answered,
                         queue_error,
                         skipped,
@@ -3618,6 +3767,8 @@ impl PresentThread {
             lead_mean: None,
             pace_correction: 0.0,
             pacing: pipelined_pace_requested(),
+            gpu_bound: gpu_bound_image_path_requested().then(GpuBoundGate::default),
+            refresh_wait: false,
         })
     }
 
@@ -3685,6 +3836,29 @@ impl PresentThread {
         });
     }
 
+    /// Fold one presented frame's blocked time into [`Self::gpu_bound`] (not while the swap
+    /// chain waits for the refresh).
+    fn observe_blocked(&mut self, blocked: Duration) {
+        if let (Some(gate), false) = (self.gpu_bound.as_mut(), self.refresh_wait) {
+            gate.observe(blocked);
+        }
+    }
+
+    /// Whether this frame takes the image path because the GPU sets the frame rate
+    /// ([`GPU_BOUND_IMAGE_PATH_ENV`]). With `refresh_wait` (the swap chain waits for the refresh,
+    /// whose waits look the same) never, and the state starts over.
+    fn gpu_bound_frame(&mut self, refresh_wait: bool) -> bool {
+        self.refresh_wait = refresh_wait;
+        let Some(gate) = self.gpu_bound.as_mut() else {
+            return false;
+        };
+        if refresh_wait {
+            gate.reset();
+            return false;
+        }
+        gate.on
+    }
+
     /// How long the main thread waits for the thread's answer before skipping the frame and
     /// returning to the event loop. A present can need the window thread to pump a message
     /// (DXGI and some Vulkan drivers send window messages); blocking here forever would
@@ -3731,12 +3905,14 @@ impl PresentThread {
             next: answer,
             presented,
             busy,
+            blocked,
             answered,
             ..
         } = answer;
         if let Some(latency) = presented {
             input_to_present.record(latency);
             Self::fold(&mut self.busy_mean, busy);
+            self.observe_blocked(blocked);
             if self.pacing {
                 // Positive: this frame read input, then waited for its image (start later).
                 // Negative: the image waited for this frame (start earlier).
@@ -3802,6 +3978,7 @@ impl PresentThread {
         if let Some(latency) = answer.presented {
             input_to_present.record(latency);
             Self::fold(&mut self.busy_mean, answer.busy);
+            self.observe_blocked(answer.blocked);
         }
         if let (true, Some(error)) = (self.pacing, answer.queue_error) {
             // As in `take_frame`: positive, the frame waited behind the one before (start later);
@@ -3888,6 +4065,7 @@ impl PresentThread {
             if let Some(latency) = answer.presented {
                 input_to_present.record(latency);
                 Self::fold(&mut self.busy_mean, answer.busy);
+                self.observe_blocked(answer.blocked);
                 if self.pacing {
                     let error = seconds_between(answer.answered, asked);
                     let step = (error - Self::PACE_TARGET_WAIT.as_secs_f64()).clamp(-50e-6, 50e-6);
@@ -5887,6 +6065,7 @@ mod tests {
                     next: answer(&command),
                     presented: None,
                     busy: Duration::ZERO,
+                    blocked: Duration::ZERO,
                     answered: Instant::now(),
                     queue_error: None,
                     skipped: false,
@@ -5914,6 +6093,100 @@ mod tests {
             lead_mean: None,
             pace_correction: 0.0,
             pacing: false,
+            gpu_bound: None,
+            refresh_wait: false,
+        }
+    }
+
+    /// The GPU-bound gate switches only after a full run of frames past its line, holds between
+    /// the two lines, and a run broken by one frame starts over.
+    #[test]
+    fn gpu_bound_gate_switches_after_a_full_run_past_each_line() {
+        let ms = |value: f64| Duration::from_secs_f64(value * 1e-3);
+        let mut gate = GpuBoundGate::default();
+        // A GPU that keeps up, then a load between the lines: off.
+        for blocked in [0.05, 0.8] {
+            for _ in 0..1000 {
+                assert_eq!(gate.observe(ms(blocked)), None);
+            }
+        }
+        assert!(!gate.on);
+        // GPU-bound: on, after at least a run of FRAMES frames.
+        let frames = (1..=1000u32)
+            .find(|_| gate.observe(ms(2.0)).is_some())
+            .expect("switches on");
+        assert!(gate.on);
+        assert!(frames >= GpuBoundGate::FRAMES, "{frames}");
+        // Between the lines, and one fast frame in a slow run: stays on.
+        for (blocked, frames) in [(0.8, 1000), (2.0, 1000), (0.0, 1), (2.0, 1000)] {
+            for _ in 0..frames {
+                assert_eq!(gate.observe(ms(blocked)), None);
+            }
+        }
+        assert!(gate.on);
+        // Off only after a full run below LEAVE: a run broken by one slow frame starts over.
+        let mut broken = false;
+        let mut frames = 0u32;
+        let switched = loop {
+            frames += 1;
+            assert!(frames < 2000, "never switched off");
+            let blocked = if !broken && gate.run == GpuBoundGate::FRAMES - 1 {
+                broken = true;
+                ms(20.0)
+            } else {
+                Duration::ZERO
+            };
+            if let Some(on) = gate.observe(blocked) {
+                break on;
+            }
+        };
+        assert!(broken && !switched && !gate.on);
+        assert!(frames > 2 * GpuBoundGate::FRAMES, "{frames}");
+        assert_eq!(gate.switches, 2);
+    }
+
+    /// Frames take the image path only with the gate on, never while the swap chain waits for the
+    /// refresh (whose waits are not counted, and which starts the gate over).
+    #[test]
+    fn gpu_bound_frames_need_the_gate_and_no_refresh_wait() {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut thread = fake_present_thread(|_| Acquired::Unavailable, sent);
+        let slow = Duration::from_millis(3);
+        // The switch off: no gate.
+        for _ in 0..200 {
+            thread.observe_blocked(slow);
+        }
+        assert!(!thread.gpu_bound_frame(false));
+        thread.gpu_bound = Some(GpuBoundGate::default());
+        assert!(!thread.gpu_bound_frame(true));
+        for _ in 0..200 {
+            thread.observe_blocked(slow);
+        }
+        assert!(
+            !thread.gpu_bound_frame(false),
+            "refresh waits are not counted"
+        );
+        for _ in 0..200 {
+            thread.observe_blocked(slow);
+        }
+        assert!(thread.gpu_bound_frame(false));
+        assert!(!thread.gpu_bound_frame(true));
+        assert!(!thread.gpu_bound_frame(false), "the gate started over");
+        assert_eq!(thread.gpu_bound.as_ref().map(|gate| gate.switches), Some(2));
+    }
+
+    #[test]
+    fn only_vsync_modes_wait_for_the_refresh() {
+        use wgpu::PresentMode as M;
+        for (mode, waits) in [
+            (M::Fifo, true),
+            (M::FifoRelaxed, true),
+            (M::AutoVsync, true),
+            (M::Immediate, false),
+            (M::Mailbox, false),
+            (M::AutoNoVsync, false),
+        ] {
+            assert_eq!(present_mode_waits_for_refresh(mode), waits, "{mode:?}");
         }
     }
 

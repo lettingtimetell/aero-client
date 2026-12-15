@@ -13,7 +13,8 @@
 //! * FXAA smooths a geometric edge; with "Texture edges" off it leaves texture detail on a flat
 //!   surface byte-identical.
 //! * The motion target: zero for a still camera (even jittered), the projected angle for a turn,
-//!   and an entity box's own motion only on the entity's pixels.
+//!   and an entity box's own motion only on the entity's pixels. With the blur off it holds `rg`
+//!   alone, and TAA draws byte-identical frames from it.
 //! * The per-pixel blur smears a turning view and leaves a still one untouched.
 //! * `gpu_cost_at_1080p` (ignored): per-mode GPU time at 1920x1080 with `MC_GPU_TIMING=1`.
 
@@ -431,13 +432,17 @@ fn f16(bits: u16) -> f32 {
     }
 }
 
-/// The motion target, as `[r, g, b, a]` per pixel.
+/// The motion target, as `[r, g, b, a]` per pixel (`b` and `a` are 0 when it holds `rg` alone).
 fn read_velocity(gpu: &Gpu, velocity: &Handle<VelocityPhase>) -> Vec<[f32; 4]> {
     let output = velocity.with(|p| p.output());
     let frame = output.get();
     let texture = &frame.as_ref().expect("the velocity pass ran").texture;
-    let row = W * 8;
-    assert_eq!(row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+    let texel = match texture.format() {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        wgpu::TextureFormat::Rg16Float => 4,
+        other => panic!("unexpected motion target format {other:?}"),
+    };
+    let row = (W * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("x9 velocity readback"),
         size: u64::from(row * H),
@@ -479,12 +484,23 @@ fn read_velocity(gpu: &Gpu, velocity: &Handle<VelocityPhase>) -> Vec<[f32; 4]> {
     rx.recv().expect("map callback").expect("map");
     let bytes = staging.get_mapped_range(..).expect("mapped").to_vec();
     bytes
-        .chunks_exact(8)
+        .chunks_exact(row as usize)
+        .flat_map(|line| line[..(W * texel) as usize].chunks_exact(texel as usize))
         .map(|t| {
-            let h = |i: usize| f16(u16::from_le_bytes([t[i], t[i + 1]]));
+            let h = |i: usize| {
+                t.get(i..i + 2)
+                    .map_or(0.0, |b| f16(u16::from_le_bytes([b[0], b[1]])))
+            };
             [h(0), h(2), h(4), h(6)]
         })
         .collect()
+}
+
+/// The motion target's format, once the velocity pass has run.
+fn velocity_format(velocity: &Handle<VelocityPhase>) -> Option<wgpu::TextureFormat> {
+    let output = velocity.with(|p| p.output());
+    let frame = output.get();
+    frame.as_ref().map(|f| f.texture.format())
 }
 
 // ---------------------------------------------------------------------------------- tests
@@ -800,6 +816,105 @@ fn the_motion_target_measures_camera_and_object_motion() {
         [off[0], off[1]],
         [0.0, 0.0],
         "the background got the entity's motion"
+    );
+}
+
+/// While the per-pixel blur is off the motion target holds `rg` alone (`Rg16Float`, half the
+/// bytes). TAA reads the same motion from it, so every frame is byte-identical to the frames
+/// drawn with the four-channel target, through a turning camera, a moving entity and both
+/// resolve paths (no sharpening, then sharpening); and turning the blur on swaps the format
+/// without restarting the motion.
+#[test]
+fn an_rg_only_motion_target_draws_the_same_taa_frames() {
+    let Some(mut gpu) = headless(W, H) else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.adapter_info().name);
+    let entity = ObjectMotion {
+        min: Vec3::new(-10.0, -10.0, 4.5),
+        max: Vec3::new(0.0, 0.0, 5.5),
+        frame_delta: Vec3::new(2.0, 0.0, 0.0) / 240.0,
+        velocity: Vec3::new(2.0, 0.0, 0.0),
+    };
+    let setup = |gpu: &Gpu, rg_only: bool| {
+        let x9 = X9::new(gpu);
+        let phases = list(vec![edge_scene(gpu), late_triangle(gpu)], Some(&x9));
+        x9.in_world(true);
+        x9.aa.with(|p| p.set_mode(AaMode::Taa));
+        x9.velocity.with(|p| {
+            p.set_rg_only(rg_only);
+            p.set_consumers(VelocityConsumers {
+                taa: true,
+                ..VelocityConsumers::default()
+            });
+        });
+        (x9, phases)
+    };
+    let (four, mut four_phases) = setup(&gpu, false);
+    let (two, mut two_phases) = setup(&gpu, true);
+    let frames = 48;
+    for i in 0..frames {
+        if i == frames / 2 {
+            for x9 in [&four, &two] {
+                x9.aa.with(|p| p.set_sharpness(0.65));
+            }
+        }
+        let objects: &[ObjectMotion] = if i % 3 == 0 {
+            &[]
+        } else {
+            std::slice::from_ref(&entity)
+        };
+        for x9 in [&four, &two] {
+            x9.velocity.with(|p| p.set_objects(objects));
+        }
+        let mut cam = camera(10.0 + 0.15 * i as f32);
+        cam.jitter = four.aa.with(|p| p.next_jitter(W, H));
+        assert_eq!(cam.jitter, two.aa.with(|p| p.next_jitter(W, H)));
+        let a = frame(&mut gpu, &mut four_phases, &cam);
+        let b = frame(&mut gpu, &mut two_phases, &cam);
+        let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(differing, 0, "frame {i}: {differing} bytes differ");
+        if i % 8 == 7 {
+            let (wide, narrow) = (
+                read_velocity(&gpu, &four.velocity),
+                read_velocity(&gpu, &two.velocity),
+            );
+            assert!(
+                wide.iter().zip(&narrow).all(|(p, q)| {
+                    p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits()
+                }),
+                "frame {i}: the two targets hold different motion"
+            );
+        }
+    }
+    assert_eq!(
+        velocity_format(&four.velocity),
+        Some(wgpu::TextureFormat::Rgba16Float)
+    );
+    assert_eq!(
+        velocity_format(&two.velocity),
+        Some(wgpu::TextureFormat::Rg16Float)
+    );
+
+    // The blur on: `ba` is back, and the motion carries on from the previous frame.
+    two.velocity.with(|p| {
+        p.set_consumers(VelocityConsumers {
+            taa: true,
+            blur: true,
+            blur_objects: true,
+        });
+    });
+    let mut cam = camera(10.0 + 0.15 * frames as f32);
+    cam.jitter = two.aa.with(|p| p.next_jitter(W, H));
+    draw(&mut gpu, &mut two_phases, &cam);
+    assert_eq!(
+        velocity_format(&two.velocity),
+        Some(wgpu::TextureFormat::Rgba16Float)
+    );
+    let output = two.velocity.with(|p| p.output());
+    assert!(
+        output.get().as_ref().is_some_and(|f| f.has_previous),
+        "changing the target's format restarted the motion"
     );
 }
 

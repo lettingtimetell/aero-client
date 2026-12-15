@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dialog::{Answer, Buttons, Icon};
 use crate::dns::SrvRecord;
+use crate::stdio::{Stream, Target};
 
 /// A registry key handle (`HKEY`).
 type Hkey = isize;
@@ -75,6 +76,12 @@ windows::core::link!("advapi32.dll" "system" fn RegSetValueExW(
 windows::core::link!("advapi32.dll" "system" fn RegCloseKey(hkey: isize) -> u32);
 windows::core::link!("kernel32.dll" "system" fn SetStdHandle(
     nstdhandle: u32, hhandle: *mut c_void) -> i32);
+windows::core::link!("kernel32.dll" "system" fn GetStdHandle(nstdhandle: u32) -> *mut c_void);
+windows::core::link!("kernel32.dll" "system" fn GetFileType(hfile: *mut c_void) -> u32);
+windows::core::link!("kernel32.dll" "system" fn GetFileInformationByHandle(
+    hfile: *mut c_void, lpfileinformation: *mut ByHandleFileInformation) -> i32);
+windows::core::link!("kernel32.dll" "system" fn GetFinalPathNameByHandleW(
+    hfile: *mut c_void, lpszfilepath: *mut u16, cchfilepath: u32, dwflags: u32) -> u32);
 windows::core::link!("dnsapi.dll" "system" fn DnsQuery_W(
     pszname: *const u16, wtype: u16, options: u32, pextra: *mut c_void,
     ppqueryresults: *mut *mut c_void, preserved: *mut *mut c_void) -> i32);
@@ -368,6 +375,102 @@ pub(crate) fn set_std_handles(out: File, err: File) -> io::Result<()> {
     Ok(())
 }
 
+// `GetFileType`'s answers, and the flag a network redirector may add to one.
+const FILE_TYPE_DISK: u32 = 1;
+const FILE_TYPE_CHAR: u32 = 2;
+const FILE_TYPE_PIPE: u32 = 3;
+const FILE_TYPE_REMOTE: u32 = 0x8000;
+
+/// `BY_HANDLE_FILE_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    attributes: u32,
+    /// Creation, last access and last write time: three `FILETIME`s of two `u32`s each.
+    times: [u32; 6],
+    volume_serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+
+/// What standard output or error is now, next to `file` ([`crate::stdio::target`]).
+pub(crate) fn std_target(stream: Stream, file: &File) -> Target {
+    let which = match stream {
+        Stream::Output => STD_OUTPUT_HANDLE,
+        Stream::Error => STD_ERROR_HANDLE,
+    };
+    // SAFETY: no pointers; it returns the stored handle value, or INVALID_HANDLE_VALUE (-1).
+    let handle = unsafe { GetStdHandle(which) };
+    if handle.is_null() {
+        return Target::Unset;
+    }
+    if handle as isize == -1 {
+        return Target::Unknown;
+    }
+    // SAFETY: no pointers; a value that is not an open file makes it fail, nothing else.
+    let kind = unsafe { GetFileType(handle) } & !FILE_TYPE_REMOTE;
+    match kind {
+        FILE_TYPE_DISK => {}
+        FILE_TYPE_CHAR => return Target::Device,
+        FILE_TYPE_PIPE => return Target::Pipe,
+        // FILE_TYPE_UNKNOWN: an error (the value is not an open file: closed, or since reused
+        // for a thread, an event...), or with none, a type the system has no name for.
+        _ => {
+            return if io::Error::last_os_error().raw_os_error() == Some(0) {
+                Target::Unknown
+            } else {
+                Target::Closed
+            };
+        }
+    }
+    match (file_identity(handle), file_identity(file.as_raw_handle())) {
+        (Some(theirs), Some(ours)) if theirs == ours => Target::TheFile,
+        _ => Target::OtherFile(final_path(handle)),
+    }
+}
+
+/// The volume and the file's index on it: the same pair is the same file.
+fn file_identity(handle: *mut c_void) -> Option<(u32, u32, u32)> {
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `info` is a writable BY_HANDLE_FILE_INFORMATION for the call to fill; a handle that
+    // is not an open file makes it fail.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    Some((info.volume_serial, info.index_high, info.index_low))
+}
+
+/// The full path of the file open on `handle`, without the `\\?\` prefix.
+fn final_path(handle: *mut c_void) -> Option<PathBuf> {
+    let mut buffer = vec![0_u16; 512];
+    for _ in 0..2 {
+        let capacity = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `buffer` has room for `capacity` UTF-16 units, the most the call writes.
+        let length = unsafe { GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), capacity, 0) };
+        let length = usize::try_from(length).ok()?;
+        if length == 0 {
+            return None;
+        }
+        if length < buffer.len() {
+            let path = OsString::from_wide(&buffer[..length]);
+            let path = path.to_string_lossy();
+            let plain = match path.strip_prefix(r"\\?\UNC\") {
+                Some(share) => format!(r"\\{share}"),
+                None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+            };
+            return Some(PathBuf::from(plain));
+        }
+        // Too small: `length` is the room needed, the terminating zero included.
+        buffer.resize(length, 0);
+    }
+    None
+}
+
 /// Let the process `pid` bring its window to the front (this process may, having been started
 /// by the player).
 pub(crate) fn allow_set_foreground(pid: u32) -> bool {
@@ -440,4 +543,80 @@ pub(crate) fn srv_records(name: &str) -> io::Result<Vec<SrvRecord>> {
         record = header.next;
     }
     Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stdio::{redirect, target};
+    use std::io::Write as _;
+    use std::os::windows::io::FromRawHandle as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// In a child process (this test binary, run again for this one test): standard output as
+    /// the file it was sent to, another file, the `NUL` device, a handle closed under it (what a
+    /// C runtime closing its `stdout` does) and none at all. The child writes what it found to a
+    /// file of its own, which the parent reads: its standard streams are the thing under test.
+    #[test]
+    fn standard_output_is_told_apart_in_every_state() {
+        const CHILD_ENV: &str = "MC_SHELL_STD_TARGET_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = PathBuf::from(dir);
+            let mut found = File::create(dir.join("found.txt")).unwrap();
+            let mut note = |what: &str, target: Target| {
+                let target = match target {
+                    Target::OtherFile(Some(path)) => format!(
+                        "OtherFile({})",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    other => format!("{other:?}"),
+                };
+                writeln!(found, "{what}: {target}").unwrap();
+            };
+            let wait = Duration::from_secs(10);
+            let create = |name: &str| File::create(dir.join(name)).unwrap();
+            let out = create("out.log");
+            let ours = Arc::new(out.try_clone().unwrap());
+            redirect(out, create("err.log")).unwrap();
+            note("the file", target(Stream::Output, &ours, wait));
+            redirect(create("other.log"), create("err2.log")).unwrap();
+            note("another file", target(Stream::Output, &ours, wait));
+            redirect(File::create("NUL").unwrap(), create("err3.log")).unwrap();
+            note("the NUL device", target(Stream::Output, &ours, wait));
+            // SAFETY: the handle is the standard output stored just above, which nothing else in
+            // this process owns; closing it under the standard output is the point.
+            drop(unsafe { File::from_raw_handle(GetStdHandle(STD_OUTPUT_HANDLE)) });
+            note("closed", target(Stream::Output, &ours, wait));
+            // SAFETY: no pointers; storing no handle at all is allowed.
+            unsafe { SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut()) };
+            note("none", target(Stream::Output, &ours, wait));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sys::tests::standard_output_is_told_apart_in_every_state",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let found = std::fs::read_to_string(dir.path().join("found.txt")).unwrap_or_default();
+        assert!(status.success(), "{status}: {found}");
+        assert_eq!(
+            found.lines().collect::<Vec<_>>(),
+            [
+                "the file: TheFile",
+                "another file: OtherFile(other.log)",
+                "the NUL device: Device",
+                "closed: Closed",
+                "none: Unset",
+            ]
+        );
+    }
 }

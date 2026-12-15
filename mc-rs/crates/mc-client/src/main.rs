@@ -158,13 +158,19 @@ fn main() -> ExitCode {
     // marker makes the portable package's start (`mc_client::packaged`): what its PowerShell
     // launcher did around the game, done here. Its output goes to `game\logs` from this point,
     // before the log writer starts. Any other start (arguments, or no marker) is unchanged.
+    // `log_files` leaves the log's summary line in `latest-launch.errors.log` when dropped:
+    // declared before `_flush_logs` below, so an early return drops it after the last flush.
     let packaged_start = Packaged::from_process();
-    if let Some(start) = &packaged_start {
-        if let Err(reason) = start.open_logs() {
-            packaged::report_start_failure(&ShellUi, &reason);
-            return ExitCode::from(1);
-        }
-    }
+    let log_files = match &packaged_start {
+        Some(start) => match start.open_logs() {
+            Ok(files) => files,
+            Err(reason) => {
+                packaged::report_start_failure(&ShellUi, &reason);
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     mc_core::init_tracing();
     tracing::debug!(safe_dll_search, "DLL search order");
     // Log lines are written by a background thread. A panic that unwinds out of the event loop
@@ -238,6 +244,8 @@ fn main() -> ExitCode {
     // The writer thread does not outlive `main`: drain it so `stopped` and any shutdown
     // failures are not lost.
     mc_core::flush_logs();
+    // The log's summary line, before the message below offers to open `game\logs`.
+    drop(log_files);
     // After a failed run, the launcher's message, which offers to open
     // `game\logs` (complete by now: just flushed).
     if let Some(start) = &packaged_start {

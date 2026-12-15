@@ -12,6 +12,7 @@
 //!   were, the sky and the hand keep their exact bytes. At half and full resolution, and under
 //!   4x MSAA.
 //! * Toggling on and off again returns to the exact off frame; a resize keeps working.
+//! * The GTAO pass draws the same bytes reading its samples with gathers or with loads.
 //! * `gpu_cost_at_1080p` (ignored): GPU time at 1920x1080 with `MC_GPU_TIMING=1`.
 
 use std::cell::RefCell;
@@ -1444,5 +1445,70 @@ mod x15_overlays_after_ao {
              haloed",
             ring.len()
         );
+    }
+}
+
+/// The GTAO pass reading its distance texels with gathers draws the same bytes as with loads:
+/// every quality, half and full resolution, at an even and an odd frame size (the right and
+/// bottom edges, where the clamped gather stands in for the loads' fallback) and under 4x MSAA,
+/// over the busier scene.
+#[test]
+fn the_gathering_gtao_draws_the_same_bytes() {
+    for (w, h, samples) in [(WIDTH, HEIGHT, 1), (257, 161, 1), (WIDTH, HEIGHT, 4)] {
+        let Some(mut gpu) = headless(w, h, samples) else {
+            return;
+        };
+        if gpu.sample_count() != samples {
+            eprintln!("SKIP {samples}x: {}x MSAA only", gpu.sample_count());
+            continue;
+        }
+        eprintln!(
+            "adapter: {} at {w}x{h}, {samples}x",
+            gpu.adapter_info().name
+        );
+        let cam = camera(w, h);
+        let scene = |gpu: &Gpu, ao: Option<&Handle>| {
+            let mut phases = PhaseList::new();
+            phases.clear_color = SKY;
+            phases.insert(
+                PhaseOrder::TERRAIN_SOLID,
+                Box::new(Geometry::new(
+                    gpu,
+                    "x8 world",
+                    DepthAttachment::Shared,
+                    &rich_world_vertices(),
+                )),
+            );
+            if let Some(ao) = ao {
+                phases.insert(PhaseOrder::AMBIENT_OCCLUSION, Box::new(ao.clone()));
+            }
+            phases
+        };
+        let mut plain_scene = scene(&gpu, None);
+        let off = frame(&mut gpu, &mut plain_scene, &cam);
+        for quality in AoQuality::ALL {
+            for half in [true, false] {
+                let settings = AoSettings {
+                    quality,
+                    radius: 1.5,
+                    strength: 1.0,
+                    half_resolution: half,
+                };
+                let loading = Handle::new(true, settings);
+                loading.with(|p| p.set_gather(false));
+                let gathering = Handle::new(true, settings);
+                gathering.with(|p| p.set_gather(true));
+                let mut with_loads = scene(&gpu, Some(&loading));
+                let mut with_gathers = scene(&gpu, Some(&gathering));
+                let a = frame(&mut gpu, &mut with_loads, &cam);
+                let b = frame(&mut gpu, &mut with_gathers, &cam);
+                assert!(a != off, "{quality:?} half={half}: the AO drew nothing");
+                let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                assert_eq!(
+                    differing, 0,
+                    "{w}x{h} {samples}x {quality:?} half={half}: {differing} bytes differ"
+                );
+            }
+        }
     }
 }

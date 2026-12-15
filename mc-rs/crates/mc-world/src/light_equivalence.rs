@@ -352,24 +352,46 @@ proptest! {
             }
         }
         let mut reference = chunk.clone();
-        let mut fast = chunk.clone();
         let written_reference = reference.generate_skylight_map_reference(has_sky);
-        let written_fast = fast.generate_skylight_map(has_sky);
-        prop_assert_eq!(written_reference, written_fast);
-        prop_assert!(reference.same_storage(&fast), "generate_skylight_map storage differs");
-        // Same copy-on-write decisions: a section shared with `chunk` (as with a render
-        // snapshot) is detached by one engine exactly when it is by the other.
-        for si in 0..16 {
-            let detached = |c: &Chunk| match (&chunk.sections()[si], &c.sections()[si]) {
-                (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-                _ => false,
-            };
-            prop_assert_eq!(detached(&reference), detached(&fast), "copy-on-write, section {}", si);
+        for path in SKY_MAP_PATHS {
+            let mut fast = chunk.clone();
+            let written_fast = path.generate(&mut fast, has_sky);
+            prop_assert_eq!(written_reference, written_fast, "{:?}", path);
+            prop_assert!(
+                reference.same_storage(&fast),
+                "generate_skylight_map storage differs ({:?})",
+                path
+            );
+            // Same copy-on-write decisions: a section shared with `chunk` (as with a render
+            // snapshot) is detached by one engine exactly when it is by the other.
+            for si in 0..16 {
+                let detached = |c: &Chunk| match (&chunk.sections()[si], &c.sections()[si]) {
+                    (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                    _ => false,
+                };
+                prop_assert_eq!(
+                    detached(&reference),
+                    detached(&fast),
+                    "copy-on-write, section {} ({:?})",
+                    si,
+                    path
+                );
+            }
         }
 
         let mut reference = chunk.clone();
-        let mut fast = chunk;
         reference.generate_height_map_reference();
+        for path in SKY_MAP_PATHS {
+            let mut fast = chunk.clone();
+            let tops = path.height_map(&mut fast);
+            prop_assert!(
+                reference.same_storage(&fast),
+                "generate_height_map storage differs ({:?})",
+                path
+            );
+            prop_assert_eq!(tops, opaque_tops(&chunk), "{:?}", path);
+        }
+        let mut fast = chunk;
         fast.generate_height_map();
         prop_assert!(reference.same_storage(&fast), "generate_height_map storage differs");
 
@@ -445,24 +467,26 @@ fn air_sections_descend_like_the_cell_by_cell_original() {
         }
         for has_sky in [true, false] {
             let mut reference = chunk.clone();
-            let mut fast = chunk.clone();
             let written_reference = reference.generate_skylight_map_reference(has_sky);
-            let written_fast = fast.generate_skylight_map(has_sky);
-            assert_eq!(written_reference, written_fast, "seed {seed}");
-            assert!(
-                reference.same_storage(&fast),
-                "seed {seed}: storage differs"
-            );
-            for si in 0..16 {
-                let detached = |c: &Chunk| match (&chunk.sections()[si], &c.sections()[si]) {
-                    (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-                    _ => false,
-                };
-                assert_eq!(
-                    detached(&reference),
-                    detached(&fast),
-                    "seed {seed}: section {si}"
+            for path in SKY_MAP_PATHS {
+                let mut fast = chunk.clone();
+                let written_fast = path.generate(&mut fast, has_sky);
+                assert_eq!(written_reference, written_fast, "seed {seed} ({path:?})");
+                assert!(
+                    reference.same_storage(&fast),
+                    "seed {seed}: storage differs ({path:?})"
                 );
+                for si in 0..16 {
+                    let detached = |c: &Chunk| match (&chunk.sections()[si], &c.sections()[si]) {
+                        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                        _ => false,
+                    };
+                    assert_eq!(
+                        detached(&reference),
+                        detached(&fast),
+                        "seed {seed}: section {si} ({path:?})"
+                    );
+                }
             }
         }
     }
@@ -470,6 +494,139 @@ fn air_sections_descend_like_the_cell_by_cell_original() {
         dimmed_air_runs > 100 && full_air_runs > 100,
         "{dimmed_air_runs} {full_air_runs}"
     );
+}
+
+/// The two implementations behind [`Chunk::generate_skylight_map`] and
+/// [`Chunk::generate_height_map`] (`MC_W14_SPIN_SKY_MAP` picks one per process): tests run both.
+#[derive(Debug, Clone, Copy)]
+enum SkyMapPath {
+    Columns,
+    Rows,
+}
+
+const SKY_MAP_PATHS: [SkyMapPath; 2] = [SkyMapPath::Columns, SkyMapPath::Rows];
+
+impl SkyMapPath {
+    fn generate(self, chunk: &mut Chunk, has_sky: bool) -> Option<(i32, i32)> {
+        match self {
+            Self::Columns => chunk.generate_skylight_map_columns(has_sky),
+            Self::Rows => chunk.generate_skylight_map_rows(has_sky),
+        }
+    }
+
+    fn height_map(self, chunk: &mut Chunk) -> [i16; 256] {
+        let mut tops = [crate::chunk::NO_TOP; 256];
+        match self {
+            Self::Columns => chunk.height_map_columns(&mut tops),
+            Self::Rows => chunk.height_map_rows(&mut tops),
+        }
+        tops
+    }
+}
+
+/// Each column's highest cell with a non-zero light opacity, or `NO_TOP`: what the heightmap
+/// scans must note, found here cell by cell over the whole column.
+fn opaque_tops(chunk: &Chunk) -> [i16; 256] {
+    let mut tops = [crate::chunk::NO_TOP; 256];
+    for (idx, top) in tops.iter_mut().enumerate() {
+        let (x, z) = ((idx & 15) as u8, (idx >> 4) as u8);
+        if let Some(y) = (0..256).rev().find(|&y| chunk.light_opacity(x, y, z) != 0) {
+            *top = y as i16;
+        }
+    }
+    tops
+}
+
+/// The bulk sky fill splits each present section's columns into those lit from their lowest
+/// visited cell up (whole rows at once) and those whose highest opaque cell lies inside the
+/// section (cell by cell above it). Put that cell at every height of every section, under
+/// absent, all-air and block sections, over stale nibbles and heightmaps, with blocks of every
+/// opacity class (255 stops the descent; 1 and 3 dim it), and compare both paths with the
+/// cell-by-cell original.
+#[test]
+fn sky_map_rows_match_at_every_top_height() {
+    let mut tops_seen = [false; 256];
+    for seed in 0..64u64 {
+        let mut rng = Rng::new(seed ^ 0x5ca1_ab1e);
+        let mut chunk = Chunk::empty();
+        let presence = (rng.next() as u16) | 1 | (1u16 << rng.range(1, 16));
+        for si in 0..16u8 {
+            if presence & (1 << si) != 0 {
+                let section = chunk.section_or_insert(si);
+                for _ in 0..rng.range(0, 200) {
+                    let (x, y, z) = (
+                        rng.range(0, 16) as u8,
+                        rng.range(0, 16) as u8,
+                        rng.range(0, 16) as u8,
+                    );
+                    section.set_sky_light(x, y, z, (rng.next() % 16) as u8);
+                }
+            }
+        }
+        let present: Vec<u8> = (0..16u8).filter(|si| presence & (1 << si) != 0).collect();
+        for idx in 0..256usize {
+            let (x, z) = ((idx & 15) as u8, (idx >> 4) as u8);
+            // Mostly one block per column, at a height that walks through every cell of the
+            // present sections as the seed and column change; some columns get none.
+            if rng.next().is_multiple_of(9) {
+                continue;
+            }
+            let si = present[(idx + seed as usize) % present.len()];
+            let ly = ((idx as u64 * 7 + seed * 5) % 16) as u8;
+            let block = match rng.next() % 4 {
+                0 => palette(3), // leaves: opacity 1
+                1 => palette(4), // water: opacity 3
+                2 => palette(2), // glass: opacity 0
+                _ => palette(1), // stone: opacity 255
+            };
+            chunk.section_or_insert(si).set_block(x, ly, z, block);
+            tops_seen[usize::from(si) * 16 + usize::from(ly)] = true;
+            if rng.next().is_multiple_of(3) {
+                // A second block lower down the column: the dimmed tail meets it.
+                let below = rng.range(0, i32::from(si) * 16 + i32::from(ly) + 1);
+                let target = (below >> 4) as u8;
+                if presence & (1 << target) != 0 {
+                    chunk.section_or_insert(target).set_block(
+                        x,
+                        (below & 15) as u8,
+                        z,
+                        palette((rng.next() % 12) as u8),
+                    );
+                }
+            }
+        }
+        for idx in 0..256 {
+            if rng.next().is_multiple_of(4) {
+                chunk.height_map[idx] = rng.range(0, 257);
+            }
+        }
+        for has_sky in [true, false] {
+            let mut reference = chunk.clone();
+            let written_reference = reference.generate_skylight_map_reference(has_sky);
+            for path in SKY_MAP_PATHS {
+                let mut fast = chunk.clone();
+                let written_fast = path.generate(&mut fast, has_sky);
+                assert_eq!(written_reference, written_fast, "seed {seed} ({path:?})");
+                assert!(
+                    reference.same_storage(&fast),
+                    "seed {seed}: storage differs ({path:?})"
+                );
+                for si in 0..16 {
+                    let detached = |c: &Chunk| match (&chunk.sections()[si], &c.sections()[si]) {
+                        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                        _ => false,
+                    };
+                    assert_eq!(
+                        detached(&reference),
+                        detached(&fast),
+                        "seed {seed}: section {si} ({path:?})"
+                    );
+                }
+            }
+        }
+    }
+    let seen = tops_seen.iter().filter(|&&s| s).count();
+    assert!(seen > 200, "only {seen} of 256 heights got a block");
 }
 
 /// The void-bridge fixture round 1 asked for: two bridges over section-less void columns, the
