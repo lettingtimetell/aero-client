@@ -61,6 +61,8 @@ pub(crate) mod tracker_v5;
 mod eye_v5;
 // 1.7.10 connections: remote mobs move between packets.
 mod living_v5;
+// The 60 TPS mode: the members of the local player's group, stepped every sub-tick.
+mod fast60;
 
 /// The profile data copied by vanilla's `handleSpawnPlayer` into the new
 /// `EntityOtherPlayerMP`/`AbstractClientPlayer` instance.
@@ -695,7 +697,33 @@ struct XpPlayerCandidate {
     id: XpClosestPlayer,
     position: DVec3,
     eye_position: DVec3,
+    /// The height an orb flies toward: vanilla's `posY + getEyeHeight()` (`eye_position.y`),
+    /// or with the XP Orb Fix the middle of the body ([`xp_orb_aim_y`]).
+    aim_y: f64,
     spectator: bool,
+}
+
+/// The XP Orb Fix's vanilla copy of one XP orb.
+///
+/// The server's orb flies toward the eyes and sends its position and velocity every 20 ticks.
+/// An orb on screen that flies toward the body would jump by the gap between the two aims at
+/// each of those updates. So the orb keeps this copy, which flies the vanilla way (toward the
+/// eyes) and takes each update exactly as vanilla's client takes it. The orb on screen moves by
+/// the copy's correction alone: how far the copy had drifted from the server, never the gap
+/// between the aims.
+///
+/// The copy has its own position, motion, ground and web flags and target; it shares the
+/// orb's age, and runs on a copy of the orb's random generator, so it never changes what the
+/// orb on screen draws, how it ages or when it dies. An orb takes a copy on its first tick
+/// with the fix on and keeps it until it goes, so turning the fix off in flight moves nothing.
+#[derive(Debug, Clone, PartialEq)]
+struct XpOrbShadow {
+    position: DVec3,
+    motion: DVec3,
+    on_ground: bool,
+    in_web: bool,
+    closest_player: Option<XpClosestPlayer>,
+    target_color: i32,
 }
 
 /// The at-most-two integer factory arguments carried by a client-generated entity particle.
@@ -1200,6 +1228,14 @@ pub struct TrackedEntity {
     /// `lastTickPosX + (posX - lastTickPosX) * partialTicks`. `Entity.onUpdate` copies `posX`
     /// into `prevPosX` at the same instant, so this one field serves both roles here.
     pub last_tick_pos: DVec3,
+    /// The 60 TPS mode: a member of the local player's group, stepped every sub-tick
+    /// ([`EntityTracker::set_fast_entities`]). Then `last_tick_pos` is where the last sub-tick
+    /// started, and the frame interpolates with the sub-tick partial. Always `false` at the
+    /// vanilla rate.
+    pub(crate) tps_fast: bool,
+    /// The sub-tick (`0..3`) a fast entity was last stepped in: what turns a frame's world
+    /// partial back into its sub-tick partial ([`Self::tps_sub_partial`]).
+    pub(crate) tps_sub_index: u8,
     /// Raw `Entity.prevRotationYaw`/`prevRotationPitch` samples for non-model renderers such as
     /// `RenderFish` and `RenderLiving.renderLeash`. `LivingRenderState` stores body/head samples,
     /// but those are not interchangeable with a holder's raw rotation fields.
@@ -1339,6 +1375,9 @@ pub struct TrackedEntity {
     xp_target_color: i32,
     /// `EntityXPOrb.closestPlayer`, represented by tracker id (or the session-owned local player).
     xp_closest_player: Option<XpClosestPlayer>,
+    /// An XP orb's vanilla copy while it flies with the XP Orb Fix ([`XpOrbShadow`]); `None`
+    /// for every orb that never flew with the fix, and for everything else.
+    xp_shadow: Option<Box<XpOrbShadow>>,
     /// `EntityItem.age`, advanced by the client tick for the renderer-facing item lifetime.
     ///
     /// The network client cannot receive the server-only NBT age setters, but retaining the
@@ -2289,7 +2328,33 @@ impl TrackedEntity {
     /// applied to `current`; this one hides the remaining 20 Hz staircase between ticks.
     #[must_use]
     pub fn render_pos(&self, current: DVec3, partial_ticks: f32) -> DVec3 {
+        // A fast entity (the 60 TPS mode) moves every sub-tick: the sub-tick partial.
+        let partial_ticks = if self.tps_fast {
+            self.tps_sub_partial(partial_ticks)
+        } else {
+            partial_ticks
+        };
         self.last_tick_pos + (current - self.last_tick_pos) * f64::from(partial_ticks)
+    }
+
+    /// A fast entity's sub-tick partial from the frame's world partial. The world partial is
+    /// `(index of the last sub-tick + sub-tick partial) / 3` (`mc_render::frame::Timer`), and the
+    /// entity was last stepped in that sub-tick.
+    #[must_use]
+    pub(crate) fn tps_sub_partial(&self, world_partial: f32) -> f32 {
+        let sub_ticks = mc_render::frame::FAST_SUB_TICKS as f32;
+        (world_partial * sub_ticks - f32::from(self.tps_sub_index)).clamp(0.0, 1.0)
+    }
+
+    /// The partial between this entity's last two steps, for what it samples every step (its
+    /// position, look and head yaw): the sub-tick's for a fast entity, else `world_partial`.
+    #[must_use]
+    pub(crate) fn step_partial(&self, world_partial: f32) -> f32 {
+        if self.tps_fast {
+            self.tps_sub_partial(world_partial)
+        } else {
+            world_partial
+        }
     }
 
     /// [`Self::render_pos`] with `current` read from the ECS, which is where
@@ -2334,7 +2399,14 @@ impl TrackedEntity {
     /// tick sample stored in `EntityAnimState::tail_rotation`.
     #[must_use]
     pub fn render_params(&self, partial_ticks: f32) -> mc_render::entity::AnimParams {
-        let mut params = self.render.params(partial_ticks);
+        // A fast entity (the 60 TPS mode) turns its head and pitch every sub-tick; its body,
+        // limbs, arm swing and age keep the world tick.
+        let mut params = if self.tps_fast {
+            self.render
+                .params_with_sub_tick_look(self.tps_sub_partial(partial_ticks), partial_ticks)
+        } else {
+            self.render.params(partial_ticks)
+        };
         params.entity.crystal_inner_rotation = self.crystal_inner_rotation;
         if self.kind.entity_type() == Some(EntityType::Rabbit) {
             params.entity.tail_rotation = if self.rabbit_jump_duration > 0 {
@@ -2832,6 +2904,11 @@ pub struct EntityTracker {
     broken_blocks: Vec<(BlockPos, BlockState)>,
     /// The fall the local player's boat ended in the last tick ([`Self::take_local_fall`]).
     local_fall: Option<f32>,
+    /// The 60 TPS mode's fast entities (network ids), stepped every sub-tick
+    /// ([`Self::set_fast_entities`]). Empty at the vanilla rate.
+    fast_entities: std::collections::BTreeSet<i32>,
+    /// The XP Orb Fix ([`Self::set_xp_orbs_aim_at_body`]); kept by [`Self::clear`].
+    xp_orbs_aim_at_body: bool,
 }
 
 impl EntityTracker {
@@ -4297,12 +4374,14 @@ impl EntityTracker {
         local_player: Option<LocalPlayerTarget>,
         players: &PlayerList,
     ) -> Vec<XpPlayerCandidate> {
+        let at_body = self.xp_orbs_aim_at_body;
         let mut candidates = Vec::new();
         if let Some(local) = local_player.filter(|player| !player.spectator) {
             candidates.push(XpPlayerCandidate {
                 id: XpClosestPlayer::Local,
                 position: DVec3::new(local.position.x, local.pos_y, local.position.z),
                 eye_position: local.eye_position,
+                aim_y: xp_orb_aim_y(local.position.y, local.eye_position.y, at_body),
                 spectator: false,
             });
         }
@@ -4322,7 +4401,8 @@ impl EntityTracker {
                 continue;
             };
             // A 1.7.10 player's `posY` and eye height (`eye_v5`).
-            if let Some(candidate) = eye_v5::xp_candidate(network_id, tracked, position.0) {
+            if let Some(mut candidate) = eye_v5::xp_candidate(network_id, tracked, position.0) {
+                candidate.aim_y = xp_orb_aim_y(position.0.y, candidate.eye_position.y, at_body);
                 candidates.push(candidate);
                 continue;
             }
@@ -4336,14 +4416,29 @@ impl EntityTracker {
             } else {
                 1.62_f32
             };
+            let eye_position = position.0 + DVec3::new(0.0, f64::from(eye_height), 0.0);
             candidates.push(XpPlayerCandidate {
                 id: XpClosestPlayer::Remote(network_id),
                 position: position.0,
-                eye_position: position.0 + DVec3::new(0.0, f64::from(eye_height), 0.0),
+                eye_position,
+                aim_y: xp_orb_aim_y(position.0.y, eye_position.y, at_body),
                 spectator: false,
             });
         }
         candidates
+    }
+
+    /// The XP Orb Fix: with `true`, XP orbs fly toward the middle of a player's body instead of
+    /// vanilla's eyes ([`xp_orb_aim_y`]). Only the orbs' client-side path changes: the server
+    /// still moves its own orbs and decides the pick-up. `false` (the default) is vanilla.
+    pub fn set_xp_orbs_aim_at_body(&mut self, on: bool) {
+        self.xp_orbs_aim_at_body = on;
+    }
+
+    /// Whether XP orbs fly toward the middle of the body ([`Self::set_xp_orbs_aim_at_body`]).
+    #[must_use]
+    pub fn xp_orbs_aim_at_body(&self) -> bool {
+        self.xp_orbs_aim_at_body
     }
 
     /// Spawn an entity and index it.
@@ -4548,6 +4643,8 @@ impl EntityTracker {
                 // `lastTickPosX = prevPosX = posX` at spawn, so the first frame lerps from the
                 // spawn position to itself rather than from the origin.
                 last_tick_pos: position,
+                tps_fast: false,
+                tps_sub_index: 0,
                 // java: `handleSpawnObject` writes only `rotationYaw`/`rotationPitch`; the
                 // `prevRotation*` pair keeps the constructor's zeros until `setVelocity` or the
                 // first tick. `EntityThrowable.setVelocity` keys on exactly those zeros (see
@@ -4625,6 +4722,7 @@ impl EntityTracker {
                 xp_orb_health: 5,
                 xp_target_color: 0,
                 xp_closest_player: None,
+                xp_shadow: None,
                 // java: `EntityItem`'s network constructor leaves both counters at zero.
                 dropped_item_age: 0,
                 dropped_item_hover_start,
@@ -5160,6 +5258,9 @@ impl EntityTracker {
         };
         if let Some(flag) = on_ground {
             tracked.on_ground = flag;
+            if let Some(shadow) = tracked.xp_shadow.as_mut() {
+                shadow.on_ground = flag;
+            }
         }
         for (server, step) in tracked.server_pos.iter_mut().zip(delta) {
             *server = server.wrapping_add(i32::from(step));
@@ -5218,11 +5319,18 @@ impl EntityTracker {
         };
         if let Some(flag) = on_ground {
             tracked.on_ground = flag;
+            if let Some(shadow) = tracked.xp_shadow.as_mut() {
+                shadow.on_ground = flag;
+            }
         }
         // Sample the old hanging pose before replacing the authoritative anchor. The teleport
         // dead-zone compares against the live Java entity position, not the incoming block
-        // corner; the new anchor is installed only for the target pose below.
-        let current = current_position(world, tracked);
+        // corner; the new anchor is installed only for the target pose below. With the XP Orb
+        // Fix that is the orb's vanilla copy ([`XpOrbShadow`]).
+        let current = tracked.xp_shadow.as_ref().map_or_else(
+            || current_position(world, tracked),
+            |shadow| shadow.position,
+        );
         tracked.server_pos = server_pos;
         if tracked.kind.entity_type() == Some(EntityType::ItemFrame) {
             tracked.item_frame_anchor = Some(BlockPos::from_vec3(tracked.server_position()));
@@ -5301,6 +5409,19 @@ impl EntityTracker {
                 tracked.render.prev_pitch = pitch;
             }
         }
+        // The XP Orb Fix ([`XpOrbShadow`]): the orb's vanilla copy takes the velocity; the orb
+        // on screen only the copy's correction.
+        let velocity = match tracked.xp_shadow.as_mut() {
+            Some(shadow) => {
+                let correction = velocity - shadow.motion;
+                shadow.motion = velocity;
+                world
+                    .ecs
+                    .get::<&Velocity>(tracked.entity)
+                    .map_or(velocity, |own| own.0 + correction)
+            }
+            None => velocity,
+        };
         if let Ok(mut component) = world.ecs.get::<&mut Velocity>(tracked.entity) {
             component.0 = velocity;
             true
@@ -6134,6 +6255,10 @@ impl EntityTracker {
         } else {
             Vec::new()
         };
+        // The XP Orb Fix's vanilla copies of the orbs ([`XpOrbShadow`]): built on the first orb
+        // that has one.
+        let xp_orbs_aim_at_body = self.xp_orbs_aim_at_body;
+        let mut xp_eye_candidates: Option<Vec<XpPlayerCandidate>> = None;
         // `MobSpawnerBaseLogic.isActivated` queries every loaded player, including the
         // session-owned local player that is intentionally absent from this tracker. Snapshot
         // the positions before the ordered entity walk, matching World.playerEntities' view at
@@ -6562,6 +6687,17 @@ impl EntityTracker {
             // their snap-style position packets.  Without this pass dropped stacks and XP orbs
             // hang at their last wire coordinate, while primed TNT loses both its fall and smoke.
             advance_dropped_item(world, tracked, &boats.boxes, &mut particle_events);
+            if xp_orbs_aim_at_body
+                && tracked.xp_shadow.is_none()
+                && tracked.kind.entity_type() == Some(EntityType::XPOrb)
+            {
+                tracked.xp_shadow = Some(Box::new(xp_orb_state(world, tracked)));
+            }
+            if tracked.xp_shadow.is_some() {
+                let eye_candidates = xp_eye_candidates
+                    .get_or_insert_with(|| xp_candidates_aiming_at_eyes(&xp_player_candidates));
+                advance_xp_orb_shadow(world, tracked, eye_candidates, &boats.boxes);
+            }
             advance_xp_orb(world, tracked, &xp_player_candidates, &boats.boxes);
             advance_primed_tnt(world, tracked, &boats.boxes, &mut particle_events);
             advance_falling_block(world, tracked, &boats.boxes);
@@ -8331,6 +8467,13 @@ fn advance_render_state(
     // winds its legs down over a few ticks rather than freezing mid-stride.
     let dx = position.x - tracked.last_tick_pos.x;
     let dz = position.z - tracked.last_tick_pos.z;
+    // A fast entity (the 60 TPS mode) moved one sub-tick since `last_tick_pos`, a third of the
+    // world tick's move that its limbs and body read here.
+    let (dx, dz) = if tracked.tps_fast {
+        (dx * 3.0, dz * 3.0)
+    } else {
+        (dx, dz)
+    };
     let horizontal_sq = dx * dx + dz * dz;
     let f = limb_swing_step(horizontal_sq);
     {
@@ -10656,6 +10799,31 @@ fn set_target(
     teleport: bool,
     boats: &[Aabb],
 ) -> bool {
+    // The XP Orb Fix ([`XpOrbShadow`]): the orb's vanilla copy takes the update as vanilla's
+    // client takes it (the snap and the lift out of blocks below); the orb on screen moves by
+    // the copy's correction alone, then is lifted out of blocks the same way.
+    if let Some(mut shadow) = tracked.xp_shadow.take() {
+        let shown = current_position(world, tracked);
+        if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
+            position.0 = shadow.position;
+        }
+        set_target(world, tracked, target, yaw, pitch, teleport, boats);
+        let corrected = current_position(world, tracked);
+        let correction = corrected - shadow.position;
+        shadow.position = corrected;
+        set_target(
+            world,
+            tracked,
+            shown + correction,
+            yaw,
+            pitch,
+            teleport,
+            boats,
+        );
+        tracked.target_pos = target;
+        tracked.xp_shadow = Some(shadow);
+        return true;
+    }
     // java: `EntityHanging.setPosition` derives the live pose from its block anchor rather than
     // retaining the fixed-point packet corner. Item frames use the ordinary non-living snap
     // path, but their thin plate still needs this canonical pose before collision correction.
@@ -14198,6 +14366,18 @@ fn advance_dropped_item(
     }
 }
 
+/// The height an XP orb flies toward: vanilla's eye height `eye_y`, or with the XP Orb Fix
+/// (`at_body`) half way from the bottom of the player's box (`feet_y`) up to it, the middle of
+/// the body (0.81 above the feet standing, 0.77 sneaking, 0.1 in bed; in 1.7.10 0.87 for the
+/// local player and 0.91 for a remote one).
+fn xp_orb_aim_y(feet_y: f64, eye_y: f64, at_body: bool) -> f64 {
+    if at_body {
+        feet_y + (eye_y - feet_y) * 0.5
+    } else {
+        eye_y
+    }
+}
+
 fn xp_player_distance_sq(candidate: XpPlayerCandidate, position: DVec3) -> f64 {
     let delta = candidate.position - position;
     delta.x * delta.x + delta.y * delta.y + delta.z * delta.z
@@ -14216,6 +14396,76 @@ fn nearest_xp_player(position: DVec3, candidates: &[XpPlayerCandidate]) -> Optio
         }
     }
     nearest
+}
+
+/// The XP orb candidates as vanilla's orbs see them: each aims at the eyes (`eye_position.y`).
+/// For the XP Orb Fix's vanilla copies ([`XpOrbShadow`]).
+fn xp_candidates_aiming_at_eyes(candidates: &[XpPlayerCandidate]) -> Vec<XpPlayerCandidate> {
+    candidates
+        .iter()
+        .map(|candidate| XpPlayerCandidate {
+            aim_y: candidate.eye_position.y,
+            ..*candidate
+        })
+        .collect()
+}
+
+/// An XP orb's own flight state: what its vanilla copy starts from ([`XpOrbShadow`]).
+fn xp_orb_state(world: &World, tracked: &TrackedEntity) -> XpOrbShadow {
+    XpOrbShadow {
+        position: current_position(world, tracked),
+        motion: world
+            .ecs
+            .get::<&Velocity>(tracked.entity)
+            .map(|velocity| velocity.0)
+            .unwrap_or(DVec3::ZERO),
+        on_ground: tracked.on_ground,
+        in_web: tracked.in_web,
+        closest_player: tracked.xp_closest_player,
+        target_color: tracked.xp_target_color,
+    }
+}
+
+/// Write a flight state into an XP orb: its position, motion, flags and target.
+fn put_xp_orb_state(world: &mut World, tracked: &mut TrackedEntity, state: &XpOrbShadow) {
+    if let Ok(mut position) = world.ecs.get::<&mut Position>(tracked.entity) {
+        position.0 = state.position;
+    }
+    if let Ok(mut velocity) = world.ecs.get::<&mut Velocity>(tracked.entity) {
+        velocity.0 = state.motion;
+    }
+    tracked.on_ground = state.on_ground;
+    tracked.in_web = state.in_web;
+    tracked.xp_closest_player = state.closest_player;
+    tracked.xp_target_color = state.target_color;
+}
+
+/// One tick of an XP orb's vanilla copy ([`XpOrbShadow`]): [`advance_xp_orb`] on the copy's
+/// flight state toward vanilla's aims (`eye_candidates`), on a copy of the orb's random
+/// generator. The orb itself is then put back exactly as it was (flight state, random
+/// generator, age and health), so its own tick runs as if the copy did not exist.
+fn advance_xp_orb_shadow(
+    world: &mut World,
+    tracked: &mut TrackedEntity,
+    eye_candidates: &[XpPlayerCandidate],
+    obstacles: &[EntityCollisionCandidate],
+) {
+    let Some(mut shadow) = tracked.xp_shadow.take() else {
+        return;
+    };
+    let own = xp_orb_state(world, tracked);
+    let random = tracked.particle_random.clone();
+    let (age, health) = (tracked.xp_orb_age, tracked.xp_orb_health);
+
+    put_xp_orb_state(world, tracked, &shadow);
+    advance_xp_orb(world, tracked, eye_candidates, obstacles);
+    *shadow = xp_orb_state(world, tracked);
+
+    put_xp_orb_state(world, tracked, &own);
+    tracked.particle_random = random;
+    tracked.xp_orb_age = age;
+    tracked.xp_orb_health = health;
+    tracked.xp_shadow = Some(shadow);
 }
 
 /// Run the client-side movement half of `EntityXPOrb.onUpdate`.
@@ -14316,7 +14566,8 @@ fn advance_xp_orb(
             tracked.xp_closest_player = None;
         } else {
             let d1 = (target.position.x - aim_from.x) / 8.0;
-            let d2 = (target.eye_position.y - aim_from.y) / 8.0;
+            // java: `closestPlayer.posY + getEyeHeight()`, or the XP Orb Fix's body height.
+            let d2 = (target.aim_y - aim_from.y) / 8.0;
             let d3 = (target.position.z - aim_from.z) / 8.0;
             let d4 = (d1 * d1 + d2 * d2 + d3 * d3).sqrt();
             let d5 = 1.0 - d4;
@@ -18831,6 +19082,364 @@ mod tests {
             "spectators are excluded by World.getClosestPlayerToEntity"
         );
         assert_eq!(spectator_tracker.get(50).unwrap().xp_closest_player, None);
+    }
+
+    /// The XP Orb Fix: an orb flies at the middle of the body, half way from the feet to where
+    /// vanilla aims (the eyes). Off is vanilla: the same aim and the same velocity, bit for bit.
+    #[test]
+    fn xp_orb_fix_aims_at_the_middle_of_the_body() {
+        let local = LocalPlayerTarget {
+            position: DVec3::new(4.0, 64.0, 0.0),
+            pos_y: 64.0,
+            eye_position: DVec3::new(4.0, 65.62, 0.0),
+            spectator: false,
+            width: 0.6,
+            height: 1.8,
+        };
+        let tick = |fix: Option<bool>| {
+            let mut world = World::new();
+            let mut tracker = EntityTracker::new();
+            if let Some(on) = fix {
+                tracker.set_xp_orbs_aim_at_body(on);
+            }
+            let orb = tracker.spawn(
+                &mut world,
+                50,
+                TrackedKind::Type(EntityType::XPOrb),
+                None,
+                [0, 64 * 32, 0],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                Metadata::new(),
+            );
+            let aim =
+                tracker.xp_player_candidates(&world, Some(local), &PlayerList::new())[0].aim_y;
+            tracker.tick_interpolation_with_local_player(
+                &mut world,
+                Some(local),
+                &PlayerList::new(),
+            );
+            let velocity = world.ecs.get::<&Velocity>(orb).unwrap().0;
+            (aim, velocity)
+        };
+        let vanilla = tick(None);
+        let off = tick(Some(false));
+        let on = tick(Some(true));
+        assert_eq!(off, vanilla, "off is the default and vanilla");
+        assert_eq!(off.0, 65.62, "vanilla aims at the eyes");
+        assert!((on.0 - 64.81).abs() < 1e-9, "half way up: {}", on.0);
+
+        // The pull points from the orb (64.0, four blocks away) at the aim: undo the drag and
+        // the gravity and read the slope back.
+        let drag = f64::from(0.98_f32);
+        let aimed_at = |velocity: DVec3| {
+            let pull_x = velocity.x / drag;
+            let pull_y = velocity.y / drag + 0.029_999_999_329_447_746;
+            64.0 + 4.0 * pull_y / pull_x
+        };
+        assert!(
+            (aimed_at(off.1) - 65.62).abs() < 1e-6,
+            "{}",
+            aimed_at(off.1)
+        );
+        assert!((aimed_at(on.1) - 64.81).abs() < 1e-6, "{}", aimed_at(on.1));
+        assert_eq!(off.1.z, 0.0);
+        assert_eq!(on.1.z, 0.0);
+    }
+
+    /// The local player four blocks from the XP orbs of the tests below.
+    fn xp_orb_test_player() -> LocalPlayerTarget {
+        LocalPlayerTarget {
+            position: DVec3::new(4.0, 64.0, 0.0),
+            pos_y: 64.0,
+            eye_position: DVec3::new(4.0, 65.62, 0.0),
+            spectator: false,
+            width: 0.6,
+            height: 1.8,
+        }
+    }
+
+    /// An XP orb (id 50) at (0, 64, 0) after `ticks` ticks toward [`xp_orb_test_player`], with
+    /// the XP Orb Fix `on` or off.
+    fn xp_orb_after(on: bool, ticks: usize) -> (World, EntityTracker) {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        tracker.set_xp_orbs_aim_at_body(on);
+        tracker.spawn(
+            &mut world,
+            50,
+            TrackedKind::Type(EntityType::XPOrb),
+            None,
+            [0, 64 * 32, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        for _ in 0..ticks {
+            tracker.tick_interpolation_with_local_player(
+                &mut world,
+                Some(xp_orb_test_player()),
+                &PlayerList::new(),
+            );
+        }
+        (world, tracker)
+    }
+
+    fn xp_orb_position_and_motion(world: &World, tracker: &EntityTracker) -> (DVec3, DVec3) {
+        let orb = tracker.get(50).unwrap().entity;
+        (
+            world.ecs.get::<&Position>(orb).unwrap().0,
+            world.ecs.get::<&Velocity>(orb).unwrap().0,
+        )
+    }
+
+    /// Puts the orb on screen at `shown` and its vanilla copy at `copy`, both with the given
+    /// motions, and the server's last position at (0.5, 64, 0).
+    fn place_xp_orb_and_copy(
+        world: &mut World,
+        tracker: &mut EntityTracker,
+        (shown, shown_motion): (DVec3, DVec3),
+        (copy, copy_motion): (DVec3, DVec3),
+    ) {
+        let tracked = tracker.by_network_id.get_mut(&50).unwrap();
+        tracked.server_pos = [16, 64 * 32, 0];
+        let shadow = tracked.xp_shadow.as_mut().expect("the orb's vanilla copy");
+        shadow.position = copy;
+        shadow.motion = copy_motion;
+        world.ecs.get::<&mut Position>(tracked.entity).unwrap().0 = shown;
+        world.ecs.get::<&mut Velocity>(tracked.entity).unwrap().0 = shown_motion;
+    }
+
+    /// With the XP Orb Fix each orb keeps a vanilla copy: it flies exactly as the orb flies with
+    /// the fix off (toward the eyes, as the server's orb does), tick after tick, while the orb
+    /// on screen flies lower. With the fix off there is no copy.
+    #[test]
+    fn xp_orb_fix_keeps_a_vanilla_copy_of_each_orb() {
+        for ticks in [1, 5, 12] {
+            let (world_off, tracker_off) = xp_orb_after(false, ticks);
+            let (world_on, tracker_on) = xp_orb_after(true, ticks);
+            assert!(tracker_off.get(50).unwrap().xp_shadow.is_none());
+            let shadow = tracker_on
+                .get(50)
+                .unwrap()
+                .xp_shadow
+                .clone()
+                .expect("a copy");
+            let vanilla = xp_orb_position_and_motion(&world_off, &tracker_off);
+            assert_eq!(
+                (shadow.position, shadow.motion),
+                vanilla,
+                "after {ticks} ticks"
+            );
+            let shown = xp_orb_position_and_motion(&world_on, &tracker_on);
+            assert!(
+                shown.0.y < vanilla.0.y,
+                "the orb on screen flies lower: {shown:?} {vanilla:?}"
+            );
+        }
+    }
+
+    /// With the XP Orb Fix, a server update that differs from the orb's vanilla copy only by
+    /// where the two aim (the server's orb is where the copy is) leaves the orb on screen where
+    /// it is: position (S15/S17, and S18 alike) and velocity (S12).
+    #[test]
+    fn xp_orb_fix_update_with_only_the_aim_gap_moves_nothing() {
+        let (mut world, mut tracker) = xp_orb_after(true, 1);
+        let shown = (DVec3::new(0.5, 64.25, 0.0), DVec3::new(0.05, -0.2, 0.0));
+        let copy = (DVec3::new(0.5, 65.0, 0.0), DVec3::new(0.0, 0.1, 0.0));
+        place_xp_orb_and_copy(&mut world, &mut tracker, shown, copy);
+
+        // The server's orb moved to (0.5, 65, 0), where the copy is.
+        assert!(tracker.apply_relative_move(&mut world, 50, [0, 32, 0], None));
+        assert_eq!(xp_orb_position_and_motion(&world, &tracker).0, shown.0);
+        // Its velocity, 0.1 up, is the copy's.
+        assert!(tracker.apply_velocity(&mut world, 50, [0, 800, 0]));
+        assert_eq!(xp_orb_position_and_motion(&world, &tracker), shown);
+        // A teleport to the same spot: the same.
+        assert!(tracker.apply_teleport(&mut world, 50, [16, 65 * 32, 0], 0.0, 0.0));
+        assert_eq!(xp_orb_position_and_motion(&world, &tracker), shown);
+        let shadow = tracker.get(50).unwrap().xp_shadow.clone().unwrap();
+        assert_eq!((shadow.position, shadow.motion), copy);
+    }
+
+    /// A real drift still reaches the orb on screen: the copy's correction, in full.
+    #[test]
+    fn xp_orb_fix_update_still_carries_a_real_drift() {
+        let (mut world, mut tracker) = xp_orb_after(true, 1);
+        let shown = (DVec3::new(0.5, 64.25, 0.0), DVec3::new(0.05, -0.2, 0.0));
+        let copy = (DVec3::new(0.5, 65.0, 0.0), DVec3::new(0.0, 0.1, 0.0));
+        place_xp_orb_and_copy(&mut world, &mut tracker, shown, copy);
+
+        // The server's orb is a quarter block further along x and up than the copy.
+        assert!(tracker.apply_relative_move(&mut world, 50, [8, 40, 0], None));
+        assert_eq!(
+            xp_orb_position_and_motion(&world, &tracker).0,
+            DVec3::new(0.75, 64.5, 0.0)
+        );
+        let shadow = tracker.get(50).unwrap().xp_shadow.clone().unwrap();
+        assert_eq!(shadow.position, DVec3::new(0.75, 65.25, 0.0));
+
+        // Its velocity is (0.05, 0.2, 0): 0.05 and 0.1 more than the copy's.
+        assert!(tracker.apply_velocity(&mut world, 50, [400, 1600, 0]));
+        let motion = xp_orb_position_and_motion(&world, &tracker).1;
+        assert!(
+            (motion - DVec3::new(0.1, -0.1, 0.0)).length() < 1e-12,
+            "{motion:?}"
+        );
+        let shadow = tracker.get(50).unwrap().xp_shadow.clone().unwrap();
+        assert_eq!(shadow.motion, DVec3::new(0.05, 0.2, 0.0));
+
+        // A teleport far away moves both by the same amount.
+        assert!(tracker.apply_teleport(&mut world, 50, [16 + 320, 75 * 32, 0], 0.0, 0.0));
+        let shadow = tracker.get(50).unwrap().xp_shadow.clone().unwrap();
+        assert_eq!(shadow.position, DVec3::new(10.5, 75.0, 0.0));
+        assert_eq!(
+            xp_orb_position_and_motion(&world, &tracker).0,
+            DVec3::new(10.5, 74.25, 0.0)
+        );
+    }
+
+    /// With the fix off an update is vanilla's: the orb takes the server's position and
+    /// velocity as they are.
+    #[test]
+    fn xp_orb_fix_off_takes_updates_as_vanilla() {
+        let (mut world, mut tracker) = xp_orb_after(false, 1);
+        assert!(tracker.apply_relative_move(&mut world, 50, [16, 32, 0], None));
+        assert!(tracker.apply_velocity(&mut world, 50, [400, 800, 0]));
+        assert_eq!(
+            xp_orb_position_and_motion(&world, &tracker),
+            (DVec3::new(0.5, 65.0, 0.0), DVec3::new(0.05, 0.1, 0.0))
+        );
+        assert!(tracker.get(50).unwrap().xp_shadow.is_none());
+    }
+
+    /// Turning the fix off in flight keeps each flying orb's copy, so an update still carries
+    /// only the drift; an orb that comes later has none and is vanilla. Turning it on starts a
+    /// copy from where the orb is, which moves nothing either.
+    #[test]
+    fn xp_orb_fix_turned_off_or_on_in_flight_moves_nothing() {
+        let (mut world, mut tracker) = xp_orb_after(true, 1);
+        tracker.set_xp_orbs_aim_at_body(false);
+        let local = Some(xp_orb_test_player());
+        tracker.tick_interpolation_with_local_player(&mut world, local, &PlayerList::new());
+        assert!(tracker.get(50).unwrap().xp_shadow.is_some());
+        let shown = (DVec3::new(0.5, 64.25, 0.0), DVec3::new(0.05, -0.2, 0.0));
+        let copy = (DVec3::new(0.5, 65.0, 0.0), DVec3::new(0.0, 0.1, 0.0));
+        place_xp_orb_and_copy(&mut world, &mut tracker, shown, copy);
+        assert!(tracker.apply_relative_move(&mut world, 50, [0, 32, 0], None));
+        assert!(tracker.apply_velocity(&mut world, 50, [0, 800, 0]));
+        assert_eq!(xp_orb_position_and_motion(&world, &tracker), shown);
+
+        tracker.spawn(
+            &mut world,
+            51,
+            TrackedKind::Type(EntityType::XPOrb),
+            None,
+            [0, 64 * 32, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        tracker.tick_interpolation_with_local_player(&mut world, local, &PlayerList::new());
+        assert!(tracker.get(51).unwrap().xp_shadow.is_none());
+
+        // On in flight: the copy starts from where the orb is, so it goes on exactly as
+        // vanilla's orb does.
+        let (world_off, tracker_off) = xp_orb_after(false, 3);
+        let (mut world_toggled, mut tracker_toggled) = xp_orb_after(false, 2);
+        tracker_toggled.set_xp_orbs_aim_at_body(true);
+        tracker_toggled.tick_interpolation_with_local_player(
+            &mut world_toggled,
+            local,
+            &PlayerList::new(),
+        );
+        let shadow = tracker_toggled.get(50).unwrap().xp_shadow.clone().unwrap();
+        assert_eq!(
+            (shadow.position, shadow.motion),
+            xp_orb_position_and_motion(&world_off, &tracker_off)
+        );
+    }
+
+    /// The copy's tick leaves the orb itself exactly as it was, its random generator included:
+    /// here both sit inside a block, where the tick draws from the generator to push out.
+    #[test]
+    fn xp_orb_copy_leaves_the_orbs_own_state_and_random_alone() {
+        let mut world = World::new();
+        world.load_empty_chunk(ChunkPos::new(0, 0));
+        let stone = BlockState::new(block_by_name("stone").expect("stone"), 0);
+        world.set_block(BlockPos::new(0, 64, 0), stone);
+        let mut tracker = EntityTracker::new();
+        tracker.set_xp_orbs_aim_at_body(true);
+        tracker.spawn(
+            &mut world,
+            50,
+            TrackedKind::Type(EntityType::XPOrb),
+            None,
+            [16, 64 * 32 + 8, 16],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        let candidates =
+            tracker.xp_player_candidates(&world, Some(xp_orb_test_player()), &PlayerList::new());
+        let eyes = xp_candidates_aiming_at_eyes(&candidates);
+        let tracked = tracker.by_network_id.get_mut(&50).unwrap();
+        tracked.xp_shadow = Some(Box::new(xp_orb_state(&world, tracked)));
+        let before = (
+            xp_orb_state(&world, tracked),
+            tracked.particle_random.clone(),
+            tracked.xp_orb_age,
+            tracked.xp_orb_health,
+        );
+
+        advance_xp_orb_shadow(&mut world, tracked, &eyes, &[]);
+        let after = (
+            xp_orb_state(&world, tracked),
+            tracked.particle_random.clone(),
+            tracked.xp_orb_age,
+            tracked.xp_orb_health,
+        );
+        assert_eq!(after, before, "the orb itself is untouched");
+        let shadow = tracked.xp_shadow.clone().unwrap();
+        assert_ne!(*shadow, before.0, "the copy moved");
+
+        // The orb's own tick there does draw from the generator.
+        advance_xp_orb(&mut world, tracked, &candidates, &[]);
+        assert_ne!(tracked.particle_random, before.1);
+    }
+
+    /// A remote 1.8.9 player's body height follows its eye height: standing, sneaking, in bed.
+    #[test]
+    fn xp_orb_fix_aims_at_a_remote_players_body() {
+        let mut world = World::new();
+        let mut tracker = EntityTracker::new();
+        tracker.spawn(
+            &mut world,
+            7,
+            TrackedKind::Player,
+            None,
+            [0, 64 * 32, 0],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        let aim = |tracker: &EntityTracker| {
+            tracker.xp_player_candidates(&world, None, &PlayerList::new())[0].aim_y
+        };
+        assert_eq!(aim(&tracker), 64.0 + f64::from(1.62_f32));
+        tracker.set_xp_orbs_aim_at_body(true);
+        assert!(tracker.xp_orbs_aim_at_body());
+        assert_eq!(aim(&tracker), 64.0 + f64::from(1.62_f32) * 0.5);
+        tracker.by_network_id.get_mut(&7).unwrap().sleeping = true;
+        assert_eq!(aim(&tracker), 64.0 + f64::from(0.2_f32) * 0.5);
+        // `clear` (a respawn or a dimension change) keeps the switch.
+        tracker.clear();
+        assert!(tracker.xp_orbs_aim_at_body());
     }
 
     #[test]

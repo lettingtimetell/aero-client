@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 71] = [
+pub static ALL: [&ModDescriptor; 76] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -25,8 +25,11 @@ pub static ALL: [&ModDescriptor; 71] = [
     &mods::build_height::DESCRIPTOR,
     &mods::old_animations::DESCRIPTOR,
     &mods::no_hurt_cam::DESCRIPTOR,
+    &mods::tps60_pvp::DESCRIPTOR,
     &mods::hitboxes::DESCRIPTOR,
     &mods::stuck_arrows::DESCRIPTOR,
+    // Experience orbs fly to the body, not the eyes (new in 1.2.0).
+    &mods::xp_orb_fix::DESCRIPTOR,
     &mods::item_renderer::DESCRIPTOR,
     &mods::particles::DESCRIPTOR,
     &mods::fullbright::DESCRIPTOR,
@@ -69,6 +72,8 @@ pub static ALL: [&ModDescriptor; 71] = [
     &mods::boss_bar::DESCRIPTOR,
     &mods::scoreboard::DESCRIPTOR,
     &mods::chat::DESCRIPTOR,
+    // What a chat link or command does, in its tooltip (new in 1.2.0).
+    &mods::safe_chat_links::DESCRIPTOR,
     &mods::auto_gg::DESCRIPTOR,
     &mods::discord_presence::DESCRIPTOR,
     &mods::tab_list::DESCRIPTOR,
@@ -81,10 +86,14 @@ pub static ALL: [&ModDescriptor; 71] = [
     &mods::independent_gui::DESCRIPTOR,
     &mods::aero_title::DESCRIPTOR,
     &mods::smart_disconnect::DESCRIPTOR,
+    // The death screen's Respawn works at once (new in 1.2.0).
+    &mods::quick_respawn::DESCRIPTOR,
     &mods::waypoints::DESCRIPTOR,
     &mods::markers::DESCRIPTOR,
     &mods::nametags::DESCRIPTOR,
     &mods::skins_3d::DESCRIPTOR,
+    // Slim arms at the shoulder's height (new in 1.2.0).
+    &mods::slim_arm_fix::DESCRIPTOR,
     &mods::cape_physics::DESCRIPTOR,
     // A low frame cap while the window is in the background.
     &mods::background_fps::DESCRIPTOR,
@@ -158,8 +167,11 @@ mod tests {
     /// without effects; on by default since 1.1.1. `old_animations` (1.7 Animations) is on out of
     /// the box at the request of the client's players; a saved settings file keeps its own switch.
     /// `aim_delay_fix` (Aim Delay Fix) is on by default since 1.1.3: off is vanilla 1.8.9's aim,
-    /// which trails a fast turn by a tick; a saved off is kept.
-    const DEFAULT_ON: [&str; 15] = [
+    /// which trails a fast turn by a tick; a saved off is kept. `tps60_pvp` (60 TPS PvP Mode)
+    /// changes nothing until a server offers the mode. `slim_arm_fix`, `quick_respawn`,
+    /// `xp_orb_fix` and `safe_chat_links` (new in 1.2.0) each fix one small vanilla annoyance:
+    /// off is vanilla 1.8.9, and a saved off is kept.
+    const DEFAULT_ON: [&str; 20] = [
         "borderless_fullscreen",
         "fog",
         "vignette",
@@ -178,6 +190,13 @@ mod tests {
         "old_animations",
         // Aim Delay Fix on out of the box.
         "aim_delay_fix",
+        // 60 TPS PvP Mode: on, it only answers a server that offers the mode.
+        "tps60_pvp",
+        // New in 1.2.0: four fixes, each on out of the box.
+        "slim_arm_fix",
+        "quick_respawn",
+        "xp_orb_fix",
+        "safe_chat_links",
     ];
 
     /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is

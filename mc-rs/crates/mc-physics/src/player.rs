@@ -46,13 +46,13 @@ pub const DEG_TO_RAD: f32 = 0.017_453_292;
 
 /// `(float) Math.PI`, which is what `moveFlying` uses — not `std::f32::consts::PI`'s value by
 /// accident, but by the same rounding.
-const PI_F: f32 = std::f64::consts::PI as f32;
+pub(crate) const PI_F: f32 = std::f64::consts::PI as f32;
 
 /// Ticks a jump locks out further jumps for. java: `EntityLivingBase.onLivingUpdate:2021`.
-const JUMP_COOLDOWN: i32 = 10;
+pub(crate) const JUMP_COOLDOWN: i32 = 10;
 
 /// The `moveForward` threshold for sprinting. java: `EntityPlayerSP.onLivingUpdate` — `0.8F`.
-const SPRINT_FORWARD_THRESHOLD: f32 = 0.8;
+pub(crate) const SPRINT_FORWARD_THRESHOLD: f32 = 0.8;
 
 /// Advances the local player by one tick.
 ///
@@ -162,6 +162,20 @@ fn tick_player_with_context(
     outside_border: &mut bool,
     view_is_local: bool,
 ) {
+    // The 60 TPS mode steps one sub-tick with its own body; everything below is vanilla's tick.
+    if s.tick_rate.is_fast() {
+        crate::fast60::tick_player(
+            w,
+            s,
+            input,
+            entity_collisions,
+            border,
+            outside_border,
+            view_is_local,
+        );
+        return;
+    }
+
     // The session forks on `isRiding()` before it reaches this walking body, so this tick is by
     // definition one with `ridingEntity == null` (the mounted body sets the flag).
     s.riding = false;

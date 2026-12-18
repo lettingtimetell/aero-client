@@ -314,7 +314,9 @@ impl Client {
             || !self.x4.attack_held
             || !self.x4_use_stops_mining_on()
             || (self.controller.dig_ticks() < USE_STOPS_MINING_MIN_DIG_TICKS
-                && self.x4.attack_hold_ticks < USE_STOPS_MINING_MIN_DIG_TICKS)
+                // The hold counts input passes: sub-ticks in the 60 TPS mode, three to a tick.
+                && self.x4.attack_hold_ticks
+                    < USE_STOPS_MINING_MIN_DIG_TICKS * self.tps_rate().sub_ticks())
             || !self.x4_use_would_start()
         {
             return;

@@ -449,11 +449,13 @@ impl Client {
         if invisible && !spectator && !board.sees_friendly_invisible(username, username) {
             return None;
         }
+        // The body's own point: at 60 Hz the player moves every sub-tick, so the label takes
+        // the sub-tick's partial as the body does.
         let feet = super::super::interpolated_feet(
             self.camera_prev_pos
                 .filter(|_| self.camera_prev_corrections == predictor.corrections),
             &predictor.state,
-            partial_ticks,
+            self.tps_partial(partial_ticks),
         );
         Some((
             board.format_player_name(username),
@@ -540,17 +542,19 @@ impl Client {
                     .get::<&mc_world::Rotation>(tracked.entity)
                     .map(|rotation| (rotation.yaw, rotation.pitch))
                     .unwrap_or((tracked.target_yaw, tracked.target_pitch));
-                let pitch = lerp_degrees(tracked.prev_rotation_pitch, current.1, partial_ticks);
+                // A fast entity turns every sub-tick.
+                let look_partial = tracked.step_partial(partial_ticks);
+                let pitch = lerp_degrees(tracked.prev_rotation_pitch, current.1, look_partial);
                 // java: `EntityLivingBase.getLook` turns with the head; `Entity.getLook` with
                 // the raw yaw.
                 let yaw = if group.living() {
                     lerp_degrees(
                         tracked.render.prev_head_yaw,
                         tracked.render.head_yaw,
-                        partial_ticks,
+                        look_partial,
                     )
                 } else {
-                    lerp_degrees(tracked.prev_rotation_yaw, current.0, partial_ticks)
+                    lerp_degrees(tracked.prev_rotation_yaw, current.0, look_partial)
                 };
                 hitboxes.push(
                     phase,
@@ -572,7 +576,7 @@ impl Client {
                             self.camera_prev_pos
                                 .filter(|_| self.camera_prev_corrections == predictor.corrections),
                             &predictor.state,
-                            partial_ticks,
+                            self.tps_partial(partial_ticks),
                         );
                         let eye = (predictor.state.eye_pos().y - predictor.state.pos.y) as f32;
                         hitboxes.push(

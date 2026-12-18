@@ -57,6 +57,13 @@ GOOD TO KNOW
   - Right Shift in game opens the mod menu (FPS, keystrokes, zoom, crosshair, shaders and more),
     and so does the "Mods" button on the title screen and the pause menu. Type to search it.
     To use another key, click "Keybinds" on the left of the menu, then the top row.
+  - 60 TPS PvP Mode (mod menu, PvP > Feel, on by default): on a server that offers it, the
+    players of a fight can play at 60 ticks a second instead of 20: your movement and clicks
+    run 60 times a second, and you see the others in the fight move 60 times a second. On
+    other servers, and in 1.7.10 mode, nothing changes. F3 shows the mode while you play.
+  - Four small fixes are on by default, each with its own switch in the mod menu: Slim Arm Fix,
+    Quick Respawn, XP Orb Fix and Safe Chat Links (point at a link in chat to see what a click
+    does).
   - 1.7.10 servers: on the title screen, click 1.7.10 in the "1.7.10 | 1.8.9" switch above
     Multiplayer. It counts from the next server you join, and stays until you click 1.8.9 again.
     You don't need to install Minecraft 1.7.10: it uses the same game files.
@@ -76,7 +83,9 @@ GOOD TO KNOW
     automatically; "Check now" in the same section looks at any time.
   - When you join a server, Aero Client tells it its name ("Aero", where the original game says
     "vanilla"). With Build Height or Bed Wars Resources on (mod menu, HUD > Bed Wars), it also
-    asks Hypixel, and only Hypixel, which game and map you are in.
+    asks Hypixel, and only Hypixel, which game and map you are in. On a server that offers
+    60 TPS PvP Mode, it also says whether the mode is on and, in a 60 TPS group, sends your
+    movement up to 60 times a second.
 
 
 IF SOMETHING GOES WRONG

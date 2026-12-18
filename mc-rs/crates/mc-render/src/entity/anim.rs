@@ -1200,6 +1200,46 @@ impl LivingRenderState {
         }
     }
 
+    /// [`Self::params`] for an entity whose look steps more often than the rest of it (the 60 TPS
+    /// mode's fast entities): the head yaw and pitch interpolate with `look_partial`, the body,
+    /// limbs, swing and age with `partial`.
+    #[must_use]
+    pub fn params_with_sub_tick_look(&self, look_partial: f32, partial: f32) -> AnimParams {
+        let mut params = self.params(partial);
+        let body = self.render_body_yaw(partial);
+        let head = interpolate_rotation(self.prev_head_yaw, self.head_yaw, look_partial);
+        params.net_head_yaw = if self.entity.riding {
+            self.prev_mount_body_yaw
+                .zip(self.mount_body_yaw)
+                .map(|(previous_mount, current_mount)| {
+                    head - interpolate_rotation(previous_mount, current_mount, partial)
+                })
+                .unwrap_or(head - body)
+        } else {
+            head - body
+        };
+        params.head_pitch = self.prev_pitch + (self.pitch - self.prev_pitch) * look_partial;
+        params
+    }
+
+    /// [`Self::params`] for a body that steps `sub_ticks` times per world tick (the local player
+    /// in the 60 TPS mode): every sample interpolates with the sub-tick partial `sub_partial`,
+    /// the limb accumulator advances a `1 / sub_ticks` share of the amount per step, and the age
+    /// keeps the world tick's `partial`.
+    #[must_use]
+    pub fn params_sub_ticked(&self, sub_partial: f32, sub_ticks: u32, partial: f32) -> AnimParams {
+        let mut params = self.params(sub_partial);
+        let mut swing = self.limb_swing
+            - self.limb_swing_amount / sub_ticks.max(1) as f32 * (1.0 - sub_partial);
+        if self.entity.child {
+            swing *= 3.0;
+        }
+        params.limb_swing = swing;
+        params.age_in_ticks = self.rotation_float(partial);
+        params.partial_ticks = partial;
+        params
+    }
+
     /// The third argument of `ModelBase.setRotationAngles`.
     ///
     /// java: `RendererLivingEntity.doRender` (`:130`) — `float f8 =
@@ -1231,6 +1271,54 @@ impl LivingRenderState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 60 TPS mode's two variants of [`LivingRenderState::params`]: with one partial (and
+    /// one sub-tick) they are `params` exactly; otherwise the look, or the whole body, takes the
+    /// sub-tick partial and the age keeps the world tick's.
+    #[test]
+    fn sub_tick_params_split_the_partials_and_reduce_to_params() {
+        let state = LivingRenderState {
+            prev_body_yaw: 0.0,
+            body_yaw: 20.0,
+            prev_head_yaw: 10.0,
+            head_yaw: 40.0,
+            prev_pitch: -10.0,
+            pitch: 20.0,
+            limb_swing: 5.0,
+            limb_swing_amount: 0.6,
+            prev_limb_swing_amount: 0.3,
+            ticks_existed: 100,
+            ..LivingRenderState::default()
+        };
+        for partial in [0.0, 0.4, 1.0] {
+            assert_eq!(
+                state.params_with_sub_tick_look(partial, partial),
+                state.params(partial)
+            );
+            assert_eq!(
+                state.params_sub_ticked(partial, 1, partial),
+                state.params(partial)
+            );
+        }
+
+        // A fast entity: head and pitch at the look partial, the body at the world partial.
+        let look = state.params_with_sub_tick_look(1.0, 0.0);
+        assert_eq!(look.net_head_yaw, 40.0 - 0.0);
+        assert_eq!(look.head_pitch, 20.0);
+        assert_eq!(look.age_in_ticks, state.params(0.0).age_in_ticks);
+        assert_eq!(look.limb_swing, state.params(0.0).limb_swing);
+
+        // The local body at 60 Hz: everything at the sub-tick partial, the limb accumulator a
+        // third of the amount behind at its start, the age at the world partial.
+        let body = state.params_sub_ticked(0.5, 3, 0.25);
+        let sub = state.params(0.5);
+        assert_eq!(body.net_head_yaw, sub.net_head_yaw);
+        assert_eq!(body.head_pitch, sub.head_pitch);
+        assert_eq!(body.limb_swing_amount, sub.limb_swing_amount);
+        assert_eq!(body.limb_swing, 5.0 - 0.6 / 3.0 * 0.5);
+        assert_eq!(body.age_in_ticks, state.params(0.25).age_in_ticks);
+        assert_eq!(body.partial_ticks, 0.25);
+    }
 
     #[test]
     fn remote_player_camera_springs_follow_java_ground_and_air_gates() {

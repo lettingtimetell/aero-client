@@ -17,7 +17,13 @@ pub const TICKS_PER_SECOND: f32 = 20.0;
 ///
 /// Time beyond this is **dropped, not carried** — exactly as vanilla drops it — so a long stall
 /// (asset load, GC pause, dragging the window) cannot turn into a burst of hundreds of ticks.
+///
+/// In the 60 TPS mode the cap is the same time in sub-ticks: this times
+/// [`Timer::sub_ticks`] (30).
 pub const MAX_CATCH_UP_TICKS: i32 = 10;
+
+/// Sub-ticks per world tick in the 60 TPS mode: 60 per second.
+pub const FAST_SUB_TICKS: u32 = 3;
 
 /// One exact diagnostic simulation tick at the vanilla 20 Hz cadence.
 pub const DIAGNOSTIC_TICK_MICROS: u64 = 50_000;
@@ -165,6 +171,16 @@ impl SmoothCamera {
 /// t.update_with(1000, 1000); // exactly one second of wall clock
 /// assert_eq!(t.elapsed_ticks(), 10); // 20 ticks accrued, capped at the catch-up limit
 /// ```
+///
+/// # The 60 TPS mode
+///
+/// With [`Timer::switch_sub_ticks`] the timer counts sub-ticks instead: [`FAST_SUB_TICKS`] per
+/// 20 Hz world tick, the world tick's own work running at sub-tick 0. Then
+/// [`Timer::elapsed_ticks`] counts sub-ticks (capped at 30), [`Timer::sub_tick_partial`] is the
+/// fraction of the way to the next sub-tick, and [`Timer::render_partial_ticks`] keeps meaning
+/// the fraction of the way to the next *world* tick. The rate changes only where a world tick
+/// starts. With one sub-tick per world tick (the default) every value and every float
+/// operation is vanilla's.
 #[derive(Debug, Clone)]
 pub struct Timer {
     ticks_per_second: f32,
@@ -181,6 +197,11 @@ pub struct Timer {
     origin: std::time::Instant,
     /// Exact sub-tick remainder retained only by the deterministic diagnostic stepping API.
     diagnostic_remainder_micros: u64,
+    /// Sub-ticks per world tick: 1 (vanilla) or [`FAST_SUB_TICKS`]. With more than one,
+    /// `elapsed_*` and `render_partial_ticks` above are counted in sub-ticks.
+    sub_ticks: u32,
+    /// Index of the next sub-tick within its world tick; 0 where a world tick starts.
+    next_sub_tick: u32,
 }
 
 impl Default for Timer {
@@ -207,10 +228,13 @@ impl Timer {
             time_sync_adjustment: 1.0,
             origin,
             diagnostic_remainder_micros: 0,
+            sub_ticks: 1,
+            next_sub_tick: 0,
         }
     }
 
-    /// Whole game ticks that came due at the last update, `0..=`[`MAX_CATCH_UP_TICKS`].
+    /// Whole game ticks that came due at the last update, `0..=`[`MAX_CATCH_UP_TICKS`]. In the
+    /// 60 TPS mode: sub-ticks, up to three times that.
     ///
     /// java: `Timer.elapsedTicks`
     #[must_use]
@@ -220,11 +244,79 @@ impl Timer {
 
     /// Fraction of the way from the last tick to the next, in `0.0..1.0`.
     ///
-    /// This is the `partial_ticks` every renderer in the codebase interpolates with.
+    /// This is the `partial_ticks` every renderer in the codebase interpolates with. In the
+    /// 60 TPS mode it is still the fraction of the way to the next **world** tick (whose work
+    /// ran at the last sub-tick 0): `(index of the last sub-tick + sub-tick partial) / 3`.
     /// java: `Timer.renderPartialTicks`
     #[must_use]
     pub fn render_partial_ticks(&self) -> f32 {
+        if self.sub_ticks == 1 {
+            return self.render_partial_ticks;
+        }
+        let last = (self.next_sub_tick + self.sub_ticks - 1) % self.sub_ticks;
+        (last as f32 + self.render_partial_ticks) / self.sub_ticks as f32
+    }
+
+    /// Fraction of the way from the last sub-tick to the next, in `0.0..1.0`: what the camera,
+    /// the first-person hand, the local player's model and other per-sub-tick entities
+    /// interpolate with. Equal to [`Self::render_partial_ticks`] with one sub-tick per world
+    /// tick.
+    #[must_use]
+    pub fn sub_tick_partial(&self) -> f32 {
         self.render_partial_ticks
+    }
+
+    /// Sub-ticks per world tick: 1 (vanilla) or [`FAST_SUB_TICKS`].
+    #[must_use]
+    pub fn sub_ticks(&self) -> u32 {
+        self.sub_ticks
+    }
+
+    /// Index of the next sub-tick within its world tick (always 0 with one sub-tick).
+    #[must_use]
+    pub fn next_sub_tick(&self) -> u32 {
+        self.next_sub_tick
+    }
+
+    /// Whether the next tick starts a world tick: always with one sub-tick per world tick,
+    /// every third tick in the 60 TPS mode. Only here may [`Self::switch_sub_ticks`] change
+    /// the rate.
+    #[must_use]
+    pub fn at_world_tick_boundary(&self) -> bool {
+        self.next_sub_tick == 0
+    }
+
+    /// Record that one of the due ticks (a sub-tick in the 60 TPS mode) ran.
+    pub fn tick_ran(&mut self) {
+        self.next_sub_tick = (self.next_sub_tick + 1) % self.sub_ticks;
+    }
+
+    /// Change the number of sub-ticks per world tick where a world tick starts, and convert the
+    /// ticks still due this frame. Returns how many are due in the new unit.
+    ///
+    /// `due` counts the ticks still due, the one about to run included. That one starts a world
+    /// tick, which is due at the same moment in either unit, so it stays due; the time that has
+    /// passed since it came due (the other `due - 1` ticks plus the retained fraction) is scaled.
+    /// The world tick therefore keeps its cadence across the switch, and so does
+    /// [`Self::render_partial_ticks`]. The result is capped at the catch-up limit, the excess
+    /// dropped as [`Self::update_with`] drops it.
+    ///
+    /// The same rate, or a call away from a world-tick boundary (which the shell never makes),
+    /// changes nothing and returns `due`.
+    pub fn switch_sub_ticks(&mut self, sub_ticks: u32, due: i32) -> i32 {
+        let sub_ticks = sub_ticks.max(1);
+        if sub_ticks == self.sub_ticks || !self.at_world_tick_boundary() {
+            return due;
+        }
+        let since = f64::from(due.max(1) - 1) + f64::from(self.elapsed_partial_ticks);
+        let scaled = since * f64::from(sub_ticks) / f64::from(self.sub_ticks);
+        let whole = scaled.floor();
+        self.sub_ticks = sub_ticks;
+        self.next_sub_tick = 0;
+        self.elapsed_partial_ticks = (scaled - whole) as f32;
+        self.render_partial_ticks = self.elapsed_partial_ticks;
+        let cap = MAX_CATCH_UP_TICKS * sub_ticks as i32;
+        (whole as i32).saturating_add(1).min(cap)
     }
 
     /// Freeze `partial_ticks` for a paused frame while still advancing the clock, so that
@@ -284,14 +376,23 @@ impl Timer {
         self.last_hr_time = d0;
         d2 = d2.clamp(0.0, 1.0);
 
+        // With one sub-tick per world tick these are `ticksPerSecond` and Java's cap of ten,
+        // unchanged; in the 60 TPS mode the accumulator counts sub-ticks.
+        let ticks_per_second = if self.sub_ticks == 1 {
+            self.ticks_per_second
+        } else {
+            self.ticks_per_second * self.sub_ticks as f32
+        };
+        let max_catch_up = MAX_CATCH_UP_TICKS * self.sub_ticks as i32;
+
         self.elapsed_partial_ticks = (f64::from(self.elapsed_partial_ticks)
-            + d2 * f64::from(self.timer_speed) * f64::from(self.ticks_per_second))
+            + d2 * f64::from(self.timer_speed) * f64::from(ticks_per_second))
             as f32;
         self.elapsed_ticks = self.elapsed_partial_ticks as i32;
         self.elapsed_partial_ticks -= self.elapsed_ticks as f32;
 
-        if self.elapsed_ticks > MAX_CATCH_UP_TICKS {
-            self.elapsed_ticks = MAX_CATCH_UP_TICKS;
+        if self.elapsed_ticks > max_catch_up {
+            self.elapsed_ticks = max_catch_up;
         }
 
         self.render_partial_ticks = self.elapsed_partial_ticks;
@@ -312,7 +413,10 @@ impl Timer {
         if step_micros == 0 {
             return Err(DiagnosticTimerError::ZeroStep);
         }
-        if self.ticks_per_second != TICKS_PER_SECOND || !self.ticks_per_second.is_finite() {
+        if self.ticks_per_second != TICKS_PER_SECOND
+            || !self.ticks_per_second.is_finite()
+            || self.sub_ticks != 1
+        {
             return Err(DiagnosticTimerError::UnsupportedRate);
         }
         if self.timer_speed != 1.0 || !self.timer_speed.is_finite() {
@@ -1244,6 +1348,178 @@ mod tests {
         assert!(frozen > 0.0);
         t.update_paused();
         assert_eq!(t.render_partial_ticks(), frozen);
+    }
+
+    /// The shell's tick loop (`Runner::draw`): run the ticks due this frame, asking for the rate
+    /// where each world tick starts. Returns the sub-tick indices that ran.
+    fn shell_frame(t: &mut Timer, now_ms: i64, wanted: u32) -> Vec<u32> {
+        t.update_with(now_ms, now_ms);
+        let mut ran = Vec::new();
+        let mut due = t.elapsed_ticks();
+        while due > 0 {
+            if t.at_world_tick_boundary() {
+                due = t.switch_sub_ticks(wanted, due);
+            }
+            due -= 1;
+            ran.push(t.next_sub_tick());
+            t.tick_ran();
+        }
+        ran
+    }
+
+    #[test]
+    fn one_sub_tick_per_world_tick_is_the_vanilla_timer() {
+        // The same frames through the shell loop with the rate asked for every tick, and through
+        // the plain update: identical tick counts and identical partial bits.
+        let mut looped = Timer::new(TICKS_PER_SECOND);
+        let mut plain = Timer::new(TICKS_PER_SECOND);
+        looped.reset_clocks(0, 0);
+        plain.reset_clocks(0, 0);
+        let mut now = 0;
+        for step in [7, 16, 1, 33, 50, 51, 120, 600, 3, 17, 1_200, 49] {
+            now += step;
+            let ran = shell_frame(&mut looped, now, 1);
+            plain.update_with(now, now);
+            assert_eq!(ran.len(), plain.elapsed_ticks() as usize, "at {now} ms");
+            assert!(ran.iter().all(|&index| index == 0));
+            assert_eq!(
+                looped.render_partial_ticks().to_bits(),
+                plain.render_partial_ticks().to_bits()
+            );
+            assert_eq!(
+                looped.sub_tick_partial().to_bits(),
+                plain.render_partial_ticks().to_bits()
+            );
+            assert_eq!(looped.sub_ticks(), 1);
+        }
+    }
+
+    #[test]
+    fn sixty_sub_ticks_per_second_with_the_world_tick_every_third() {
+        let mut t = Timer::new(TICKS_PER_SECOND);
+        t.reset_clocks(0, 0);
+        // The first world tick comes due at 50 ms, still at the vanilla rate, and switches.
+        assert_eq!(shell_frame(&mut t, 50, FAST_SUB_TICKS), vec![0]);
+        assert_eq!(t.sub_ticks(), FAST_SUB_TICKS);
+        // Then a second of 10 ms frames, none of them landing on a sub-tick's due time: the
+        // sub-ticks due after 50 ms up to 1050 ms, sub-tick 1 of the first world tick first.
+        let mut ran = Vec::new();
+        for n in 0..=100 {
+            ran.extend(shell_frame(&mut t, 55 + n * 10, FAST_SUB_TICKS));
+        }
+        assert_eq!(ran.len(), 60, "one second of 10 ms frames");
+        let world_ticks = ran.iter().filter(|&&index| index == 0).count();
+        assert_eq!(world_ticks, 20);
+        for (i, index) in ran.iter().enumerate() {
+            assert_eq!(*index, ((i + 1) % 3) as u32, "sub-tick {i}");
+        }
+    }
+
+    #[test]
+    fn the_world_partial_counts_from_the_last_world_tick() {
+        let mut t = Timer::new(TICKS_PER_SECOND);
+        t.reset_clocks(0, 0);
+        // The first due tick switches to sub-ticks; 50 ms then runs sub-ticks 0, 1, 2 (the
+        // world tick came due at 50 ms, the next sub-ticks at +16.7 and +33.3 ms).
+        assert_eq!(shell_frame(&mut t, 50, FAST_SUB_TICKS), vec![0]);
+        assert!(t.render_partial_ticks() < 1e-4);
+        assert_eq!(shell_frame(&mut t, 70, FAST_SUB_TICKS), vec![1]);
+        // 20 ms after the world tick: 0.4 of the world tick, 0.2 of the sub-tick.
+        assert!(
+            (t.render_partial_ticks() - 0.4).abs() < 1e-4,
+            "{}",
+            t.render_partial_ticks()
+        );
+        assert!((t.sub_tick_partial() - 0.2).abs() < 1e-4);
+        assert_eq!(shell_frame(&mut t, 95, FAST_SUB_TICKS), vec![2]);
+        assert!((t.render_partial_ticks() - 0.9).abs() < 1e-4);
+        assert!((t.sub_tick_partial() - 0.7).abs() < 1e-4);
+        assert_eq!(shell_frame(&mut t, 100, FAST_SUB_TICKS), vec![0]);
+        assert!(t.render_partial_ticks() < 1e-4);
+    }
+
+    #[test]
+    fn the_catch_up_cap_is_thirty_sub_ticks() {
+        let mut t = Timer::new(TICKS_PER_SECOND);
+        t.reset_clocks(0, 0);
+        shell_frame(&mut t, 50, FAST_SUB_TICKS);
+        assert_eq!(t.sub_ticks(), FAST_SUB_TICKS);
+        // A 600 ms hitch accrues 36 sub-ticks: 30 run, the rest is dropped, as vanilla drops
+        // its excess.
+        let ran = shell_frame(&mut t, 650, FAST_SUB_TICKS);
+        assert_eq!(ran.len(), 30);
+        assert_eq!(t.elapsed_ticks(), 3 * MAX_CATCH_UP_TICKS);
+        assert!(shell_frame(&mut t, 651, FAST_SUB_TICKS).is_empty());
+    }
+
+    /// A switch happens only where a world tick starts, keeps the world tick's cadence (twenty
+    /// a second, at the vanilla moments) and keeps the world partial continuous.
+    #[test]
+    fn switching_keeps_the_world_tick_cadence_and_partial() {
+        for frame_ms in [1_i64, 4, 7, 16, 33, 50, 75] {
+            let mut t = Timer::new(TICKS_PER_SECOND);
+            let mut vanilla = Timer::new(TICKS_PER_SECOND);
+            t.reset_clocks(0, 0);
+            vanilla.reset_clocks(0, 0);
+            let mut world_ticks = 0;
+            let mut vanilla_ticks = 0;
+            let mut switched_back = false;
+            for n in 1..=(3_000 / frame_ms) {
+                let now = n * frame_ms;
+                // 60 Hz from 0.5 s to 2 s.
+                let wanted = if (500..2_000).contains(&now) {
+                    FAST_SUB_TICKS
+                } else {
+                    1
+                };
+                let ran = shell_frame(&mut t, now, wanted);
+                world_ticks += ran.iter().filter(|&&index| index == 0).count();
+                vanilla.update_with(now, now);
+                vanilla_ticks += vanilla.elapsed_ticks() as usize;
+                if wanted == 1 && t.sub_ticks() == 1 && now > 2_000 {
+                    switched_back = true;
+                }
+                // Same number of world ticks so far (one either side across a switch, where the
+                // fraction is rounded once), and the same world partial.
+                assert!(
+                    world_ticks.abs_diff(vanilla_ticks) <= 1,
+                    "{frame_ms} ms frames at {now}: {world_ticks} vs {vanilla_ticks}"
+                );
+                let total = world_ticks as f32 + t.render_partial_ticks();
+                let expected = vanilla_ticks as f32 + vanilla.render_partial_ticks();
+                assert!(
+                    (total - expected).abs() < 1e-3,
+                    "{frame_ms} ms frames at {now}: {total} vs {expected}"
+                );
+            }
+            assert!(switched_back, "{frame_ms} ms frames");
+        }
+    }
+
+    #[test]
+    fn the_rate_never_changes_mid_world_tick() {
+        let mut t = Timer::new(TICKS_PER_SECOND);
+        t.reset_clocks(0, 0);
+        shell_frame(&mut t, 50, FAST_SUB_TICKS);
+        assert_eq!(t.next_sub_tick(), 1);
+        // Asked between sub-ticks, nothing changes.
+        assert_eq!(t.switch_sub_ticks(1, 2), 2);
+        assert_eq!(t.sub_ticks(), FAST_SUB_TICKS);
+        // The shell asks only at a boundary: the remaining two sub-ticks run at 60 Hz first.
+        let ran = shell_frame(&mut t, 100, 1);
+        assert_eq!(ran, vec![1, 2, 0]);
+        assert_eq!(t.sub_ticks(), 1);
+    }
+
+    #[test]
+    fn diagnostic_steps_need_the_vanilla_rate() {
+        let mut t = Timer::new(TICKS_PER_SECOND);
+        t.reset_clocks(0, 0);
+        shell_frame(&mut t, 50, FAST_SUB_TICKS);
+        assert_eq!(
+            t.advance_diagnostic_micros(DIAGNOSTIC_TICK_MICROS),
+            Err(DiagnosticTimerError::UnsupportedRate)
+        );
     }
 
     #[test]

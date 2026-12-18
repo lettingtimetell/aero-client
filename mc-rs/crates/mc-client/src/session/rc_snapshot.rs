@@ -77,6 +77,9 @@ impl Session {
             inbound_v5: super::v5::InboundV5::default(),
             // A replay holds no screen packets; the rest is copied like every other field.
             sends_v5: self.sends_v5.clone(),
+            // A replay never takes part in the 60 TPS mode; copied like the rest.
+            tps: self.tps.clone(),
+            tps_sub_tick: self.tps_sub_tick,
         })
     }
 }

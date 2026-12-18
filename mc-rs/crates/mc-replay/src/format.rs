@@ -6,8 +6,13 @@ use crate::{ReplayError, ReplayMeta, ReplayTime, StreamId};
 
 /// First 8 bytes of every replay file.
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"AEROREPL";
-/// The container version written by this build.
-pub(crate) const CONTAINER_VERSION: u16 = 1;
+/// The newest container version this build reads. A file is written as version 1, which every
+/// build reads, unless its metadata says it holds the 60 TPS mode's sub-tick records
+/// ([`crate::FORMAT_VERSION_SUB_TICKS`]): then as version 2, which a build without them turns
+/// down by name ("version 2 is newer than this client understands") instead of playing it wrong.
+pub(crate) const CONTAINER_VERSION: u16 = 2;
+/// Where the container version is in the file (a little-endian `u16`).
+pub(crate) const HEADER_VERSION_AT: u64 = 8;
 /// Bytes before the header's metadata JSON: magic, version, flags, length.
 pub(crate) const FILE_HEADER_FIXED: usize = 16;
 
@@ -253,12 +258,21 @@ impl IndexEntry {
     }
 }
 
+/// The container version a file with `meta` gets (see [`CONTAINER_VERSION`]).
+pub(crate) fn container_version(meta: &ReplayMeta) -> u16 {
+    if meta.format_version >= crate::FORMAT_VERSION_SUB_TICKS {
+        2
+    } else {
+        1
+    }
+}
+
 /// The file header: magic, version, flags and the metadata as known when recording began.
 pub(crate) fn encode_file_header(meta: &ReplayMeta) -> Vec<u8> {
     let json = meta.to_json();
     let mut out = Vec::with_capacity(FILE_HEADER_FIXED + json.len() + 4);
     out.extend_from_slice(FILE_MAGIC);
-    out.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
+    out.extend_from_slice(&container_version(meta).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     out.extend_from_slice(json.as_bytes());
@@ -285,9 +299,11 @@ pub(crate) fn decode_file_header_fixed(bytes: &[u8]) -> Result<(u16, usize), Rep
     Ok((version, meta_len))
 }
 
-/// The header's metadata and where the first block starts, from the whole header's bytes.
+/// The header's metadata and where the first block starts, from the whole header's bytes. A
+/// version 2 file's metadata says so even when its header was written before the recording
+/// reached 60 Hz (the writer marks the version in place then; see [`HEADER_VERSION_AT`]).
 pub(crate) fn decode_file_header(bytes: &[u8]) -> Result<(ReplayMeta, usize), ReplayError> {
-    let (_, meta_len) = decode_file_header_fixed(bytes)?;
+    let (version, meta_len) = decode_file_header_fixed(bytes)?;
     let json_end = FILE_HEADER_FIXED + meta_len;
     let json = bytes
         .get(FILE_HEADER_FIXED..json_end)
@@ -299,7 +315,11 @@ pub(crate) fn decode_file_header(bytes: &[u8]) -> Result<(ReplayMeta, usize), Re
         return Err(ReplayError::Corrupt("header metadata checksum".into()));
     }
     let text = std::str::from_utf8(json).map_err(|e| ReplayError::Meta(e.to_string()))?;
-    Ok((ReplayMeta::from_json(text)?, json_end + 4))
+    let mut meta = ReplayMeta::from_json(text)?;
+    if version >= 2 {
+        meta.format_version = meta.format_version.max(crate::FORMAT_VERSION_SUB_TICKS);
+    }
+    Ok((meta, json_end + 4))
 }
 
 /// The footer: the index, the final metadata and the tail. `footer_offset` is where it starts

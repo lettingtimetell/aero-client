@@ -1452,6 +1452,8 @@ impl Client {
         let previous_rotation = self
             .camera_prev_rotation
             .filter(|_| self.camera_prev_corrections == corrections);
+        // The 60 TPS mode: the player moves every sub-tick (`app/tps60.rs`).
+        let partial_ticks = self.tps_partial(partial_ticks);
         self.listener =
             listener_for_with_previous(&state, previous_position, previous_rotation, partial_ticks);
     }

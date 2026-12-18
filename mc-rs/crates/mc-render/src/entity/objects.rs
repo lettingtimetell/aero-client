@@ -611,6 +611,40 @@ pub struct FishingLineAngler {
     pub third_person: bool,
 }
 
+impl FishingLineAngler {
+    /// This angler with every sample taken at `partial_ticks`, as both its previous and its
+    /// current value, so that [`emit_fishing_line`] draws it there whatever partial the line is
+    /// given. For an angler whose samples step more often than the bobber's world tick (the
+    /// 60 TPS mode's local player, every sub-tick), `partial_ticks` being its own.
+    #[must_use]
+    pub fn at(self, partial_ticks: f32) -> Self {
+        let pos = self.prev_pos + (self.pos - self.prev_pos) * f64::from(partial_ticks);
+        let lerp = |prev: f32, current: f32| prev + (current - prev) * partial_ticks;
+        let yaw = lerp(self.prev_yaw, self.yaw);
+        let pitch = lerp(self.prev_pitch, self.pitch);
+        let body_yaw = lerp(self.prev_body_yaw, self.body_yaw);
+        // The swing's wrapped delta, as `emit_fishing_line` takes it.
+        let mut swing_delta = self.swing_progress - self.prev_swing_progress;
+        if swing_delta < 0.0 {
+            swing_delta += 1.0;
+        }
+        let swing = self.prev_swing_progress + swing_delta * partial_ticks;
+        Self {
+            prev_pos: pos,
+            pos,
+            prev_yaw: yaw,
+            yaw,
+            prev_pitch: pitch,
+            pitch,
+            prev_body_yaw: body_yaw,
+            body_yaw,
+            prev_swing_progress: swing,
+            swing_progress: swing,
+            ..self
+        }
+    }
+}
+
 /// Emit the 17-vertex `RenderFish` line (`GL_LINE_STRIP`) into camera-relative space.
 ///
 /// java: `RenderFish.doRender` (`:54-98`), checked vertex for vertex against the real renderer
@@ -1888,6 +1922,54 @@ mod tests {
             out[8].pos[1] > out[0].pos[1],
             "the line keeps Java's quadratic rise"
         );
+    }
+
+    /// [`FishingLineAngler::at`] draws the angler where the line at that partial draws it, at
+    /// any partial the line is given: both hand branches, and a swing wrapping past 1.0.
+    #[test]
+    fn an_angler_taken_at_a_partial_draws_the_same_line_at_any_partial() {
+        let moving = FishingLineAngler {
+            prev_pos: DVec3::new(0.0, 64.0, 0.0),
+            pos: DVec3::new(0.09, 64.2, -0.05),
+            prev_yaw: 10.0,
+            yaw: 14.0,
+            prev_pitch: -5.0,
+            pitch: -3.5,
+            prev_body_yaw: 8.0,
+            body_yaw: 12.5,
+            eye_height: 1.62,
+            sneaking: true,
+            prev_swing_progress: 0.9,
+            swing_progress: 0.05,
+            is_local: true,
+            third_person: false,
+        };
+        let bobber = DVec3::new(4.0, 63.0, -2.0);
+        for third_person in [false, true] {
+            let angler = FishingLineAngler {
+                third_person,
+                ..moving
+            };
+            for partial in [0.0_f32, 0.3, 0.75, 1.0] {
+                let mut expected = Vec::new();
+                emit_fishing_line(bobber, DVec3::ZERO, angler, partial, &mut expected);
+                let taken = angler.at(partial);
+                for line_partial in [0.0_f32, 0.5, 0.9] {
+                    let mut out = Vec::new();
+                    emit_fishing_line(bobber, DVec3::ZERO, taken, line_partial, &mut out);
+                    for (got, want) in out.iter().zip(&expected) {
+                        for axis in 0..3 {
+                            assert!(
+                                (got.pos[axis] - want.pos[axis]).abs() < 1e-5,
+                                "{third_person} {partial} {line_partial}: {:?} vs {:?}",
+                                got.pos,
+                                want.pos
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

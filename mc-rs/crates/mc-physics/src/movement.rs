@@ -116,12 +116,14 @@ pub fn move_entity_with_entities_full(
         entity_position: DVec3::ZERO,
         outside_border: &mut outside_border,
         boat: false,
+        floor: None,
+        step_sink: 0.0,
     };
     let r = sweep_inner(
         w,
         aabb,
         delta,
-        step_height,
+        f64::from(step_height),
         on_ground && sneaking,
         on_ground,
         &mut context,
@@ -167,6 +169,8 @@ pub fn move_boat_with_entities(
         entity_position,
         outside_border,
         boat: true,
+        floor: None,
+        step_sink: 0.0,
     };
     let r = sweep_inner(w, aabb, delta, 0.0, false, on_ground, &mut context);
     MoveResult {
@@ -220,6 +224,9 @@ pub fn move_entity_full_with_entities_and_border(
 }
 
 /// Shared implementation for the legacy no-border and border-aware movement entry points.
+///
+/// In the 60 TPS mode the step-up gate and height ([`crate::fast60::step_gate`]) and the floor
+/// ([`PhysicsState::tick_floor_y`]) are the tick's; vanilla reads the gate from this move's start.
 pub(crate) fn move_entity_full_with_context(
     w: &World,
     s: &mut PhysicsState,
@@ -261,20 +268,28 @@ pub(crate) fn move_entity_full_with_context(
     let sneak_guard = was_on_ground && s.sneaking;
     let mut bb = s.aabb();
     let entity_position = s.pos;
+    let (step_gate, step_height, step_sink, floor) = if s.tick_rate.is_fast() {
+        let (gate, height, sink) = crate::fast60::step_gate(s, bb.min.y);
+        (gate, height, sink, s.tick_floor_y)
+    } else {
+        (was_on_ground, f64::from(s.step_height), 0.0, None)
+    };
     let mut context = SweepContext {
         entity_collisions,
         border,
         entity_position,
         outside_border,
         boat: false,
+        floor,
+        step_sink,
     };
     let r = sweep_inner(
         w,
         &mut bb,
         DVec3::new(x, y, z),
-        s.step_height,
+        step_height,
         sneak_guard,
-        was_on_ground,
+        step_gate,
         &mut context,
     );
     s.set_from_aabb(&bb);
@@ -340,6 +355,104 @@ pub(crate) fn move_entity_full_with_context(
     do_block_collisions(w, s);
 
     r.applied
+}
+
+/// How far the box would move along Y for a move of `dy` from its place: vanilla's Y sweep for a
+/// whole tick's move, which decides the step-up gate (`d4 != y && d4 < 0.0D`) and where the
+/// tick's X and Z move. The Y sweep clips against the boxes over and under the box's footprint
+/// only, so the horizontal part of the move does not change it. Nothing moves; the world-border
+/// latch is probed on a copy.
+pub(crate) fn y_sweep(
+    w: &World,
+    s: &PhysicsState,
+    dy: f64,
+    entity_collisions: &[EntityCollisionCandidate],
+    border: Option<CollisionBorder>,
+    outside_border: bool,
+) -> f64 {
+    if dy == 0.0 || s.no_clip {
+        return dy;
+    }
+    let bb = s.aabb();
+    let mut latch = outside_border;
+    let mut context = SweepContext {
+        entity_collisions,
+        border,
+        entity_position: s.pos,
+        outside_border: &mut latch,
+        boat: false,
+        floor: None,
+        step_sink: 0.0,
+    };
+    let mut list = Vec::new();
+    collision_boxes_for_move(w, &bb.add_coord(0.0, dy, 0.0), &mut context, &mut list);
+    let mut y = dy;
+    for b in &list {
+        y = b.calculate_y_offset(&bb, y);
+    }
+    y
+}
+
+/// The floor of [`SweepContext::floor`] clipping a Y move of the box as the top face of a box
+/// under the whole sweep would.
+fn clip_to_floor(floor: Option<f64>, bb: &Aabb, mut y: f64) -> f64 {
+    if let Some(floor) = floor {
+        if y < 0.0 && bb.min.y >= floor {
+            let d = floor - bb.min.y;
+            if d > y {
+                y = d;
+            }
+        }
+    }
+    y
+}
+
+/// The square of the horizontal distance a move of `delta` from the box's place covers when its
+/// Y goes first, as vanilla's sweep moves it, without the sneak guard or a step-up. Nothing
+/// moves; the world-border latch is probed on a copy. The 60 TPS mode compares a sub-tick's move
+/// with one that takes the tick's whole Y first.
+pub(crate) fn xz_reach_sq(
+    w: &World,
+    s: &PhysicsState,
+    delta: DVec3,
+    entity_collisions: &[EntityCollisionCandidate],
+    border: Option<CollisionBorder>,
+    outside_border: bool,
+) -> f64 {
+    let mut bb = s.aabb();
+    let mut latch = outside_border;
+    let mut context = SweepContext {
+        entity_collisions,
+        border,
+        entity_position: s.pos,
+        outside_border: &mut latch,
+        boat: false,
+        floor: s.tick_floor_y,
+        step_sink: 0.0,
+    };
+    let mut list = Vec::new();
+    collision_boxes_for_move(
+        w,
+        &bb.add_coord(delta.x, delta.y, delta.z),
+        &mut context,
+        &mut list,
+    );
+    let mut y = delta.y;
+    for b in &list {
+        y = b.calculate_y_offset(&bb, y);
+    }
+    y = clip_to_floor(context.floor, &bb, y);
+    bb = bb.offset(0.0, y, 0.0);
+    let mut x = delta.x;
+    for b in &list {
+        x = b.calculate_x_offset(&bb, x);
+    }
+    bb = bb.offset(x, 0.0, 0.0);
+    let mut z = delta.z;
+    for b in &list {
+        z = b.calculate_z_offset(&bb, z);
+    }
+    x * x + z * z
 }
 
 /// java: `Entity.moveEntity:858-892` — the `distanceWalked*` accumulators and the footstep they
@@ -412,6 +525,10 @@ fn accumulate_walked_distance(
 fn on_landed(s: &mut PhysicsState, ground: BlockState) {
     let info = block_info(block_props(ground).block);
     if info.java_class == "net.minecraft.block.BlockSlime" {
+        if s.tick_rate.is_fast() {
+            crate::fast60::on_landed_slime(s);
+            return;
+        }
         // java: BlockSlime.onLanded:44
         if s.sneaking {
             s.vel.y = 0.0;
@@ -561,6 +678,10 @@ pub(crate) fn do_block_collisions(w: &World, s: &mut PhysicsState) {
 /// That is why soul sand only slows you once you have actually sunk onto its `0.875`-tall
 /// collision box, and not while you are still walking on the full block beside it.
 fn on_stood_on(s: &mut PhysicsState, state: BlockState) {
+    if s.tick_rate.is_fast() {
+        crate::fast60::on_stood_on(s, state);
+        return;
+    }
     if block_info(block_props(state).block).java_class == "net.minecraft.block.BlockSlime" {
         // java: BlockSlime.onEntityCollidedWithBlock:59
         if s.vel.y.abs() < 0.1 && !s.sneaking {
@@ -575,6 +696,10 @@ fn on_stood_on(s: &mut PhysicsState, state: BlockState) {
 /// Entity)`, called by `doBlockCollisions` for every block the box overlaps. See [`on_stood_on`]
 /// for why the two overloads are not interchangeable.
 fn on_collided_with(s: &mut PhysicsState, state: BlockState) {
+    if s.tick_rate.is_fast() {
+        crate::fast60::on_collided_with(s, state);
+        return;
+    }
     match block_info(block_props(state).block).java_class {
         // java: BlockWeb.onEntityCollidedWithBlock -> Entity.setInWeb, which also zeroes
         // `fallDistance` — a web catches you mid-fall.
@@ -639,6 +764,12 @@ struct SweepContext<'a> {
     outside_border: &'a mut bool,
     /// The mover is a boat, which lily pads do not stop ([`move_boat_with_entities`]).
     boat: bool,
+    /// 60 TPS: a height the Y sweep does not fall below ([`PhysicsState::tick_floor_y`]), as if
+    /// a floor without edges were there.
+    floor: Option<f64>,
+    /// 60 TPS: how far the box has risen since its tick started. Vanilla's step-up retry starts
+    /// from the box where the tick started, that much lower.
+    step_sink: f64,
 }
 
 /// Gathers one movement sweep's collision list while preserving the legacy block/entity path.
@@ -691,7 +822,7 @@ fn sweep_inner(
     w: &World,
     bb: &mut Aabb,
     delta: DVec3,
-    step_height: f32,
+    step_height: f64,
     sneak_guard: bool,
     was_on_ground: bool,
     context: &mut SweepContext<'_>,
@@ -776,6 +907,7 @@ fn sweep_inner(
     for b in &list1 {
         y = b.calculate_y_offset(bb, y);
     }
+    y = clip_to_floor(context.floor, bb, y);
     *bb = bb.offset(0.0, y, 0.0);
     // java: `boolean flag1 = this.onGround || d4 != y && d4 < 0.0D;` — the step-up gate.
     let flag1 = was_on_ground || (d4 != y && d4 < 0.0);
@@ -833,7 +965,7 @@ fn step_up(
     z: &mut f64,
     d3: f64,
     d5: f64,
-    step_height: f32,
+    step_height: f64,
     context: &mut SweepContext<'_>,
 ) {
     let d11 = *x;
@@ -841,7 +973,12 @@ fn step_up(
     let d8 = *z;
     let axisalignedbb3 = *bb;
     *bb = saved;
-    *y = f64::from(step_height);
+    if context.step_sink > 0.0 {
+        // 60 TPS: the retry starts where the tick started.
+        *bb = bb.offset(0.0, -context.step_sink, 0.0);
+    }
+    // java: `y = (double)this.stepHeight;`
+    *y = step_height;
 
     let mut list: Vec<Aabb> = Vec::new();
     collision_boxes_for_move(w, &bb.add_coord(d3, *y, d5), context, &mut list);

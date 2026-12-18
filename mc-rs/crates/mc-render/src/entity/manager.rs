@@ -1743,9 +1743,11 @@ impl RenderManager {
             // model unit for small arms, calls postRender, then immediately restores the pivot.
             // The player model is shared by every entity of this arm width, so keeping the
             // correction local to this attachment transform is essential: changing the cached
-            // part would move the rendered arm and leak into the next player.
+            // part would move the rendered arm and leak into the next player. With the Slim Arm
+            // Fix the nudge is half a unit, which centres the item in the three-pixel hand.
+            let shift = super::models::biped::slim_held_item_shift();
             let model = model.model_mut();
-            model.get_mut(arm).rotation_point[0] += 1.0;
+            model.get_mut(arm).rotation_point[0] += shift;
             let matrix = super::layers::held_item_matrix(
                 model,
                 arm,
@@ -1755,7 +1757,7 @@ impl RenderManager {
                 is_full_block,
                 sneaking,
             );
-            model.get_mut(arm).rotation_point[0] -= 1.0;
+            model.get_mut(arm).rotation_point[0] -= shift;
             Some(matrix)
         } else if kind == ModelKind::ArmorStand {
             // java: ModelArmorStand.postRenderArm temporarily forces
@@ -3705,6 +3707,119 @@ mod tests {
             matrix,
             "repeated attachments are stable and do not accumulate the nudge"
         );
+    }
+
+    /// With the Slim Arm Fix a slim player's held item hangs from the lifted arm and half a
+    /// unit out, the middle of the three-pixel hand (where a classic hand holds it); off it is
+    /// the vanilla matrix above. The shared model is left as it was either way.
+    #[test]
+    fn slim_arm_fix_centres_the_held_item_in_the_slim_hand() {
+        use super::super::models::biped::set_slim_arm_fix;
+
+        let base = entity_matrix(&EntityTransform::default())
+            * Mat4::from_translation(Vec3::new(0.13, -0.07, 0.21));
+        let mut params = AnimParams::still();
+        params.entity.swing_progress = 0.37;
+        let attach = |on: bool| {
+            set_slim_arm_fix(on);
+            let mut rm = RenderManager::new();
+            let mut vertices = Vec::new();
+            rm.emit_with(ModelKind::PlayerSlim, base, &params, &mut vertices);
+            let model = rm.model_mut(ModelKind::PlayerSlim).model_mut();
+            let arm = model.find("right_arm").expect("slim right arm");
+            let angles = model.get(arm).rotate_angle;
+            // Straighten the posed arm so its frame is its pivot's: vanilla's nudge is along
+            // the body's x, which is then also the hand's.
+            model.get_mut(arm).rotate_angle = [0.0; 3];
+            let posed = model.get(arm).clone();
+            let matrix = rm
+                .held_item_matrix_for(
+                    ModelKind::PlayerSlim,
+                    params.scale,
+                    base,
+                    false,
+                    false,
+                    false,
+                )
+                .expect("slim player right arm");
+            let after = rm.model_mut(ModelKind::PlayerSlim).model().get(arm).clone();
+            assert_eq!(after.rotation_point, posed.rotation_point, "pivot restored");
+            (angles, posed, matrix)
+        };
+        let (off_angles, off_arm, off) = attach(false);
+        let (on_angles, on_arm, on) = attach(true);
+        set_slim_arm_fix(false);
+
+        assert_eq!(off_arm.rotation_point[1], 2.5);
+        assert_eq!(on_arm.rotation_point[1], 2.0);
+        assert_eq!(off_angles, on_angles, "the fix does not change the pose");
+
+        // Where the item's origin sits in the arm's own (unshifted) frame: vanilla's whole-unit
+        // nudge leaves it at x = 0 (the hand spans -2..1), the fix at -0.5, the middle.
+        let in_arm = |arm: &crate::entity::model::ModelPart, matrix: Mat4| {
+            let arm_frame = base * arm.post_render_matrix(params.scale);
+            arm_frame
+                .inverse()
+                .transform_point3(matrix.transform_point3(Vec3::ZERO))
+                * 16.0
+        };
+        let off_origin = in_arm(&off_arm, off);
+        let on_origin = in_arm(&on_arm, on);
+        assert!((off_origin.x - 0.0).abs() < 1e-3, "vanilla: {off_origin}");
+        assert!((on_origin.x + 0.5).abs() < 1e-3, "fix: {on_origin}");
+        let cube = &on_arm.cubes[0];
+        assert!((on_origin.x - (cube.pos1[0] + cube.pos2[0]) / 2.0).abs() < 1e-3);
+        // Down and forward are LayerHeldItem's own offset, the same either way.
+        for origin in [off_origin, on_origin] {
+            assert!((origin.y - 7.0).abs() < 1e-3 && (origin.z - 1.0).abs() < 1e-3);
+        }
+    }
+
+    /// Arrows stuck in a slim arm hang from the posed arm, so with the Slim Arm Fix they move
+    /// up with it; arrows anywhere else stay where they were.
+    #[test]
+    fn slim_arm_fix_carries_arrows_stuck_in_the_arm() {
+        use super::super::models::biped::set_slim_arm_fix;
+
+        let params = AnimParams::still();
+        let arrows = |on: bool| {
+            set_slim_arm_fix(on);
+            let mut rm = RenderManager::new();
+            let mut vertices = Vec::new();
+            rm.emit_with(
+                ModelKind::PlayerSlim,
+                Mat4::IDENTITY,
+                &params,
+                &mut vertices,
+            );
+            rm.stuck_arrow_attachments(ModelKind::PlayerSlim, 0, 3, 0.0625, Mat4::IDENTITY)
+        };
+        let off = arrows(false);
+        let on = arrows(true);
+        set_slim_arm_fix(false);
+
+        // Entity 0's three arrows: two elsewhere, then one in the slim left arm (part 9).
+        assert_eq!(
+            on.iter().map(|a| a.part_index).collect::<Vec<_>>(),
+            [1, 16, 9]
+        );
+        for (a, b) in off.iter().zip(&on) {
+            assert_eq!(
+                (a.part_index, a.cube_index, a.point, a.yaw, a.pitch),
+                (b.part_index, b.cube_index, b.point, b.yaw, b.pitch)
+            );
+            let moved =
+                b.matrix.transform_point3(Vec3::ZERO) - a.matrix.transform_point3(Vec3::ZERO);
+            if a.part_index == 9 {
+                // Model space is y-down: half a pixel up.
+                assert!(
+                    (moved - Vec3::new(0.0, -0.031_25, 0.0)).length() < 1e-6,
+                    "{moved}"
+                );
+            } else {
+                assert_eq!(a.matrix, b.matrix);
+            }
+        }
     }
 
     #[test]

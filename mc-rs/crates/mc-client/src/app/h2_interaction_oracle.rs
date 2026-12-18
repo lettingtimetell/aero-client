@@ -235,8 +235,10 @@ fn load_fixture(path: &str) -> Option<Fixture> {
 /// A real client on a temp game dir with the mods at their defaults, except `modern_keybinds`
 /// (on by default; its re-press of keys held through a screen is a deliberate non-vanilla
 /// feature), `old_animations` (on by default; its "Using items stops mining" changes when
-/// packets are sent) and `aim_delay_fix` (on by default; it aims clicks with the camera's yaw,
-/// not vanilla's last-tick head yaw), as in the movement oracle.
+/// packets are sent), `aim_delay_fix` (on by default; it aims clicks with the camera's yaw,
+/// not vanilla's last-tick head yaw), `quick_respawn` (on by default; Respawn takes a click in
+/// the death screen's first second) and `xp_orb_fix` (on by default; the client moves XP orbs
+/// toward the body), as in the movement oracle.
 ///
 /// `H2_MODS_FILE=<path>` replays with that mod settings file instead (for example a copy of a
 /// player's own), to see which scenarios a configuration takes away from vanilla.
@@ -244,7 +246,7 @@ fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
     let dir = tempfile::tempdir().expect("tempdir");
     let settings = match std::env::var_os("H2_MODS_FILE") {
         Some(path) => std::fs::read_to_string(path).expect("read H2_MODS_FILE"),
-        None => r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"aim_delay_fix":{"enabled":false}}}"#.to_owned(),
+        None => r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"aim_delay_fix":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false}}}"#.to_owned(),
     };
     std::fs::write(dir.path().join(mc_mods::SETTINGS_FILE_NAME), settings)
         .expect("write the temp mod settings");

@@ -3,6 +3,9 @@
 use mc_data::BlockState;
 use mc_math::{Aabb, BlockPos, DVec3};
 
+use crate::fast60::Landing;
+use crate::rate::TickRate;
+
 /// The block reached by `Entity.moveEntity`'s grounded three-argument collision callback.
 ///
 /// This is a transient per-tick signal. The application owns client-only block reactions and
@@ -457,6 +460,63 @@ pub struct PhysicsState {
     /// before applying damage when `worldObj.isRemote`; this is not a client damage signal.
     pub touched_cactus: bool,
 
+    // ---- additive: the 60 TPS mode (`crate::fast60`); vanilla never reads these ------------
+    /// The rate this state is stepped at. [`crate::prediction::Predictor`] keeps it equal to its
+    /// own; [`TickRate::Vanilla`] runs the 1.8.9 tick, bit for bit.
+    pub tick_rate: TickRate,
+    /// 60 TPS: how a landing hands back to the ground regime.
+    pub landing: Landing,
+    /// 60 TPS: sub-ticks left in the ground regime since the last sub-tick that started on the
+    /// ground (a full tick, [`crate::fast60::GROUND_WINDOW`]).
+    pub ground_window: u8,
+    /// 60 TPS: the slipperiness (`f4`) of the block under the player when the ground window was
+    /// last opened.
+    pub ground_window_slipperiness: f32,
+    /// 60 TPS: this sub-tick's place in its tick (`0..3`), counted from the last take-off or
+    /// landing. Vanilla's tick-start work (the `0.005` motion cut-off) runs at `0`.
+    pub tick_phase: u8,
+    /// 60 TPS: the vertical motion was assigned for a whole tick (a ladder's climb, the jump out
+    /// of a liquid), so the next sub-tick moves a third of it.
+    pub pinned_y: bool,
+    /// 60 TPS: the vertical motion is held at a slime block's surface until the tick ends.
+    pub slime_hold: Option<crate::fast60::SlimeHold>,
+    /// 60 TPS: the last tick ended held at a slime block's surface, so this one starts resting
+    /// on it.
+    pub slime_rest: bool,
+    /// 60 TPS: slime's walking damping, folded into this tick's horizontal drag.
+    pub slime_damping: Option<f64>,
+    /// 60 TPS: the soul sand blocks folded into this tick's horizontal drag, guessed when the
+    /// tick starts.
+    pub soul_sand_tick: u32,
+    /// 60 TPS: the soul sand blocks the box overlapped after the last sub-tick's move. Set by
+    /// the overlap callback.
+    pub soul_sand_seen: u32,
+    /// 60 TPS: this tick's step-up gate, decided at its first sub-tick the way vanilla's
+    /// whole-tick move decides it (on the ground at the tick's start, or the tick's fall meeting
+    /// a floor): the bottom of the box when the tick started, or `None` when the gate is shut.
+    pub step_gate_y: Option<f64>,
+    /// 60 TPS: the height this tick's whole fall stops at under the box where the tick started,
+    /// or `None` when it stops nowhere. Vanilla moves a tick's Y before its X and Z, so a tick
+    /// that crosses an edge ends at that height; no sub-tick of the tick falls below it.
+    pub tick_floor_y: Option<f64>,
+    /// 60 TPS: where vanilla's Y sweep for this tick's whole move leaves the bottom of the box,
+    /// when the tick may take its Y first; `None` when it may not.
+    pub tick_end_y: Option<f64>,
+    /// 60 TPS: the vertical motion vanilla's tick ends with when nothing cuts its move short.
+    pub tick_end_motion: f64,
+    /// 60 TPS: the player held at its height until the tick ends, which then hands over this
+    /// vertical motion. Vanilla's tick moves its Y in one go, before X and Z: a rise cut short by
+    /// a step-up or a ceiling ends the tick's move there, and a sub-tick whose X and Z meet the
+    /// blocks differently than at the tick's end height takes the tick's whole Y first.
+    pub y_hold: Option<f64>,
+    /// 60 TPS: vanilla's `isCollidedHorizontally` after a whole tick's move, which the sprint
+    /// stops on: the collision of the last tick's last sub-tick.
+    pub tick_collided_horizontally: bool,
+    /// 60 TPS: the vertical motion the last sub-tick ended with. Another one at the next
+    /// sub-tick was assigned in between (knockback), and the tick's plan made from the old one
+    /// ([`PhysicsState::tick_floor_y`], [`PhysicsState::tick_end_y`]) no longer holds.
+    pub sub_tick_vel_y: f64,
+
     /// The bounding box, and the **authoritative** copy of the entity's location.
     ///
     /// java: `Entity.boundingBox`. This is not redundant with [`PhysicsState::pos`] and cannot
@@ -552,6 +612,24 @@ impl PhysicsState {
             in_portal: false,
             portal_cooldown: 0,
             touched_cactus: false,
+            tick_rate: TickRate::Vanilla,
+            landing: Landing::TickAligned,
+            ground_window: 0,
+            ground_window_slipperiness: crate::player::BASE_SLIPPERINESS,
+            tick_phase: 0,
+            pinned_y: false,
+            slime_hold: None,
+            slime_rest: false,
+            slime_damping: None,
+            soul_sand_tick: 0,
+            soul_sand_seen: 0,
+            step_gate_y: None,
+            tick_floor_y: None,
+            tick_end_y: None,
+            tick_end_motion: 0.0,
+            y_hold: None,
+            tick_collided_horizontally: false,
+            sub_tick_vel_y: 0.0,
             bb: Aabb::new(DVec3::ZERO, DVec3::ZERO),
         };
         s.set_position(feet);
@@ -569,6 +647,12 @@ impl PhysicsState {
             DVec3::new(feet.x - f, feet.y, feet.z - f),
             DVec3::new(feet.x + f, feet.y + f1, feet.z + f),
         );
+        // 60 TPS: the plan of the tick in progress belongs to the box that made it; a teleport
+        // ends it (a step-up retry would otherwise start where the old tick did).
+        self.step_gate_y = None;
+        self.tick_floor_y = None;
+        self.tick_end_y = None;
+        self.y_hold = None;
     }
 
     /// The world-space bounding box. java: `Entity.getEntityBoundingBox`.
@@ -657,6 +741,41 @@ impl PhysicsState {
         self.sprinting = sprinting;
         self.sprint_modifier_amount = sprinting.then_some(SPRINT_SPEED_BOOST);
         self.sprinting_ticks_left = if sprinting { 600 } else { 0 };
+        if self.tick_rate.is_fast() {
+            // 60 TPS: the same 30 seconds, counted in sub-ticks.
+            self.sprinting_ticks_left = self.tick_rate.ticks(self.sprinting_ticks_left);
+        }
+    }
+
+    /// Switches the rate this state is stepped at, at a tick boundary: converts the countdowns
+    /// it carries (`3c` entering the 60 TPS mode, `ceil(c / 3)` leaving it) and starts the
+    /// sub-tick bookkeeping afresh. The same rate changes nothing.
+    pub fn set_tick_rate(&mut self, rate: TickRate) {
+        let from = self.tick_rate;
+        if from == rate {
+            return;
+        }
+        self.jump_ticks = from.convert_countdown(rate, self.jump_ticks);
+        self.sprint_toggle_timer = from.convert_countdown(rate, self.sprint_toggle_timer);
+        self.sprinting_ticks_left = from.convert_countdown(rate, self.sprinting_ticks_left);
+        self.fly_toggle_timer = from.convert_countdown(rate, self.fly_toggle_timer);
+        self.portal_cooldown = from.convert_countdown(rate, self.portal_cooldown);
+        self.tick_rate = rate;
+        self.ground_window = 0;
+        self.ground_window_slipperiness = crate::player::BASE_SLIPPERINESS;
+        self.tick_phase = 0;
+        self.pinned_y = false;
+        self.slime_hold = None;
+        self.slime_rest = false;
+        self.slime_damping = None;
+        self.soul_sand_tick = 0;
+        self.soul_sand_seen = 0;
+        self.step_gate_y = None;
+        self.tick_floor_y = None;
+        self.tick_end_y = None;
+        self.y_hold = None;
+        self.tick_collided_horizontally = self.collided_horizontally;
+        self.sub_tick_vel_y = self.vel.y;
     }
 
     /// The air-control factor `moveEntityWithHeading` actually uses this tick.

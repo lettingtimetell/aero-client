@@ -172,6 +172,7 @@ fn frame(client_tick: u64) -> Vec<u8> {
         flags: 0,
         glint_step_ms: 50,
         vignette: None,
+        sub: None,
     }
     .encode()
 }

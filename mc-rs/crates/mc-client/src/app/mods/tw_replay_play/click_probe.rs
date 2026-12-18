@@ -313,7 +313,7 @@ fn applied_ticks(client: &Client) -> u64 {
         .tw_play
         .playback
         .as_deref()
-        .map_or(0, |playback| playback.applied_ticks)
+        .map_or(0, |playback| playback.applied.tick)
 }
 
 /// The compact form of one replayed tick: the buttons, the held item, the crosshair, the dig,

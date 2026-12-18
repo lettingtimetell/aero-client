@@ -129,6 +129,11 @@ pub(crate) mod game_version;
 mod mhud_checks;
 // The Crosshair mod's custom images.
 pub(crate) mod w28_crosshair;
+// New in 1.2.0: four small fixes, each with its own switch, on by default.
+pub(crate) mod quick_respawn;
+pub(crate) mod safe_chat_links;
+pub(crate) mod slim_arm_fix;
+pub(crate) mod xp_orb_fix;
 
 /// A change is written once settings have been still for this long...
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);

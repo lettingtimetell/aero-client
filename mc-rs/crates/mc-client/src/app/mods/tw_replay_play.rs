@@ -51,6 +51,11 @@ pub(crate) mod checkpoint;
 pub(crate) mod clip_state;
 // Full recordings carry saved states, so a seek starts near its target
 pub(crate) mod saved_state;
+// The 60 TPS mode's sub-tick records played back.
+pub(crate) mod sub_tick;
+// The 60 TPS mode recorded and played back.
+#[cfg(test)]
+mod tps60_checks;
 // Replay QA fixes: the world border's clock.
 mod nw_rq;
 // Replays recorded on a 1.7.10 connection (protocol 5).
@@ -67,6 +72,7 @@ use std::time::{Duration, Instant};
 use mc_audio::{AttenuationType, CapturedSound, PlayRequest, ResolvedVariant, SoundCategory};
 use mc_math::DVec3;
 use mc_physics::state::MoveInput;
+use mc_physics::TickRate;
 use mc_protocol::connection::LoginOutcome;
 use mc_protocol::play::S2CPlay;
 use mc_protocol::PacketBuffer;
@@ -76,10 +82,12 @@ use mc_replay::{BlockCache, Record, RecordStore, ReplayMeta, ReplayTime, StreamI
 
 use self::clock::{ClockSample, FrameAnchor, ReplayClock};
 use self::codec::{
-    EventRecord, FrameRecord, KeyRecord, PlayerStateRecord, SessionRecord, SoundRecord, TickRecord,
-    FRAME_MIN_INTERVAL_MICROS, GLINT_CLOCK_PERIOD_MS, KIND_EVENT, KIND_FRAME, KIND_SESSION,
-    KIND_SOUND, KIND_TICK, RECORDED_BINDINGS,
+    EventRecord, FrameRecord, KeyRecord, PlayerStateRecord, SessionRecord, SoundRecord,
+    SubStepRecord, SubTickRecord, TickPos, TickRecord, FRAME_MIN_INTERVAL_MICROS,
+    GLINT_CLOCK_PERIOD_MS, KIND_EVENT, KIND_FRAME, KIND_SESSION, KIND_SOUND, KIND_SUB_TICK,
+    KIND_TICK, RECORDED_BINDINGS, SUB_TICKS, SUB_TICK_FULL_EVERY,
 };
+use self::sub_tick::FastTicks;
 use super::super::{Client, Ui};
 use crate::net::ToGame;
 use crate::session::Session;
@@ -262,6 +270,8 @@ struct Capture {
     tick_input: Option<MoveInput>,
     /// The player's state right after its own tick.
     tick_player: Option<PlayerStateRecord>,
+    /// The 60 TPS physics' own fields right after it.
+    tick_sub_step: Option<SubStepRecord>,
     /// When the last frame record was written, for [`FRAME_MIN_INTERVAL_MICROS`].
     last_frame_at: Option<Instant>,
     /// The last F1 state written, so a toggle writes an [`EventRecord`].
@@ -282,6 +292,11 @@ struct Capture {
     gui: gui::GuiCapture,
     /// What the HUD records last wrote, and this frame's clock (`mhud.rs`).
     mh: mhud::HudCapture,
+    /// The last sub-tick record written (the next one is coded against
+    /// it), with the sink generation it went to; `None` at 20 Hz.
+    sub_previous: Option<(SubTickRecord, u64)>,
+    /// The client tick of the last full sub-tick record.
+    sub_full_tick: u64,
 }
 
 /// The in-memory recorder behind [`Client::replay_debug_start_capture`]. It stamps records
@@ -309,14 +324,22 @@ pub(crate) struct Playback {
     /// The block that in-file payloads are being read from.
     block_cache: BlockCache,
     clock: ReplayClock,
-    /// `(client_tick, time)` of every tick record, in order.
+    /// `(client_tick, time)` of every tick record, in order. In the 60 TPS
+    /// mode one per world tick: its first sub-tick record's.
     tick_times: Vec<(u64, ReplayTime)>,
+    /// The world ticks the recording ran at 60 Hz.
+    fast_ticks: FastTicks,
     /// The visible window (a clip's, or the whole file after its state prefix).
     view: (ReplayTime, ReplayTime),
     /// The next record to apply.
     cursor: usize,
-    /// The client tick of the last tick record applied.
-    applied_ticks: u64,
+    /// Where the last tick record applied stood (a 20 Hz tick's is
+    /// [`TickPos::whole`], so this compares as its client tick did; `TickPos::whole(0)` before
+    /// the first).
+    applied: TickPos,
+    /// The last sub-tick record applied, which the next one is coded
+    /// against (`None` after a 20 Hz tick, which ends a 60 Hz stretch).
+    sub_previous: Option<SubTickRecord>,
     /// The replay time the world is at.
     time: ReplayTime,
     /// The clock at [`Self::time`].
@@ -328,6 +351,8 @@ pub(crate) struct Playback {
     packets_pending: bool,
     /// The tick record being re-run, read by [`player_ticked`].
     running_tick: Option<TickRecord>,
+    /// The 60 TPS physics' own fields after the sub-tick being re-run.
+    running_sub_step: Option<SubStepRecord>,
     /// The last re-run tick's movement input and held bindings, for the Keystrokes HUD.
     last_keys: Option<(MoveInput, u32)>,
     /// The bindings re-driven each tick.
@@ -500,20 +525,27 @@ fn mw_in_file_enabled() -> bool {
 /// Packet payloads this large or larger stay in the file.
 const MW_IN_FILE_MIN_BYTES: usize = 1024;
 
-/// Index a replay's records: the clock and the tick times.
-fn index_records(records: &RecordStore) -> (ReplayClock, Vec<(u64, ReplayTime)>) {
+/// Index a replay's records: the clock, the tick times and the world ticks run at 60 Hz.
+fn index_records(records: &RecordStore) -> (ReplayClock, Vec<(u64, ReplayTime)>, FastTicks) {
     // Sized exactly: a long replay has over a million frame records, and
-    // a doubling `Vec` would hold up to twice their 48 bytes each.
-    let (frame_count, tick_count) =
+    // a doubling `Vec` would hold up to twice their 56 bytes each.
+    let (frame_count, tick_count, sub_tick_count) =
         records
             .iter()
-            .fold((0, 0), |(frames, ticks), record| match record.stream {
-                StreamId::Client(KIND_FRAME) => (frames + 1, ticks),
-                StreamId::Client(KIND_TICK) => (frames, ticks + 1),
-                _ => (frames, ticks),
+            .fold((0, 0, 0), |(frames, ticks, subs), record| {
+                match record.stream {
+                    StreamId::Client(KIND_FRAME) => (frames + 1, ticks, subs),
+                    StreamId::Client(KIND_TICK) => (frames, ticks + 1, subs),
+                    StreamId::Client(KIND_SUB_TICK) => (frames, ticks, subs + 1),
+                    _ => (frames, ticks, subs),
+                }
             });
     let mut frames = Vec::with_capacity(frame_count);
-    let mut ticks = Vec::with_capacity(tick_count);
+    let mut ticks = Vec::with_capacity(tick_count + sub_tick_count / usize::from(SUB_TICKS));
+    // Where the last sub-tick record stood (each delta stands right after
+    // the one before it), and the world ticks that have any.
+    let mut sub_position: Option<TickPos> = None;
+    let mut fast = FastTicks::default();
     // The glint clock: a session record's absolute value, then each frame record's step. The
     // vignette: the last value a frame record carried (vanilla starts it fully dark).
     let mut glint_ms = 0u64;
@@ -531,6 +563,7 @@ fn index_records(records: &RecordStore) -> (ReplayClock, Vec<(u64, ReplayTime)>)
                     if let Some(value) = frame.vignette {
                         vignette = value;
                     }
+                    let (sub_last, sub_partial) = FrameAnchor::sub_fields(frame.sub);
                     frames.push(FrameAnchor {
                         time: record.time,
                         client_tick: frame.client_tick,
@@ -541,18 +574,38 @@ fn index_records(records: &RecordStore) -> (ReplayClock, Vec<(u64, ReplayTime)>)
                         flags: frame.flags,
                         glint_ms,
                         vignette,
+                        sub_last,
+                        sub_partial,
                     });
                 }
             }
             StreamId::Client(KIND_TICK) => {
+                sub_position = None;
                 if let Some(tick) = TickRecord::decode(record.payload) {
                     ticks.push((tick.client_tick, record.time));
+                }
+            }
+            StreamId::Client(KIND_SUB_TICK) => {
+                sub_position = SubTickRecord::peek_position(record.payload, sub_position);
+                if let Some(position) = sub_position {
+                    fast.note(position.tick);
+                    if ticks.last().is_none_or(|(tick, _)| *tick != position.tick) {
+                        ticks.push((position.tick, record.time));
+                    }
+                }
+            }
+            // A clip's state that ends inside a 60 Hz stretch: the records after it stand
+            // right after its sub-tick.
+            StreamId::Client(clip_state::KIND_STATE) => {
+                if let Some(state) = clip_state::StateOp::decode_sub_tick(record.payload) {
+                    sub_position = Some(state.position());
+                    fast.note(state.position().tick);
                 }
             }
             _ => {}
         }
     }
-    (ReplayClock::new(frames), ticks)
+    (ReplayClock::new(frames), ticks, fast)
 }
 
 /// What the first tick count is that `time` needs, when the replay has no frames to clock by:
@@ -562,9 +615,42 @@ fn ticks_by_time(tick_times: &[(u64, ReplayTime)], time: ReplayTime) -> u64 {
     after.checked_sub(1).map_or(0, |index| tick_times[index].0)
 }
 
+/// The sub-tick record at `position`, looked for from the first record
+/// of its world tick (at `world_tick_at`).
+fn sub_tick_record_at(
+    records: &RecordStore,
+    world_tick_at: ReplayTime,
+    position: TickPos,
+) -> Option<SubTickRecord> {
+    let mut previous: Option<SubTickRecord> = None;
+    for index in records.first_at_or_after(world_tick_at)..records.len() {
+        let record = records.get(index)?;
+        if record.stream == StreamId::Client(KIND_TICK) {
+            // The 20 Hz tick before a stretch can share its frame; a later one ends the search.
+            match TickRecord::decode(record.payload) {
+                Some(tick) if tick.client_tick < position.tick => {
+                    previous = None;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        if record.stream != StreamId::Client(KIND_SUB_TICK) {
+            continue;
+        }
+        let decoded = sub_tick::decode_at(records, index, previous.as_ref())?;
+        match decoded.position().cmp(&position) {
+            std::cmp::Ordering::Less => previous = Some(decoded),
+            std::cmp::Ordering::Equal => return Some(decoded),
+            std::cmp::Ordering::Greater => return None,
+        }
+    }
+    None
+}
+
 impl Playback {
     fn new(meta: ReplayMeta, records: RecordStore, restore: Restore) -> Self {
-        let (clock, tick_times) = index_records(&records);
+        let (clock, tick_times, fast_ticks) = index_records(&records);
         let hud = mhud::ReplayHud::index(&records);
         let saved = saved_state::SavedStates::index(&meta, &records);
         let last_record = records.last().map_or(0, |record| record.time);
@@ -581,9 +667,11 @@ impl Playback {
             block_cache: BlockCache::default(),
             clock,
             tick_times,
+            fast_ticks,
             view: (start, end),
             cursor: 0,
-            applied_ticks: 0,
+            applied: TickPos::whole(0),
+            sub_previous: None,
             time: 0,
             sample: None,
             playing: false,
@@ -591,6 +679,7 @@ impl Playback {
             last_wall: None,
             packets_pending: false,
             running_tick: None,
+            running_sub_step: None,
             last_keys: None,
             keys: KeyBindings::vanilla(),
             seek: None,
@@ -610,9 +699,24 @@ impl Playback {
 
     /// The tick count `time` needs.
     fn target_ticks(&self, time: ReplayTime) -> u64 {
+        self.target(time).tick
+    }
+
+    /// Where playback must stand at `time`: every tick record at or
+    /// before it applied. Without frames to clock by, every tick recorded by then.
+    fn target(&self, time: ReplayTime) -> TickPos {
         match self.clock.sample(time) {
-            Some(sample) => sample.ticks,
-            None => ticks_by_time(&self.tick_times, time),
+            Some(sample) => self.position_at(sample.ticks, sample.sub),
+            None => TickPos::whole(ticks_by_time(&self.tick_times, time)),
+        }
+    }
+
+    /// Where `ticks` with its last sub-tick from the clock stands: at that sub-tick when world
+    /// tick `ticks` ran at 60 Hz, else the whole world tick (a 20 Hz tick).
+    fn position_at(&self, ticks: u64, sub: Option<(u8, f32)>) -> TickPos {
+        match sub {
+            Some((sub, _)) if self.fast_ticks.contains(ticks) => TickPos { tick: ticks, sub },
+            _ => TickPos::whole(ticks),
         }
     }
 
@@ -761,7 +865,13 @@ pub(crate) fn player_ticked(play: &mut ReplayPlayState, session: &mut Session, i
         let recorded = playback.running_tick.as_ref().and_then(|tick| tick.player);
         if let (Some(recorded), Some(predictor)) = (recorded, session.predictor_mut()) {
             playback.stats.player_ticks += 1;
-            if recorded.apply(&mut predictor.state) {
+            let differed = recorded.apply(&mut predictor.state);
+            // And at 60 Hz the physics' own fields, so the next
+            // sub-tick starts where the recording's did.
+            let step_differed = playback
+                .running_sub_step
+                .is_some_and(|sub_step| sub_step.apply(&mut predictor.state));
+            if differed || step_differed {
                 playback.stats.player_mismatches += 1;
             }
         }
@@ -772,6 +882,9 @@ pub(crate) fn player_ticked(play: &mut ReplayPlayState, session: &mut Session, i
         play.capture.tick_player = session
             .predictor()
             .map(|predictor| PlayerStateRecord::capture(&predictor.state));
+        play.capture.tick_sub_step = session
+            .predictor()
+            .map(|predictor| SubStepRecord::capture(&predictor.state));
     }
 }
 
@@ -865,11 +978,16 @@ impl Client {
         let span = records.last().map_or(0, |record| record.time) + 50_000;
         // The tick counters both kinds carry, so each copy starts past the previous one's last
         // frame (a frame may sit up to one tick past the last tick record).
+        let mut sub_position = None;
         let ticks = records
             .iter()
             .filter_map(|record| match record.stream {
                 StreamId::Client(KIND_TICK) => {
                     TickRecord::decode(&record.payload).map(|tick| tick.client_tick)
+                }
+                StreamId::Client(KIND_SUB_TICK) => {
+                    sub_position = SubTickRecord::peek_position(&record.payload, sub_position);
+                    sub_position.map(|position| position.tick)
                 }
                 StreamId::Client(KIND_FRAME) => {
                     FrameRecord::decode(&record.payload).map(|frame| frame.client_tick)
@@ -882,14 +1000,37 @@ impl Client {
         let tick_span = ticks.1.saturating_sub(ticks.0) + 1;
         let mut out = Vec::with_capacity(records.len() * times);
         for copy in 0..times as u64 {
+            // Sub-tick records decode against the copy's own previous
+            // record and are coded again against the shifted one, so each copy's first starts a
+            // chain with a full record.
+            let (mut source, mut shifted): (Option<SubTickRecord>, Option<SubTickRecord>) =
+                (None, None);
             for record in records {
                 let mut record = record.clone();
                 record.time += copy * span;
                 match record.stream {
                     StreamId::Client(KIND_TICK) => {
+                        (source, shifted) = (None, None);
                         if let Some(mut tick) = TickRecord::decode(&record.payload) {
                             tick.client_tick += copy * tick_span;
                             record.payload = tick.encode();
+                        }
+                    }
+                    StreamId::Client(KIND_SUB_TICK) => {
+                        // A full record stays full: a seek starts its chain there.
+                        let full = SubTickRecord::is_full(&record.payload);
+                        source = SubTickRecord::decode(&record.payload, source.as_ref());
+                        match &source {
+                            Some(decoded) => {
+                                let mut moved = decoded.clone();
+                                moved.tick.client_tick += copy * tick_span;
+                                let reference = if full { None } else { shifted.as_ref() };
+                                let mut payload = Vec::new();
+                                moved.encode_into(reference, &mut payload);
+                                record.payload = payload;
+                                shifted = Some(moved);
+                            }
+                            None => shifted = None,
                         }
                     }
                     StreamId::Client(KIND_FRAME) => {
@@ -989,6 +1130,7 @@ impl Client {
         };
         let input = self.tw_play.capture.tick_input.take();
         let player = self.tw_play.capture.tick_player.take();
+        let sub_step = self.tw_play.capture.tick_sub_step.take();
         if !self.tw_rb_capturing() {
             return;
         }
@@ -1001,11 +1143,59 @@ impl Client {
             held_slot: self.held_slot(),
             player,
         };
-        self.tw_rb_push_with(KIND_TICK, |out| record.encode_into(out));
+        if self.tps_rate().is_fast() {
+            self.tw_rb_push_sub_tick(record, sub_step.unwrap_or_default());
+        } else {
+            self.tw_play.capture.sub_previous = None;
+            self.tw_rb_push_with(KIND_TICK, |out| record.encode_into(out));
+        }
         // After the tick record: the reseed takes effect from the next tick on, in the recording
         // and in its playback alike.
         self.tw_rb_session_record();
         self.tw_rb_drain_sounds();
+    }
+
+    /// A sub-tick of the 60 TPS mode: its record, coded against the
+    /// previous sub-tick's unless a full one is due (a new sink, the first sub-tick after 20 Hz,
+    /// or [`SUB_TICK_FULL_EVERY`] world ticks since the last).
+    fn tw_rb_push_sub_tick(&mut self, tick: TickRecord, sub_step: SubStepRecord) {
+        let fast = self.session.as_ref().map_or_else(Vec::new, |session| {
+            session.tps().fast_entities().iter().copied().collect()
+        });
+        let record = SubTickRecord {
+            sub_step: if tick.player.is_some() {
+                sub_step
+            } else {
+                SubStepRecord::default()
+            },
+            tick,
+            sub: self.tps.clock.current().index as u8,
+            fast,
+        };
+        let generation = self.tw_rb_generation();
+        let capture = &mut self.tw_play.capture;
+        let due = record.sub == 0
+            && record.tick.client_tick >= capture.sub_full_tick.saturating_add(SUB_TICK_FULL_EVERY);
+        let previous = capture
+            .sub_previous
+            .take()
+            .filter(|(previous, written_to)| {
+                *written_to == generation
+                    && !due
+                    && previous.position().next_sub_tick() == record.position()
+            })
+            .map(|(previous, _)| previous);
+        if previous.is_none() {
+            capture.sub_full_tick = record.tick.client_tick;
+        }
+        // Every sink that takes it holds 60 Hz play from now on (its files are marked so).
+        if self.tw_play.capture.shim.is_none() {
+            self.rec.note_sub_ticks();
+        }
+        self.tw_rb_push_with(KIND_SUB_TICK, |out| {
+            record.encode_into(previous.as_ref(), out);
+        });
+        self.tw_play.capture.sub_previous = Some((record, generation));
     }
 
     /// Write a [`SessionRecord`] when a new sink started (and reseed the particle generator, so
@@ -1140,6 +1330,14 @@ impl Client {
         if let Some(value) = vignette {
             self.tw_play.capture.last_vignette = Some(value.to_bits());
         }
+        // At 60 Hz: the last sub-tick and its partial, which the
+        // player's own view and the fast entities were drawn with.
+        let sub = self.tps_rate().is_fast().then(|| {
+            (
+                self.tps.clock.current().index as u8,
+                self.tps_partial(partial_ticks),
+            )
+        });
         let record = FrameRecord {
             client_tick: self.tick,
             partial: partial_ticks,
@@ -1153,6 +1351,7 @@ impl Client {
             },
             glint_step_ms,
             vignette,
+            sub,
         };
         self.tw_rb_push_with(KIND_FRAME, |out| record.encode_into(out));
     }
@@ -1402,7 +1601,7 @@ impl Client {
         let Some(playback) = self.tw_play.playback.as_deref_mut() else {
             return true;
         };
-        let target_ticks = playback.target_ticks(time);
+        let target = playback.target(time);
         let mut checked = 0u32;
         let reached = loop {
             let Some(playback) = self.tw_play.playback.as_deref_mut() else {
@@ -1416,19 +1615,50 @@ impl Client {
                     playback.cursor += 1;
                     continue;
                 };
-                if tick.client_tick > target_ticks {
+                if tick.client_tick > target.tick {
                     break true;
                 }
                 // The tick record's time, for the checkpoint taken after it.
                 let tick_time = record.time;
                 playback.cursor += 1;
+                // A 20 Hz tick ends a 60 Hz stretch.
+                playback.sub_previous = None;
                 // The packets flushed here and the tick on its time.
                 self.nw_rq_replay_clock(tick_time);
                 self.tw_rb_flush_packets();
-                self.tw_rb_run_tick(tick);
+                self.tw_rb_leave_sub_ticks();
+                let at = TickPos::whole(tick.client_tick);
+                self.tw_rb_run_tick(tick, at, true);
                 self.tw_rc_after_tick(tick_time);
+            } else if record.stream == StreamId::Client(KIND_SUB_TICK) {
+                // One sub-tick of the 60 TPS mode, run when due as a
+                // tick record is.
+                let tick_time = record.time;
+                let index = playback.cursor;
+                let decoded =
+                    sub_tick::decode_at(&playback.records, index, playback.sub_previous.as_ref());
+                let Some(sub_tick) = decoded else {
+                    // Playback skips a record it cannot read, as a tick record; the stretch
+                    // goes on from its next full record.
+                    playback.cursor += 1;
+                    playback.sub_previous = None;
+                    continue;
+                };
+                if sub_tick.position() > target {
+                    break true;
+                }
+                playback.cursor += 1;
+                self.nw_rq_replay_clock(tick_time);
+                self.tw_rb_flush_packets();
+                // Checkpoints only where a world tick ends, as at 20 Hz.
+                let world_tick_done =
+                    sub_tick.position() == TickPos::whole(sub_tick.tick.client_tick);
+                self.tw_rb_run_sub_tick(sub_tick);
+                if world_tick_done {
+                    self.tw_rc_after_tick(tick_time);
+                }
             } else {
-                if playback.applied_ticks >= target_ticks && record.time > time {
+                if playback.applied >= target && record.time > time {
                     break true;
                 }
                 let record_time = record.time;
@@ -1582,19 +1812,54 @@ impl Client {
         }
     }
 
+    /// Re-run one recorded sub-tick of the 60 TPS mode: the client goes
+    /// to the rate, sub-tick and fast entities it ran with, the tick re-runs as a 20 Hz one does,
+    /// and the sub-tick ends as the shell ends one.
+    fn tw_rb_run_sub_tick(&mut self, record: SubTickRecord) {
+        let at = record.position();
+        let world = self.tps_replay_begin_sub_tick(TickRate::Fast60, record.sub, &record.fast);
+        if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+            playback.running_sub_step = Some(record.sub_step);
+        }
+        self.tw_rb_run_tick(record.tick.clone(), at, world);
+        if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+            playback.running_sub_step = None;
+        }
+        self.tps_end_sub_tick();
+        if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+            playback.sub_previous = Some(record);
+        }
+    }
+
+    /// A 20 Hz tick record: after a 60 Hz stretch the client goes back
+    /// to the vanilla rate first (a 20 Hz replay never gets here).
+    fn tw_rb_leave_sub_ticks(&mut self) {
+        if self.tps_rate().is_fast() || self.tps.clock.current() != crate::tps::SubTick::VANILLA {
+            self.tps_replay_begin_sub_tick(TickRate::Vanilla, 0, &[]);
+        }
+    }
+
     /// Re-run one recorded tick: the recorded bindings through the input code, the recorded
     /// movement input through `Client::tick` (which overwrites the player state, see
-    /// [`player_ticked`]), then the recorded perspective and hotbar slot.
-    fn tw_rb_run_tick(&mut self, tick: TickRecord) {
+    /// [`player_ticked`]), then the recorded perspective and hotbar slot. `at`: where it stands;
+    /// `world`: whether it runs the world tick's work (always at 20 Hz; at 60 Hz, sub-tick 0).
+    fn tw_rb_run_tick(&mut self, tick: TickRecord, at: TickPos, world: bool) {
         // The client's tick counter is the recording's: tick-phased animations (the portal
         // wobble, block-crack expiry, HUD counters) then run in the same phase.
-        self.tick = tick.client_tick.saturating_sub(1);
+        // A world tick's run adds the one; the sub-ticks after it in the
+        // same world tick leave the count.
+        let before = if world {
+            tick.client_tick.saturating_sub(1)
+        } else {
+            tick.client_tick
+        };
+        self.tick = before;
         // The HUD keeps its own tick counter (`GuiIngame.updateCounter`:
         // the low-health heart shake's seed, the regeneration bounce, the food jitter). It is
         // the recording's too, or a frame would show a shake that depends on how long the
         // client ran before the replay opened (an export at another frame rate, or a second
         // export of the same range, drew different hearts). `Client::tick` adds the one.
-        self.hud.update_counter = tick.client_tick.saturating_sub(1) as i32;
+        self.hud.update_counter = before as i32;
         // The look at the start of the tick is the one the recorded input carries.
         if let Some(predictor) = self.session.as_mut().and_then(Session::predictor_mut) {
             predictor.state.yaw = tick.input.yaw;
@@ -1626,7 +1891,6 @@ impl Client {
             }
         }
         let input = tick.input;
-        let client_tick = tick.client_tick;
         let third_person_view = tick.third_person_view;
         let held_slot = tick.held_slot;
         if let Some(playback) = self.tw_play.playback.as_deref_mut() {
@@ -1636,7 +1900,7 @@ impl Client {
         Client::tick(self, &input);
         if let Some(playback) = self.tw_play.playback.as_deref_mut() {
             playback.running_tick = None;
-            playback.applied_ticks = client_tick;
+            playback.applied = at;
             playback.stats.ticks += 1;
         }
         self.third_person_view = third_person_view;
@@ -1743,7 +2007,7 @@ impl Client {
                 });
         }
         // The recording's tick counter at this moment (frame-time code reads it).
-        if playback.applied_ticks == sample.ticks {
+        if playback.applied.tick == sample.ticks {
             self.tick = sample.ticks;
         }
         // The `MC_REPLAY_BENCH` harness's scripted flick (one cached load while it is unset).
@@ -1766,6 +2030,14 @@ impl Client {
                 .overlay
                 .with(|phase| phase.prev_vignette_brightness = sample.vignette);
         }
+        // The partial the player's own view and the fast entities are
+        // drawn with: the recorded frame's sub-tick partial in the 60 TPS mode (the clock reads it
+        // only then).
+        self.tps.clock.set_sub_partial(
+            sample
+                .sub
+                .map_or(sample.partial, |(_, sub_partial)| sub_partial),
+        );
         if mode != ReplayCameraMode::Pov {
             self.third_person_view = 1;
             self.hide_gui = true;
@@ -1817,13 +2089,16 @@ impl Client {
     /// applies the records to, and what a saved state is applied to (`saved_state.rs`).
     fn tw_rb_reset_world(&mut self) {
         self.unload_world();
+        // The replay's start runs at the vanilla rate.
+        self.tps_replay_reset();
         // Tick counters and texture animations as at the replay's start.
         self.tw_rc_replay_start();
         // Chat lines from later in the replay must not survive going back to its start.
         self.chat.clear();
         if let Some(playback) = self.tw_play.playback.as_deref_mut() {
             playback.cursor = 0;
-            playback.applied_ticks = 0;
+            playback.applied = TickPos::whole(0);
+            playback.sub_previous = None;
             playback.time = 0;
             playback.sample = None;
             playback.packets_pending = false;
@@ -1848,8 +2123,7 @@ impl Client {
             return;
         };
         let target = target.min(playback.view.1);
-        let backward =
-            target < playback.time || playback.target_ticks(target) < playback.applied_ticks;
+        let backward = target < playback.time || playback.target(target) < playback.applied;
         // An exact seek never goes on from a world a saved state built:
         // it starts again from an exact checkpoint or the first record.
         let restart = backward || (how == SeekHow::Exact && playback.saved.approximate);
@@ -1872,7 +2146,7 @@ impl Client {
             .map_or(0, |(tick, _)| tick.saturating_sub(1));
         playback.seek = Some(SeekJob {
             target,
-            from_ticks: playback.applied_ticks.max(first_tick),
+            from_ticks: playback.applied.tick.max(first_tick),
             to_ticks: playback.target_ticks(target),
             started: Instant::now(),
         });
@@ -1991,6 +2265,8 @@ impl Client {
         let playback = Playback::new(meta, records, restore);
         let start = playback.view.0;
         self.tw_play.playback = Some(Box::new(playback));
+        // The replay's start runs at the vanilla rate.
+        self.tps_replay_reset();
         self.tw_rb_new_session();
         self.ui = Ui::Loading;
         // Tick counters and texture animations as at the replay's start.
@@ -2024,6 +2300,8 @@ impl Client {
         self.audio.set_suppressed(false);
         self.rec.block_for_playback(false);
         mc_render::entity::item::pin_item_glint_clock(None);
+        // The replay's rate goes with it.
+        self.tps_replay_reset();
     }
 
     /// Whether a replay is being watched.
@@ -2144,7 +2422,7 @@ impl Client {
         let playback = self.tw_play.playback.as_deref()?;
         let seek = playback.seek?;
         let total = seek.to_ticks.saturating_sub(seek.from_ticks).max(1);
-        let done = playback.applied_ticks.saturating_sub(seek.from_ticks);
+        let done = playback.applied.tick.saturating_sub(seek.from_ticks);
         Some((done as f32 / total as f32).clamp(0.0, 1.0))
     }
 
@@ -2310,6 +2588,14 @@ impl Client {
         if tick != sample.ticks {
             return None;
         }
+        // In the 60 TPS mode: the record of the sub-tick the frame was
+        // drawn after, and that sub-tick's partial.
+        let fast = sample.sub.filter(|_| playback.fast_ticks.contains(tick));
+        if let Some((_, sub_partial)) = fast {
+            let position = playback.position_at(sample.ticks, sample.sub);
+            let record = sub_tick_record_at(&playback.records, at, position)?;
+            return self.replay_camera_pose(&record.tick, sub_partial, &sample);
+        }
         let record = playback
             .records
             .iter_from(playback.records.first_at_or_after(at))
@@ -2317,8 +2603,18 @@ impl Client {
             .filter(|record| record.stream == StreamId::Client(KIND_TICK))
             .filter_map(|record| TickRecord::decode(record.payload))
             .find(|record| record.client_tick == tick)?;
+        self.replay_camera_pose(&record, sample.partial, &sample)
+    }
+
+    /// The first-person camera from a tick record's prev/current feet, `partial` of the way.
+    fn replay_camera_pose(
+        &self,
+        record: &TickRecord,
+        partial: f32,
+        sample: &ClockSample,
+    ) -> Option<ReplayCameraPose> {
         let player = record.player?;
-        let t = f64::from(sample.partial);
+        let t = f64::from(partial);
         let feet = player.prev_pos + (player.pos - player.prev_pos) * t;
         let eye_height = if player.sneaking { 1.54 } else { 1.62 };
         Some(ReplayCameraPose {
@@ -2467,6 +2763,7 @@ mod tests {
             flags: 0,
             glint_step_ms: 16,
             vignette: None,
+            sub: None,
         }
         .encode()
     }
@@ -2498,7 +2795,8 @@ mod tests {
     #[test]
     fn the_index_finds_every_frame_and_tick() {
         let records = recording();
-        let (clock, ticks) = index_records(&RecordStore::from_records(records));
+        let (clock, ticks, fast) = index_records(&RecordStore::from_records(records));
+        assert!(fast.is_empty());
         assert_eq!(clock.frames().len(), 30);
         assert_eq!(ticks.len(), 9, "{ticks:?}");
         // At each recorded frame the clock asks for exactly the ticks recorded before it.
@@ -2515,7 +2813,7 @@ mod tests {
         let long = Client::replay_debug_repeat_records(&records, 3);
         assert_eq!(long.len(), records.len() * 3);
         assert!(long.windows(2).all(|pair| pair[0].time <= pair[1].time));
-        let (clock, ticks) = index_records(&RecordStore::from_records(long));
+        let (clock, ticks, _) = index_records(&RecordStore::from_records(long));
         assert_eq!(
             clock.frames().len(),
             90,

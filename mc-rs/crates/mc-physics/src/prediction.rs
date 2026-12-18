@@ -34,6 +34,7 @@ use mc_world::World;
 
 use crate::collision::{CollisionBorder, EntityCollisionCandidate};
 use crate::player::{tick_player_with_entities_and_border_view, tick_player_with_entities_view};
+use crate::rate::TickRate;
 use crate::state::{MoveInput, PhysicsState};
 
 /// A server position correction. java: `S08PacketPlayerPosLook`.
@@ -155,7 +156,22 @@ pub struct Predictor {
     outside_border: bool,
     /// The 1.7.10 player fields; `Some` only for [`Predictor::new_v5`]. See [`crate::v5`].
     pub(crate) v5: Option<crate::v5::PlayerV5>,
+    /// The simulation rate: each tick call is one vanilla tick, or one sub-tick in
+    /// [`TickRate::Fast60`] (see [`crate::fast60`]).
+    tick_rate: TickRate,
 }
+
+/// The 60 TPS mode's movement-report threshold on the squared distance (`0.01` blocks), in
+/// place of vanilla's `9.0E-4`: a sub-tick moves a third as far.
+pub const FAST60_REPORT_THRESHOLD_SQ: f64 = 1.0e-4;
+
+/// The 60 TPS mode's forced full position report: after 60 sub-ticks without one, vanilla's 20
+/// ticks. As in vanilla, the counter is tested before it steps, so a standing player reports on
+/// every 61st sub-tick (vanilla: every 21st tick).
+pub const FAST60_FORCED_REPORT: u32 = 60;
+
+/// Ticks of replay history: 5 seconds.
+const HISTORY_TICKS: usize = 100;
 
 impl Predictor {
     /// A predictor starting from `state`, keeping 100 ticks (5 seconds) of replay history.
@@ -180,6 +196,48 @@ impl Predictor {
             corrections: 0,
             outside_border: false,
             v5: None,
+            tick_rate: TickRate::Vanilla,
+        }
+    }
+
+    /// The simulation rate (see [`crate::rate`]).
+    #[must_use]
+    pub fn tick_rate(&self) -> TickRate {
+        self.tick_rate
+    }
+
+    /// Switches the simulation rate. Call it only at a world-tick boundary.
+    ///
+    /// The same rate changes nothing. A change converts the carried counters (a countdown `c`
+    /// becomes `3c` entering the 60 TPS mode and `ceil(c / 3)` leaving it; the report counter,
+    /// which counts up, `3c` and `floor(c / 3)`), starts the sub-tick bookkeeping afresh, and
+    /// drops the replay history, whose entries were stepped at the old rate. The history keeps
+    /// five seconds at either rate. A 1.7.10 predictor ([`Predictor::new_v5`]) has no 60 TPS
+    /// stepping and stays at [`TickRate::Vanilla`].
+    pub fn set_tick_rate(&mut self, rate: TickRate) {
+        let rate = if self.v5.is_some() {
+            TickRate::Vanilla
+        } else {
+            rate
+        };
+        if rate == self.tick_rate {
+            return;
+        }
+        let from = self.tick_rate;
+        let elapsed = i32::try_from(self.position_update_ticks).unwrap_or(i32::MAX);
+        self.position_update_ticks =
+            u32::try_from(from.convert_elapsed(rate, elapsed)).unwrap_or_default();
+        self.state.set_tick_rate(rate);
+        self.history.clear();
+        self.history_limit = HISTORY_TICKS * rate.sub_ticks() as usize;
+        self.tick_rate = rate;
+    }
+
+    /// Keeps the state's rate equal to the predictor's, for a caller that replaced
+    /// [`Predictor::state`] wholesale.
+    fn stamp_rate(&mut self) {
+        if self.state.tick_rate != self.tick_rate {
+            self.state.set_tick_rate(self.tick_rate);
         }
     }
 
@@ -220,6 +278,7 @@ impl Predictor {
         entity_collisions: &[EntityCollisionCandidate],
         view_is_local: bool,
     ) -> Outbound {
+        self.stamp_rate();
         self.history.push_back(HistoryEntry {
             tick: self.tick,
             input: *input,
@@ -260,6 +319,7 @@ impl Predictor {
         border: CollisionBorder,
         view_is_local: bool,
     ) -> Outbound {
+        self.stamp_rate();
         self.history.push_back(HistoryEntry {
             tick: self.tick,
             input: *input,
@@ -316,6 +376,7 @@ impl Predictor {
         border: CollisionBorder,
         view_is_local: bool,
     ) {
+        self.stamp_rate();
         self.history.push_back(HistoryEntry {
             tick: self.tick,
             input: *input,
@@ -371,7 +432,12 @@ impl Predictor {
         let d2 = self.state.pos.z - self.last_reported.z;
         let d3 = f64::from(self.state.yaw - self.last_reported_yaw);
         let d4 = f64::from(self.state.pitch - self.last_reported_pitch);
-        let moved = d0 * d0 + d1 * d1 + d2 * d2 > 9.0e-4 || self.position_update_ticks >= 20;
+        let moved = if self.tick_rate.is_fast() {
+            d0 * d0 + d1 * d1 + d2 * d2 > FAST60_REPORT_THRESHOLD_SQ
+                || self.position_update_ticks >= FAST60_FORCED_REPORT
+        } else {
+            d0 * d0 + d1 * d1 + d2 * d2 > 9.0e-4 || self.position_update_ticks >= 20
+        };
         let turned = d3 != 0.0 || d4 != 0.0;
 
         let out = match (moved, turned) {
@@ -476,6 +542,15 @@ impl Predictor {
         // `Entity.setPositionAndRotation`, which does not write `fallDistance`. A correction
         // therefore preserves an in-progress fall just as it preserves the other entity state
         // not named by the packet.
+        // 60 TPS: a slime surface's hold belongs to the position the correction replaced (the
+        // vanilla rate never sets these).
+        self.state.slime_hold = None;
+        self.state.slime_rest = false;
+        self.state.slime_damping = None;
+        self.state.step_gate_y = None;
+        self.state.tick_floor_y = None;
+        self.state.tick_end_y = None;
+        self.state.y_hold = None;
         self.history.clear();
         self.corrections += 1;
 
@@ -619,6 +694,147 @@ mod tests {
         }
         assert_eq!(position + ground, 60);
         assert_eq!(position, 2, "a forced update roughly every 20 ticks");
+    }
+
+    #[test]
+    fn fast60_standing_reports_its_position_every_sixty_sub_ticks() {
+        let w = flat();
+        let mut p = Predictor::new(standing());
+        p.set_tick_rate(TickRate::Fast60);
+        let input = MoveInput::default();
+        assert!(matches!(p.tick(&w, &input), Outbound::Position { .. }));
+        // As in vanilla (`>= 20` is tested before the counter steps, a report every 21 ticks),
+        // `>= 60` reports on every 61st sub-tick.
+        let mut position = Vec::new();
+        for i in 1..=183 {
+            match p.tick(&w, &input) {
+                Outbound::Ground { .. } => {}
+                Outbound::Position { .. } => position.push(i),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(position, [61, 122, 183]);
+        assert!(p.state.on_ground, "standing stays on the ground at 60 TPS");
+        assert!((p.state.pos.y - 64.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn fast60_walking_reports_every_sub_tick() {
+        let w = flat();
+        let mut p = Predictor::new(standing());
+        p.set_tick_rate(TickRate::Fast60);
+        let input = MoveInput {
+            forward: true,
+            ..MoveInput::default()
+        };
+        for _ in 0..30 {
+            p.tick(&w, &input);
+        }
+        // A sub-tick of walking moves about 0.07 blocks: past the 0.01 threshold every time.
+        for _ in 0..30 {
+            assert!(matches!(p.tick(&w, &input), Outbound::Position { .. }));
+        }
+    }
+
+    #[test]
+    fn a_rate_switch_converts_counters_once_and_round_trips() {
+        let mut p = Predictor::new(standing());
+        p.state.jump_ticks = 4;
+        p.state.sprint_toggle_timer = 5;
+        p.state.set_sprinting(true);
+        p.state.sprinting_ticks_left = 599;
+        p.state.fly_toggle_timer = 2;
+        p.state.portal_cooldown = 7;
+        p.position_update_ticks = 5;
+        p.history.push_back(HistoryEntry {
+            tick: 0,
+            input: MoveInput::default(),
+            view_is_local: true,
+            before: p.state,
+        });
+
+        p.set_tick_rate(TickRate::Fast60);
+        let fast = (
+            p.state.jump_ticks,
+            p.state.sprint_toggle_timer,
+            p.state.sprinting_ticks_left,
+            p.state.fly_toggle_timer,
+            p.state.portal_cooldown,
+            p.position_update_ticks,
+        );
+        assert_eq!(fast, (12, 15, 1797, 6, 21, 15));
+        assert_eq!(p.state.tick_rate, TickRate::Fast60);
+        assert!(
+            p.history.is_empty(),
+            "history stepped at the old rate is dropped"
+        );
+        assert_eq!(p.history_limit, 300, "five seconds of sub-ticks");
+
+        // The same rate again converts nothing.
+        p.set_tick_rate(TickRate::Fast60);
+        assert_eq!(p.state.jump_ticks, 12);
+
+        // A sub-tick later the countdowns leave with ceil(c / 3), the report counter with
+        // floor(c / 3).
+        p.state.jump_ticks = 11;
+        p.state.sprinting_ticks_left = 1796;
+        p.position_update_ticks = 16;
+        p.set_tick_rate(TickRate::Vanilla);
+        assert_eq!(p.state.jump_ticks, 4);
+        assert_eq!(p.state.sprinting_ticks_left, 599);
+        assert_eq!(p.position_update_ticks, 5);
+        assert_eq!(p.history_limit, 100);
+        assert_eq!(p.state.tick_rate, TickRate::Vanilla);
+    }
+
+    #[test]
+    fn fast60_sprinting_lasts_thirty_seconds_of_sub_ticks() {
+        let mut p = Predictor::new(standing());
+        p.set_tick_rate(TickRate::Fast60);
+        p.state.set_sprinting(true);
+        assert_eq!(p.state.sprinting_ticks_left, 1800);
+    }
+
+    #[test]
+    fn fast60_a_correction_drops_a_slime_hold() {
+        let mut p = Predictor::new(standing());
+        p.set_tick_rate(TickRate::Fast60);
+        p.state.slime_hold = Some(crate::fast60::SlimeHold {
+            motion: 0.5,
+            landed: true,
+        });
+        p.state.slime_rest = true;
+        p.state.slime_damping = Some(0.42);
+        p.apply_correction(&PositionCorrection::from_packet(
+            0.5, 70.0, 0.5, 0.0, 0.0, 0,
+        ));
+        assert_eq!(p.state.slime_hold, None);
+        assert!(!p.state.slime_rest);
+        assert_eq!(p.state.slime_damping, None);
+    }
+
+    #[test]
+    fn a_replaced_state_is_brought_to_the_predictor_rate() {
+        let w = flat();
+        let mut p = Predictor::new(standing());
+        p.set_tick_rate(TickRate::Fast60);
+        let mut fresh = standing();
+        fresh.sprint_toggle_timer = 2;
+        p.state = fresh;
+        p.tick(&w, &MoveInput::default());
+        assert_eq!(p.state.tick_rate, TickRate::Fast60);
+        assert_eq!(
+            p.state.sprint_toggle_timer, 5,
+            "2 ticks became 6 sub-ticks, then one ran"
+        );
+    }
+
+    #[test]
+    fn a_v5_predictor_stays_vanilla() {
+        let mut p = Predictor::new_v5(standing());
+        p.set_tick_rate(TickRate::Fast60);
+        assert_eq!(p.tick_rate(), TickRate::Vanilla);
+        assert_eq!(p.state.tick_rate, TickRate::Vanilla);
     }
 
     #[test]

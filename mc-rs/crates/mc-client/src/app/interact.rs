@@ -4124,6 +4124,8 @@ pub enum BowPullStage {
 /// caller from accidentally mixing the current held stack with the stack that actually started
 /// the use.  The renderer may use `elapsed_duration` for bow model/FOV decisions and
 /// `remaining_count` for the first-person transform.
+///
+/// The three counts are in steps of `rate`: world ticks, or sub-ticks in the 60 TPS mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemUseRenderState {
     /// `ItemStack.getItemUseAction()` for the latched item.
@@ -4134,6 +4136,77 @@ pub struct ItemUseRenderState {
     pub max_duration: i32,
     /// `EntityPlayer.getItemInUseDuration()` (`max_duration - remaining_count`).
     pub elapsed_duration: i32,
+    /// The rate that counted the use.
+    pub rate: mc_physics::TickRate,
+}
+
+impl ItemUseRenderState {
+    /// The bow draw this use describes: `elapsed_duration` at `rate`.
+    #[must_use]
+    pub fn bow_draw(&self) -> BowDraw {
+        BowDraw {
+            elapsed: self.elapsed_duration,
+            rate: self.rate,
+        }
+    }
+}
+
+/// How long a bow has been drawn, with the rate that counted it.
+///
+/// Vanilla counts world ticks. The 60 TPS mode counts sub-ticks, three per world tick, and its
+/// charge is the draw time in seconds, `elapsed / 60`: the bow curves divide by the steps per
+/// second instead of by 20. Every third sub-tick the charge is exactly vanilla's at that tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BowDraw {
+    /// `getItemInUseDuration()`, in steps of `rate`.
+    pub elapsed: i32,
+    /// The rate that counted `elapsed`.
+    pub rate: mc_physics::TickRate,
+}
+
+impl BowDraw {
+    /// A draw counted in world ticks: vanilla's, and every remote player's.
+    #[must_use]
+    pub const fn ticks(elapsed: i32) -> Self {
+        Self {
+            elapsed,
+            rate: mc_physics::TickRate::Vanilla,
+        }
+    }
+
+    /// [`bow_fov_multiplier`] for this draw.
+    #[must_use]
+    pub fn fov_multiplier(self) -> f32 {
+        if self.rate.is_fast() {
+            let mut pull = self.elapsed as f32 / self.rate.steps_per_second() as f32;
+            if pull > 1.0 {
+                pull = 1.0;
+            } else {
+                pull *= pull;
+            }
+            return 1.0 - pull * 0.15;
+        }
+        bow_fov_multiplier(self.elapsed)
+    }
+
+    /// [`bow_pull_stage`] for this draw. Java's thresholds are draw times: past `0`, past
+    /// `13` ticks (0.65 s) and from `18` ticks (0.9 s), so `39` and `54` sub-ticks.
+    #[must_use]
+    pub fn pull_stage(self) -> BowPullStage {
+        if self.rate.is_fast() {
+            let elapsed = self.elapsed;
+            return if elapsed >= self.rate.ticks(18) {
+                BowPullStage::Pulling2
+            } else if elapsed > self.rate.ticks(13) {
+                BowPullStage::Pulling1
+            } else if elapsed > 0 {
+                BowPullStage::Pulling0
+            } else {
+                BowPullStage::Base
+            };
+        }
+        bow_pull_stage(self.elapsed)
+    }
 }
 
 /// Java's `RenderItem` bow model threshold oracle.
@@ -4172,6 +4245,23 @@ pub fn bow_fov_multiplier(elapsed_duration: i32) -> f32 {
 pub fn bow_release_strength(time_left: i32) -> Option<f32> {
     let elapsed = BOW_MAX_USE_DURATION.wrapping_sub(time_left);
     let mut strength = elapsed as f32 / 20.0;
+    strength = (strength * strength + strength * 2.0) / 3.0;
+    if f64::from(strength) < 0.1 {
+        return None;
+    }
+    Some(strength.min(1.0))
+}
+
+/// [`bow_release_strength`] for a countdown in steps of `rate`. In the 60 TPS mode the count
+/// started at `72000 * 3` sub-ticks and the charge is the draw time in seconds, `elapsed / 60`;
+/// the server, which counts world ticks, sees the same draw time.
+#[must_use]
+pub fn bow_release_strength_at(time_left: i32, rate: mc_physics::TickRate) -> Option<f32> {
+    if !rate.is_fast() {
+        return bow_release_strength(time_left);
+    }
+    let elapsed = rate.ticks(BOW_MAX_USE_DURATION).wrapping_sub(time_left);
+    let mut strength = elapsed as f32 / rate.steps_per_second() as f32;
     strength = (strength * strength + strength * 2.0) / 3.0;
     if f64::from(strength) < 0.1 {
         return None;
@@ -4585,6 +4675,9 @@ pub struct PlayerController {
     item_in_use_count: i32,
     /// Resolved inputs to `EntityPlayer.getToolDigEfficiency` for the local player.
     dig_context: DigContext,
+    /// The simulation rate. In the 60 TPS mode every count above is in sub-ticks, three per
+    /// world tick (see [`Self::set_tick_rate`]).
+    tick_rate: mc_physics::TickRate,
 }
 
 impl Default for PlayerController {
@@ -4609,6 +4702,7 @@ impl Default for PlayerController {
             item_in_use_identity: None,
             item_in_use_count: 0,
             dig_context: DigContext::default(),
+            tick_rate: mc_physics::TickRate::Vanilla,
         }
     }
 }
@@ -6779,6 +6873,34 @@ impl PlayerController {
         self.dig_context = context;
     }
 
+    /// The simulation rate (see [`mc_physics::rate`]).
+    #[must_use]
+    pub fn tick_rate(&self) -> mc_physics::TickRate {
+        self.tick_rate
+    }
+
+    /// Switches the simulation rate. Call it only at a world-tick boundary.
+    ///
+    /// In the 60 TPS mode the controller is stepped once per sub-tick and counts sub-ticks:
+    /// the right-click delay is 12, the missed-swing lockout 30, the block-hit cooldown 15, an
+    /// item use three times its tick duration (eating 96), and dig progress per step is a third
+    /// of a tick's. Switching converts the live counts to the same real time: a countdown `c`
+    /// becomes `3c` entering and `ceil(c / 3)` leaving, so nothing ends early, and the dig's
+    /// step count `3n` / `floor(n / 3)`. Damage is a fraction and stays. The same rate changes
+    /// nothing.
+    pub fn set_tick_rate(&mut self, rate: mc_physics::TickRate) {
+        let from = self.tick_rate;
+        if rate == from {
+            return;
+        }
+        self.right_click_delay = from.convert_countdown(rate, self.right_click_delay);
+        self.left_click_counter = from.convert_countdown(rate, self.left_click_counter);
+        self.hit_delay = from.convert_countdown(rate, self.hit_delay);
+        self.item_in_use_count = from.convert_countdown(rate, self.item_in_use_count);
+        self.step_sound_counter = from.convert_elapsed(rate, self.step_sound_counter as i32) as f32;
+        self.tick_rate = rate;
+    }
+
     /// The block being broken, if any. java: `getIsHittingBlock`
     #[must_use]
     pub fn hitting_block(&self) -> Option<BlockPos> {
@@ -6814,8 +6936,12 @@ impl PlayerController {
     /// How many ticks the current dig has damaged its block: java's
     /// `stepSoundTickCounter`, which `clickBlock`'s START zeroes (the only place `hitting` turns
     /// on) and each damaging `onPlayerDamageBlock` tick increments.
+    /// In the 60 TPS mode the counter is in sub-ticks; this stays in whole ticks.
     #[must_use]
     pub fn dig_ticks(&self) -> u32 {
+        if self.tick_rate.is_fast() {
+            return self.step_sound_counter as u32 / self.tick_rate.sub_ticks();
+        }
         self.step_sound_counter as u32
     }
 
@@ -6866,6 +6992,10 @@ impl PlayerController {
     /// java: `rightClickMouse` sets `this.rightClickDelayTimer = 4` on entry.
     pub fn note_right_click(&mut self) {
         self.right_click_delay = 4;
+        if self.tick_rate.is_fast() {
+            // Twelve sub-ticks: the same 200 ms.
+            self.right_click_delay = self.tick_rate.ticks(4);
+        }
     }
 
     /// java: `clickMouse`'s `if (this.playerController.isNotCreative()) this.leftClickCounter = 10;`
@@ -6873,6 +7003,10 @@ impl PlayerController {
     pub fn note_missed_swing(&mut self, creative: bool) {
         if !creative {
             self.left_click_counter = 10;
+            if self.tick_rate.is_fast() {
+                // Thirty sub-ticks: the same half second.
+                self.left_click_counter = self.tick_rate.ticks(10);
+            }
         }
     }
 
@@ -6883,6 +7017,9 @@ impl PlayerController {
     /// `sendClickBlockToController(false)` when the attack button is released.
     pub fn lock_out(&mut self) {
         self.left_click_counter = 10_000;
+        if self.tick_rate.is_fast() {
+            self.left_click_counter = self.tick_rate.ticks(10_000);
+        }
     }
 
     /// Whether `sendClickBlockToController` is allowed to progress a dig. java:
@@ -6951,12 +7088,17 @@ impl PlayerController {
     pub fn item_in_use_render_state(&self) -> Option<ItemUseRenderState> {
         let stack = self.item_in_use.as_ref()?;
         let max_duration = item_max_use_duration(stack)?;
-        Some(ItemUseRenderState {
+        let mut state = ItemUseRenderState {
             action: item_use_action(stack),
             remaining_count: self.item_in_use_count,
             max_duration,
             elapsed_duration: self.item_in_use_duration(max_duration),
-        })
+            rate: self.tick_rate,
+        };
+        if self.tick_rate.is_fast() {
+            state.max_duration = self.tick_rate.ticks(max_duration);
+        }
+        Some(state)
     }
 
     /// How many ticks the current use has been held. java: `getItemInUseDuration` (`:232`) —
@@ -6971,6 +7113,10 @@ impl PlayerController {
         // the virtual max duration. Prefer the latched stack's own Java virtual result so a
         // stale/default caller value cannot disconnect bow model/FOV state from its countdown.
         let max_duration = item_max_use_duration(stack).unwrap_or(max_duration);
+        if self.tick_rate.is_fast() {
+            // The countdown is in sub-ticks, and so is the elapsed time.
+            return self.tick_rate.ticks(max_duration) - self.item_in_use_count;
+        }
         max_duration - self.item_in_use_count
     }
 
@@ -7018,6 +7164,10 @@ impl PlayerController {
             self.item_in_use_slot = slot;
             self.item_in_use_identity = identity;
             self.item_in_use_count = duration;
+            if self.tick_rate.is_fast() {
+                // `duration` is in ticks; the countdown runs in sub-ticks (eating: 96).
+                self.item_in_use_count = self.tick_rate.ticks(duration);
+            }
         }
     }
 
@@ -7120,6 +7270,9 @@ impl PlayerController {
             // java: START, then `clickBlockCreative` breaks it outright, then a five-tick gap.
             // The creative branch sends no ABORT and leaves `isHittingBlock` alone.
             self.hit_delay = 5;
+            if self.tick_rate.is_fast() {
+                self.hit_delay = self.tick_rate.ticks(5);
+            }
             return DigStep::StartAndDestroy(hit.pos, hit.face);
         }
         if self.hitting && self.is_hitting_position(hit.pos, held) {
@@ -7209,6 +7362,9 @@ impl PlayerController {
         }
         if matches!(game_mode, GameMode::Creative) && within_world_border {
             self.hit_delay = 5;
+            if self.tick_rate.is_fast() {
+                self.hit_delay = self.tick_rate.ticks(5);
+            }
             // java: this creative START (`:296-298`) is never preceded by an ABORT.
             self.pending_abort = None;
             return DamageTick::sending(DigStep::StartAndDestroy(hit.pos, hit.face));
@@ -7231,23 +7387,38 @@ impl PlayerController {
                 self.hitting = false;
                 return DamageTick::stalled();
             }
-            self.damage +=
-                player_relative_hardness_with_context(state, self.dig_context, on_ground);
+            if self.tick_rate.is_fast() {
+                // A third of a tick's progress per sub-tick.
+                self.damage +=
+                    player_relative_hardness_with_context(state, self.dig_context, on_ground)
+                        / self.tick_rate.sub_ticks() as f32;
+            } else {
+                self.damage +=
+                    player_relative_hardness_with_context(state, self.dig_context, on_ground);
+            }
             // java: this check is intentionally before `++stepSoundTickCounter`.  A newly started
             // survival dig has counter zero, so its *first accumulating* tick plays a hit; then the
             // following beats are 4, 8, ...  Moving this below the increment delays every sound by
             // a tick, while resetting it on a no-progress path invents sounds after a cooldown.
-            let hit_sound = (self.step_sound_counter % 4.0 == 0.0 && !state.props().is_air())
-                .then_some(BlockHitSound {
-                    pos: hit.pos,
-                    state,
-                });
+            let beat = if self.tick_rate.is_fast() {
+                // The counter is in sub-ticks: every twelfth is the same 200 ms beat.
+                self.step_sound_counter % self.tick_rate.ticks(4) as f32 == 0.0
+            } else {
+                self.step_sound_counter % 4.0 == 0.0
+            };
+            let hit_sound = (beat && !state.props().is_air()).then_some(BlockHitSound {
+                pos: hit.pos,
+                state,
+            });
             self.step_sound_counter += 1.0;
             if self.damage >= 1.0 {
                 self.hitting = false;
                 self.damage = 0.0;
                 self.step_sound_counter = 0.0;
                 self.hit_delay = 5;
+                if self.tick_rate.is_fast() {
+                    self.hit_delay = self.tick_rate.ticks(5);
+                }
                 // java: the tail `sendBlockBreakProgress(.., (int)(0.0F * 10.0F) - 1)` clears it.
                 self.pending_break_progress = Some((self.current_block, -1));
                 return hit_sound.map_or_else(
@@ -16456,5 +16627,187 @@ mod tests {
         assert!(!c.may_damage_block(), "you cannot mine while drawing a bow");
         c.stop_using_item();
         assert!(c.may_damage_block());
+    }
+
+    // ------------------------------------------------------------------------ 60 TPS mode
+
+    fn fast60_controller() -> PlayerController {
+        let mut controller = PlayerController::new();
+        controller.set_tick_rate(mc_physics::TickRate::Fast60);
+        controller
+    }
+
+    /// The click counters keep their real time in sub-ticks: 12, 30 and 30 000.
+    #[test]
+    fn fast60_click_counters_count_sub_ticks() {
+        let mut c = fast60_controller();
+        c.note_right_click();
+        for step in 0..12 {
+            assert!(!c.right_click_ready(), "sub-tick {step}");
+            c.tick();
+        }
+        assert!(c.right_click_ready());
+
+        c.note_missed_swing(false);
+        for step in 0..30 {
+            assert!(!c.left_click_ready(), "sub-tick {step}");
+            c.tick();
+        }
+        assert!(c.left_click_ready());
+
+        c.lock_out();
+        assert_eq!(c.left_click_counter, 30_000);
+    }
+
+    /// A switch converts the live counts to the same real time; nothing ends early, and the
+    /// same rate changes nothing.
+    #[test]
+    fn fast60_switch_converts_the_controller_counts() {
+        use mc_physics::TickRate;
+        let apple = item("apple");
+        let mut c = PlayerController::new();
+        c.note_right_click();
+        c.note_missed_swing(false);
+        c.tick();
+        c.set_item_in_use(apple.clone(), 32);
+        c.tick_item_in_use(Some(&apple));
+        let counts = |c: &PlayerController| {
+            (
+                c.right_click_delay,
+                c.left_click_counter,
+                c.item_in_use_count,
+            )
+        };
+        assert_eq!(counts(&c), (3, 9, 31));
+        c.set_tick_rate(TickRate::Fast60);
+        assert_eq!(counts(&c), (9, 27, 93));
+        c.set_tick_rate(TickRate::Fast60);
+        assert_eq!(counts(&c), (9, 27, 93), "the same rate converts nothing");
+        c.tick();
+        c.tick_item_in_use(Some(&apple));
+        assert_eq!(counts(&c), (8, 26, 92));
+        c.set_tick_rate(TickRate::Vanilla);
+        assert_eq!(counts(&c), (3, 9, 31), "ceil(c / 3): nothing ends early");
+        assert_eq!(c.tick_rate(), TickRate::Vanilla);
+    }
+
+    /// Eating counts 96 sub-ticks. A bow's draw counts sub-ticks and its charge divides by 60:
+    /// on every third sub-tick the zoom, the pull model and the release strength are bit for
+    /// bit vanilla's at that tick.
+    #[test]
+    fn fast60_item_use_counts_sub_ticks_and_the_bow_charge_is_seconds() {
+        use mc_physics::TickRate;
+        let mut c = fast60_controller();
+        let apple = item("apple");
+        c.set_item_in_use(apple, 32);
+        assert_eq!(c.item_in_use_count(), 96);
+        c.stop_using_item();
+
+        let bow = item("bow");
+        let mut vanilla = PlayerController::new();
+        c.set_item_in_use(bow.clone(), BOW_MAX_USE_DURATION);
+        vanilla.set_item_in_use(bow.clone(), BOW_MAX_USE_DURATION);
+        assert_eq!(c.item_in_use_count(), 3 * BOW_MAX_USE_DURATION);
+        for tick in 1..=30 {
+            for _ in 0..3 {
+                c.tick_item_in_use(Some(&bow));
+            }
+            vanilla.tick_item_in_use(Some(&bow));
+            let fast = c.item_in_use_render_state().expect("drawing");
+            let slow = vanilla.item_in_use_render_state().expect("drawing");
+            assert_eq!(fast.rate, TickRate::Fast60);
+            assert_eq!(fast.elapsed_duration, 3 * slow.elapsed_duration);
+            assert_eq!(
+                fast.max_duration - fast.remaining_count,
+                fast.elapsed_duration
+            );
+            assert_eq!(
+                fast.bow_draw().fov_multiplier().to_bits(),
+                slow.bow_draw().fov_multiplier().to_bits(),
+                "tick {tick}"
+            );
+            assert_eq!(
+                slow.bow_draw().fov_multiplier().to_bits(),
+                bow_fov_multiplier(slow.elapsed_duration).to_bits()
+            );
+            assert_eq!(fast.bow_draw().pull_stage(), slow.bow_draw().pull_stage());
+            assert_eq!(
+                bow_release_strength_at(c.item_in_use_count(), TickRate::Fast60).map(f32::to_bits),
+                bow_release_strength(vanilla.item_in_use_count()).map(f32::to_bits),
+                "tick {tick}"
+            );
+        }
+    }
+
+    /// The pull model changes at the same draw times: past 0, past 0.65 s, from 0.9 s. The
+    /// release needs 0.15 s: 3 ticks, 9 sub-ticks.
+    #[test]
+    fn fast60_bow_stages_and_release_gate_keep_their_draw_times() {
+        use mc_physics::TickRate;
+        let stage = |elapsed| {
+            BowDraw {
+                elapsed,
+                rate: TickRate::Fast60,
+            }
+            .pull_stage()
+        };
+        assert_eq!(stage(0), BowPullStage::Base);
+        assert_eq!(stage(1), BowPullStage::Pulling0);
+        assert_eq!(stage(39), BowPullStage::Pulling0);
+        assert_eq!(stage(40), BowPullStage::Pulling1);
+        assert_eq!(stage(53), BowPullStage::Pulling1);
+        assert_eq!(stage(54), BowPullStage::Pulling2);
+        let left = |elapsed| TickRate::Fast60.ticks(BOW_MAX_USE_DURATION) - elapsed;
+        assert_eq!(bow_release_strength_at(left(8), TickRate::Fast60), None);
+        assert!(bow_release_strength_at(left(9), TickRate::Fast60).is_some());
+        assert_eq!(bow_release_strength(BOW_MAX_USE_DURATION - 2), None);
+        assert!(bow_release_strength(BOW_MAX_USE_DURATION - 3).is_some());
+    }
+
+    /// Digging in sub-ticks: a third of a tick's progress per step, the hit sound on every
+    /// twelfth step (vanilla's every fourth tick, at the same times), the break on the first
+    /// sub-tick that reaches 1, then a 15 sub-tick cooldown.
+    ///
+    /// The break lands within a tick of vanilla's: the sums of `h` and of `h / 3` in `f32`
+    /// cross 1.0 on their own steps. Stone by hand (`h = 1/150`) is the case shown: vanilla's
+    /// 150th tick sums to just under 1 and breaks on the 151st, the 60 TPS mode on sub-tick 450.
+    #[test]
+    fn fast60_digging_takes_a_third_of_a_tick_per_sub_tick() {
+        use mc_physics::TickRate;
+        let target = BlockPos::new(0, 64, 0);
+        let world = world_with(target);
+        let hit = hit_at(target, Facing::Up);
+        let run = |rate| {
+            let mut c = PlayerController::new();
+            c.set_tick_rate(rate);
+            assert_eq!(
+                c.click_block(&world, hit, GameMode::Survival, true, None, true),
+                DigStep::Start(target, Facing::Up)
+            );
+            let mut sounds = Vec::new();
+            for step in 1..=2000_i32 {
+                let tick = c.damage_block(&world, hit, GameMode::Survival, true, None, true);
+                if tick.hit_sound.is_some() {
+                    sounds.push(step);
+                }
+                if matches!(tick.step, DigStep::Finish(..)) {
+                    return (step, sounds, c.hit_delay);
+                }
+                if rate.is_fast() && step % 3 == 0 {
+                    assert_eq!(c.dig_ticks(), (step / 3) as u32);
+                }
+            }
+            panic!("the dig never finished");
+        };
+        let (ticks, vanilla_sounds, vanilla_delay) = run(TickRate::Vanilla);
+        let (steps, fast_sounds, fast_delay) = run(TickRate::Fast60);
+        assert_eq!((ticks, steps), (151, 450));
+        let same_times: Vec<i32> = vanilla_sounds
+            .iter()
+            .map(|tick| 3 * tick - 2)
+            .filter(|step| *step <= steps)
+            .collect();
+        assert_eq!(fast_sounds, same_times);
+        assert_eq!((vanilla_delay, fast_delay), (5, 15));
     }
 }

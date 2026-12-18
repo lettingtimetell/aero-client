@@ -96,8 +96,9 @@ use mc_replay::{
 use super::super::super::{held_item_popup_name, held_item_popup_source, Client};
 use super::clock::{FrameAnchor, ReplayClock};
 use super::codec::{
-    EventRecord, FrameRecord, PlayerStateRecord, Reader, SessionRecord, TickRecord, Writer,
-    GLINT_CLOCK_PERIOD_MS, KIND_EVENT, KIND_FRAME, KIND_SESSION, KIND_TICK,
+    EventRecord, FrameRecord, PlayerStateRecord, Reader, SessionRecord, SubTickRecord, TickPos,
+    TickRecord, Writer, GLINT_CLOCK_PERIOD_MS, KIND_EVENT, KIND_FRAME, KIND_SESSION, KIND_SUB_TICK,
+    KIND_TICK, SUB_TICKS,
 };
 use super::decode_packet;
 use super::gui::{
@@ -141,6 +142,11 @@ pub(crate) enum StateOp {
     /// the last attribute packet alone may not say it (the player's own sprint starts and stops
     /// since change it). Clients that do not know this op skip it.
     Sprint { amount: Option<f64> },
+    /// In place of [`StateOp::Player`] when that last tick was a sub-tick
+    /// of the 60 TPS mode: its record in full (a full [`SubTickRecord`], which the next sub-tick
+    /// record may be coded against). Playback puts the client at its rate, sub-tick and fast
+    /// entities, then applies it as a player record. Only files of format version 2 hold it.
+    SubTick { record: Box<SubTickRecord> },
 }
 
 impl StateOp {
@@ -184,6 +190,17 @@ impl StateOp {
                 w.bool(amount.is_some());
                 w.f64(amount.unwrap_or(0.0));
             }
+            StateOp::SubTick { record } => {
+                {
+                    let mut w = Writer::reuse(&mut out);
+                    w.u8(Self::VERSION);
+                    w.u8(5);
+                }
+                // The record's own bytes, in full, to the end.
+                let mut full = Vec::with_capacity(96);
+                record.encode_into(None, &mut full);
+                out.extend_from_slice(&full);
+            }
         }
         out
     }
@@ -216,6 +233,19 @@ impl StateOp {
                     amount: set.then_some(amount),
                 })
             }
+            [_, 5, rest @ ..] => Some(StateOp::SubTick {
+                record: Box::new(SubTickRecord::decode(rest, None)?),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The record of a [`StateOp::SubTick`] in `bytes` (a state record's
+    /// payload), which the next sub-tick record after the state is coded against. `None` for
+    /// any other op, without decoding it.
+    pub(crate) fn decode_sub_tick(bytes: &[u8]) -> Option<SubTickRecord> {
+        match bytes {
+            [version, 5, rest @ ..] if *version != 0 => SubTickRecord::decode(rest, None),
             _ => None,
         }
     }
@@ -341,7 +371,7 @@ impl SnapshotBuilder for ClipStateBuilder {
         base_at_most: ReplayTime,
     ) -> Result<ClipStart, String> {
         let start = window.0;
-        let target = target_ticks(source, start).map_err(|error| error.to_string())?;
+        let target = target(source, start).map_err(|error| error.to_string())?;
         let mut fold = Fold {
             carried: self.carried,
             carry_from: start,
@@ -358,7 +388,7 @@ impl SnapshotBuilder for ClipStateBuilder {
                         // Playback skips a tick record it cannot read; so does the state.
                         return true;
                     };
-                    if tick.client_tick > target {
+                    if tick.client_tick > target.tick {
                         stop = Some(index);
                         return false;
                     }
@@ -366,7 +396,20 @@ impl SnapshotBuilder for ClipStateBuilder {
                     fold.tick(tick);
                     return true;
                 }
-                if fold.applied_ticks >= target && record.time > start {
+                // A sub-tick of the 60 TPS mode, as playback runs it.
+                if record.stream == StreamId::Client(KIND_SUB_TICK) {
+                    let Some(sub_tick) = fold.decode_sub_tick(record.payload) else {
+                        return true;
+                    };
+                    if sub_tick.position() > target {
+                        stop = Some(index);
+                        return false;
+                    }
+                    fold.at(record.time);
+                    fold.sub_tick(sub_tick);
+                    return true;
+                }
+                if fold.applied >= target && record.time > start {
                     stop = Some(index);
                     return false;
                 }
@@ -393,19 +436,25 @@ impl SnapshotBuilder for ClipStateBuilder {
     }
 }
 
-/// The tick count a seek to `start` runs to: the recording's clock there
-/// (`Playback::target_ticks`), from its frame records, or the last tick record by then.
-fn target_ticks(
+/// Where a seek to `start` runs to: the recording's clock there (`Playback::target`), from its
+/// frame records, or the last tick record by then. In the 60 TPS mode, at
+/// the sub-tick the clock gives.
+fn target(
     source: &mut dyn RecordSource,
     start: ReplayTime,
-) -> Result<u64, mc_replay::ReplayError> {
+) -> Result<TickPos, mc_replay::ReplayError> {
     let mut frames = Vec::new();
     let mut after = 0usize;
     let mut last_tick: Option<Vec<u8>> = None;
+    // The world tick of the last sub-tick record by then, when one came after the last tick
+    // record, and where the sub-tick records stand.
+    let mut last_sub_tick: Option<u64> = None;
+    let mut sub_position: Option<TickPos> = None;
     source.scan(0, &mut |_, record| {
         match record.stream {
             StreamId::Client(KIND_FRAME) => {
                 if let Some(frame) = FrameRecord::decode(record.payload) {
+                    let (sub_last, sub_partial) = FrameAnchor::sub_fields(frame.sub);
                     frames.push(FrameAnchor {
                         time: record.time,
                         client_tick: frame.client_tick,
@@ -416,6 +465,8 @@ fn target_ticks(
                         flags: 0,
                         glint_ms: 0,
                         vignette: 1.0,
+                        sub_last,
+                        sub_partial,
                     });
                     // Frames after the first one past the start change nothing there.
                     if record.time > start {
@@ -426,19 +477,49 @@ fn target_ticks(
                     }
                 }
             }
-            StreamId::Client(KIND_TICK) if record.time <= start => {
-                last_tick = Some(record.payload.to_vec());
+            StreamId::Client(KIND_TICK) => {
+                sub_position = None;
+                if record.time <= start {
+                    last_tick = Some(record.payload.to_vec());
+                    last_sub_tick = None;
+                }
+            }
+            StreamId::Client(KIND_SUB_TICK) => {
+                sub_position = SubTickRecord::peek_position(record.payload, sub_position);
+                if record.time <= start {
+                    if let Some(position) = sub_position {
+                        last_sub_tick = Some(position.tick);
+                    }
+                }
+            }
+            // A clip cut from a clip: its state's sub-tick is where the records after it stand.
+            StreamId::Client(KIND_STATE) => {
+                if let Some(state) = StateOp::decode_sub_tick(record.payload) {
+                    sub_position = Some(state.position());
+                    if record.time <= start {
+                        last_sub_tick = Some(state.position().tick);
+                    }
+                }
             }
             _ => {}
         }
         true
     })?;
-    let by_ticks = last_tick
-        .and_then(|payload| TickRecord::decode(&payload))
-        .map_or(0, |tick| tick.client_tick);
-    Ok(ReplayClock::new(frames)
-        .sample(start)
-        .map_or(by_ticks, |sample| sample.ticks))
+    let by_ticks = last_sub_tick.unwrap_or_else(|| {
+        last_tick
+            .and_then(|payload| TickRecord::decode(&payload))
+            .map_or(0, |tick| tick.client_tick)
+    });
+    Ok(ReplayClock::new(frames).sample(start).map_or(
+        TickPos::whole(by_ticks),
+        |sample| match sample.sub {
+            Some((sub, _)) => TickPos {
+                tick: sample.ticks,
+                sub,
+            },
+            None => TickPos::whole(sample.ticks),
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,10 +606,15 @@ struct SprintFold {
     echoed: Option<bool>,
 }
 
+/// The sprint countdown's start (`sprintingTicksLeft`) at 20 Hz; the 60 TPS mode counts it in
+/// sub-ticks.
+const SPRINT_TICKS: i32 = 600;
+
 impl SprintFold {
-    fn tick(&mut self, player: &PlayerStateRecord) {
+    /// A tick ran: `sprint_ticks` is the sprint countdown's start at its rate.
+    fn tick(&mut self, player: &PlayerStateRecord, sprint_ticks: i32) {
         let before = self.echoed.take().unwrap_or(self.sprinting);
-        if player.sprinting_ticks_left == 600 {
+        if player.sprinting_ticks_left == sprint_ticks {
             self.amount = Some(mc_physics::state::SPRINT_SPEED_BOOST);
         } else if player.sprinting_ticks_left == 0
             && (self.left > 0 || (before && !player.sprinting))
@@ -675,8 +761,8 @@ pub(super) struct Fold {
     /// Inside a cut clip's own state (between its clock and its player record): records keep
     /// that clock's time rather than their own.
     in_state: bool,
-    /// `Playback::applied_ticks` as the seek leaves it.
-    applied_ticks: u64,
+    /// `Playback::applied` as the seek leaves it.
+    applied: TickPos,
     dimension: Option<i32>,
     local_id: Option<i32>,
     columns: HashMap<(i32, i32), Column>,
@@ -707,6 +793,9 @@ pub(super) struct Fold {
     last_health: Option<(usize, f32)>,
     sprint: SprintFold,
     last_tick: Option<TickRecord>,
+    /// The last tick was this sub-tick of the 60 TPS mode (the next
+    /// sub-tick record is coded against it).
+    last_sub: Option<SubTickRecord>,
     /// Where among the kept records the last tick ran (its player record goes there).
     last_tick_at: usize,
     held_slot: Option<u8>,
@@ -734,7 +823,7 @@ impl Default for Fold {
             place: None,
             stamp: Stamp::default(),
             in_state: false,
-            applied_ticks: 0,
+            applied: TickPos::whole(0),
             dimension: None,
             local_id: None,
             columns: HashMap::new(),
@@ -757,6 +846,7 @@ impl Default for Fold {
             last_health: None,
             sprint: SprintFold::default(),
             last_tick: None,
+            last_sub: None,
             last_tick_at: 0,
             held_slot: None,
             held_changed_at: None,
@@ -889,15 +979,47 @@ impl Fold {
     pub(super) fn tick(&mut self, tick: TickRecord) {
         self.stamp.tick = Some(tick.client_tick);
         self.stamp.ticks_run += 1;
-        self.applied_ticks = tick.client_tick;
+        self.applied = TickPos::whole(tick.client_tick);
         if let Some(player) = &tick.player {
-            self.sprint.tick(player);
+            self.sprint.tick(player, SPRINT_TICKS);
         }
         if self.held_slot.is_some_and(|slot| slot != tick.held_slot) {
             self.held_changed_at = Some(tick.client_tick);
         }
         self.held_slot = Some(tick.held_slot);
         self.last_tick = Some(tick);
+        self.last_sub = None;
+        self.last_tick_at = self.kept.len();
+    }
+
+    /// A sub-tick record, decoded against the one before it (as playback
+    /// decodes it); `None` for one playback cannot read either.
+    pub(super) fn decode_sub_tick(&self, payload: &[u8]) -> Option<SubTickRecord> {
+        SubTickRecord::decode(payload, self.last_sub.as_ref())
+    }
+
+    /// A sub-tick of the 60 TPS mode ran: a tick, but the plain
+    /// countdowns count only world ticks (they run at a world tick's first sub-tick).
+    pub(super) fn sub_tick(&mut self, record: SubTickRecord) {
+        let client_tick = record.tick.client_tick;
+        if self.stamp.tick != Some(client_tick) {
+            self.stamp.ticks_run += 1;
+        }
+        self.stamp.tick = Some(client_tick);
+        self.applied = record.position();
+        if let Some(player) = &record.tick.player {
+            self.sprint
+                .tick(player, SPRINT_TICKS * i32::from(SUB_TICKS));
+        }
+        if self
+            .held_slot
+            .is_some_and(|slot| slot != record.tick.held_slot)
+        {
+            self.held_changed_at = Some(client_tick);
+        }
+        self.held_slot = Some(record.tick.held_slot);
+        self.last_tick = Some(record.tick.clone());
+        self.last_sub = Some(record);
         self.last_tick_at = self.kept.len();
     }
 
@@ -953,7 +1075,7 @@ impl Fold {
                 Some(StateOp::Player { tick }) => {
                     let tick = *tick;
                     self.stamp.tick = Some(tick.client_tick);
-                    self.applied_ticks = tick.client_tick;
+                    self.applied = TickPos::whole(tick.client_tick);
                     self.held_slot = Some(tick.held_slot);
                     if let Some(player) = &tick.player {
                         self.sprint.left = player.sprinting_ticks_left;
@@ -962,6 +1084,24 @@ impl Fold {
                         self.sprint.at_tick = self.sprint.amount;
                     }
                     self.last_tick = Some(tick);
+                    self.last_sub = None;
+                    self.last_tick_at = self.kept.len();
+                }
+                // The same for a last tick that was a sub-tick.
+                Some(StateOp::SubTick { record }) => {
+                    let record = *record;
+                    let tick = &record.tick;
+                    self.stamp.tick = Some(tick.client_tick);
+                    self.applied = record.position();
+                    self.held_slot = Some(tick.held_slot);
+                    if let Some(player) = &tick.player {
+                        self.sprint.left = player.sprinting_ticks_left;
+                        self.sprint.sprinting = player.sprinting;
+                        self.sprint.echoed = None;
+                        self.sprint.at_tick = self.sprint.amount;
+                    }
+                    self.last_tick = Some(tick.clone());
+                    self.last_sub = Some(record);
                     self.last_tick_at = self.kept.len();
                 }
                 Some(StateOp::Sprint { amount }) => {
@@ -2082,14 +2222,21 @@ impl Fold {
         let sprint = StateOp::Sprint {
             amount: self.sprint.at_tick,
         };
+        let last_sub = self.last_sub.take();
         let mut player = self.last_tick.take().map(|tick| {
             let popup_ticks = self
                 .held_changed_at
                 .map(|at| tick.client_tick.saturating_sub(at))
                 .filter(|elapsed| *elapsed < POPUP_TICKS)
                 .map_or(0, |elapsed| (POPUP_TICKS - elapsed) as u8);
-            let player = StateOp::Player {
-                tick: Box::new(tick),
+            // A sub-tick's record in full.
+            let player = match last_sub {
+                Some(record) => StateOp::SubTick {
+                    record: Box::new(record),
+                },
+                None => StateOp::Player {
+                    tick: Box::new(tick),
+                },
             };
             ([player.record(), sprint.record()], popup_ticks)
         });
@@ -2258,8 +2405,14 @@ impl Fold {
                 .map_or(0, |elapsed| (POPUP_TICKS - elapsed) as u8)
         });
         let mut player = self.last_tick.as_ref().map(|tick| {
-            let op = StateOp::Player {
-                tick: Box::new(tick.clone()),
+            // A sub-tick's record in full.
+            let op = match &self.last_sub {
+                Some(record) => StateOp::SubTick {
+                    record: Box::new(record.clone()),
+                },
+                None => StateOp::Player {
+                    tick: Box::new(tick.clone()),
+                },
             };
             let sprint = StateOp::Sprint {
                 amount: self.sprint.at_tick,
@@ -2535,7 +2688,34 @@ impl Client {
                 }
                 if let Some(playback) = self.tw_play.playback.as_deref_mut() {
                     playback.last_keys = Some((tick.input, tick.keys.held));
-                    playback.applied_ticks = tick.client_tick;
+                    playback.applied = TickPos::whole(tick.client_tick);
+                }
+            }
+            // The client goes to the sub-tick's rate, sub-tick and fast
+            // entities first (a change of rate converts what the client holds now), then the
+            // record applies as a player record, and the records after it are coded against it.
+            StateOp::SubTick { record } => {
+                self.tps_replay_begin_sub_tick(
+                    mc_physics::TickRate::Fast60,
+                    record.sub,
+                    &record.fast,
+                );
+                self.cs_apply_state(StateOp::Player {
+                    tick: Box::new(record.tick.clone()),
+                });
+                // The physics' own fields as that sub-tick left them.
+                if record.tick.player.is_some() {
+                    if let Some(predictor) = self
+                        .session
+                        .as_mut()
+                        .and_then(crate::session::Session::predictor_mut)
+                    {
+                        record.sub_step.apply(&mut predictor.state);
+                    }
+                }
+                if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+                    playback.applied = record.position();
+                    playback.sub_previous = Some(*record);
                 }
             }
             StateOp::Sprint { amount } => {
@@ -4050,9 +4230,47 @@ mod tests {
             StateOp::Player {
                 tick: Box::new(TickRecord::decode(&tick(0, 42).payload).expect("a tick")),
             },
+            StateOp::SubTick {
+                record: Box::new(SubTickRecord {
+                    tick: TickRecord {
+                        player: Some(PlayerStateRecord::capture(
+                            &mc_physics::state::PhysicsState::new_player(mc_math::DVec3::new(
+                                1.5, 64.0, -2.5,
+                            )),
+                        )),
+                        ..TickRecord::decode(&tick(0, 42).payload).expect("a tick")
+                    },
+                    sub: 1,
+                    fast: vec![-3, 7, 4_000],
+                    sub_step: super::super::codec::SubStepRecord {
+                        ground_window: 2,
+                        ground_window_slipperiness: 0.6,
+                        tick_phase: 1,
+                        slime_hold: Some((-0.25, true)),
+                        soul_sand_seen: 3,
+                        plan: Some(super::super::codec::TickPlan {
+                            step_gate_y: Some(64.0),
+                            tick_floor_y: Some(64.0),
+                            tick_end_y: Some(63.9),
+                            tick_end_motion: -0.0784,
+                            y_hold: None,
+                            tick_collided_horizontally: true,
+                            sub_tick_vel_y: -0.0784,
+                        }),
+                        ..Default::default()
+                    },
+                }),
+            },
             StateOp::End { popup_ticks: 17 },
         ] {
-            assert_eq!(StateOp::decode(&op.encode()), Some(op));
+            let bytes = op.encode();
+            // Only a sub-tick's op gives its record to the decode chain.
+            let sub_tick = match &op {
+                StateOp::SubTick { record } => Some(record.as_ref().clone()),
+                _ => None,
+            };
+            assert_eq!(StateOp::decode_sub_tick(&bytes), sub_tick);
+            assert_eq!(StateOp::decode(&bytes), Some(op));
         }
         assert_eq!(StateOp::decode(&[]), None);
         assert_eq!(

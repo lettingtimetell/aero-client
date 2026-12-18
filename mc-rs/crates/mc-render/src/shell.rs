@@ -21,6 +21,12 @@
 //! Ticks and frames are independent: at 200 FPS most frames run zero ticks, and at 5 FPS a frame
 //! runs several. Interpolating with `partial_ticks` is what keeps motion smooth across that.
 //!
+//! In the 60 TPS PvP mode every tick of that loop is a sub-tick, three per 20 Hz world tick. The
+//! app picks the rate only where a world tick starts ([`ShellApp::world_tick_boundary`]), and
+//! gets the sub-tick partial ([`ShellApp::sub_tick_partial`]) beside `partial_ticks`, which keeps
+//! meaning the world tick's. With one sub-tick per world tick nothing differs from the loop
+//! above.
+//!
 //! # Not hanging
 //!
 //! [`ShellConfig::max_frames`] and [`ShellConfig::max_duration`] bound the loop. Automation must
@@ -149,7 +155,8 @@ impl Default for ShellConfig {
     }
 }
 
-/// State handed to [`ShellApp::tick`], once per fixed 20 TPS tick.
+/// State handed to [`ShellApp::tick`], once per fixed 20 TPS tick (once per sub-tick in the
+/// 60 TPS mode).
 pub struct TickCtx<'a> {
     /// Raw device state. Reading held keys here is how movement input is sampled.
     pub input: &'a mut InputState,
@@ -243,8 +250,23 @@ pub trait ShellApp {
     /// that queue, so moving this hook after [`Self::tick`] changes which world state the tick
     /// observes. It is called once per rendered loop even when `elapsed_ticks == 0`.
     fn before_ticks(&mut self, _camera: &mut Camera) {}
-    /// Called at a fixed 20 TPS, zero or more times per frame.
+    /// Called before every [`Self::tick`] that starts a 20 Hz world tick (every tick at the
+    /// vanilla rate, every third in the 60 TPS mode): the number of ticks per world tick from
+    /// here on, 1 or [`crate::frame::FAST_SUB_TICKS`]. The only place the rate changes; the
+    /// ticks still due this frame are converted ([`crate::frame::Timer::switch_sub_ticks`]).
+    ///
+    /// Defaults to 1, the vanilla loop.
+    fn world_tick_boundary(&mut self) -> u32 {
+        1
+    }
+    /// Called at a fixed 20 TPS, zero or more times per frame. In the 60 TPS mode each call is
+    /// one sub-tick, 60 a second.
     fn tick(&mut self, _ctx: &mut TickCtx<'_>) {}
+    /// Called once per rendered frame, right before [`Self::frame`]: the fraction of the way
+    /// from the last tick to the next. The same value as [`FrameCtx::partial_ticks`] at the
+    /// vanilla rate; in the 60 TPS mode the sub-tick's, while `partial_ticks` stays the world
+    /// tick's.
+    fn sub_tick_partial(&mut self, _partial: f32) {}
     /// Called once per raw keyboard event, in the order winit delivered it, before the frame the
     /// event landed in is processed.
     ///
@@ -541,6 +563,7 @@ impl Shell {
             limiter: FrameLimiter::new(),
             focused: true,
             background_window: background_window_requested(),
+            background_input: background_input_requested(),
             phases: PhaseList::new(),
             state: None,
             next_input_sequence: 0,
@@ -820,6 +843,8 @@ struct Runner<'a, A: ShellApp> {
     limiter: FrameLimiter,
     /// See [`BACKGROUND_WINDOW_ENV`].
     background_window: bool,
+    /// See [`BACKGROUND_INPUT_ENV`]: only read while `background_window` is set.
+    background_input: bool,
     focused: bool,
     phases: PhaseList,
     state: Option<Live>,
@@ -1325,7 +1350,15 @@ impl<A: ShellApp> Runner<'_, A> {
         trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::BeforeTicks);
         {
             mc_core::profile_scope!("shell.ticks");
-            for _ in 0..self.timer.elapsed_ticks() {
+            // One tick per due tick, a sub-tick each in the 60 TPS mode. The app picks the rate
+            // only where a world tick starts; the ticks still due are converted there.
+            let mut due = self.timer.elapsed_ticks();
+            while due > 0 {
+                if self.timer.at_world_tick_boundary() {
+                    let wanted = self.app.world_tick_boundary();
+                    due = self.timer.switch_sub_ticks(wanted, due);
+                }
+                due -= 1;
                 self.ticks += 1;
                 self.app.tick(&mut TickCtx {
                     input: &mut self.input,
@@ -1333,11 +1366,13 @@ impl<A: ShellApp> Runner<'_, A> {
                     camera: &mut self.camera,
                     tick: self.ticks,
                 });
+                self.timer.tick_ran();
             }
         }
         trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::Ticks);
 
         let partial_ticks = self.timer.render_partial_ticks();
+        self.app.sub_tick_partial(self.timer.sub_tick_partial());
         {
             mc_core::profile_scope!("shell.app_frame");
             self.app.frame(&mut FrameCtx {
@@ -1789,6 +1824,19 @@ pub const BACKGROUND_WINDOW_ENV: &str = "MC_BACKGROUND_WINDOW";
 
 fn background_window_requested() -> bool {
     std::env::var_os(BACKGROUND_WINDOW_ENV).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Set to anything but empty or `0`, together with [`BACKGROUND_WINDOW_ENV`], for an automated
+/// end-to-end run that plays through window messages posted to a window on a desktop nobody sees:
+/// the background window then takes its keyboard, mouse button, wheel and pointer position events
+/// as a focused window does. Everything else stays as [`BACKGROUND_WINDOW_ENV`] has it: the
+/// window never takes focus, never captures, clips or moves the cursor, and ignores raw mouse
+/// motion (which follows the physical mouse wherever the window is), so the camera only turns by
+/// teleports. Without [`BACKGROUND_WINDOW_ENV`] this does nothing.
+pub const BACKGROUND_INPUT_ENV: &str = "MC_BACKGROUND_INPUT";
+
+fn background_input_requested() -> bool {
+    std::env::var_os(BACKGROUND_INPUT_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// The frame cap to hand [`FrameLimiter::wait`] this frame.
@@ -4337,7 +4385,7 @@ impl<A: ShellApp> ApplicationHandler for Runner<'_, A> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if self.background_window && is_user_input(&event) {
+        if background_drops(self.background_window, self.background_input, &event) {
             return;
         }
         // For a device-loss report: a resize, a scale change, a focus change and so on.
@@ -4668,9 +4716,68 @@ fn is_user_input(event: &WindowEvent) -> bool {
     )
 }
 
+/// The input events a background window takes when [`BACKGROUND_INPUT_ENV`] is set: keys, mouse
+/// buttons, the wheel and the pointer position inside the window. Focus changes and the pointer
+/// entering or leaving stay out, so the window keeps the focus state it started with.
+fn is_posted_input(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::KeyboardInput { .. }
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::CursorMoved { .. }
+    )
+}
+
+/// Whether a window opened with [`BACKGROUND_WINDOW_ENV`] ignores this event.
+fn background_drops(background_window: bool, background_input: bool, event: &WindowEvent) -> bool {
+    background_window && is_user_input(event) && !(background_input && is_posted_input(event))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_window_takes_posted_input_only_when_asked() {
+        let device_id = winit::event::DeviceId::dummy();
+        let click = WindowEvent::MouseInput {
+            device_id,
+            state: winit::event::ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        };
+        let wheel = WindowEvent::MouseWheel {
+            device_id,
+            delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: winit::event::TouchPhase::Moved,
+        };
+        let pointer = WindowEvent::CursorMoved {
+            device_id,
+            position: winit::dpi::PhysicalPosition::new(10.0, 20.0),
+        };
+        let modifiers = WindowEvent::ModifiersChanged(winit::event::Modifiers::default());
+        let focus = WindowEvent::Focused(true);
+        let entered = WindowEvent::CursorEntered { device_id };
+        let resize = WindowEvent::Resized(winit::dpi::PhysicalSize::new(854, 480));
+
+        for event in [
+            &click, &wheel, &pointer, &modifiers, &focus, &entered, &resize,
+        ] {
+            assert!(!background_drops(false, false, event), "{event:?}");
+            assert!(!background_drops(false, true, event), "{event:?}");
+        }
+        for event in [&click, &wheel, &pointer, &modifiers, &focus, &entered] {
+            assert!(background_drops(true, false, event), "{event:?}");
+        }
+        for event in [&click, &wheel, &pointer, &modifiers] {
+            assert!(!background_drops(true, true, event), "{event:?}");
+        }
+        assert!(background_drops(true, true, &focus));
+        assert!(background_drops(true, true, &entered));
+        assert!(!background_drops(true, false, &resize));
+        assert!(!background_drops(true, true, &resize));
+    }
 
     /// A `ShellApp` that overrides nothing — the shape every existing implementor has for the
     /// methods added over time.
@@ -4917,6 +5024,33 @@ mod tests {
             scheduled < tick && tick < frame,
             "{scheduled} {tick} {frame}"
         );
+    }
+
+    /// The 60 TPS mode's loop contract, in the same source-order style: the rate is asked for
+    /// only where a world tick starts, before that tick runs; every tick that runs is recorded
+    /// on the timer; the sub-tick partial reaches the app after the ticks and before the frame.
+    #[test]
+    fn the_rate_is_chosen_at_world_tick_boundaries_and_the_sub_partial_precedes_the_frame() {
+        let source = include_str!("shell.rs");
+        let draw = source
+            .split_once("fn draw(&mut self)")
+            .expect("Runner::draw")
+            .1
+            .split_once("fn apply_cursor")
+            .expect("end of Runner::draw region")
+            .0;
+        let at = |needle: &str| draw.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let boundary = at("if self.timer.at_world_tick_boundary() {");
+        let wanted = at("self.app.world_tick_boundary()");
+        let switch = at("self.timer.switch_sub_ticks(wanted, due)");
+        let tick = at("self.app.tick(&mut TickCtx {");
+        let ran = at("self.timer.tick_ran();");
+        let sub = at("self.app.sub_tick_partial(self.timer.sub_tick_partial());");
+        let frame = at("self.app.frame(&mut FrameCtx {");
+        assert!(boundary < wanted && wanted < switch && switch < tick);
+        assert!(tick < ran && ran < sub && sub < frame);
+        assert_eq!(draw.matches("self.app.world_tick_boundary()").count(), 1);
+        assert_eq!(draw.matches("self.timer.tick_ran();").count(), 1);
     }
 
     /// A synthetic winit focus event cannot be built without a real event loop, so keep the

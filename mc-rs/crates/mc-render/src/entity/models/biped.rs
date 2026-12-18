@@ -24,6 +24,63 @@ use crate::entity::model::{Model, PartId};
 use crate::entity::EntityVertex;
 
 use core::f32::consts::PI;
+use std::cell::Cell;
+
+/// java: `ModelPlayer`'s slim arms hang from `rotationPointY = 2.5F`, half a pixel below the
+/// shoulder line every other arm uses (`ModelBiped`'s own arms, the classic player's arms and
+/// the armour models' arms all hang from `2.0F`).
+pub const SLIM_ARM_PIVOT_Y: f32 = 2.5;
+/// java: `ModelBiped`'s `bipedRightArm.setRotationPoint(-5.0F, 2.0F, 0.0F)` shoulder height.
+pub const CLASSIC_ARM_PIVOT_Y: f32 = 2.0;
+
+thread_local! {
+    /// The Slim Arm Fix switch, read where a slim player model is posed and where its held
+    /// item is attached. `false` (vanilla) unless the client turns it on for its render thread.
+    static SLIM_ARM_FIX: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Turns the Slim Arm Fix on or off for this thread's player models.
+///
+/// On, slim arms (and their sleeves, stuck arrows and held item) hang from the classic arms'
+/// shoulder height, and the held item sits in the middle of the three-pixel hand. Off is
+/// vanilla 1.8.9 exactly. Thread-local so tests running in parallel never see each other's
+/// switch.
+pub fn set_slim_arm_fix(on: bool) {
+    SLIM_ARM_FIX.with(|cell| cell.set(on));
+}
+
+/// Whether the Slim Arm Fix is on for this thread.
+#[must_use]
+pub fn slim_arm_fix() -> bool {
+    SLIM_ARM_FIX.with(Cell::get)
+}
+
+/// The height a slim arm hangs from: vanilla's [`SLIM_ARM_PIVOT_Y`], or with the Slim Arm Fix
+/// the classic [`CLASSIC_ARM_PIVOT_Y`].
+#[must_use]
+pub fn slim_arm_pivot_y() -> f32 {
+    if slim_arm_fix() {
+        CLASSIC_ARM_PIVOT_Y
+    } else {
+        SLIM_ARM_PIVOT_Y
+    }
+}
+
+/// How far `ModelPlayer.postRenderArm` moves a slim right arm's pivot out before attaching the
+/// held item.
+///
+/// Vanilla moves it a whole unit, which puts the item half a pixel inside the middle of the
+/// three-pixel hand (the hand spans x -7..-4 around its pivot at -5; the item hangs one unit
+/// inside the pivot). With the Slim Arm Fix it moves half a unit, the middle of the hand, the
+/// same place a classic hand holds it.
+#[must_use]
+pub fn slim_held_item_shift() -> f32 {
+    if slim_arm_fix() {
+        0.5
+    } else {
+        1.0
+    }
+}
 
 /// java: `ModelBiped.setRotationAngles`'s literal `-0.5235988F` for the block-held-aloft pose.
 ///
@@ -758,6 +815,13 @@ impl EntityModel for PlayerModel {
         let q = self.biped.parts;
         let w = self.wear;
         let m = &mut self.biped.model;
+        if self.small_arms {
+            // Nothing else writes an arm's pivot height, so with the Slim Arm Fix off this
+            // re-writes the constructor's own 2.5. The wear parts copy it just below.
+            let y = slim_arm_pivot_y();
+            m.get_mut(q.left_arm).rotation_point[1] = y;
+            m.get_mut(q.right_arm).rotation_point[1] = y;
+        }
         m.copy_angles(q.left_leg, w.left_leg);
         m.copy_angles(q.right_leg, w.right_leg);
         m.copy_angles(q.left_arm, w.left_arm);
@@ -978,6 +1042,109 @@ mod tests {
         assert_eq!(slim.biped.parts.left_arm.index(), 9);
         assert_eq!(slim.biped.parts.right_arm.index(), 10);
         assert_eq!(slim.biped.parts.left_leg.index(), 13);
+    }
+
+    /// Slim Arm Fix off is vanilla's 2.5; on is the classic 2.0, for both arms and both
+    /// sleeves, on the shared model's next pose either way. Nothing else changes.
+    #[test]
+    fn slim_arm_fix_hangs_slim_arms_and_sleeves_from_the_classic_shoulder() {
+        let pivots = |pm: &PlayerModel| {
+            [
+                pm.biped.parts.left_arm,
+                pm.biped.parts.right_arm,
+                pm.wear.left_arm,
+                pm.wear.right_arm,
+            ]
+            .map(|id| pm.biped.model.get(id).rotation_point)
+        };
+        let mut p = AnimParams::still();
+        p.limb_swing = 2.0;
+        p.limb_swing_amount = 0.8;
+        p.entity.swing_progress = 0.3;
+
+        set_slim_arm_fix(false);
+        assert!(!slim_arm_fix());
+        let mut slim = PlayerModel::new(0.0, true);
+        slim.set_rotation_angles(&p);
+        let off = pivots(&slim);
+        for pivot in off {
+            assert_eq!(pivot[1], SLIM_ARM_PIVOT_Y, "off is vanilla");
+        }
+
+        set_slim_arm_fix(true);
+        slim.set_rotation_angles(&p);
+        let on = pivots(&slim);
+        for (on, off) in on.into_iter().zip(off) {
+            assert_eq!(on[1], CLASSIC_ARM_PIVOT_Y, "on is the classic shoulder");
+            assert_eq!([on[0], on[2]], [off[0], off[2]], "only the height moves");
+        }
+
+        // A classic model hangs from 2.0 either way and does not move.
+        let mut classic = PlayerModel::new(0.0, false);
+        classic.set_rotation_angles(&p);
+        let classic_on = pivots(&classic);
+        set_slim_arm_fix(false);
+        classic.set_rotation_angles(&p);
+        assert_eq!(pivots(&classic), classic_on);
+        assert!(classic_on.iter().all(|pivot| pivot[1] == 2.0));
+
+        // Off again: the shared slim model is back at vanilla's height on its next pose.
+        slim.set_rotation_angles(&p);
+        assert_eq!(pivots(&slim), off);
+    }
+
+    /// The fix moves the two slim arms and their sleeves up by half a pixel, and nothing else:
+    /// every other vertex of the drawn player is bit for bit the same.
+    #[test]
+    fn slim_arm_fix_moves_only_the_arm_and_sleeve_vertices_half_a_pixel_up() {
+        let mut p = AnimParams::still();
+        p.entity.child = false;
+        p.limb_swing = 1.0;
+        p.limb_swing_amount = 0.5;
+        let draw = |on: bool| {
+            set_slim_arm_fix(on);
+            let mut slim = PlayerModel::new(0.0, true);
+            slim.model_mut().is_child = false;
+            let mut out = Vec::new();
+            slim.pose_and_render(&p, Mat4::IDENTITY, &mut out);
+            out
+        };
+        let off = draw(false);
+        let on = draw(true);
+        set_slim_arm_fix(false);
+        assert_eq!(off.len(), on.len());
+        let mut moved = 0;
+        for (a, b) in off.iter().zip(&on) {
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.normal, b.normal);
+            if a.pos == b.pos {
+                continue;
+            }
+            moved += 1;
+            // Model space is y-down: half a pixel up is -0.5 * 0.0625 on y.
+            assert_eq!([a.pos[0], a.pos[2]], [b.pos[0], b.pos[2]]);
+            assert!(
+                (b.pos[1] - a.pos[1] + 0.031_25).abs() < 1e-6,
+                "{a:?} -> {b:?}"
+            );
+        }
+        // Two arms and two sleeves: one box each, six faces, six vertices.
+        assert_eq!(moved, 4 * 6 * 6);
+    }
+
+    #[test]
+    fn slim_arm_fix_is_per_thread_and_off_by_default() {
+        set_slim_arm_fix(true);
+        let other =
+            std::thread::spawn(|| (slim_arm_fix(), slim_arm_pivot_y(), slim_held_item_shift()))
+                .join()
+                .expect("thread");
+        assert_eq!(other, (false, SLIM_ARM_PIVOT_Y, 1.0));
+        assert_eq!(
+            (slim_arm_fix(), slim_arm_pivot_y(), slim_held_item_shift()),
+            (true, CLASSIC_ARM_PIVOT_Y, 0.5)
+        );
+        set_slim_arm_fix(false);
     }
 
     #[test]

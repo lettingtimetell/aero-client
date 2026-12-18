@@ -9,8 +9,17 @@
 //!
 //! Nothing here reads a clock: it is a pure function of the recording, so the exporter can ask
 //! for any time in any order and get the same answer.
+//!
+//! A frame recorded in the 60 TPS mode also carries the last sub-tick that
+//! ran and that sub-tick's partial, which the player's own view and the fast entities were drawn
+//! with. Between two frames of which either is such a frame the clock runs in sub-ticks
+//! (`ticks * 3 + sub-tick + partial`, exact at a 60 TPS frame, three per tick at a 20 Hz one), so
+//! a time maps to the sub-tick to have run and its partial as the frame timer had them. Between
+//! two 20 Hz frames nothing changes.
 
 use mc_replay::ReplayTime;
+
+use super::codec::{world_partial, SUB_TICKS};
 
 /// One recorded frame, reduced to what the clock needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,11 +43,42 @@ pub(crate) struct FrameAnchor {
     pub(crate) glint_ms: u64,
     /// `GuiIngame.prevVignetteBrightness` as this frame began.
     pub(crate) vignette: f32,
+    /// In the 60 TPS mode: the last sub-tick that ran, plus one (0: a 20 Hz frame). Two plain
+    /// fields rather than an `Option`, which would make every anchor eight bytes larger.
+    pub(crate) sub_last: u8,
+    /// In the 60 TPS mode: that sub-tick's partial.
+    pub(crate) sub_partial: f32,
 }
 
 impl FrameAnchor {
     fn virtual_ticks(&self) -> f64 {
         self.client_tick as f64 + f64::from(self.partial)
+    }
+
+    /// [`FrameRecord::sub`](super::codec::FrameRecord::sub): `(last sub-tick, its partial)` in
+    /// the 60 TPS mode.
+    pub(crate) fn sub(&self) -> Option<(u8, f32)> {
+        self.sub_last
+            .checked_sub(1)
+            .map(|last| (last, self.sub_partial))
+    }
+
+    /// The anchor fields for a frame's [`FrameRecord::sub`](super::codec::FrameRecord::sub).
+    pub(crate) fn sub_fields(sub: Option<(u8, f32)>) -> (u8, f32) {
+        sub.map_or((0, 0.0), |(last, partial)| {
+            (last.saturating_add(1), partial)
+        })
+    }
+
+    /// The clock in sub-ticks: exact at a 60 TPS frame, three per tick at a 20 Hz one.
+    fn virtual_sub_ticks(&self) -> f64 {
+        let per_tick = f64::from(SUB_TICKS);
+        match self.sub() {
+            Some((last, partial)) => {
+                self.client_tick as f64 * per_tick + f64::from(last) + f64::from(partial)
+            }
+            None => self.virtual_ticks() * per_tick,
+        }
     }
 }
 
@@ -65,6 +105,9 @@ pub(crate) struct ClockSample {
     pub(crate) vignette: f32,
     /// `Some(i)` when the time is exactly recorded frame `i`'s.
     pub(crate) exact_frame: Option<usize>,
+    /// In the 60 TPS mode: the last sub-tick of `ticks` to have run, and the partial the
+    /// player's own view and the fast entities are drawn with. `None` between 20 Hz frames.
+    pub(crate) sub: Option<(u8, f32)>,
 }
 
 /// The recorded frames of a replay, in time order.
@@ -127,14 +170,19 @@ impl ReplayClock {
         let b = &self.frames[after];
         let span = (b.time - a.time) as f64;
         let t = (time - a.time) as f64 / span;
-        let virtual_ticks = a.virtual_ticks() + (b.virtual_ticks() - a.virtual_ticks()) * t;
-        let ticks = virtual_ticks.floor();
-        // Never step back below `a`'s tick count through a rounding edge.
-        let ticks_u = (ticks as u64).max(a.client_tick);
-        let partial = if ticks_u as f64 > ticks {
-            0.0
+        let (ticks_u, partial, sub) = if a.sub_last == 0 && b.sub_last == 0 {
+            let virtual_ticks = a.virtual_ticks() + (b.virtual_ticks() - a.virtual_ticks()) * t;
+            let ticks = virtual_ticks.floor();
+            // Never step back below `a`'s tick count through a rounding edge.
+            let ticks_u = (ticks as u64).max(a.client_tick);
+            let partial = if ticks_u as f64 > ticks {
+                0.0
+            } else {
+                ((virtual_ticks - ticks) as f32).clamp(0.0, 0.999_999_9)
+            };
+            (ticks_u, partial, None)
         } else {
-            ((virtual_ticks - ticks) as f32).clamp(0.0, 0.999_999_9)
+            Self::between_sub_ticks(a, b, t)
         };
         let lerp = |x: f32, y: f32| (f64::from(x) + (f64::from(y) - f64::from(x)) * t) as f32;
         let glint_ms = (a.glint_ms + (time - a.time) / 1_000) % super::codec::GLINT_CLOCK_PERIOD_MS;
@@ -148,7 +196,31 @@ impl ReplayClock {
             glint_ms,
             vignette: a.vignette,
             exact_frame: None,
+            sub,
         })
+    }
+
+    /// `t` of the way from `a` to `b`, either of them a 60 TPS frame: the clock in sub-ticks
+    /// ([`FrameAnchor::virtual_sub_ticks`]), which gives the tick count, the last sub-tick to
+    /// have run and its partial, and the world's partial from those as the frame timer computes
+    /// it ([`world_partial`]). Never before `a`.
+    fn between_sub_ticks(
+        a: &FrameAnchor,
+        b: &FrameAnchor,
+        t: f64,
+    ) -> (u64, f32, Option<(u8, f32)>) {
+        let (from, to) = (a.virtual_sub_ticks(), b.virtual_sub_ticks());
+        let sub_ticks = (from + (to - from) * t).max(from);
+        let whole = sub_ticks.floor();
+        let sub_partial = ((sub_ticks - whole) as f32).clamp(0.0, 0.999_999_9);
+        let whole = whole as u64;
+        let per_tick = u64::from(SUB_TICKS);
+        let (ticks, last) = (whole / per_tick, (whole % per_tick) as u8);
+        if ticks < a.client_tick {
+            return (a.client_tick, 0.0, Some((0, 0.0)));
+        }
+        let partial = world_partial(last, sub_partial).clamp(0.0, 0.999_999_9);
+        (ticks, partial, Some((last, sub_partial)))
     }
 
     fn exact(frame: &FrameAnchor, exact_frame: Option<usize>) -> ClockSample {
@@ -162,6 +234,7 @@ impl ReplayClock {
             glint_ms: frame.glint_ms,
             vignette: frame.vignette,
             exact_frame,
+            sub: frame.sub(),
         }
     }
 
@@ -207,6 +280,8 @@ mod tests {
             flags: 0,
             glint_ms: time / 1_000,
             vignette: 0.5,
+            sub_last: 0,
+            sub_partial: 0.0,
         }
     }
 
@@ -277,6 +352,80 @@ mod tests {
             }
         }
         assert_eq!(clock.time_of_tick(10_000), None);
+    }
+
+    /// A 144 fps recording that runs at 20 Hz until 1 s, at 60 Hz until 2 s and at 20 Hz again
+    /// to 3 s, each frame as the frame timer had it: at 60 Hz the last sub-tick and its
+    /// partial, and the world's partial from those.
+    fn switching() -> ReplayClock {
+        ReplayClock::new((0..432u64).map(|i| {
+            let time = i * 6_944;
+            let virtual_ticks = time as f64 / 50_000.0;
+            let ticks = virtual_ticks.floor();
+            let mut anchor = frame(
+                time,
+                100 + ticks as u64,
+                (virtual_ticks - ticks) as f32,
+                0.0,
+            );
+            if (1_000_000..2_000_000).contains(&time) {
+                let sub_ticks = (virtual_ticks - ticks) * 3.0;
+                let last = sub_ticks.floor();
+                let sub_partial = (sub_ticks - last) as f32;
+                anchor.partial = world_partial(last as u8, sub_partial);
+                anchor.sub_last = last as u8 + 1;
+                anchor.sub_partial = sub_partial;
+            }
+            anchor
+        }))
+    }
+
+    /// At a 60 TPS frame's time the clock gives that frame's sub-tick
+    /// and partials exactly; between frames it moves through the sub-ticks in order, gives the
+    /// world partial the timer would, and runs in plain ticks between two 20 Hz frames.
+    #[test]
+    fn sixty_hertz_frames_clock_sub_ticks_in_order_across_switches() {
+        let clock = switching();
+        for (index, recorded) in clock.frames().iter().enumerate() {
+            let sample = clock.sample(recorded.time).expect("a sample");
+            assert_eq!(sample.sub, recorded.sub(), "frame {index}");
+            assert_eq!(sample.partial.to_bits(), recorded.partial.to_bits());
+            assert_eq!(sample.exact_frame, Some(index));
+        }
+        // Where playback stands for a sample (`Playback::position_at`): at the sub-tick in a
+        // world tick that ran at 60 Hz (those drawn between 1 s and 2 s), else where the tick's
+        // last sub-tick would.
+        let fast_tick = |tick: u64| (120..140).contains(&tick);
+        let mut last = (0u64, 0u8);
+        let end = clock.frames().last().expect("frames").time;
+        let mut seen_fast = 0;
+        for time in (0..end).step_by(1_009) {
+            let sample = clock.sample(time).expect("a sample");
+            assert!((0.0..1.0).contains(&sample.partial), "time {time}");
+            let now = match sample.sub {
+                Some((sub, sub_partial)) => {
+                    assert!(sub < SUB_TICKS && (0.0..1.0).contains(&sub_partial));
+                    let timer = world_partial(sub, sub_partial).clamp(0.0, 0.999_999_9);
+                    assert_eq!(sample.partial.to_bits(), timer.to_bits(), "time {time}");
+                    if fast_tick(sample.ticks) {
+                        seen_fast += 1;
+                        (sample.ticks, sub)
+                    } else {
+                        (sample.ticks, SUB_TICKS - 1)
+                    }
+                }
+                None => {
+                    assert!(
+                        !(1_000_000..2_000_000 - 6_944).contains(&time),
+                        "time {time}"
+                    );
+                    (sample.ticks, SUB_TICKS - 1)
+                }
+            };
+            assert!(now >= last, "time {time}: {now:?} after {last:?}");
+            last = now;
+        }
+        assert!(seen_fast > 900, "{seen_fast} samples at 60 Hz");
     }
 
     #[test]

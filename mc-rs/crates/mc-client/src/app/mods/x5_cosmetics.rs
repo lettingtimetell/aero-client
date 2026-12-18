@@ -224,25 +224,39 @@ impl Client {
     /// java: the chase block at the end of `EntityPlayer.onUpdate`, which `World.updateEntities`
     /// runs for every player in the client world each tick: the local `EntityPlayerSP` (while it
     /// is simulated) and every `EntityOtherPlayerMP`, drawn or not.
+    ///
+    /// In the 60 TPS mode this also runs between world ticks: a player who moves every sub-tick
+    /// (the local player at 60 Hz, a fast entity) chases every sub-tick
+    /// ([`AppearanceState::sub_tick_cape_chase`](crate::app::appearance::AppearanceState::sub_tick_cape_chase)),
+    /// the others at the world tick only.
     pub(crate) fn x5_tick(&mut self) {
-        if self.x5.sync(&self.mods.settings) {
+        let sub_tick = self.tps_sub_tick();
+        let world_tick = sub_tick.is_world_tick();
+        if world_tick && self.x5.sync(&self.mods.settings) {
             self.appearance.cape_motion = self.x5.cape_motion;
         }
         let tick = self.tick;
+        let local_fast = self.tps_rate().is_fast();
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let state = session.state();
         if session.player_is_simulated() {
             if let Some(predictor) = session.predictor() {
-                self.appearance
-                    .tick_cape_chase(state.local.uuid, tick, predictor.state.pos);
+                let (uuid, position) = (state.local.uuid, predictor.state.pos);
+                if local_fast {
+                    self.appearance
+                        .sub_tick_cape_chase(uuid, tick, sub_tick.index, position);
+                } else if world_tick {
+                    self.appearance.tick_cape_chase(uuid, tick, position);
+                }
             }
         }
         let world = &state.world;
         for (network_id, tracked) in state.entities.iter() {
             if tracked.kind != crate::sync::entities::TrackedKind::Player
                 || network_id == state.local.entity_id
+                || (!world_tick && !tracked.tps_fast)
             {
                 continue;
             }
@@ -257,7 +271,12 @@ impl Client {
             else {
                 continue;
             };
-            self.appearance.tick_cape_chase(uuid, tick, position);
+            if tracked.tps_fast {
+                self.appearance
+                    .sub_tick_cape_chase(uuid, tick, sub_tick.index, position);
+            } else {
+                self.appearance.tick_cape_chase(uuid, tick, position);
+            }
         }
     }
 

@@ -883,6 +883,15 @@ mod tests {
                 "see-through edges",
                 Setting("item_renderer", "sealed_edges"),
             ),
+            // The four fixes new in 1.2.0, by the words players use for what they fix.
+            ("alex", Mod("slim_arm_fix")),
+            ("slim arms", Mod("slim_arm_fix")),
+            ("respawn", Mod("quick_respawn")),
+            ("death screen", Mod("quick_respawn")),
+            ("xp", Mod("xp_orb_fix")),
+            ("experience orbs", Mod("xp_orb_fix")),
+            ("phishing", Mod("safe_chat_links")),
+            ("chat links", Mod("safe_chat_links")),
         ];
         let index = index();
         let mut results = SearchResults::default();

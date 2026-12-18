@@ -125,7 +125,8 @@ impl Reader {
     /// As [`Reader::open`].
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Reader, ReplayError> {
         let (header_meta, data_start) = format::decode_file_header(&bytes)?;
-        if let Some((entries, meta)) = footer_from_bytes(&bytes, data_start) {
+        if let Some((entries, mut meta)) = footer_from_bytes(&bytes, data_start) {
+            meta.format_version = meta.format_version.max(header_meta.format_version);
             let blocks = entries.iter().map(BlockInfo::from_entry).collect();
             return Ok(Reader {
                 bytes,
@@ -483,7 +484,8 @@ pub(crate) fn read_layout(path: &Path) -> Result<Layout, ReplayError> {
                 let mut body = vec![0u8; (size - TAIL_LEN as u64 - offset) as usize];
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(&mut body)?;
-                if let Some((entries, meta)) = format::decode_footer(&body, crc) {
+                if let Some((entries, mut meta)) = format::decode_footer(&body, crc) {
+                    meta.format_version = meta.format_version.max(header_meta.format_version);
                     return Ok(Layout {
                         meta,
                         entries,

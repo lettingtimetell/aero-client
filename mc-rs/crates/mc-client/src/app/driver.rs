@@ -144,6 +144,11 @@ mod eye_v5;
 // this module like `mods`, for `Client`'s private fields.
 #[path = "mouse_look.rs"]
 mod mouse_look;
+// The 60 TPS PvP mode's client side: the sub-tick clock and its world-tick boundary, the setting,
+// the F3 line and the replay hold. A child of this module like `mods`, for `Client`'s private
+// fields.
+#[path = "tps60.rs"]
+mod tps60;
 // The replay playback API's types, nameable outside the crate (tools, tests).
 pub use mods::tw_replay_play::{PlaybackStats, ReplayCameraMode, ReplayCameraPose, ReplaySound};
 
@@ -198,6 +203,10 @@ mod tile_mining_tests;
 #[cfg(test)]
 #[path = "click_order_tests.rs"]
 mod click_order_tests;
+// The 60 TPS mode through the shell's world-tick boundary and sub-ticks (test only).
+#[cfg(test)]
+#[path = "tps60_tests.rs"]
+mod tps60_tests;
 // A frame-time harness for mid-game play: a replay watched at real time, with scripted flicks
 // (`MC_REPLAY_BENCH`). A child of this module for `Client`'s fields.
 #[path = "replay_bench.rs"]
@@ -2289,7 +2298,10 @@ pub struct Client {
     pub(crate) uploaded_sections: HashSet<ChunkSectionPos>,
     async_rx: std::sync::mpsc::Receiver<AsyncMessage>,
     async_tx: std::sync::mpsc::Sender<AsyncMessage>,
+    /// The world-tick counter (sub-ticks in the 60 TPS mode leave it alone).
     tick: u64,
+    /// The 60 TPS mode's sub-tick clock and the client's state for it (`app/tps60.rs`).
+    tps: tps60::ClientTps,
     /// java: `EntityRenderer.rainSoundCounter`, advanced by the live
     /// `addRainParticles` pass before each world tick and reset with the world.
     rain_sound_counter: i32,
@@ -2863,6 +2875,17 @@ pub struct Client {
     background_fps: std::cell::Cell<mods::background_fps::BackgroundFpsSnapshot>,
     /// The Graphics API option's session side. See `app/mods/graphics_api.rs`.
     pub(crate) graphics_api: mods::graphics_api::GraphicsApiState,
+    /// Slim Arm Fix: the settings generation last handed to the player models. See
+    /// `app/mods/slim_arm_fix.rs`.
+    pub(crate) slim_arm_fix: mods::slim_arm_fix::SlimArmFixState,
+    /// Quick Respawn: whether this death's Respawn was already sent. See
+    /// `app/mods/quick_respawn.rs`.
+    pub(crate) quick_respawn: mods::quick_respawn::QuickRespawnState,
+    /// XP Orb Fix: the switch as the entity tracker gets it. See `app/mods/xp_orb_fix.rs`.
+    pub(crate) xp_orb_fix: mods::xp_orb_fix::XpOrbFixState,
+    /// Safe Chat Links: the switch as the chat tooltip reads it. See
+    /// `app/mods/safe_chat_links.rs`.
+    pub(crate) safe_chat_links: mods::safe_chat_links::SafeChatLinksState,
 }
 
 /// The pair of numbers vanilla recomputes on each one-second boundary for the debug line.
@@ -4215,12 +4238,13 @@ fn death_fov_modifier(mut f: f32, death_time: i32, partial_ticks: f32) -> f32 {
 /// whose `+0.3` multiply modifier makes the attribute `0.13` — gives `1.15`.
 ///
 /// `bow_elapsed` is present only while the latched item use is a bow. Vanilla applies
-/// `1 - min(useTicks/20, 1)² * 0.15` after the invalid-speed fallback.
+/// `1 - min(useTicks/20, 1)² * 0.15` after the invalid-speed fallback (the 60 TPS mode's draw
+/// is in sub-ticks over 60, see [`interact::BowDraw`]).
 fn fov_modifier_target(
     flying: bool,
     move_speed: f32,
     walk_speed: f32,
-    bow_elapsed: Option<i32>,
+    bow_elapsed: Option<interact::BowDraw>,
 ) -> f32 {
     let mut f = 1.0_f32;
     if flying {
@@ -4232,8 +4256,8 @@ fn fov_modifier_target(
     if walk_speed == 0.0 || !f.is_finite() {
         f = 1.0;
     }
-    if let Some(elapsed) = bow_elapsed {
-        f *= interact::bow_fov_multiplier(elapsed);
+    if let Some(draw) = bow_elapsed {
+        f *= draw.fov_multiplier();
     }
     f
 }
@@ -4246,7 +4270,7 @@ fn fov_modifier_target(
 fn bow_model_variant(use_state: Option<interact::ItemUseRenderState>) -> u16 {
     match use_state
         .filter(|state| state.action == interact::ItemUseAction::Bow)
-        .map(|state| interact::bow_pull_stage(state.elapsed_duration))
+        .map(|state| state.bow_draw().pull_stage())
         .unwrap_or_default()
     {
         interact::BowPullStage::Base => 0,
@@ -4260,6 +4284,12 @@ fn bow_model_variant(use_state: Option<interact::ItemUseRenderState>) -> u16 {
 /// to `target`, then clamp. Returns the new `(prev, current)` pair.
 fn step_fov_modifier_hand(current: f32, target: f32) -> f32 {
     (current + (target - current) * 0.5).clamp(0.1, 1.5)
+}
+
+/// One sub-tick of [`step_fov_modifier_hand`] in the 60 TPS mode: three of them close the same
+/// half of the distance as one tick ([`mc_physics::fast60::FOV_CHASE`]).
+fn step_fov_modifier_hand_fast60(current: f32, target: f32) -> f32 {
+    (current + (target - current) * mc_physics::fast60::FOV_CHASE).clamp(0.1, 1.5)
 }
 
 /// java: `RenderGlobal.sendBlockBreakProgress` (`RenderGlobal.java:2362`).
@@ -4549,6 +4579,7 @@ impl Client {
             async_rx,
             async_tx,
             tick: 0,
+            tps: tps60::ClientTps::default(),
             rain_sound_counter: 0,
             local_player_ticks_existed: 0,
             started: Instant::now(),
@@ -4733,6 +4764,10 @@ impl Client {
             acc,
             background_fps: Default::default(),
             graphics_api: Default::default(),
+            slim_arm_fix: Default::default(),
+            quick_respawn: Default::default(),
+            xp_orb_fix: Default::default(),
+            safe_chat_links: Default::default(),
         })
     }
 
@@ -9542,7 +9577,11 @@ impl Client {
                 let score = self.session.as_ref().map_or(0, |session| {
                     player_score_from_metadata(&session.state().local.metadata)
                 });
-                Ui::GameOver(Box::new(GameOverScreen::new(hardcore, score)))
+                // Quick Respawn: Respawn works at once (`app/mods/quick_respawn.rs`).
+                let at_once = self.quick_respawn_at_once();
+                Ui::GameOver(Box::new(
+                    GameOverScreen::new(hardcore, score).with_respawn_at_once(at_once),
+                ))
             }
             None => Ui::InGame,
         };
@@ -9666,6 +9705,8 @@ impl Client {
     ) -> Option<(DVec3, f32, f32)> {
         let session = self.session.as_ref()?;
         if session.render_view_is_local() {
+            // The 60 TPS mode: the player's eye and head move every sub-tick (`app/tps60.rs`).
+            let partial_ticks = self.tps_partial(partial_ticks);
             let predictor = session.predictor()?;
             let yaw = match aim {
                 crate::session::LocalAimYaw::Head => {
@@ -14561,7 +14602,9 @@ impl Client {
         if !infinite && !self.has_arrow() {
             return;
         }
-        let Some(strength) = interact::bow_release_strength(time_left) else {
+        let Some(strength) =
+            interact::bow_release_strength_at(time_left, self.controller.tick_rate())
+        else {
             return;
         };
 
@@ -14989,11 +15032,14 @@ impl Client {
         if let Some((pos, face)) = destroy {
             self.apply_local_block_destroy(pos, face);
         }
+        // In the 60 TPS mode a held dig progresses every sub-tick, but its hit particles and its
+        // swing (with the C0A) keep vanilla's one per world tick (`app/tps60.rs`).
+        let progressed = tick.progressed && self.tps_dig_effects_due();
         // java: `sendClickBlockToController` calls `EffectRenderer.addBlockHitEffects` for every
         // successful `onPlayerDamageBlock` tick, including cooldown and partial-progress ticks,
         // once that method has returned: on the tick that breaks the block the cell is already
         // air (`onPlayerDestroyBlock`), so that tick adds the break's particles and no shard.
-        if tick.progressed {
+        if progressed {
             if let (HitResult::Block(hit), Some(session)) = (self.hit, self.session.as_ref()) {
                 mc_render::particle::packet::add_block_hit_effects(
                     &mut self.particles,
@@ -15004,7 +15050,7 @@ impl Client {
                 );
             }
         }
-        if tick.progressed {
+        if progressed {
             self.start_first_person_swing();
             if let Some(session) = &mut self.session {
                 session.player_action(|out, packets| out.swing_arm(packets));
@@ -15739,6 +15785,12 @@ impl Client {
             let local_uuid = state.local.uuid;
             if let Some(predictor) = session.predictor() {
                 let physics = predictor.state;
+                // The 60 TPS mode: the player's samples are the sub-tick's, so they take its
+                // partial; the age and the cape cloth's clock keep the world tick's. At the
+                // vanilla rate both are `partial_ticks` and the limbs' share is the whole step.
+                let world_partial = partial_ticks;
+                let partial_ticks = self.tps_partial(world_partial);
+                let limb_share = self.tps_rate().sub_ticks() as f32;
                 let watched = crate::sync::watched::Watched::new(
                     crate::sync::entities::TrackedKind::Player,
                     &state.local.metadata,
@@ -15748,13 +15800,14 @@ impl Client {
                 if amount > 1.0 {
                     amount = 1.0;
                 }
-                let swing = physics.limb_swing - physics.limb_swing_amount * (1.0 - partial_ticks);
+                let swing = physics.limb_swing
+                    - physics.limb_swing_amount / limb_share * (1.0 - partial_ticks);
                 let params = mc_render::entity::AnimParams {
                     limb_swing: swing,
                     limb_swing_amount: amount,
-                    age_in_ticks: self.tick as f32 + partial_ticks,
+                    age_in_ticks: self.tick as f32 + world_partial,
                     head_pitch: physics.pitch,
-                    partial_ticks,
+                    partial_ticks: world_partial,
                     entity: mc_render::entity::EntityAnimState {
                         sneaking: physics.sneaking || watched.is_sneaking(),
                         sprinting: physics.sprinting || watched.is_sprinting(),
@@ -15793,22 +15846,15 @@ impl Client {
                 }
                 let render_position =
                     physics.prev_pos + (physics.pos - physics.prev_pos) * f64::from(partial_ticks);
-                let camera_yaw = physics.prev_camera_yaw
-                    + (physics.camera_yaw - physics.prev_camera_yaw) * partial_ticks;
-                // LayerCape reads the interpolated body yaw (not the head
-                // yaw) and Java's distanceWalkedModified; the tick advanced the chase.
-                let cape_state = self.appearance.cape_state(
+                // The tick advanced the chase; this only samples.
+                let cape_state = self.appearance.local_cape_state(
                     local_uuid,
                     self.tick,
-                    physics.pos,
+                    &physics,
+                    session.local_render_state(),
                     render_position,
                     partial_ticks,
-                    crate::app::appearance::cape_body_yaw(
-                        session.local_render_state(),
-                        partial_ticks,
-                    ),
-                    camera_yaw,
-                    crate::app::appearance::local_cape_walk(&physics, partial_ticks),
+                    world_partial,
                     params.entity.sneaking,
                 );
                 let cape_texture = cape_upload.as_ref().map(|(texture, _)| texture.clone());
@@ -15956,7 +16002,8 @@ impl Client {
                 .get(&id)
                 .map(|effect| i32::from(effect.amplifier))
         };
-        arm_swing_animation_end(amplifier(3), amplifier(4))
+        // The 60 TPS mode counts the swing in sub-ticks, three to a tick (`app/tps60.rs`).
+        arm_swing_animation_end(amplifier(3), amplifier(4)) * self.tps_swing_scale()
     }
 
     fn start_first_person_swing(&mut self) {
@@ -16103,8 +16150,12 @@ impl Client {
 
         // The phases were rebuilt: select the latched stack's model again.
         let model_stale = latch_matches && self.first_person_latch.take_model_stale();
+        let tick_rate = self.controller.tick_rate();
         if let Some(render) = &self.render {
             let swapped = render.first_person.with(|phase| {
+                // In the 60 TPS mode this runs once per sub-tick and the use count is in
+                // sub-ticks; the renderer keeps the equip animation on vanilla's path.
+                phase.render_state.set_tick_rate(tick_rate);
                 let swapped =
                     phase
                         .render_state
@@ -16178,6 +16229,11 @@ impl Client {
 
     fn drive_first_person(&self, partial_ticks: f32) {
         let Some(render) = &self.render else { return };
+        // The 60 TPS mode (`app/tps60.rs`): the hand, its bob and sway move every sub-tick and
+        // take the sub-tick's partial; the death and hurt timers keep the world tick's. Both are
+        // `partial_ticks` at the vanilla rate.
+        let world_partial = partial_ticks;
+        let partial_ticks = self.tps_partial(world_partial);
         let (sleeping, spectator, invisible, arm, view_bobbing, combined_light) = self
             .session
             .as_ref()
@@ -16202,13 +16258,13 @@ impl Client {
                 // java: `renderHand` runs `hurtCameraEffect` (the death roll, then the hurt
                 // shake) before `setupViewBobbing`, so the held item shakes with the world camera.
                 let death = if local.health <= 0.0 {
-                    death_camera_transform(local.death_time, partial_ticks)
+                    death_camera_transform(local.death_time, world_partial)
                 } else {
                     mc_render::entity::Mat4::IDENTITY
                 };
                 let hurt =
-                    hurt_camera_transform(local.hurt_time, local.max_hurt_time, 0.0, partial_ticks);
-                let hurt = self.hurt_cam(hurt, local.hurt_time, local.max_hurt_time, partial_ticks);
+                    hurt_camera_transform(local.hurt_time, local.max_hurt_time, 0.0, world_partial);
+                let hurt = self.hurt_cam(hurt, local.hurt_time, local.max_hurt_time, world_partial);
                 // View Bobbing ON or Hand Only (`GameSettings::hand_bobs`); the world camera
                 // (`place_camera`) bobs with ON alone.
                 let bob = pose
@@ -16293,6 +16349,8 @@ impl Client {
             if session.state().local.sleeping {
                 return None;
             }
+            // The 60 TPS mode: the camera's own eye, which moves every sub-tick (`app/tps60.rs`).
+            let partial_ticks = self.tps_partial(partial_ticks);
             session
                 .predictor()
                 .map(|predictor| self.interpolated_eye(&predictor.state, partial_ticks))
@@ -16553,10 +16611,17 @@ impl Client {
         held_identity: Option<u64>,
     ) {
         let count = self.controller.item_in_use_count();
+        let rate = self.controller.tick_rate();
+        let beat = if rate.is_fast() {
+            // The count is in sub-ticks: the same beats are `<= 75` and every twelfth.
+            count <= rate.ticks(25) && count % rate.ticks(4) == 0
+        } else {
+            count <= 25 && count % 4 == 0
+        };
         if !self
             .controller
             .item_in_use_matches_owner(held, held_slot, held_identity)
-            || !(count <= 25 && count % 4 == 0)
+            || !beat
         {
             return;
         }
@@ -16729,40 +16794,53 @@ impl Client {
     /// Order is vanilla's: the screens tick, then the player, then the world's own systems.
     pub fn tick(&mut self, input: &MoveInput) {
         mc_core::profile_scope!("client.tick");
-        self.tick += 1;
-        // Per-tick (20 Hz) mod hooks, at the top of the client tick.
-        self.m1_tick();
-        self.m2_sync();
-        self.m6_sync();
-        self.waypoints_tick();
-        // (Markers: timeout and far teleport; `is_empty` while none is up)
-        self.markers_tick();
-        // java: `EntityPickupFX.onUpdate` runs once per client tick, independently of the
-        // source entity (which handleCollectItem has already removed from WorldClient).
-        crate::app::entrender::tick_pickup_effects(&mut self.pickup_effects);
-        self.hud.tick();
-        // java: `ItemStack.updateAnimation` decrements `animationsToGo` once per client tick.
-        for animation in &mut self.player_hud.animations_to_go {
-            if *animation > 0 {
-                *animation -= 1;
+        // In the 60 TPS mode this runs every sub-tick, three per world tick (`app/tps60.rs`):
+        // the player's input, item use, swing and movement run every time, the rest of the
+        // client at the world tick only. At the vanilla rate every tick is a world tick.
+        let world = self.tps_world_tick();
+        if world {
+            self.tick += 1;
+            // Per-tick (20 Hz) mod hooks, at the top of the client tick.
+            self.m1_tick();
+            self.m2_sync();
+            self.m6_sync();
+            // XP Orb Fix: the switch for this tick's entity moves (`app/mods/xp_orb_fix.rs`).
+            self.xp_orb_fix_tick();
+            // Quick Respawn: alive again, the next death is a new one.
+            self.quick_respawn_tick();
+            self.waypoints_tick();
+            // (Markers: timeout and far teleport; `is_empty` while none is up)
+            self.markers_tick();
+            // java: `EntityPickupFX.onUpdate` runs once per client tick, independently of the
+            // source entity (which handleCollectItem has already removed from WorldClient).
+            crate::app::entrender::tick_pickup_effects(&mut self.pickup_effects);
+            self.hud.tick();
+            // java: `ItemStack.updateAnimation` decrements `animationsToGo` once per client tick.
+            for animation in &mut self.player_hud.animations_to_go {
+                if *animation > 0 {
+                    *animation -= 1;
+                }
             }
         }
         // java: `GuiIngame.updateTick` does both of these in one block; S16 split the decrement
         // (above) from the assignment (here) so a caller with no inventory feed still sees the
         // popup fade. This is the HUD's feed.
         let held = self.held_item().cloned();
-        let popup_held = held_item_popup_source(self.settings.held_item_tooltips, held.as_ref());
-        let name = popup_held.map(|stack| held_item_popup_name(stack, &self.assets.language));
-        self.hud
-            .update_held_item(popup_held, name.as_deref().unwrap_or(""));
-        // java: `Minecraft.java:2200` — decremented every tick while `> 0`.
-        if self.last_lightning_bolt > 0 {
-            self.last_lightning_bolt -= 1;
+        if world {
+            let popup_held =
+                held_item_popup_source(self.settings.held_item_tooltips, held.as_ref());
+            let name = popup_held.map(|stack| held_item_popup_name(stack, &self.assets.language));
+            self.hud
+                .update_held_item(popup_held, name.as_deref().unwrap_or(""));
+            // java: `Minecraft.java:2200` — decremented every tick while `> 0`.
+            if self.last_lightning_bolt > 0 {
+                self.last_lightning_bolt -= 1;
+            }
+            // (the Weather Changer's Thunder: a client-side strike now and then, after
+            // the flash counter's decrement as a bolt's own update is; one u64 compare while off)
+            self.wx_tick();
+            self.tick_potion_effects();
         }
-        // (the Weather Changer's Thunder: a client-side strike now and then, after
-        // the flash counter's decrement as a bolt's own update is; one u64 compare while off)
-        self.wx_tick();
-        self.tick_potion_effects();
         // java: the two counters at the top of `runTick` and inside its mouse block.
         self.controller.tick();
         // java: `EntityPlayer.onUpdate`'s `if (this.itemInUse != null)` block, which cancels the
@@ -16778,126 +16856,35 @@ impl Client {
         self.controller
             .tick_item_in_use_at_slot(held.as_ref(), held_slot, held_identity);
         self.tick_first_person(held.as_ref());
-        // java: `Minecraft.runTick:1771-1785` picks GuiGameOver/GuiSleepMP for a missing screen
-        // before the open screen's `handleInput`/`updateScreen` below.
-        self.tick_death_and_sleep_screens();
-        // java: `GuiInventory.updateScreen` / `GuiContainerCreative.updateScreen` can replace
-        // the player-inventory GUI when a server-driven game-mode change lands while it is open.
-        // Do this before ticking the screen so the replacement gets the same frame's update.
-        self.sync_inventory_screen_mode();
-        let mut gameover_action = None;
-        // java: `EntityLivingBase.isEntityAlive()` is `!isDead && getHealth() > 0.0F`; the
-        // negated comparison keeps a NaN health "not alive", exactly as Java's `>` does.
-        let local_alive = self
-            .session
-            .as_ref()
-            .is_none_or(|session| session.state().local.health > 0.0);
-        let mut close_dead_container = false;
-        match &mut self.ui {
-            Ui::MainMenu(menu) => menu.tick(),
-            Ui::Chat(chat) => chat.tick(),
-            Ui::Sleep(screen) => screen.tick(),
-            Ui::EditSign(screen) => screen.tick(),
-            Ui::CommandBlock(screen) => screen.tick(),
-            Ui::GameOver(screen) => {
-                screen.tick();
-                gameover_action = screen.take_action();
-            }
-            Ui::Container(screen) => {
-                use mc_ui::screen_stack::Screen as _;
-                // java: `GuiContainer.updateScreen:761-764` closes
-                // through `EntityPlayerSP.closeScreen()` (C0D, then `displayGuiScreen(null)`,
-                // which substitutes GuiGameOver) once `!isEntityAlive() || isDead`. GuiBeacon,
-                // GuiMerchant and GuiEnchantment reach it through `super.updateScreen()`, but
-                // `GuiInventory.updateScreen:34-42` overrides it **without** `super`, so a dead
-                // player's own inventory stays open (as GuiContainerCreative does) until the
-                // player closes it.
-                let own_inventory =
-                    screen.container.kind == mc_ui::screens::container::ContainerKind::Player;
-                if !local_alive && !own_inventory {
-                    close_dead_container = true;
-                } else {
-                    screen.set_active_effects(self.player_hud.effects.clone());
-                    screen.tick();
-                }
-            }
-            Ui::Creative(screen) => {
-                use mc_ui::screen_stack::Screen as _;
-                screen.set_active_effects(self.player_hud.effects.clone());
-                screen.tick();
-            }
-            Ui::Book(screen) => {
-                use mc_ui::screen_stack::Screen as _;
-                screen.tick();
-            }
-            Ui::ConfirmServerResourcePack(screen, _, _) => {
-                use mc_ui::screen_stack::Screen as _;
-                screen.tick();
-            }
-            // java: `GuiAchievements.updateScreen` — the drag-easing step (S16 -> S21 §13 row).
-            Ui::Achievements(screen) => screen.tick(),
-            // The disconnect questions' arm time (nothing while
-            // the pause menu's question is not up).
-            Ui::Pause(screen) => screen.tick(),
-            Ui::ConfirmLeaveServer(screen, _, _) => {
-                use mc_ui::screen_stack::Screen as _;
-                screen.tick();
-            }
-            // The restart offer's arm time.
-            Ui::ConfirmRestart(screen, _) => {
-                use mc_ui::screen_stack::Screen as _;
-                screen.tick();
-            }
-            _ => {}
-        }
-        // java: `GuiWinGame.updateScreen` calls `sendRespawnPacket` after the final scroll tick.
-        // Drain after the screen borrow ends so the normal Action::Respawn path owns the one C16
-        // producer for both death confirmation and End credits.
-        if let Some(action) = gameover_action {
-            self.handle_action(action);
-        }
-        self.sync_sign_editor_render_state();
-        self.drain_sign_actions();
-        self.drain_book_actions();
-        self.drain_command_block_actions();
-        // The once-a-tick backstop. The mouse paths drain themselves, but
-        // `GuiContainer.keyTyped`'s three click producers — `checkHotbarKeys` (mode 2), pick
-        // block (mode 3) and the drop key (mode 4) — reach the screen through
-        // `screen_key_typed`, which has no session in scope. A drain on an empty queue is a
-        // `mem::take` of an empty `Vec`.
-        self.drain_container_clicks();
-
-        // `GuiContainer.updateScreen`'s `closeScreen()`; the
-        // no-screen death check itself ran before the screen tick
-        // (`tick_death_and_sleep_screens`). [`Client::show_screen`] sends the C0D (after any
-        // click this tick queued) and is the `displayGuiScreen(null)` substitution point, which
-        // is why leaving a container while dead lands on the death screen.
-        if close_dead_container {
-            self.show_screen(None);
+        if world {
+            self.tick_screens();
         }
 
         // java: `Entity.onEntityUpdate` (`entity/Entity.java:421`) — `prevPosX = posX` and its two
         // siblings, taken at the top of the entity's tick, *before* the movement below runs. This
         // is the "from" end of `place_camera`'s interpolation; see [`Client::camera_prev_pos`].
         self.snapshot_prev_pos();
-        // java: `runTick`'s "gameRenderer" section — `entityRenderer.updateRenderer()`, which is
-        // where `updateFovModifierHand` lives, and which runs before `theWorld.updateEntities()`.
-        self.torch_flicker.step(
-            self.flicker_rng.next_f32(),
-            self.flicker_rng.next_f32(),
-            self.flicker_rng.next_f32(),
-        );
-        self.tick_fog_light_smoothing();
-        self.boss_color_modifier
-            .tick(&mut self.boss_color_modifier_requested);
-        // ATLASLIVE: vanilla's `Minecraft.runTick` enters the `textures` section before
-        // `levelRenderer`/`World.updateEntities`, so the clock and compass sample the world and
-        // player values from the start of this 20 Hz tick.
-        self.tick_atlas_animation();
-        // java: `EntityRenderer.updateRenderer` -> `addRainParticles`, before
-        // `WorldClient.updateEntities`; this must remain a live tick edge, not just a tested
-        // helper, so rain impacts/audio occur in an actual playing world.
-        self.tick_rain_particles();
+        if world {
+            // java: `runTick`'s "gameRenderer" section — `entityRenderer.updateRenderer()`, which
+            // is where `updateFovModifierHand` lives, and which runs before
+            // `theWorld.updateEntities()`.
+            self.torch_flicker.step(
+                self.flicker_rng.next_f32(),
+                self.flicker_rng.next_f32(),
+                self.flicker_rng.next_f32(),
+            );
+            self.tick_fog_light_smoothing();
+            self.boss_color_modifier
+                .tick(&mut self.boss_color_modifier_requested);
+            // ATLASLIVE: vanilla's `Minecraft.runTick` enters the `textures` section before
+            // `levelRenderer`/`World.updateEntities`, so the clock and compass sample the world
+            // and player values from the start of this 20 Hz tick.
+            self.tick_atlas_animation();
+            // java: `EntityRenderer.updateRenderer` -> `addRainParticles`, before
+            // `WorldClient.updateEntities`; this must remain a live tick edge, not just a tested
+            // helper, so rain impacts/audio occur in an actual playing world.
+            self.tick_rain_particles();
+        }
 
         // java: `moveEntityWithHeading` reads Depth Strider from the current armour inventory
         // inside this movement tick. Container packets/clicks have converged above, so push the
@@ -16908,11 +16895,13 @@ impl Client {
         // tick, but only *after* `EntityPlayerSP.onLivingUpdate` has evaluated
         // `flag3 = foodLevel > 6.0F || allowFlying` for both sprint gates. The regenerated point
         // is therefore first seen by the next tick's gate; the increment itself is
-        // applied right after the session tick below. Only a simulated (`onUpdate`) tick runs it.
-        let peaceful_regen_tick = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.player_is_simulated());
+        // applied right after the session tick below. Only a simulated (`onUpdate`) tick runs it,
+        // and in the 60 TPS mode only the world tick: the portal and food timers keep 20 Hz.
+        let peaceful_regen_tick = world
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.player_is_simulated());
         // java: `EntityPlayerSP.onLivingUpdate`'s portal block runs at the
         // top of the same simulated player tick, on the flag the previous tick's move set.
         if peaceful_regen_tick {
@@ -16953,11 +16942,15 @@ impl Client {
                 // `EntityLivingBase.onEntityUpdate` decrements hurt timers before
                 // `onDeathUpdate`. The local player is outside the remote tracker, so this
                 // state-layer tick is the one truthful producer for both camera consumers.
-                session.state_mut().local.tick_living_state();
+                if world {
+                    session.state_mut().local.tick_living_state();
+                }
                 session.sync_local_living_render_state();
                 // WorldClient.tick advances the client world's clocks once per 20 Hz world tick,
                 // never once per rendered frame. Before JoinGame there is no WorldClient yet.
-                session.state_mut().env.tick();
+                if world {
+                    session.state_mut().env.tick();
+                }
             }
             ground_contact
         } else {
@@ -16975,6 +16968,18 @@ impl Client {
         }
         if let Some(contact) = ground_contact {
             self.apply_ground_contact(contact);
+        }
+        if !world {
+            // Between world ticks only the player's own results are taken: the footstep,
+            // splash and fall it just produced, and the blocks it changed.
+            self.consume_physics_signals();
+            if let Some(session) = &mut self.session {
+                self.mesh_queue
+                    .enqueue_dirty(&mut session.state_mut().world);
+            }
+            // The capes of the players who moved this sub-tick.
+            self.x5_tick();
+            return;
         }
         // `EntityPlayer.onUpdate`'s cape chase for every player, after this
         // tick moved the local player and the tracker (first person and off-screen included).
@@ -17299,6 +17304,108 @@ impl Client {
         }
     }
 
+    /// The screens' part of [`Client::tick`]: the death and sleep screens, the open screen's
+    /// `updateScreen`, and what the screens queued. A world tick's work in the 60 TPS mode.
+    fn tick_screens(&mut self) {
+        // java: `Minecraft.runTick:1771-1785` picks GuiGameOver/GuiSleepMP for a missing screen
+        // before the open screen's `handleInput`/`updateScreen` below.
+        self.tick_death_and_sleep_screens();
+        // java: `GuiInventory.updateScreen` / `GuiContainerCreative.updateScreen` can replace
+        // the player-inventory GUI when a server-driven game-mode change lands while it is open.
+        // Do this before ticking the screen so the replacement gets the same frame's update.
+        self.sync_inventory_screen_mode();
+        let mut gameover_action = None;
+        // java: `EntityLivingBase.isEntityAlive()` is `!isDead && getHealth() > 0.0F`; the
+        // negated comparison keeps a NaN health "not alive", exactly as Java's `>` does.
+        let local_alive = self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.state().local.health > 0.0);
+        let mut close_dead_container = false;
+        match &mut self.ui {
+            Ui::MainMenu(menu) => menu.tick(),
+            Ui::Chat(chat) => chat.tick(),
+            Ui::Sleep(screen) => screen.tick(),
+            Ui::EditSign(screen) => screen.tick(),
+            Ui::CommandBlock(screen) => screen.tick(),
+            Ui::GameOver(screen) => {
+                screen.tick();
+                gameover_action = screen.take_action();
+            }
+            Ui::Container(screen) => {
+                use mc_ui::screen_stack::Screen as _;
+                // java: `GuiContainer.updateScreen:761-764` closes
+                // through `EntityPlayerSP.closeScreen()` (C0D, then `displayGuiScreen(null)`,
+                // which substitutes GuiGameOver) once `!isEntityAlive() || isDead`. GuiBeacon,
+                // GuiMerchant and GuiEnchantment reach it through `super.updateScreen()`, but
+                // `GuiInventory.updateScreen:34-42` overrides it **without** `super`, so a dead
+                // player's own inventory stays open (as GuiContainerCreative does) until the
+                // player closes it.
+                let own_inventory =
+                    screen.container.kind == mc_ui::screens::container::ContainerKind::Player;
+                if !local_alive && !own_inventory {
+                    close_dead_container = true;
+                } else {
+                    screen.set_active_effects(self.player_hud.effects.clone());
+                    screen.tick();
+                }
+            }
+            Ui::Creative(screen) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.set_active_effects(self.player_hud.effects.clone());
+                screen.tick();
+            }
+            Ui::Book(screen) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.tick();
+            }
+            Ui::ConfirmServerResourcePack(screen, _, _) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.tick();
+            }
+            // java: `GuiAchievements.updateScreen` — the drag-easing step (S16 -> S21 §13 row).
+            Ui::Achievements(screen) => screen.tick(),
+            // The disconnect questions' arm time (nothing while
+            // the pause menu's question is not up).
+            Ui::Pause(screen) => screen.tick(),
+            Ui::ConfirmLeaveServer(screen, _, _) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.tick();
+            }
+            // The restart offer's arm time.
+            Ui::ConfirmRestart(screen, _) => {
+                use mc_ui::screen_stack::Screen as _;
+                screen.tick();
+            }
+            _ => {}
+        }
+        // java: `GuiWinGame.updateScreen` calls `sendRespawnPacket` after the final scroll tick.
+        // Drain after the screen borrow ends so the normal Action::Respawn path owns the one C16
+        // producer for both death confirmation and End credits.
+        if let Some(action) = gameover_action {
+            self.handle_action(action);
+        }
+        self.sync_sign_editor_render_state();
+        self.drain_sign_actions();
+        self.drain_book_actions();
+        self.drain_command_block_actions();
+        // The once-a-tick backstop. The mouse paths drain themselves, but
+        // `GuiContainer.keyTyped`'s three click producers — `checkHotbarKeys` (mode 2), pick
+        // block (mode 3) and the drop key (mode 4) — reach the screen through
+        // `screen_key_typed`, which has no session in scope. A drain on an empty queue is a
+        // `mem::take` of an empty `Vec`.
+        self.drain_container_clicks();
+
+        // `GuiContainer.updateScreen`'s `closeScreen()`; the
+        // no-screen death check itself ran before the screen tick
+        // (`tick_death_and_sleep_screens`). [`Client::show_screen`] sends the C0D (after any
+        // click this tick queued) and is the `displayGuiScreen(null)` substitution point, which
+        // is why leaving a container while dead lands on the death screen.
+        if close_dead_container {
+            self.show_screen(None);
+        }
+    }
+
     /// One tick of the sprint/fly FOV widening. java: `EntityRenderer.updateFovModifierHand`
     /// (`:522`), reached from `updateRenderer` in `Minecraft.runTick`.
     ///
@@ -17318,7 +17425,7 @@ impl Client {
             .controller
             .item_in_use_render_state()
             .filter(|state| state.action == interact::ItemUseAction::Bow)
-            .map(|state| state.elapsed_duration);
+            .map(|state| state.bow_draw());
         let target = match self.session.as_ref() {
             Some(session) => match session.render_view_target() {
                 crate::session::RenderViewTarget::Local => {
@@ -17341,7 +17448,8 @@ impl Client {
                         .get(network_id)
                         .filter(|tracked| tracked.kind == TrackedKind::Player);
                     bow_elapsed = tracked
-                        .and_then(crate::sync::entities::TrackedEntity::remote_bow_use_duration);
+                        .and_then(crate::sync::entities::TrackedEntity::remote_bow_use_duration)
+                        .map(interact::BowDraw::ticks);
                     match tracked {
                         Some(tracked) => {
                             let walk_speed = mc_physics::state::WALK_SPEED as f32;
@@ -17365,7 +17473,12 @@ impl Client {
         // (dynamic FOV: the sprint/speed/bow FOV target, per tick)
         let target = self.static_fov_target(target, bow_elapsed);
         self.fov_modifier_hand_prev = self.fov_modifier_hand;
-        self.fov_modifier_hand = step_fov_modifier_hand(self.fov_modifier_hand, target);
+        // In the 60 TPS mode this runs once per sub-tick.
+        self.fov_modifier_hand = if self.controller.tick_rate().is_fast() {
+            step_fov_modifier_hand_fast60(self.fov_modifier_hand, target)
+        } else {
+            step_fov_modifier_hand(self.fov_modifier_hand, target)
+        };
     }
 
     /// Advance vanilla's tick-domain fog light easing from the view entity's **feet block**.
@@ -17650,8 +17763,11 @@ impl Client {
     /// the local producer is `LocalPlayer::death_time`; the remote `anim.rs` field
     /// `death_time` is for *other* entities) — see A01-07, which is the finding for that gap.
     fn fov_modifier(&self, camera_pos: DVec3, partial_ticks: f32) -> f32 {
+        // The 60 TPS mode: the sprint/fly widening moves every sub-tick and takes the sub-tick's
+        // partial; the death zoom below keeps the world tick's (`app/tps60.rs`).
         let mut f = self.fov_modifier_hand_prev
-            + (self.fov_modifier_hand - self.fov_modifier_hand_prev) * partial_ticks;
+            + (self.fov_modifier_hand - self.fov_modifier_hand_prev)
+                * self.tps_partial(partial_ticks);
         // java: `EntityRenderer.getFOVModifier` (`1.8.9:565-569`) divides by
         // `(1 - 500/(deathTime + partialTicks + 500)) * 2 + 1` while health is zero. Keep the
         // local producer separate from the remote `LivingRenderState::death_time`.
@@ -17772,6 +17888,8 @@ impl Client {
         self.session.as_ref().map_or(camera.pos, |session| {
             if session.render_view_is_local() {
                 session.predictor().map_or(camera.pos, |predictor| {
+                    // The 60 TPS mode: the player moves every sub-tick (`app/tps60.rs`).
+                    let partial_ticks = self.tps_partial(partial_ticks);
                     let prev = self
                         .camera_prev_pos
                         .filter(|_| self.camera_prev_corrections == predictor.corrections);
@@ -17920,7 +18038,7 @@ impl Client {
                     let prev = self
                         .camera_prev_pos
                         .filter(|_| self.camera_prev_corrections == predictor.corrections);
-                    interpolated_feet(prev, &predictor.state, partial_ticks)
+                    interpolated_feet(prev, &predictor.state, self.tps_partial(partial_ticks))
                 })
             } else {
                 session
@@ -18404,6 +18522,8 @@ impl Client {
         }
         // 1.7 Animations: settings sync + the smooth-sneak render eye only.
         self.m5_frame_camera(camera, partial_ticks);
+        // Slim Arm Fix: the switch for this thread's player models (`app/mods/slim_arm_fix.rs`).
+        self.slim_arm_fix_frame();
         // (a replay's free camera replaces the view; one `Option` test)
         self.tw_rb_camera(camera);
         self.update_third_person_obstruction(camera);
@@ -18414,6 +18534,8 @@ impl Client {
         // horizon/void transform is anchored to the player eye, while Camera::pos may be an F5
         // orbit point. `getPositionEyes` lerps feet and adds the current eye height, including
         // the sleeping 0.2F eye and the sneak step.
+        // The 60 TPS mode: the player's eye moves every sub-tick (`app/tps60.rs`).
+        let eye_partial = self.tps_partial(partial_ticks);
         let sky_eye_y = self.session.as_ref().and_then(|session| {
             session.predictor().map(|predictor| {
                 let prev = self
@@ -18423,7 +18545,7 @@ impl Client {
                     prev,
                     &predictor.state,
                     session.state().local.sleeping,
-                    partial_ticks,
+                    eye_partial,
                 )
                 .y
             })
@@ -18484,6 +18606,8 @@ impl Client {
         // `renderer_for` returns `None` for all of them, so its loop `continue`d and they were
         // invisible. See [`crate::app::entrender`].
         let render_view_position = self.render_view_position(camera, partial_ticks);
+        // The 60 TPS mode: the player's samples below step every sub-tick.
+        let (tps_partial, tps_fast) = (self.tps_partial(partial_ticks), self.tps_rate().is_fast());
         if let (Some(render), Some(session)) = (self.render.as_ref(), self.session.as_ref()) {
             let local_fishing_angler = session.predictor().map(|predictor| {
                 let (prev_yaw, prev_pitch) = self
@@ -18495,7 +18619,7 @@ impl Client {
                         phase.render_state.swing_progress,
                     )
                 });
-                FishingLineAngler {
+                let angler = FishingLineAngler {
                     prev_pos: predictor.state.prev_pos,
                     pos: predictor.state.pos,
                     prev_yaw,
@@ -18512,6 +18636,11 @@ impl Client {
                     swing_progress,
                     is_local: true,
                     third_person: self.third_person_view > 0,
+                };
+                if tps_fast {
+                    angler.at(tps_partial)
+                } else {
+                    angler
                 }
             });
             crate::app::entrender::upload_objects_unfinalized(
@@ -18809,6 +18938,12 @@ impl Client {
     /// java: `EntityRenderer.orientCamera` — the camera sits at the player's interpolated eye
     /// position, with the player's rotation.
     fn place_camera(&self, camera: &mut Camera, partial_ticks: f32) {
+        // The 60 TPS mode (`app/tps60.rs`): the player's own eye, bob and FOV move every
+        // sub-tick and are drawn with the sub-tick's partial; the death, hurt and portal timers
+        // and a spectated entity keep the world tick's. Both are `partial_ticks` at the vanilla
+        // rate.
+        let world_partial = partial_ticks;
+        let partial_ticks = self.tps_partial(world_partial);
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -18831,8 +18966,8 @@ impl Client {
             Some((eye, predictor.state.yaw, predictor.state.pitch))
         } else {
             session
-                .render_view_eye_position(partial_ticks)
-                .zip(session.render_view_rotation(partial_ticks))
+                .render_view_eye_position(world_partial)
+                .zip(session.render_view_rotation(world_partial))
                 .map(|(eye, (yaw, pitch))| (eye, yaw, pitch))
         }) else {
             return;
@@ -18895,6 +19030,11 @@ impl Client {
             camera.pitch = pitch;
         }
 
+        // From here on the world tick's partial (see the top): the death zoom and the timers.
+        // `Client::fov_modifier` takes the sub-tick's for the sprint/fly widening, and the bob
+        // below takes it too.
+        let sub_partial = partial_ticks;
+        let partial_ticks = world_partial;
         camera.fov = self.settings.fov;
         // `Camera::fov_modifier` had a declaration, a clamp, a uniform and a
         // unit test, and no production code that ever moved it off `1.0`. java:
@@ -18968,6 +19108,8 @@ impl Client {
             local_state
                 .as_ref()
                 .map_or(mc_render::entity::Mat4::IDENTITY, |state| {
+                    // The player's bob moves every sub-tick.
+                    let partial_ticks = sub_partial;
                     let vanilla = view_bobbing_transform(state, partial_ticks);
                     // View Bobbing Strength (vanilla's matrix at 100%)
                     self.view_bob(vanilla, state, partial_ticks)
@@ -19195,6 +19337,8 @@ impl Client {
     fn upload_entities(&mut self, gpu: &Gpu, camera: &Camera, partial_ticks: f32) {
         mc_core::profile_scope!("client.upload_entities");
         self.debug_entities = EntityDebugStats::default();
+        // The 60 TPS mode: the player's own F5 body moves every sub-tick (`app/tps60.rs`).
+        let (tps_partial, tps_rate) = (self.tps_partial(partial_ticks), self.tps_rate());
         let render_view_position = self.render_view_position(camera, partial_ticks);
         // Opt-in, non-vanilla `playerRenderDistance`/`entityRenderDistance`; off by default.
         let entity_render_caps =
@@ -19245,27 +19389,31 @@ impl Client {
             // person (`RenderGlobal.renderEntities`); `None` unless spectating in first person.
             let hidden_view_entity =
                 mods::x6_entities::first_person_view_entity(session, self.third_person_view);
-            let local_leash_holder =
-                session
-                    .predictor()
-                    .map(|predictor| crate::app::entrender::LocalLeashHolder {
-                        network_id: session.state().local.entity_id,
-                        position: predictor.state.prev_pos
-                            + (predictor.state.pos - predictor.state.prev_pos)
-                                * f64::from(partial_ticks),
-                        tick_position: predictor.state.pos,
-                        width: predictor.state.width,
-                        height: predictor.state.height,
-                        prev_yaw: self
-                            .camera_prev_rotation
-                            .map_or(predictor.state.yaw, |rotation| rotation.0),
-                        yaw: predictor.state.yaw,
-                        prev_pitch: self
-                            .camera_prev_rotation
-                            .map_or(predictor.state.pitch, |rotation| rotation.1),
-                        pitch: predictor.state.pitch,
-                        eye_height: (predictor.state.eye_pos().y - predictor.state.pos.y) as f32,
-                    });
+            let local_leash_holder = session.predictor().map(|predictor| {
+                let holder = crate::app::entrender::LocalLeashHolder {
+                    network_id: session.state().local.entity_id,
+                    // The 60 TPS mode: the player moves every sub-tick (`tps_partial`).
+                    position: predictor.state.prev_pos
+                        + (predictor.state.pos - predictor.state.prev_pos) * f64::from(tps_partial),
+                    tick_position: predictor.state.pos,
+                    width: predictor.state.width,
+                    height: predictor.state.height,
+                    prev_yaw: self
+                        .camera_prev_rotation
+                        .map_or(predictor.state.yaw, |rotation| rotation.0),
+                    yaw: predictor.state.yaw,
+                    prev_pitch: self
+                        .camera_prev_rotation
+                        .map_or(predictor.state.pitch, |rotation| rotation.1),
+                    pitch: predictor.state.pitch,
+                    eye_height: (predictor.state.eye_pos().y - predictor.state.pos.y) as f32,
+                };
+                if tps_rate.is_fast() {
+                    holder.look_at(tps_partial)
+                } else {
+                    holder
+                }
+            });
             // java: `AbstractClientPlayer.isSpectator` (`:82`) looks its *own* uuid up in
             // `NetworkPlayerInfo` and reads the game type from there, so a client whose tab-list
             // row has not arrived is not spectating whatever `S01`/`S2B` said. Both nameplate
@@ -20039,7 +20187,7 @@ impl Client {
                         debug_look_vector(
                             (tracked.prev_rotation_yaw, tracked.prev_rotation_pitch),
                             (yaw, pitch),
-                            partial_ticks,
+                            tracked.step_partial(partial_ticks),
                         ),
                         true,
                     );
@@ -20066,11 +20214,13 @@ impl Client {
                             .remote_camera
                             .map(|camera| camera.interpolated(partial_ticks).0)
                             .unwrap_or(0.0);
-                        self.appearance.cape_state(
+                        // A fast entity's chase steps every sub-tick, as its position does.
+                        self.appearance.sub_ticked_cape_state(
                             uuid,
                             self.tick,
                             current_position,
                             position,
+                            tracked.step_partial(partial_ticks),
                             partial_ticks,
                             crate::app::appearance::cape_body_yaw(&tracked.render, partial_ticks),
                             camera_yaw,
@@ -20568,6 +20718,10 @@ impl Client {
             // a spectator looking out of another entity never sees their own body, even in F5.
             if self.third_person_view > 0 && session.render_view_is_local() {
                 if let Some(predictor) = session.predictor() {
+                    // The 60 TPS mode: this body moves every sub-tick and is drawn with the
+                    // sub-tick's partial; its age and death roll keep the world tick's.
+                    let world_partial = partial_ticks;
+                    let partial_ticks = tps_partial;
                     debug_entities.rendered += 1;
                     // java: `RenderGlobal.renderEntities` draws the client's own `EntityPlayerSP`
                     // at `lastTickPos + (pos - lastTickPos) * partialTicks`, the same point the
@@ -20599,7 +20753,15 @@ impl Client {
                     // *is* free here is the two pose flags the predictor already tracks — java:
                     // `RenderPlayer.setModelVisibilities` (`:44`) sets `isSneak` from the entity
                     // every frame, and the sneak crouch is the difference F5 makes most obvious.
-                    let mut params = session.local_render_state().params(partial_ticks);
+                    let mut params = if tps_rate.is_fast() {
+                        session.local_render_state().params_sub_ticked(
+                            partial_ticks,
+                            tps_rate.sub_ticks(),
+                            world_partial,
+                        )
+                    } else {
+                        session.local_render_state().params(partial_ticks)
+                    };
                     // java: `RendererLivingEntity.doRender`'s `f7 = prevRotationPitch +
                     // (rotationPitch - prevRotationPitch) * partialTicks`. Mouse look reaches
                     // `EntityPlayerSP` through `Entity.setAngles`, which moves `prevRotationPitch`
@@ -20703,7 +20865,7 @@ impl Client {
                         } else {
                             mc_render::entity::render::death_rotation(
                                 session.local_render_state().death_time,
-                                partial_ticks,
+                                world_partial,
                                 desc.death_max_rotation,
                             )
                         },
@@ -20721,22 +20883,17 @@ impl Client {
                     // (the "cape flicks up" bug); this only samples. The predictor owns Java's
                     // exact camera bob and walk inputs; LayerCape's yaw is the body's, not the
                     // head's. The interpolated feet are `local_render_position` above, shared
-                    // with the body so cape, body and F3+B box stay on one point.
-                    let local_camera_yaw = predictor.state.prev_camera_yaw
-                        + (predictor.state.camera_yaw - predictor.state.prev_camera_yaw)
-                            * partial_ticks;
-                    let local_cape_state = self.appearance.cape_state(
+                    // with the body so cape, body and F3+B box stay on one point. At 60 Hz the
+                    // chase steps every sub-tick with the body (`x5_tick`), so it takes the
+                    // body's partial; the cloth's clock keeps the world tick.
+                    let local_cape_state = self.appearance.local_cape_state(
                         local_uuid,
                         self.tick,
-                        predictor.state.pos,
+                        &predictor.state,
+                        session.local_render_state(),
                         local_render_position,
                         partial_ticks,
-                        crate::app::appearance::cape_body_yaw(
-                            session.local_render_state(),
-                            partial_ticks,
-                        ),
-                        local_camera_yaw,
-                        crate::app::appearance::local_cape_walk(&predictor.state, partial_ticks),
+                        world_partial,
                         params.entity.sneaking,
                     );
                     verts.clear();
@@ -21523,7 +21680,7 @@ impl Client {
                 let previous = self
                     .camera_prev_pos
                     .filter(|_| self.camera_prev_corrections == predictor.corrections);
-                interpolated_feet(previous, &predictor.state, partial_ticks)
+                interpolated_feet(previous, &predictor.state, self.tps_partial(partial_ticks))
             } else {
                 session.render_view_position(partial_ticks)?
             };
@@ -21624,8 +21781,14 @@ impl Client {
             if let Some(view_feet) = session.render_view_position(1.0) {
                 // `updateFogColor` uses the interpolated entity Y (feet), not the camera block
                 // sample used by fog/FOV medium; biome temperature is a separate feet-block read.
+                // The player's own feet move every sub-tick at 60 Hz.
+                let view_partial = if session.render_view_is_local() {
+                    self.tps_partial(partial_ticks)
+                } else {
+                    partial_ticks
+                };
                 interpolated_eye_y = session
-                    .render_view_position(partial_ticks)
+                    .render_view_position(view_partial)
                     .unwrap_or(view_feet)
                     .y;
                 // java: World.getSkyColor samples getFloatTemperature at Entity.posY, i.e. the
@@ -22188,9 +22351,19 @@ impl Client {
                 &self.font,
                 &self.assets.language,
             );
-            if let Some(ChatHoverContent::Text(lines) | ChatHoverContent::Achievement(lines)) =
-                hover
-            {
+            // Safe Chat Links: what a click does, under the server's own text or alone
+            // (`app/mods/safe_chat_links.rs`). Off, or a click that does nothing: no lines.
+            let click_lines = self.safe_chat_links_lines(ctx, &layout);
+            let lines = match hover {
+                Some(
+                    ChatHoverContent::Text(mut lines) | ChatHoverContent::Achievement(mut lines),
+                ) => {
+                    lines.extend(click_lines);
+                    Some(lines)
+                }
+                None => (!click_lines.is_empty()).then_some(click_lines),
+            };
+            if let Some(lines) = lines {
                 draw_hovering_text(
                     list,
                     &mut self.font,
@@ -23847,6 +24020,7 @@ impl Client {
             }),
             difficulty,
             shader: self.active_shader.clone(),
+            tps: self.tps_debug_line(),
         }
     }
 
@@ -24053,6 +24227,9 @@ impl Client {
                 if let Some(session) = &mut self.session {
                     session.send(crate::outbound::perform_respawn());
                 }
+                // Quick Respawn: the death screen that comes back while the server answers
+                // keeps vanilla's wait.
+                self.quick_respawn_sent();
                 // `EntityPlayerSP.respawnPlayer` only emits C16. The following
                 // `displayGuiScreen(null)` immediately substitutes GuiGameOver again while the
                 // old player is still dead; S07 is the authoritative edge that replaces the
@@ -25599,6 +25776,14 @@ fn remote_link_pose(
         .map(|rotation| (rotation.yaw, rotation.pitch))
         .unwrap_or((tracked.target_yaw, tracked.target_pitch));
     let frame_position = tracked.render_pos(position, partial_ticks);
+    if tracked.tps_fast {
+        // A fast holder (the 60 TPS mode) turns every sub-tick: its look is taken at its
+        // sub-tick's partial as the leash samples it (half of it), as both ends of each pair.
+        let half = tracked.tps_sub_partial(partial_ticks) * 0.5;
+        let yaw = tracked.prev_rotation_yaw + (yaw - tracked.prev_rotation_yaw) * half;
+        let pitch = tracked.prev_rotation_pitch + (pitch - tracked.prev_rotation_pitch) * half;
+        return Some((frame_position, yaw, yaw, pitch, pitch));
+    }
     Some((
         frame_position,
         tracked.prev_rotation_yaw,
@@ -26313,8 +26498,20 @@ fn emit_entity_layer_with_equipment(
                     .ecs
                     .get::<&mc_world::entity::Rotation>(tracked.entity)
                     .map_or(tracked.target_yaw, |rotation| rotation.yaw);
+                // A fast entity (the 60 TPS mode) turns every sub-tick: its yaw is taken at its
+                // sub-tick's partial, as both ends; the body keeps the world tick.
+                let (prev_yaw, yaw) = if tracked.tps_fast {
+                    let at = mc_render::entity::anim::interpolate_rotation(
+                        tracked.prev_rotation_yaw,
+                        yaw,
+                        tracked.tps_sub_partial(params.partial_ticks),
+                    );
+                    (at, at)
+                } else {
+                    (tracked.prev_rotation_yaw, yaw)
+                };
                 mc_render::entity::RenderManager::deadmau5_layer_yaw(
-                    tracked.prev_rotation_yaw,
+                    prev_yaw,
                     yaw,
                     tracked.render.prev_body_yaw,
                     tracked.render.body_yaw,
@@ -27205,6 +27402,8 @@ impl mc_render::ShellApp for Client {
         if self.diagnostic_progress.is_none() {
             self.drive_focus_pause_at(Instant::now());
         }
+        // The 60 TPS setting reaches the session before the packets that might ask for it.
+        self.tps_push_setting();
         self.poll_in_place();
         // `handlePlayerPosLook` changes the rotation the imminent tick reads. The shell Camera is
         // a second owner, so converge it here rather than waiting until the render-only half.
@@ -27216,6 +27415,9 @@ impl mc_render::ShellApp for Client {
         if self.tw_rb_owns_ticks() {
             return;
         }
+        // Which sub-tick this is: in the 60 TPS mode, three per world tick (`app/tps60.rs`). At
+        // the vanilla rate every tick is a world tick and `world` is always true.
+        let world = self.tps_begin_sub_tick();
         // java: `runTick:1756` samples `entityRenderer.getMouseOver(1.0F)` before
         // `PlayerControllerMP.updateController` (`:1761`) and before the keyboard/mouse loop.
         // `hit` is the tick-domain interaction snapshot; the frame-only crosshair uses the
@@ -27241,8 +27443,10 @@ impl mc_render::ShellApp for Client {
         // makes that one a no-op.
         self.tick_death_and_sleep_screens();
         // java: `runTick:1796` `currentScreen.handleInput()`: the open screen's queued mouse and
-        // key events (`app/screen_phase.rs`).
-        self.tick_screen_input(ctx.input);
+        // key events (`app/screen_phase.rs`). Screens keep the world tick in the 60 TPS mode.
+        if world {
+            self.tick_screen_input(ctx.input);
+        }
         // Before its world exists, a 1.7.10 session applies its queued packets at the
         // screen-update step (`app/net_v5.rs`); a 1.8.9 one does nothing here.
         self.drain_v5_before_world(ctx.camera);
@@ -27251,7 +27455,8 @@ impl mc_render::ShellApp for Client {
         if self.diagnostic_progress.is_none() {
             // The mouse loop (`:1838-1881`) comes first: wheel events queued before this tick.
             self.pump_tick_wheel(ctx.input);
-            // (recording: this tick's game bindings; one `bool` otherwise)
+            // (recording: this tick's game bindings; one `bool` otherwise).
+            // In the 60 TPS mode every sub-tick is recorded.
             self.tw_rb_tick_begin(&ctx.settings.keys);
             self.handle_game_input(ctx.input, &mut ctx.settings.keys);
         }
@@ -27285,8 +27490,21 @@ impl mc_render::ShellApp for Client {
         Client::tick(self, &input);
         // (recording: the tick record; one `Option` test otherwise)
         self.tw_rb_tick_end();
-        // java: `EntityRenderer.updateRenderer`'s smooth-camera filter (`app/mouse_look.rs`).
-        self.smooth_camera_tick();
+        if world {
+            // java: `EntityRenderer.updateRenderer`'s smooth-camera filter (`app/mouse_look.rs`).
+            self.smooth_camera_tick();
+        }
+        // The 60 TPS mode's end of a sub-tick: a teleport confirmation no movement packet took,
+        // and SYNC (nothing at the vanilla rate).
+        self.tps_end_sub_tick();
+    }
+
+    fn world_tick_boundary(&mut self) -> u32 {
+        self.tps_world_tick_boundary()
+    }
+
+    fn sub_tick_partial(&mut self, partial: f32) {
+        self.tps_set_sub_partial(partial);
     }
 
     fn finalize_camera(&mut self, _camera: &mut Camera) {
@@ -38762,8 +38980,10 @@ mod tests {
         client.fov_modifier_hand = 1.0;
         client.update_fov_modifier_hand();
         let walk = mc_physics::state::WALK_SPEED as f32;
-        let expected =
-            step_fov_modifier_hand(1.0, fov_modifier_target(false, walk, walk, Some(20)));
+        let expected = step_fov_modifier_hand(
+            1.0,
+            fov_modifier_target(false, walk, walk, Some(interact::BowDraw::ticks(20))),
+        );
         assert_eq!(client.fov_modifier_hand, expected);
         assert!(expected < 1.0, "a full draw narrows the spectated view");
 
@@ -39363,12 +39583,22 @@ mod tests {
         // walk speed to zero must not produce an infinite FOV.
         assert_eq!(fov_modifier_target(false, 0.1, 0.0, None), 1.0);
 
-        let half_draw = fov_modifier_target(false, walking.ai_move_speed(), 0.1, Some(10));
+        let half_draw = fov_modifier_target(
+            false,
+            walking.ai_move_speed(),
+            0.1,
+            Some(interact::BowDraw::ticks(10)),
+        );
         assert!(
             (half_draw - 0.9625).abs() < 1e-6,
             "ten bow-use ticks must apply the squared half-draw multiplier"
         );
-        let full_draw = fov_modifier_target(false, walking.ai_move_speed(), 0.1, Some(20));
+        let full_draw = fov_modifier_target(
+            false,
+            walking.ai_move_speed(),
+            0.1,
+            Some(interact::BowDraw::ticks(20)),
+        );
         assert!(
             (full_draw - 0.85).abs() < 1e-6,
             "twenty bow-use ticks must clamp at vanilla's 0.85 multiplier"
@@ -39389,14 +39619,15 @@ mod tests {
             "FOV must sample the bow-use count before the same tick decrements it"
         );
 
-        let elapsed_ten = fov_modifier_target(false, 0.1, 0.1, Some(10));
+        let elapsed_ten = fov_modifier_target(false, 0.1, 0.1, Some(interact::BowDraw::ticks(10)));
         let pre_decrement = step_fov_modifier_hand(1.0, elapsed_ten);
         assert!(
             (pre_decrement - 0.98125).abs() < 1.0e-6,
             "elapsed tick 10 must be sampled before decrement: {pre_decrement}"
         );
 
-        let elapsed_eleven = fov_modifier_target(false, 0.1, 0.1, Some(11));
+        let elapsed_eleven =
+            fov_modifier_target(false, 0.1, 0.1, Some(interact::BowDraw::ticks(11)));
         let delayed_mutant = step_fov_modifier_hand(1.0, elapsed_eleven);
         assert!(
             (delayed_mutant - 0.9773125).abs() < 1.0e-6,
@@ -39415,6 +39646,7 @@ mod tests {
             remaining_count: 72_000 - elapsed_duration,
             max_duration: 72_000,
             elapsed_duration,
+            rate: mc_physics::TickRate::Vanilla,
         };
         assert_eq!(bow_model_variant(None), 0);
         assert_eq!(

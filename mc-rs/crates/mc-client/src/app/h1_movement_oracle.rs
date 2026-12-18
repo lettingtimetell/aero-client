@@ -236,16 +236,18 @@ fn load_fixture_from(path: &str) -> Option<Fixture> {
 
 /// A real client on a temp game dir, every packet-relevant mod off.
 ///
-/// Only `modern_keybinds`, `old_animations` and `aim_delay_fix` are on by default among the mods
-/// whose ON state changes packets (Modern Keybinds' re-press after a screen closes is a
-/// deliberate Aero feature, and so are 1.7 Animations' "Using items stops mining" and Aim Delay
-/// Fix's aim with the camera's yaw instead of last tick's head yaw); the rest are visual or are
-/// the vanilla features themselves (fog, vignette, tall grass, dynamic FOV).
+/// Only `modern_keybinds`, `old_animations`, `aim_delay_fix` and `quick_respawn` are on by
+/// default among the mods whose ON state changes packets (Modern Keybinds' re-press after a
+/// screen closes is a deliberate Aero feature, and so are 1.7 Animations' "Using items stops
+/// mining", Aim Delay Fix's aim with the camera's yaw instead of last tick's head yaw and Quick
+/// Respawn's Respawn click in the death screen's first second); `xp_orb_fix` changes how the
+/// client moves XP orbs; the rest are visual or are the vanilla features themselves (fog,
+/// vignette, tall grass, dynamic FOV).
 fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"aim_delay_fix":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"aim_delay_fix":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {

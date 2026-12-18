@@ -571,6 +571,25 @@ pub(crate) struct LocalLeashHolder {
     pub eye_height: f32,
 }
 
+impl LocalLeashHolder {
+    /// This holder with its look taken at `partial` the way the leash samples it (at half the
+    /// partial, `RenderLiving.renderLeash`), as both ends of each pair, so that the world tick's
+    /// partial the leash is drawn with leaves it there. For a player who turns every sub-tick
+    /// (the 60 TPS mode), `partial` being the sub-tick's.
+    #[must_use]
+    pub(crate) fn look_at(self, partial: f32) -> Self {
+        let yaw = self.prev_yaw + (self.yaw - self.prev_yaw) * (partial * 0.5);
+        let pitch = self.prev_pitch + (self.pitch - self.prev_pitch) * (partial * 0.5);
+        Self {
+            prev_yaw: yaw,
+            yaw,
+            prev_pitch: pitch,
+            pitch,
+            ..self
+        }
+    }
+}
+
 /// `RenderLiving.shouldRender`'s leash-holder frustum retention.
 ///
 /// Java first runs the ordinary living-render predicate. If that fails, a living entity remains
@@ -1110,7 +1129,7 @@ pub(crate) fn upload_objects_unfinalized(
                     let owner = state.entities.get_loaded(owner_id)?;
                     (tracked.fishing_owner_entity() == Some(owner.entity)
                         && owner.kind == TrackedKind::Player)
-                        .then(|| fishing_line_angler_for_remote(&state.world, owner))
+                        .then(|| fishing_line_angler_for_remote(&state.world, owner, partial_ticks))
                         .flatten()
                 }
             });
@@ -3274,9 +3293,14 @@ fn thrown_item_has_effect(kind: EntityType, potion_damage: Option<i32>) -> bool 
 /// Build the generation-owned `RenderFish` angler sample for a remote player. The owner handle
 /// has already been checked by the bobber loop; this helper only reads the live ECS pose and the
 /// tracker-held tick samples needed by Java's hand/body branch.
+///
+/// A fast owner (the 60 TPS mode) moves every sub-tick, so its position is taken at its
+/// sub-tick's partial, as both ends, and the line's world-tick `partial_ticks` leaves it there
+/// (where its body is drawn). Its body yaw and swing keep the world tick.
 fn fishing_line_angler_for_remote(
     world: &World,
     owner: &TrackedEntity,
+    partial_ticks: f32,
 ) -> Option<FishingLineAngler> {
     if owner.kind != TrackedKind::Player {
         return None;
@@ -3288,8 +3312,14 @@ fn fishing_line_angler_for_remote(
         .ok()
         .map(|rotation| (rotation.yaw, rotation.pitch))
         .unwrap_or((owner.target_yaw, owner.target_pitch));
+    let (prev_pos, position) = if owner.tps_fast {
+        let drawn = owner.render_pos(position, partial_ticks);
+        (drawn, drawn)
+    } else {
+        (owner.last_tick_pos, position)
+    };
     Some(FishingLineAngler {
-        prev_pos: owner.last_tick_pos,
+        prev_pos,
         pos: position,
         prev_yaw: owner.prev_rotation_yaw,
         yaw: rotation.0,

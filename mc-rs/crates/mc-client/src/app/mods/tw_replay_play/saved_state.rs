@@ -57,8 +57,8 @@ use mc_replay::{
 
 use super::super::super::Client;
 use super::clip_state::{Fold, StateOp};
-use super::codec::{TickRecord, KIND_TICK};
-use super::{decode_packet, Work};
+use super::codec::{TickPos, TickRecord, KIND_SUB_TICK, KIND_TICK};
+use super::{decode_packet, sub_tick, Work};
 
 /// The saved-state record (`StreamId::Client(9)`).
 pub(crate) const KIND_SAVED: u8 = 9;
@@ -112,7 +112,9 @@ pub(crate) enum Item {
     },
 }
 
-/// Where a saved state was cut: right after this tick record.
+/// Where a saved state was cut: right after this tick record (or the
+/// last sub-tick record of a world tick in the 60 TPS mode, which stands where a 20 Hz tick
+/// would: `TickPos::whole(ticks)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cut {
     /// The tick record's place in the file (records counted from 0).
@@ -391,6 +393,27 @@ impl StateSaver for Saver {
                     encode(cut, &self.fold.saved_items()),
                 ))
             }
+            // A sub-tick of the 60 TPS mode; a state is cut only where
+            // a world tick ends.
+            StreamId::Client(KIND_SUB_TICK) => {
+                let sub_tick = self.fold.decode_sub_tick(record.payload)?;
+                let at = sub_tick.position();
+                self.fold.at(record.time);
+                self.fold.sub_tick(sub_tick);
+                if at != TickPos::whole(at.tick) || record.time < self.next_at {
+                    return None;
+                }
+                self.next_at = record.time.saturating_add(self.interval);
+                let cut = Cut {
+                    record: ordinal,
+                    ticks: at.tick,
+                    time: record.time,
+                };
+                Some((
+                    StreamId::Client(KIND_SAVED),
+                    encode(cut, &self.fold.saved_items()),
+                ))
+            }
             // Its own states: they hold nothing the next state needs.
             StreamId::Client(KIND_SAVED) => None,
             _ => {
@@ -481,12 +504,12 @@ impl SavedStates {
         saved
     }
 
-    /// The last state a seek to `target_ticks` can start from: cut after a tick no later than
-    /// the target's (every record it stands for is one a seek from the start applies too).
-    fn best_for(&self, target_ticks: u64) -> Option<usize> {
+    /// The last state a seek to `target` can start from: cut after a tick no later than the
+    /// target's (every record it stands for is one a seek from the start applies too).
+    fn best_for(&self, target: TickPos) -> Option<usize> {
         self.entries
             .iter()
-            .rposition(|entry| !entry.bad && entry.cut.ticks <= target_ticks)
+            .rposition(|entry| !entry.bad && TickPos::whole(entry.cut.ticks) <= target)
     }
 }
 
@@ -498,10 +521,16 @@ fn cut_fits(records: &RecordStore, state_at: usize, cut: Cut) -> bool {
     };
     at < state_at
         && records.get(at).is_some_and(|tick| {
-            tick.stream == StreamId::Client(KIND_TICK)
-                && tick.time == cut.time
-                && TickRecord::decode(tick.payload)
-                    .is_some_and(|tick| tick.client_tick == cut.ticks)
+            tick.time == cut.time
+                && match tick.stream {
+                    StreamId::Client(KIND_TICK) => TickRecord::decode(tick.payload)
+                        .is_some_and(|tick| tick.client_tick == cut.ticks),
+                    // A world tick's last sub-tick.
+                    StreamId::Client(KIND_SUB_TICK) => {
+                        sub_tick::position_at(records, at) == Some(TickPos::whole(cut.ticks))
+                    }
+                    _ => false,
+                }
         })
 }
 
@@ -547,15 +576,15 @@ impl Client {
             if playback.saved.entries.is_empty() {
                 return false;
             }
-            let target_ticks = playback.target_ticks(target);
-            let Some(index) = playback.saved.best_for(target_ticks) else {
+            let target_at = playback.target(target);
+            let Some(index) = playback.saved.best_for(target_at) else {
                 return false;
             };
             // Where the seek starts otherwise: the world as it is, a checkpoint, the first tick.
             let first = playback.tick_times.first().map_or(0, |(tick, _)| *tick);
-            let here = (!restart).then_some(playback.applied_ticks);
+            let here = (!restart).then_some(playback.applied.tick);
             let from = here
-                .max(playback.rc.start_ticks_for(target_ticks))
+                .max(playback.rc.start_ticks_for(target_at))
                 .unwrap_or(first)
                 .max(first);
             if playback.saved.entries[index].cut.ticks < from.saturating_add(JUMP_MARGIN_TICKS) {
@@ -619,7 +648,9 @@ impl Client {
         self.tw_rb_flush_packets();
         if let Some(playback) = self.tw_play.playback.as_deref_mut() {
             playback.cursor = usize::try_from(cut.record).map_or(usize::MAX, |at| at + 1);
-            playback.applied_ticks = cut.ticks;
+            // A state cut after a sub-tick set the rate and the decode
+            // chain's reference itself (`StateOp::SubTick`).
+            playback.applied = TickPos::whole(cut.ticks);
             playback.time = cut.time;
             playback.sample = None;
             playback.state_clock = None;
@@ -920,8 +951,12 @@ mod tests {
         let saved = SavedStates::index(&full, &store);
         assert_eq!(saved.entries.len(), 1, "{saved:?}");
         assert_eq!(saved.entries[0].record, 2);
-        assert_eq!(saved.best_for(6), None, "a cut after the target's tick");
-        assert_eq!(saved.best_for(7), Some(0));
+        assert_eq!(
+            saved.best_for(TickPos::whole(6)),
+            None,
+            "a cut after the target's tick"
+        );
+        assert_eq!(saved.best_for(TickPos::whole(7)), Some(0));
         let clip = ReplayMeta {
             kind: ReplayKind::Clip { start: 0, end: 1 },
             ..ReplayMeta::default()

@@ -65,6 +65,7 @@
 //! | [`window_icon`] | The Aero Client logo as the window's icon (title bar, taskbar, Alt+Tab) |
 //! | [`packaged`] | The packaged start: the portable package's launcher, in the game |
 //! | [`restart`] | Starting the game again the way it was started (Video Settings' Restart now) |
+//! | [`tps`] | The 60 TPS PvP mode: the `AERO|TPS` channel, its handshake and the sub-tick clock |
 
 pub mod app;
 pub mod error;
@@ -74,6 +75,7 @@ pub mod packaged;
 pub mod restart;
 pub mod session;
 pub mod sync;
+pub mod tps;
 pub mod window_icon;
 
 pub use app::{Client, ClientConfig, CrashReport, GameState};

@@ -116,12 +116,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A vanilla-configured client: the real assets, and the mods that change packets off (Modern
-/// Keybinds, and 1.7 Animations with its "Using items stops mining").
+/// Keybinds, 1.7 Animations with its "Using items stops mining", and Quick Respawn, whose
+/// Respawn takes a click in the death screen's first second), and XP Orb Fix off (it changes
+/// how the client moves XP orbs).
 fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {

@@ -65,14 +65,13 @@ pub(super) fn xp_candidate(
 ) -> Option<XpPlayerCandidate> {
     tracked.v5.as_ref()?;
     let position = player_position(tracked, box_bottom);
+    let eye_y = position.y + f64::from(REMOTE_PLAYER_GEOMETRY_V5.eye_height);
     Some(XpPlayerCandidate {
         id: XpClosestPlayer::Remote(network_id),
         position,
-        eye_position: DVec3::new(
-            position.x,
-            position.y + f64::from(REMOTE_PLAYER_GEOMETRY_V5.eye_height),
-            position.z,
-        ),
+        eye_position: DVec3::new(position.x, eye_y, position.z),
+        // Vanilla's; the caller applies the XP Orb Fix.
+        aim_y: eye_y,
         spectator: false,
     })
 }
@@ -156,6 +155,41 @@ mod tests {
         let pos_y = 64.0 + f64::from(0.2_f32);
         assert_eq!(asleep.position.y, pos_y);
         assert_eq!(asleep.eye_position.y, pos_y + f64::from(1.82_f32));
+    }
+
+    /// The XP Orb Fix in 1.7.10 (whose orbs aim at the eyes too): half way from the bottom of
+    /// the box to `posY + getEyeHeight()`, 0.87 above the local player's feet (its eye `posY`
+    /// 1.62 up plus 0.12) and 0.91 above a remote one's (1.82). Off is vanilla's eyes.
+    #[test]
+    fn the_xp_orb_fix_aims_at_a_1_7_10_players_body() {
+        let (world, mut tracker) = pair(TrackedKind::Player);
+        let feet = DVec3::new(3.0, 70.0, 3.0);
+        let local = LocalPlayerTarget {
+            position: feet,
+            pos_y: feet.y + 1.62,
+            eye_position: DVec3::new(feet.x, feet.y + 1.62 + 0.12, feet.z),
+            spectator: false,
+            width: 0.6,
+            height: 1.8,
+        };
+        let aims = |tracker: &EntityTracker| {
+            tracker
+                .xp_player_candidates(&world, Some(local), &PlayerList::new())
+                .iter()
+                .map(|candidate| candidate.aim_y)
+                .collect::<Vec<_>>()
+        };
+        let eye_1_7_10 = 64.0 + f64::from(1.82_f32);
+        // The local player, the 1.8.9 control (id 1) and the 1.7.10 player (id 2).
+        assert_eq!(
+            aims(&tracker),
+            vec![local.eye_position.y, 64.0 + f64::from(1.62_f32), eye_1_7_10]
+        );
+        tracker.set_xp_orbs_aim_at_body(true);
+        let on = aims(&tracker);
+        assert!((on[0] - (feet.y + 0.87)).abs() < 1e-9, "{on:?}");
+        assert_eq!(on[1], 64.0 + f64::from(1.62_f32) * 0.5);
+        assert_eq!(on[2], 64.0 + f64::from(1.82_f32) * 0.5);
     }
 
     #[test]

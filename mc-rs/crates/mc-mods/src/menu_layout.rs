@@ -84,16 +84,18 @@ pub static CATEGORIES: &[MenuCategory] = &[
         sections: &[
             MenuSection {
                 title: "Feel",
-                mods: &["old_animations", "no_hurt_cam"],
+                mods: &["old_animations", "no_hurt_cam", "tps60_pvp"],
             },
             MenuSection {
                 title: "Clarity",
+                // XP Orb Fix: orbs that fly at your face block the view.
                 mods: &[
                     "hitboxes",
                     "particles",
                     "fire_height",
                     "stuck_arrows",
                     "item_renderer",
+                    "xp_orb_fix",
                 ],
             },
             MenuSection {
@@ -163,7 +165,14 @@ pub static CATEGORIES: &[MenuCategory] = &[
         sections: &[
             MenuSection {
                 title: "Chat",
-                mods: &["chat", "chat_macros", "auto_gg", "discord_presence"],
+                // Safe Chat Links beside Chat: what a link or command in chat does.
+                mods: &[
+                    "chat",
+                    "safe_chat_links",
+                    "chat_macros",
+                    "auto_gg",
+                    "discord_presence",
+                ],
             },
             MenuSection {
                 title: "Lists & tooltips",
@@ -172,11 +181,13 @@ pub static CATEGORIES: &[MenuCategory] = &[
             MenuSection {
                 title: "Inventory & menus",
                 // Confirm Disconnect.
+                // Quick Respawn: the death screen, beside Confirm Disconnect.
                 mods: &[
                     "centered_inventory",
                     "independent_gui",
                     "aero_title",
                     "smart_disconnect",
+                    "quick_respawn",
                 ],
             },
         ],
@@ -219,7 +230,8 @@ pub static CATEGORIES: &[MenuCategory] = &[
         sections: &[
             MenuSection {
                 title: "Players",
-                mods: &["nametags", "skins_3d", "cape_physics"],
+                // Slim Arm Fix beside 3D Skins: both change how the player model looks.
+                mods: &["nametags", "skins_3d", "slim_arm_fix", "cape_physics"],
             },
             MenuSection {
                 title: "Places",
@@ -463,6 +475,20 @@ pub static MOD_META: &[ModMeta] = &[
         ],
     ),
     meta_row(
+        "tps60_pvp",
+        "PvP at 60 ticks a second where offered",
+        &[
+            "60 tps",
+            "tps",
+            "tick rate",
+            "ticks per second",
+            "60 hz",
+            "sub-tick",
+            "hit registration",
+            "latency",
+        ],
+    ),
+    meta_row(
         "hitboxes",
         "Outlines around players, mobs and items",
         &["hitbox", "f3+b", "bounding box", "boxes", "hit box"],
@@ -522,6 +548,20 @@ pub static MOD_META: &[ModMeta] = &[
         "stuck_arrows",
         "Arrows stuck in players",
         &["arrows", "arrow", "stuck", "invisible"],
+    ),
+    meta_row(
+        "xp_orb_fix",
+        "XP orbs fly to your body, not your eyes",
+        &[
+            "experience",
+            "exp",
+            "xp orbs",
+            "experience orbs",
+            "orb height",
+            "eye height",
+            "face",
+            "kills",
+        ],
     ),
     meta_row(
         "item_renderer",
@@ -808,6 +848,22 @@ pub static MOD_META: &[ModMeta] = &[
         ],
     ),
     meta_row(
+        "safe_chat_links",
+        "Shows what a chat link or command does",
+        &[
+            "url",
+            "urls",
+            "web address",
+            "phishing",
+            "scam",
+            "click event",
+            "hover",
+            "run command",
+            "suggest command",
+            "fake link",
+        ],
+    ),
+    meta_row(
         "chat_macros",
         "Send a message or command with one key",
         &[
@@ -917,6 +973,20 @@ pub static MOD_META: &[ModMeta] = &[
             "pause menu",
             "escape menu",
             "safe disconnect",
+        ],
+    ),
+    meta_row(
+        "quick_respawn",
+        "Respawn works the moment you die",
+        &[
+            "death screen",
+            "you died",
+            "game over",
+            "respawn button",
+            "respawn delay",
+            "instant respawn",
+            "fast respawn",
+            "dead",
         ],
     ),
     // ---- Controls ----
@@ -1051,6 +1121,21 @@ pub static MOD_META: &[ModMeta] = &[
             "jacket",
             "sleeves",
             "outer layer",
+        ],
+    ),
+    meta_row(
+        "slim_arm_fix",
+        "Slim arms at the shoulder's height",
+        &[
+            "alex",
+            "alex arms",
+            "slim",
+            "slim skin",
+            "skin model",
+            "arm height",
+            "arm position",
+            "held item position",
+            "half pixel",
         ],
     ),
     meta_row(

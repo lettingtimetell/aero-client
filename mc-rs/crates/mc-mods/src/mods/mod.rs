@@ -11,8 +11,8 @@ pub mod auto_gg;
 pub mod bedwars_resources;
 pub mod block_overlay;
 pub mod borderless_fullscreen;
-pub mod build_height;
 pub mod boss_bar;
+pub mod build_height;
 pub mod centered_inventory;
 pub mod chat;
 pub mod color_grading;
@@ -47,6 +47,8 @@ pub mod spotify;
 pub mod tall_grass;
 pub mod time_changer;
 pub mod toggle_sprint;
+// The 60 TPS PvP mode's switch.
+pub mod tps60_pvp;
 // 2026-11-28: how strongly the view bobs.
 pub mod view_bobbing;
 pub mod vignette;
@@ -83,3 +85,8 @@ pub mod smart_disconnect;
 pub mod background_fps;
 // The weather you see, whatever the server's.
 pub mod weather_changer;
+// New in 1.2.0: four small fixes, each with its own switch, on by default.
+pub mod quick_respawn;
+pub mod safe_chat_links;
+pub mod slim_arm_fix;
+pub mod xp_orb_fix;

@@ -745,14 +745,18 @@ impl Client {
     /// Dynamic FOV's flattened target. Unchanged at the vanilla
     /// settings (on, 100 %, bow zoom) or when there is no world.
     #[must_use]
-    pub(crate) fn static_fov_target(&self, target: f32, bow_elapsed: Option<i32>) -> f32 {
+    pub(crate) fn static_fov_target(
+        &self,
+        target: f32,
+        bow_elapsed: Option<crate::app::interact::BowDraw>,
+    ) -> f32 {
         let Some(fov) = self.m3.fov else {
             return target;
         };
         if self.session.is_none() {
             return target;
         }
-        let bow = bow_elapsed.map_or(1.0, crate::app::interact::bow_fov_multiplier);
+        let bow = bow_elapsed.map_or(1.0, crate::app::interact::BowDraw::fov_multiplier);
         static_fov_target(target, bow, fov)
     }
 

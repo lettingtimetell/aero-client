@@ -46,6 +46,11 @@ mod attack_v5;
 // 1.7.10 connections: the player's eye in the shared checks (tests).
 #[cfg(test)]
 mod eye_v5_tests;
+// The 60 TPS PvP mode: who takes part, the setting, the switch, the teleport fold, SYNC.
+mod tps60;
+// The 60 TPS mode on the wire, through a real session (tests).
+#[cfg(test)]
+mod tps60_tests;
 
 /// How the connection is progressing. java: roughly `NetHandlerLoginClient` →
 /// `NetHandlerPlayClient` → `GuiDisconnected`.
@@ -480,6 +485,12 @@ pub struct Session {
     /// A 1.7.10 connection's held screen packets and send bookkeeping (`session/sends_v5.rs`).
     /// Never touched on a 1.8.9 one.
     sends_v5: sends_v5::SendsV5,
+    /// The 60 TPS PvP mode's handshake on this connection (`crate::tps`). Sends nothing unless
+    /// the server announces the `AERO|TPS` channel.
+    tps: crate::tps::TpsLink,
+    /// Which sub-tick the client's tick is running (`Session::begin_tps_sub_tick`): always a
+    /// world tick's only one at the vanilla rate, and for callers that never set it.
+    tps_sub_tick: crate::tps::SubTick,
 }
 
 /// **W-RIDE.** java: `EntityPlayerSP.ridingEntity` plus the two `horseJumpPower*` fields.
@@ -547,6 +558,10 @@ impl Session {
             version: GameVersion::V1_8_9,
             inbound_v5: v5::InboundV5::default(),
             sends_v5: sends_v5::SendsV5::default(),
+            // The setting's default; the client sets the player's value right away
+            // (`Session::set_tps_enabled`).
+            tps: crate::tps::TpsLink::new(true),
+            tps_sub_tick: crate::tps::SubTick::VANILLA,
         }
     }
 
@@ -693,8 +708,16 @@ impl Session {
         let watched = Watched::new(TrackedKind::Player, &self.state.local.metadata);
         let horizontal_sq = (physics.pos.x - physics.prev_pos.x).powi(2)
             + (physics.pos.z - physics.prev_pos.z).powi(2);
+        // In the 60 TPS mode this runs every sub-tick, a third of a tick's move: a ninth of the
+        // squared threshold, and the body's eases scaled to the sub-tick (`crate::tps`).
+        let fast = predictor.tick_rate().is_fast();
+        let moved_threshold = if fast {
+            crate::tps::ease::BODY_MOVED_SQ
+        } else {
+            0.002_500_000_2_f32
+        };
         let mut candidate = self.local_render.body_yaw;
-        if (horizontal_sq as f32) > 0.002_500_000_2_f32 {
+        if (horizontal_sq as f32) > moved_threshold {
             candidate = (mc_math::atan2(
                 physics.pos.z - physics.prev_pos.z,
                 physics.pos.x - physics.prev_pos.x,
@@ -705,8 +728,15 @@ impl Session {
         if self.local_render.swing_progress > 0.0 {
             candidate = physics.yaw;
         }
-        let body_yaw =
-            local_player_update_distance(self.local_render.body_yaw, candidate, physics.yaw);
+        let body_yaw = if fast {
+            crate::tps::ease::player_update_distance(
+                self.local_render.body_yaw,
+                candidate,
+                physics.yaw,
+            )
+        } else {
+            local_player_update_distance(self.local_render.body_yaw, candidate, physics.yaw)
+        };
         // `state.local.head_yaw` (rotationYawHead) is not written here: this also runs on ticks
         // where Java's `updateEntityActionState` does not (dead, asleep, unsimulated) and from the
         // bed paths. See `copy_local_rotation_yaw_head`, which the click pick depends on.
@@ -929,6 +959,8 @@ impl Session {
                 .map(|predictor| (predictor.state.yaw, predictor.state.pitch)),
             RenderViewTarget::Entity { network_id, .. } => {
                 self.state.entities.get_loaded(network_id).map(|tracked| {
+                    // A fast entity (the 60 TPS mode) turns every sub-tick.
+                    let partial_ticks = tracked.step_partial(partial_ticks);
                     let current = self
                         .state
                         .world
@@ -1258,6 +1290,16 @@ impl Session {
             return;
         };
         if self.phase.is_live() {
+            // The 60 TPS mode counts every movement packet (C03 to C06) for its SYNC.
+            if matches!(
+                packet,
+                C2SPlay::Player(_)
+                    | C2SPlay::PlayerPosition(_)
+                    | C2SPlay::PlayerLook(_)
+                    | C2SPlay::PlayerPositionAndLook(_)
+            ) {
+                self.tps.note_movement_packet();
+            }
             let _ = self.handle.send(packet);
         }
     }
@@ -1643,6 +1685,8 @@ impl Session {
             }
             ToGame::Disconnected(reason) => {
                 self.phase = Phase::Disconnected(reason.clone());
+                // The 60 TPS mode ends with the connection (at the next boundary).
+                self.tps.on_disconnect();
                 events.push(ClientEvent::Disconnected(reason));
                 return false;
             }
@@ -1881,6 +1925,10 @@ impl Session {
                     self.riding = Riding::default();
                     self.pending_horse_jump = None;
                     self.pending_horse_mount = None;
+                    // The 60 TPS mode starts over with every server (`crate::tps`). It sends
+                    // nothing here: the server announces its channel first.
+                    let tps_eligible = self.tps_eligible();
+                    self.tps.on_join_game(tps_eligible);
                     // 1.7.10: the C15 and MC|Brand in their 1.7.10 form (`session/sends_v5.rs`).
                     if self.version.is_1_7_10() {
                         self.send_join_packets_v5(!reuses_player);
@@ -2109,6 +2157,15 @@ impl Session {
                 // `respawnPlayer`, which builds a new `EntityPlayerSP`; the old one's
                 // `ridingEntity` goes with it. W-RIDE.
                 ClientEvent::Respawned { changed_world, .. } => {
+                    // The 60 TPS mode: the fast-entity set goes (the server sends it again). A
+                    // respawn into another dimension, which every proxy switch sends, also
+                    // pauses a 60 Hz mode until the server confirms it
+                    // (`TpsLink::on_world_change`).
+                    if *changed_world {
+                        self.tps.on_world_change();
+                    } else {
+                        self.tps.clear_fast_entities();
+                    }
                     // `setDimensionAndSpawnPlayer` sets the render view to the replacement local
                     // player even for a same-dimension respawn.
                     self.reset_render_view_target();
@@ -2243,13 +2300,37 @@ impl Session {
                         }
                         None => continue,
                     };
-                    self.send(confirm);
+                    // In the 60 TPS mode the next sub-tick's movement packet, sent as a C06,
+                    // confirms instead (`TpsLink::fold_position_correction`).
+                    if !self.tps.fold_position_correction() {
+                        self.send(confirm);
+                    }
                     self.sync_local_entity_packet_shadow();
                 }
                 // java: the first `handlePlayerPosLook` closes GuiDownloadTerrain after sending
                 // its C06 confirmation. `sync::dispatch` emits this immediately after the
                 // PositionCorrection event, preserving that order here.
                 ClientEvent::TerrainDownloaded => self.terrain_download_ticks = None,
+                // The 60 TPS mode (`crate::tps`): the server's channel announcement, answered
+                // with REGISTER and HELLO, then the channel's own messages. Nothing happens on a
+                // connection that does not take part.
+                ClientEvent::PluginMessage { channel, data }
+                    if channel == crate::tps::wire::REGISTER_CHANNEL =>
+                {
+                    for packet in self.tps.on_server_register(data) {
+                        self.send(packet);
+                    }
+                }
+                ClientEvent::PluginMessage { channel, data }
+                    if channel == crate::tps::wire::UNREGISTER_CHANNEL =>
+                {
+                    self.tps.on_server_unregister(data);
+                }
+                ClientEvent::PluginMessage { channel, data }
+                    if channel == crate::tps::wire::CHANNEL =>
+                {
+                    self.tps.on_payload(data);
+                }
                 _ => {}
             }
         }
@@ -2439,6 +2520,10 @@ impl Session {
             return None;
         }
         mc_core::profile_scope!("session.tick");
+        // In the 60 TPS mode this runs every sub-tick (`session/tps60.rs`): the local player moves
+        // and reports every time; its timers, the loading screen's clock and the rest of the world
+        // run at the world tick only. At the vanilla rate every tick is a world tick.
+        let world = self.tps_world_tick();
         // Before `JoinGame` there is no player at all, which is a different thing from a player
         // whose world has not arrived; keep it a plain early return.
         self.predictor.as_mut()?.state.ground_contact = None;
@@ -2455,18 +2540,20 @@ impl Session {
         }
         self.controller_updated = false;
 
-        // java: `GuiDownloadTerrain.updateScreen` (`:38-46`). This is an unsolicited keep-alive,
-        // not the echo handled by `net::task`: the no-arg C00 constructor leaves `key == 0`.
-        // The loading screen owns this cadence independently of player movement.
-        if let Some(ticks) = &mut self.terrain_download_ticks {
-            *ticks = ticks.wrapping_add(1);
-            if *ticks % 20 == 0 {
-                self.send(C2SPlay::KeepAlive(c2s::KeepAlive { key: 0 }));
+        if world {
+            // java: `GuiDownloadTerrain.updateScreen` (`:38-46`). This is an unsolicited
+            // keep-alive, not the echo handled by `net::task`: the no-arg C00 constructor leaves
+            // `key == 0`. The loading screen owns this cadence independently of player movement.
+            if let Some(ticks) = &mut self.terrain_download_ticks {
+                *ticks = ticks.wrapping_add(1);
+                if *ticks % 20 == 0 {
+                    self.send(C2SPlay::KeepAlive(c2s::KeepAlive { key: 0 }));
+                }
             }
+            // 1.7.10: a terrain screen the first S01 opened in this tick counts from the next one
+            // (`session/sends_v5.rs`).
+            self.settle_fresh_terrain_screen_v5();
         }
-        // 1.7.10: a terrain screen the first S01 opened in this tick counts from the next one
-        // (`session/sends_v5.rs`).
-        self.settle_fresh_terrain_screen_v5();
 
         // Keep the weather sample beside the local entity tick. The fire tail evaluates
         // `isWet()` after movement; remote-world living entities clear inherited lava fire in
@@ -2488,26 +2575,38 @@ impl Session {
             .unwrap_or((0.0, 0.0));
         // `EntityLivingBase.onDeathUpdate` removed the player in an earlier tick.
         let removed = self.state.local.death_time >= LOCAL_PLAYER_REMOVED_DEATH_TIME;
-        let simulated = self.player_is_simulated() && !self.let_go_of_dying_vehicle();
+        // Between world ticks a 60 Hz mode that drops at the next boundary (a new server, a
+        // respawn into another dimension) runs no player tick: those sub-ticks' packets would go
+        // to a server that may count 20 a second (`TpsLink::dropping`).
+        let player_tick = world || !self.tps.dropping();
+        let simulated =
+            player_tick && self.player_is_simulated() && !self.let_go_of_dying_vehicle();
         let movement_packet = if simulated {
-            // java: `EntityLivingBase.updatePotionEffects`, reached from `onEntityUpdate` inside
-            // `EntityPlayerSP.onUpdate`, so it shares that method's gates: an unadded (just
-            // spawned into an unsent column), dead-and-removed or out-of-world player counts no
-            // effect down (this used to run for every tick).
-            self.tick_movement_effects();
-            // A remote-world EntityPlayer clears its private fire counter in the inherited base
-            // tick. The dry flammable tail below is the only local positive-fire path that
-            // survives the living-entity remote extinguish.
-            self.local_fire = 0;
-            // EntityPlayer.onUpdate advances this before `super.onUpdate` runs physics and
-            // before EntityPlayerSP sends the walking packet.
-            self.local_render.ticks_existed = self.local_render.ticks_existed.saturating_add(1);
+            if world {
+                // java: `EntityLivingBase.updatePotionEffects`, reached from `onEntityUpdate`
+                // inside `EntityPlayerSP.onUpdate`, so it shares that method's gates: an unadded
+                // (just spawned into an unsent column), dead-and-removed or out-of-world player
+                // counts no effect down (this used to run for every tick).
+                self.tick_movement_effects();
+                // A remote-world EntityPlayer clears its private fire counter in the inherited
+                // base tick. The dry flammable tail below is the only local positive-fire path
+                // that survives the living-entity remote extinguish.
+                self.local_fire = 0;
+                // EntityPlayer.onUpdate advances this before `super.onUpdate` runs physics and
+                // before EntityPlayerSP sends the walking packet.
+                self.local_render.ticks_existed = self.local_render.ticks_existed.saturating_add(1);
+            }
+            // The arm swing counts sub-ticks in the 60 TPS mode (`Session::note_local_swing`).
             self.tick_local_swing();
-            self.tick_sleep_timer();
+            if world {
+                self.tick_sleep_timer();
+            }
             let movement_packet = self.tick_player(input);
             self.copy_local_rotation_yaw_head();
-            // Entity.moveEntity's fire/flammability tail runs after subclass movement.
-            self.advance_local_fire_tail(raining);
+            if world {
+                // Entity.moveEntity's fire/flammability tail runs after subclass movement.
+                self.advance_local_fire_tail(raining);
+            }
             movement_packet
         } else {
             // No `onUpdate` ran, so no movement edge happened this tick. `tick_player` is what
@@ -2525,14 +2624,32 @@ impl Session {
         // java: `updateEntityWithOptionalForce`'s chunk check after the (possibly skipped)
         // update: `isChunkLoaded(.., true)` is always true on a client, so the player is
         // `addedToChunk` from here on (EmptyChunk.addEntity is a no-op, the flag is not).
-        self.local_added_to_chunk = true;
+        if player_tick {
+            self.local_added_to_chunk = true;
+        }
 
         // `EntityPlayerSP` is the first loaded entity in this client architecture. Queue its
         // base running hook before the tracker walks remote entities, preserving world-list order
         // without manufacturing a network-backed local-player record. A removed (dead) or
         // out-of-world player runs no `Entity.onEntityUpdate`, so it spawns no running particle.
-        if simulated {
+        if simulated && world {
             self.queue_local_running_particle();
+        }
+        // The 60 TPS mode's fast entities (none at the vanilla rate) and the sub-tick that steps
+        // them: the walk below at a world tick, `tick_fast_entities` between world ticks.
+        self.state
+            .entities
+            .set_fast_entities(self.tps.fast_entities(), self.tps_sub_tick.index);
+        if !world {
+            // Between world ticks the rest of the world waits; only the other members of the
+            // player's group step, and the local player's packet shadow and render samples
+            // follow its move.
+            self.state
+                .entities
+                .tick_fast_entities(&mut self.state.world);
+            self.sync_local_entity_packet_shadow();
+            self.sync_local_living_render_state();
+            return movement_packet;
         }
 
         // A released local horse jump is produced by `EntityPlayerSP` before the remote entity
@@ -2814,6 +2931,11 @@ impl Session {
         // **W-RIDE.** java: `EntityPlayerSP.onUpdate` (`:174`) forks the *whole* tail on
         // `isRiding()`, and `onUpdateWalkingPlayer` is not reached at all while mounted.
         if self.riding.vehicle.is_some() {
+            // The mounted branch is vanilla's per-tick code (the vehicle and its C0C), so in the
+            // 60 TPS mode it runs on world ticks only; the sub-ticks between send the look alone.
+            if !self.tps_world_tick() {
+                return self.riding_sub_tick_packet();
+            }
             return self.tick_riding(input, reports_movement, border);
         }
         // `EntityPlayerSP.onLivingUpdate` sends C13 inline at each capability mutation.  Keep
@@ -2912,10 +3034,9 @@ impl Session {
         self.outbound
             .walking_edges(entity_id, watched_sprinting, sneaking, &mut packets);
         if reports_movement {
-            self.outbound.movement_only(
-                movement.expect("view-local tick always produces a movement report"),
-                &mut packets,
-            );
+            let movement = movement.expect("view-local tick always produces a movement report");
+            let movement = self.fold_teleport_confirmation(movement);
+            self.outbound.movement_only(movement, &mut packets);
         }
         let movement_packet = reports_movement.then(|| packets.last().cloned()).flatten();
         self.send_all(packets);

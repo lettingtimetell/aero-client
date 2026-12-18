@@ -1251,7 +1251,10 @@ pub(crate) struct CapeChase {
     pub(crate) previous: DVec3,
     /// java: `chasingPosX/Y/Z`
     pub(crate) current: DVec3,
-    last_tick: u64,
+    /// The player's position at the last step (the sub-tick step's offset form needs it).
+    position: DVec3,
+    /// The last step's (client tick, sub-tick index); a tick's step is its sub-tick 0.
+    last_step: (u64, u32),
 }
 
 impl CapeChase {
@@ -1264,7 +1267,8 @@ impl CapeChase {
         Self {
             previous: position,
             current: position,
-            last_tick: tick,
+            position,
+            last_step: (tick, 0),
         }
     }
 
@@ -1275,7 +1279,7 @@ impl CapeChase {
     /// previous and the current sample to the position (and the quarter step below still applies
     /// on top, which is vanilla's teleport overshoot); then `chasingPos += delta * 0.25`.
     pub(crate) fn tick(&mut self, position: DVec3, tick: u64) {
-        if self.last_tick == tick {
+        if self.last_step == (tick, 0) {
             return;
         }
         self.previous = self.current;
@@ -1293,7 +1297,41 @@ impl CapeChase {
             self.current.z = position.z;
         }
         self.current += delta * 0.25;
-        self.last_tick = tick;
+        self.position = position;
+        self.last_step = (tick, 0);
+    }
+
+    /// The chase for one sub-tick of a player who moves every sub-tick (the 60 TPS mode's
+    /// local player and fast entities), `position` being where the sub-tick left the player.
+    /// Three of these at a steady speed end where one [`Self::tick`] ends
+    /// ([`crate::tps::ease::CAPE_KEEP`]): the chase keeps `CAPE_KEEP` of its offset from the
+    /// player and falls behind by `CAPE_LAG` of the sub-tick's move. A delta beyond ten blocks
+    /// snaps as the tick's does, overshoot included, which then fades at the tick's rate.
+    /// Idempotent within one sub-tick.
+    pub(crate) fn sub_tick(&mut self, position: DVec3, tick: u64, sub_index: u32) {
+        use crate::tps::ease::{CAPE_KEEP, CAPE_LAG};
+        if self.last_step == (tick, sub_index) {
+            return;
+        }
+        self.previous = self.current;
+        let delta = position - self.current;
+        let mut next = position + (self.current - self.position) * CAPE_KEEP
+            - (position - self.position) * CAPE_LAG;
+        if delta.x > 10.0 || delta.x < -10.0 {
+            self.previous.x = position.x;
+            next.x = position.x + delta.x * 0.25;
+        }
+        if delta.y > 10.0 || delta.y < -10.0 {
+            self.previous.y = position.y;
+            next.y = position.y + delta.y * 0.25;
+        }
+        if delta.z > 10.0 || delta.z < -10.0 {
+            self.previous.z = position.z;
+            next.z = position.z + delta.z * 0.25;
+        }
+        self.current = next;
+        self.position = position;
+        self.last_step = (tick, sub_index);
     }
 
     /// `LayerCape.doRenderLayer`'s inputs at `partial_ticks`. `position` is the interpolated
@@ -1533,6 +1571,21 @@ impl AppearanceState {
             .tick(position, tick);
     }
 
+    /// [`Self::tick_cape_chase`] for one sub-tick of a player who moves every sub-tick (the
+    /// 60 TPS mode), with [`CapeChase::sub_tick`]'s step. Idempotent within one sub-tick.
+    pub(crate) fn sub_tick_cape_chase(
+        &mut self,
+        uuid: Uuid,
+        tick: u64,
+        sub_index: u32,
+        position: DVec3,
+    ) {
+        self.cape_chases
+            .entry(uuid)
+            .or_insert_with(|| CapeChase::new(position, tick))
+            .sub_tick(position, tick, sub_index);
+    }
+
     /// Sample one player's chase history for this frame (java: `LayerCape.doRenderLayer`'s
     /// inputs), with optional cloth animation. Never advances the history: the client tick
     /// does ([`Self::tick_cape_chase`]). A player the tick has not seen yet starts a history
@@ -1552,19 +1605,85 @@ impl AppearanceState {
         distance_walked: f32,
         sneaking: bool,
     ) -> mc_render::entity::layers::CapeState {
+        self.sub_ticked_cape_state(
+            uuid,
+            tick,
+            current_position,
+            render_position,
+            partial_ticks,
+            partial_ticks,
+            body_yaw,
+            camera_yaw,
+            distance_walked,
+            sneaking,
+        )
+    }
+
+    /// [`Self::cape_state`] for a player whose history steps every sub-tick
+    /// ([`Self::sub_tick_cape_chase`]): it is sampled at the sub-tick's `chase_partial`, the
+    /// partial of the player's position, while the cloth's clock keeps the world tick's
+    /// `partial_ticks`. With the two the same, this is `cape_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sub_ticked_cape_state(
+        &mut self,
+        uuid: Uuid,
+        tick: u64,
+        current_position: DVec3,
+        render_position: DVec3,
+        chase_partial: f32,
+        partial_ticks: f32,
+        body_yaw: f32,
+        camera_yaw: f32,
+        distance_walked: f32,
+        sneaking: bool,
+    ) -> mc_render::entity::layers::CapeState {
         let state = self
             .cape_chases
             .entry(uuid)
             .or_insert_with(|| CapeChase::new(current_position, tick))
             .state(
                 render_position,
-                partial_ticks,
+                chase_partial,
                 body_yaw,
                 camera_yaw,
                 distance_walked,
                 sneaking,
             );
         self.cape_motion.apply(state, uuid, tick, partial_ticks)
+    }
+
+    /// The local player's `LayerCape` inputs this frame, for its body drawn
+    /// at `feet` with `partial_ticks`: the frame's partial at the vanilla rate, the sub-tick's at
+    /// 60 Hz, where the player and its chase step every sub-tick. LayerCape reads the
+    /// interpolated body yaw (`render`'s, not the head yaw) and Java's
+    /// `distanceWalkedModified`; the predictor's `physics` owns the exact camera bob. The cloth's
+    /// clock keeps the world tick's `world_partial`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn local_cape_state(
+        &mut self,
+        uuid: Uuid,
+        tick: u64,
+        physics: &mc_physics::PhysicsState,
+        render: &mc_render::entity::LivingRenderState,
+        feet: DVec3,
+        partial_ticks: f32,
+        world_partial: f32,
+        sneaking: bool,
+    ) -> mc_render::entity::layers::CapeState {
+        let camera_yaw = physics.prev_camera_yaw
+            + (physics.camera_yaw - physics.prev_camera_yaw) * partial_ticks;
+        self.sub_ticked_cape_state(
+            uuid,
+            tick,
+            physics.pos,
+            feet,
+            partial_ticks,
+            world_partial,
+            cape_body_yaw(render, partial_ticks),
+            camera_yaw,
+            local_cape_walk(physics, partial_ticks),
+            sneaking,
+        )
     }
 
     /// The raw chase history for one player, for tests.
@@ -3289,6 +3408,153 @@ mod tests {
             flicked_x > 200.0,
             "the stale-history negative control must flick the cape: {flicked_x}"
         );
+    }
+
+    /// The 60 TPS mode's chase ([`CapeChase::sub_tick`]) for a player who moves every sub-tick,
+    /// frame by frame at 144 fps: at a steady speed the chase trails the drawn body by exactly
+    /// vanilla's three ticks of movement in every frame (so the cape's angle does not move), it
+    /// never runs backwards, and after a stop the offset falls back by vanilla's 0.75 per world
+    /// tick. The negative control is the old chase (stepped at the world tick, sampled with the
+    /// sub-tick's partial like the body): it jumps back three times per tick.
+    #[test]
+    fn the_sub_tick_chase_trails_a_sixty_hertz_body_by_vanillas_offset_in_every_frame() {
+        use mc_render::entity::layers::cape_angles;
+        let speed = 0.28; // blocks per world tick, along +x
+        let sub_move = speed / 3.0;
+        let mut chase = CapeChase::new(DVec3::ZERO, 0);
+        let mut old = CapeChase::new(DVec3::ZERO, 0);
+        let mut position = DVec3::ZERO;
+        // (time in sub-ticks, body x, chase x, old chase x, cape angle)
+        let mut frames: Vec<(f64, f64, f64, f64, f32)> = Vec::new();
+        let mut frame = 0_u64;
+        let stop_at = 300_u64; // sub-ticks of steady movement, then standing still
+        for step in 1..=360_u64 {
+            let (tick, sub_index) = ((step - 1) / 3 + 1, ((step - 1) % 3) as u32);
+            let before = position;
+            if step <= stop_at {
+                position.x += sub_move;
+            }
+            chase.sub_tick(position, tick, sub_index);
+            if sub_index == 0 {
+                old.tick(position, tick);
+            }
+            // The frames of 144 fps (5/12 of a sub-tick apart) until the next sub-tick runs.
+            while frame * 5 < (step + 1) * 12 {
+                let twelfths = frame * 5;
+                frame += 1;
+                if twelfths < step * 12 {
+                    continue;
+                }
+                let time = twelfths as f64 / 12.0;
+                let partial = (twelfths - step * 12) as f32 / 12.0;
+                let body = before + (position - before) * f64::from(partial);
+                let state = chase.state(body, partial, -90.0, 0.0, 0.0, false);
+                let old_state = old.state(body, partial, -90.0, 0.0, 0.0, false);
+                frames.push((
+                    time,
+                    body.x,
+                    body.x + state.chase_dx,
+                    body.x + old_state.chase_dx,
+                    cape_angles(&state).0,
+                ));
+            }
+        }
+        assert!(frames.len() > 800, "{}", frames.len());
+        for pair in frames.windows(2) {
+            let ((t0, _, c0, _, _), (t1, _, c1, _, _)) = (pair[0], pair[1]);
+            assert!(
+                c1 >= c0 - 1e-12,
+                "the chase ran back at {t0}..{t1}: {c0} -> {c1}"
+            );
+        }
+        // Settled (four seconds in, still moving): the vanilla offset and one cape angle.
+        let settled: Vec<_> = frames
+            .iter()
+            .filter(|frame| (240.0..stop_at as f64).contains(&frame.0))
+            .collect();
+        assert!(settled.len() > 60);
+        for &&(time, body, chase_x, _, angle) in &settled {
+            assert!(
+                (chase_x - body + 3.0 * speed).abs() < 1e-9,
+                "offset at {time}: {}",
+                chase_x - body
+            );
+            assert!((angle - settled[0].4).abs() < 1e-3, "{angle} at {time}");
+        }
+        // The old chase does run back (the shaky cape): by about a sub-tick's move.
+        let worst = frames
+            .windows(2)
+            .map(|pair| pair[0].3 - pair[1].3)
+            .fold(0.0_f64, f64::max);
+        assert!(worst > 0.5 * sub_move, "negative control: {worst}");
+        // After the stop the offset falls back at 0.75 per world tick (vanilla's rate).
+        let mut chase_at_stop = chase;
+        let mut settled_offset = chase_at_stop.current.x - position.x;
+        for tick in 1..=4_u64 {
+            for sub_index in 0..3 {
+                chase_at_stop.sub_tick(position, 1_000 + tick, sub_index);
+            }
+            let offset = chase_at_stop.current.x - position.x;
+            assert!(
+                (offset - settled_offset * 0.75).abs() < 1e-12,
+                "{offset} at {tick}"
+            );
+            settled_offset = offset;
+        }
+    }
+
+    /// [`CapeChase::sub_tick`]: idempotent within a sub-tick, three equal moves make one vanilla
+    /// tick from any state, and a move of more than ten blocks snaps with vanilla's overshoot.
+    #[test]
+    fn the_sub_tick_chase_is_vanillas_tick_in_three_and_keeps_the_teleport_snap() {
+        let start = DVec3::new(2.0, 64.0, -1.0);
+        let mut sub = CapeChase::new(start, 0);
+        let mut tick = CapeChase::new(start, 0);
+        // A few ticks of uneven speeds, each spread evenly over its three sub-ticks.
+        let mut position = start;
+        for (index, step) in [
+            DVec3::new(0.2, 0.42, 0.0),
+            DVec3::new(0.25, 0.33, -0.1),
+            DVec3::new(0.28, 0.0, -0.3),
+            DVec3::ZERO,
+            DVec3::new(-0.1, -0.5, 0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let world = index as u64 + 1;
+            for sub_index in 0..3 {
+                sub.sub_tick(
+                    position + step * f64::from(sub_index + 1) / 3.0,
+                    world,
+                    sub_index,
+                );
+            }
+            position += step;
+            tick.tick(position, world);
+            assert!(
+                (sub.current - tick.current).length() < 1e-12,
+                "{world}: {:?} vs {:?}",
+                sub.current,
+                tick.current
+            );
+        }
+        let before = sub;
+        sub.sub_tick(position + DVec3::X, 5, 2);
+        assert_eq!(sub, before, "the same sub-tick again does not step");
+
+        // A teleport twelve blocks along x at one sub-tick.
+        let target = position + DVec3::new(12.0, 0.0, 0.0);
+        let delta_x = target.x - sub.current.x;
+        sub.sub_tick(target, 6, 0);
+        assert_eq!(sub.previous.x, target.x, "snapped");
+        assert!((sub.current.x - (target.x + delta_x * 0.25)).abs() < 1e-12);
+        let overshoot = sub.current.x - target.x;
+        for sub_index in 1..3 {
+            sub.sub_tick(target, 6, sub_index);
+        }
+        sub.sub_tick(target, 7, 0);
+        assert!(((sub.current.x - target.x) - overshoot * 0.75).abs() < 1e-12);
     }
 
     #[test]

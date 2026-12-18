@@ -265,6 +265,9 @@ pub struct DebugInfo {
     /// This is deliberately separate from the renderer's visibility bit: Java's F4 toggle hides
     /// a loaded `ShaderGroup` without making `EntityRenderer.isShaderActive()` false.
     pub shader: Option<String>,
+    /// The 60 TPS PvP mode's line ("60 TPS: off", "60 TPS: capable" or "60 TPS: 60 Hz, ..."),
+    /// the left column's last; `None` without a connection that could take part.
+    pub tps: Option<String>,
     /// Java-side memory numbers: `(used, allocated, max)` in bytes.
     ///
     /// Rust has no `Runtime.maxMemory()`, so these arrive from the caller — `mc-client` can
@@ -308,6 +311,7 @@ impl Default for DebugInfo {
             looking_at_state: None,
             difficulty: None,
             shader: None,
+            tps: None,
             memory: (0, 0, 0),
             cpu: "<unknown>".into(),
             display: (854, 480, "<unknown>".into()),
@@ -599,6 +603,7 @@ impl DebugOverlay {
                 pos.y & 15,
                 pos.z & 15
             ));
+            list.extend(info.tps.clone());
             return list;
         }
         let facing = entity_horizontal_facing(info.rotation.0);
@@ -654,6 +659,7 @@ impl DebugOverlay {
         if let Some(p) = info.looking_at {
             list.push(format!("Looking at: {} {} {}", p.x, p.y, p.z));
         }
+        list.extend(info.tps.clone());
         list
     }
 
@@ -1028,6 +1034,25 @@ mod tests {
             rotation: (450.0, -12.34),
             memory: (256 * 1024 * 1024, 512 * 1024 * 1024, 1024 * 1024 * 1024),
             ..DebugInfo::default()
+        }
+    }
+
+    /// The 60 TPS mode's line ends the left column, reduced or not, and is absent without it.
+    #[test]
+    fn the_60_tps_line_ends_the_left_column_when_there_is_one() {
+        let o = DebugOverlay::new();
+        let vanilla = o.left_column(&info(), None);
+        assert!(!vanilla.iter().any(|line| line.starts_with("60 TPS")));
+        for reduced in [false, true] {
+            let i = DebugInfo {
+                reduced,
+                tps: Some("60 TPS: capable".into()),
+                ..info()
+            };
+            let lines = o.left_column(&i, None);
+            assert_eq!(lines.last().map(String::as_str), Some("60 TPS: capable"));
+            let without = DebugInfo { tps: None, ..i };
+            assert_eq!(o.left_column(&without, None).len(), lines.len() - 1);
         }
     }
 

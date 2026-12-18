@@ -195,7 +195,11 @@ impl Client {
     /// per-tick target with the movement sliders applied. `target` is vanilla's
     /// (`fov_modifier_target`) and is returned untouched while the movement sliders are at
     /// 100 % or there is no world; `bow_elapsed` is the draw that target already includes.
-    pub(crate) fn fov_source_target(&mut self, target: f32, bow_elapsed: Option<i32>) -> f32 {
+    pub(crate) fn fov_source_target(
+        &mut self,
+        target: f32,
+        bow_elapsed: Option<crate::app::interact::BowDraw>,
+    ) -> f32 {
         let Some(sources) = self.m3.fov_sources.as_mut() else {
             return target;
         };
@@ -255,7 +259,7 @@ impl Client {
             }
         };
         match bow_elapsed {
-            Some(elapsed) => movement * crate::app::interact::bow_fov_multiplier(elapsed),
+            Some(draw) => movement * draw.fov_multiplier(),
             None => movement,
         }
     }

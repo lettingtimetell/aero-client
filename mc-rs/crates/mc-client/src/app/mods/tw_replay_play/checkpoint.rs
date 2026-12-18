@@ -68,6 +68,7 @@ use mc_replay::ReplayTime;
 use mc_world::EcsCloner;
 
 use super::super::super::*;
+use super::codec::{SubTickRecord, TickPos};
 use crate::session::Session;
 
 /// The shortest replay time between two checkpoints (µs).
@@ -198,6 +199,8 @@ client_sim! {
     atlas_animation_rng: mc_math::JavaRandom,
     pickup_rng: mc_math::JavaRandom,
     pickup_effects: Vec<crate::app::entrender::PickupEffect>,
+    // The rate and sub-tick clock the replayed ticks ran at.
+    tps: super::super::super::tps60::ClientTps,
 }
 
 /// State the replayed ticks drive inside render phases, outside both the
@@ -239,8 +242,10 @@ struct Checkpoint {
     time: ReplayTime,
     /// The next record to apply.
     cursor: usize,
-    /// The client tick of that tick record.
-    applied_ticks: u64,
+    /// Where that tick record stood (`Playback::applied`).
+    applied: TickPos,
+    /// The sub-tick record the next one is coded against.
+    sub_previous: Option<SubTickRecord>,
     last_keys: Option<(MoveInput, u32)>,
     keys: KeyBindings,
     /// The recorded screen as of this point.
@@ -355,24 +360,24 @@ impl Checkpoints {
         }
     }
 
-    /// The last checkpoint a seek to `target_ticks` can start from: taken after a tick no later
-    /// than the target's (every record before it is then one the seek from the start applies
-    /// too). `None` when there is none.
-    fn best_for(&self, target_ticks: u64) -> Option<usize> {
+    /// The last checkpoint a seek to `target` can start from: taken after a tick no later than
+    /// the target's (every record before it is then one the seek from the start applies too).
+    /// `None` when there is none.
+    fn best_for(&self, target: TickPos) -> Option<usize> {
         let after = self
             .list
-            .partition_point(|checkpoint| checkpoint.applied_ticks <= target_ticks);
+            .partition_point(|checkpoint| checkpoint.applied <= target);
         after.checked_sub(1)
     }
 
-    /// The tick a seek to `target_ticks` could start from through a
-    /// checkpoint (see [`Self::best_for`]), if any.
-    pub(crate) fn start_ticks_for(&self, target_ticks: u64) -> Option<u64> {
+    /// The tick a seek to `target` could start from through a checkpoint
+    /// (see [`Self::best_for`]), if any.
+    pub(crate) fn start_ticks_for(&self, target: TickPos) -> Option<u64> {
         if !enabled() {
             return None;
         }
-        self.best_for(target_ticks)
-            .map(|index| self.list[index].applied_ticks)
+        self.best_for(target)
+            .map(|index| self.list[index].applied.tick)
     }
 
     /// Whether a capture is due after a tick record at `time`, and none sits close by already
@@ -444,7 +449,8 @@ impl Checkpoints {
 struct Restored {
     time: ReplayTime,
     cursor: usize,
-    applied_ticks: u64,
+    applied: TickPos,
+    sub_previous: Option<SubTickRecord>,
     last_keys: Option<(MoveInput, u32)>,
     keys: KeyBindings,
     gui: super::gui::GuiPlayback,
@@ -496,7 +502,8 @@ impl Client {
         let checkpoint = Checkpoint {
             time: tick_time,
             cursor: playback.cursor,
-            applied_ticks: playback.applied_ticks,
+            applied: playback.applied,
+            sub_previous: playback.sub_previous.clone(),
             last_keys: playback.last_keys,
             keys: playback.keys.clone(),
             gui: playback.gui.clone(),
@@ -527,15 +534,14 @@ impl Client {
         let Some(playback) = self.tw_play.playback.as_deref() else {
             return false;
         };
-        let target_ticks = playback.target_ticks(target);
-        let Some(index) = playback.rc.best_for(target_ticks) else {
+        let Some(index) = playback.rc.best_for(playback.target(target)) else {
             return false;
         };
         let checkpoint = &playback.rc.list[index];
         let worth_it = if backward {
             true
         } else {
-            checkpoint.applied_ticks > playback.applied_ticks
+            checkpoint.applied > playback.applied
                 && checkpoint.cursor > playback.cursor
                 && checkpoint.time >= playback.time.saturating_add(FORWARD_SKIP)
         };
@@ -567,7 +573,8 @@ impl Client {
         let restored = Restored {
             time: checkpoint.time,
             cursor: checkpoint.cursor,
-            applied_ticks: checkpoint.applied_ticks,
+            applied: checkpoint.applied,
+            sub_previous: checkpoint.sub_previous.clone(),
             last_keys: checkpoint.last_keys,
             keys: checkpoint.keys.clone(),
             gui: checkpoint.gui.clone(),
@@ -595,7 +602,8 @@ impl Client {
         self.unload_world();
         if let Some(playback) = self.tw_play.playback.as_deref_mut() {
             playback.cursor = restored.cursor;
-            playback.applied_ticks = restored.applied_ticks;
+            playback.applied = restored.applied;
+            playback.sub_previous = restored.sub_previous;
             // The world is at the checkpoint's tick; the seek moves `time` and the clock sample
             // to its target once it gets there.
             playback.time = restored.time;
@@ -911,7 +919,8 @@ mod tests {
         let restored = Restored {
             time: 0,
             cursor: 0,
-            applied_ticks: 0,
+            applied: TickPos::whole(0),
+            sub_previous: None,
             last_keys: None,
             keys: KeyBindings::default(),
             gui: super::super::gui::GuiPlayback::default(),
@@ -982,7 +991,8 @@ mod tests {
         let restored = Restored {
             time: 0,
             cursor: 0,
-            applied_ticks: 0,
+            applied: TickPos::whole(0),
+            sub_previous: None,
             last_keys: None,
             keys: KeyBindings::default(),
             gui: super::super::gui::GuiPlayback::default(),

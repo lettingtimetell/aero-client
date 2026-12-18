@@ -372,7 +372,8 @@ impl Client {
         let session = self.session.as_ref()?;
         if session.render_view_is_local() {
             let predictor = session.predictor()?;
-            let eye = self.interpolated_eye(&predictor.state, partial_ticks);
+            // The camera's own eye: at 60 Hz the player moves every sub-tick.
+            let eye = self.interpolated_eye(&predictor.state, self.tps_partial(partial_ticks));
             Some((eye, predictor.state.yaw, predictor.state.pitch))
         } else {
             let eye = session.render_view_eye_position(partial_ticks)?;

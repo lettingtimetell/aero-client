@@ -112,8 +112,12 @@ pub type ReplayTime = u64;
 /// The file extension of replays and clips.
 pub const EXTENSION: &str = "aeroreplay";
 
-/// The container version this build writes (and the newest it reads).
+/// The format version of a recording without 60 Hz play ([`ReplayMeta::format_version`]).
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The format version of a recording that holds the 60 TPS mode's sub-tick records: its file is
+/// container version 2, which older builds refuse to open rather than play without them.
+pub const FORMAT_VERSION_SUB_TICKS: u32 = 2;
 
 /// Which stream a record belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

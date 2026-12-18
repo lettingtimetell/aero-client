@@ -38,6 +38,7 @@ use mc_render::InputState;
 use mc_replay::mic::{MicCapture, MicEncoder};
 use mc_replay::{
     Finishing, Library, Marker, Record, ReplayMeta, ReplayTime, StreamId, Writer, WriterOptions,
+    FORMAT_VERSION_SUB_TICKS,
 };
 use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::widget::DrawList;
@@ -401,6 +402,8 @@ struct Recording {
     has_mic: bool,
     /// Wall-clock milliseconds when its visible part began: the time in its default title.
     title_unix_ms: u64,
+    /// It holds 60 Hz sub-tick records (its file is marked so).
+    sub_ticks: bool,
 }
 
 impl Recording {
@@ -445,6 +448,9 @@ struct Buffer {
     /// `started_unix_ms`, the same value a recording started at that reset has, so a clip reads
     /// the recording's clock (the world border's movement, chat stamps) as the recording does.
     started_unix_ms: u64,
+    /// It took 60 Hz sub-tick records since that reset: its clips, and a
+    /// recording started from it, are marked so.
+    sub_ticks: bool,
 }
 
 impl Buffer {
@@ -709,6 +715,29 @@ impl RecState {
         self.blocked = blocked;
     }
 
+    /// A 60 Hz sub-tick record is going into the sinks: a file holding one
+    /// says so in its header (a client without 60 Hz replays then turns it down by name instead
+    /// of playing it wrong), and so does a clip from the buffer holding one. One test per sink
+    /// once marked.
+    pub(crate) fn note_sub_ticks(&mut self) {
+        let Some(conn) = self.conn.as_deref_mut() else {
+            return;
+        };
+        if let Some(recording) = conn.recording.as_mut() {
+            if !recording.sub_ticks {
+                recording.sub_ticks = true;
+                recording.meta.format_version =
+                    recording.meta.format_version.max(FORMAT_VERSION_SUB_TICKS);
+                recording
+                    .writer
+                    .raise_format_version(FORMAT_VERSION_SUB_TICKS);
+            }
+        }
+        if let Some(buffer) = conn.buffer.as_mut() {
+            buffer.sub_ticks = true;
+        }
+    }
+
     /// Whether a recording to a file is running.
     pub(crate) fn recording(&self) -> bool {
         self.conn
@@ -882,6 +911,7 @@ impl RecState {
                         markers: Vec::new(),
                         has_mic: false,
                         title_unix_ms,
+                        sub_ticks: false,
                     });
                     self.generation += 1;
                 }
@@ -895,6 +925,7 @@ impl RecState {
             buffer.base = Some(now);
             buffer.sticky_len = conn.sticky.len();
             buffer.started_unix_ms = reset_unix_ms;
+            buffer.sub_ticks = false;
             self.generation += 1;
         }
         self.refresh_capturing();
@@ -952,6 +983,10 @@ impl RecState {
         let Some(buffer) = conn.buffer.as_mut() else {
             return;
         };
+        let sub_ticks = buffer.sub_ticks;
+        if sub_ticks {
+            meta.format_version = meta.format_version.max(FORMAT_VERSION_SUB_TICKS);
+        }
         let snapshot = buffer.writer.snapshot();
         match recording_writer(&path, &meta, Some((prefix, snapshot))) {
             Ok(writer) => {
@@ -969,6 +1004,7 @@ impl RecState {
                     markers: Vec::new(),
                     has_mic: false,
                     title_unix_ms,
+                    sub_ticks,
                 });
                 self.generation += 1;
                 self.notices.push(Notice {
@@ -1082,6 +1118,9 @@ impl RecState {
         // The clip starts from the state at its start (the world, the
         // entities, the player, the HUD), not from the world's whole history.
         meta.started_unix_ms = buffer.started_unix_ms;
+        if buffer.sub_ticks {
+            meta.format_version = meta.format_version.max(FORMAT_VERSION_SUB_TICKS);
+        }
         tracing::info!(file = %nw_ra::log_name(&path), mic_frames = mic.len(), "saving a clip");
         // The state is built from protocol 47 (1.8.9) packets; a session in another protocol
         // keeps the clips it had.
@@ -1340,6 +1379,7 @@ impl Client {
                     base: None,
                     sticky_len: 0,
                     started_unix_ms: 0,
+                    sub_ticks: false,
                 });
             }
             if let Some(recording) = conn.recording.as_mut() {

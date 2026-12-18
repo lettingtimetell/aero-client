@@ -341,6 +341,8 @@ pub struct GameOverScreen {
     /// A terminal action queued by the credits ticker. The driver drains this after releasing
     /// the mutable screen borrow, just as it drains other screen-owned action streams.
     pending_action: Option<Action>,
+    /// Quick Respawn: see [`GameOverScreen::with_respawn_at_once`]. `false` is vanilla.
+    respawn_at_once: bool,
 }
 
 impl GameOverScreen {
@@ -361,7 +363,31 @@ impl GameOverScreen {
             height: 0,
             win_game: None,
             pending_action: None,
+            respawn_at_once: false,
         }
+    }
+
+    /// Quick Respawn: the Respawn button works from the moment the screen is laid out, instead
+    /// of after vanilla's first second.
+    ///
+    /// Only Respawn. The button that can take the player off the server keeps vanilla's wait:
+    /// Title screen wakes at tick 20 and still opens its own delayed confirmation, and
+    /// hardcore's single Leave server button wakes at tick 20 as in vanilla. `false` is vanilla.
+    #[must_use]
+    pub fn with_respawn_at_once(mut self, on: bool) -> Self {
+        self.respawn_at_once = on;
+        self
+    }
+
+    /// Whether the Respawn button can be clicked now. Hardcore has none.
+    #[must_use]
+    pub fn respawn_enabled(&self) -> bool {
+        self.win_game.is_none()
+            && self.quit_confirmation.is_none()
+            && self
+                .buttons
+                .iter()
+                .any(|button| button.id == ids::RESPAWN && button.enabled)
     }
 
     /// Construct the multiplayer End-poem screen. java: `new GuiWinGame()` from
@@ -479,7 +505,20 @@ impl GameOverScreen {
         for button in &mut self.buttons {
             button.enabled = false;
         }
+        self.wake_respawn_at_once();
         self.laid_out = true;
+    }
+
+    /// Quick Respawn's one change to the layout: Respawn alone is clickable at once.
+    fn wake_respawn_at_once(&mut self) {
+        if !self.respawn_at_once {
+            return;
+        }
+        for button in &mut self.buttons {
+            if button.id == ids::RESPAWN {
+                button.enabled = true;
+            }
+        }
     }
 
     /// Whether [`GameOverScreen::init`] has run.
@@ -529,6 +568,7 @@ impl GameOverScreen {
         for button in &mut self.buttons {
             button.enabled = false;
         }
+        self.wake_respawn_at_once();
     }
 
     /// One client tick. java: `updateScreen`
@@ -755,6 +795,96 @@ mod tests {
         assert!(s.buttons_enabled());
         assert_eq!(s.timer(), ENABLE_BUTTONS_TICK);
         assert_eq!(s.mouse_clicked(x, y, 0), Action::Respawn);
+    }
+
+    fn quick(hardcore: bool) -> GameOverScreen {
+        let mut s = GameOverScreen::new(hardcore, 0).with_respawn_at_once(true);
+        s.init(&ctx(), &lang());
+        s
+    }
+
+    fn point(s: &GameOverScreen, id: i32) -> (i32, i32) {
+        let b = s.buttons.iter().find(|b| b.id == id).expect("button");
+        (b.rect.x + 1, b.rect.y + 1)
+    }
+
+    /// Quick Respawn: Respawn takes the very first click; Title screen keeps vanilla's twenty
+    /// ticks and then still asks first, behind its own twenty-tick wait.
+    #[test]
+    fn quick_respawn_wakes_respawn_alone_at_once() {
+        let mut s = quick(false);
+        assert!(s.respawn_enabled());
+        assert!(!s.buttons_enabled(), "Title screen still waits");
+        let respawn = point(&s, ids::RESPAWN);
+        let title = point(&s, ids::TITLE);
+        assert_eq!(s.mouse_clicked(respawn.0, respawn.1, 0), Action::Respawn);
+        for tick in 0..ENABLE_BUTTONS_TICK {
+            assert_eq!(
+                s.mouse_clicked(title.0, title.1, 0),
+                Action::None,
+                "tick {tick}"
+            );
+            assert!(s.quit_confirmation.is_none(), "tick {tick}");
+            assert_eq!(s.mouse_clicked(respawn.0, respawn.1, 0), Action::Respawn);
+            s.tick();
+        }
+        assert!(s.buttons_enabled());
+        assert_eq!(s.mouse_clicked(title.0, title.1, 0), Action::None);
+        assert!(s.quit_confirmation.is_some(), "Title screen asks first");
+        assert!(!s.respawn_enabled(), "the question is up, not the buttons");
+        let yes = (854 / 2 - 154, 480 / 6 + 97);
+        assert_eq!(s.mouse_clicked(yes.0, yes.1, 0), Action::None);
+    }
+
+    /// Off (the default) is vanilla: no button takes a click before tick 20.
+    #[test]
+    fn without_quick_respawn_respawn_waits_like_vanilla() {
+        let mut s = GameOverScreen::new(false, 0).with_respawn_at_once(false);
+        s.init(&ctx(), &lang());
+        assert!(!s.respawn_enabled());
+        let respawn = point(&s, ids::RESPAWN);
+        assert_eq!(s.mouse_clicked(respawn.0, respawn.1, 0), Action::None);
+        assert!(!screen(false).respawn_enabled(), "off by default");
+    }
+
+    /// Hardcore's only button leaves the server, so it keeps vanilla's wait.
+    #[test]
+    fn quick_respawn_leaves_hardcores_leave_server_button_waiting() {
+        let mut s = quick(true);
+        assert!(!s.respawn_enabled());
+        let leave = point(&s, ids::TITLE);
+        for _ in 0..ENABLE_BUTTONS_TICK {
+            assert_eq!(s.mouse_clicked(leave.0, leave.1, 0), Action::None);
+            s.tick();
+        }
+        assert_eq!(s.mouse_clicked(leave.0, leave.1, 0), Action::Disconnect);
+    }
+
+    /// Escape from the question brings a fresh death screen back; Respawn works at once there
+    /// too, Title screen waits again. A resize lays the buttons out again the same way.
+    #[test]
+    fn quick_respawn_survives_the_question_and_a_resize() {
+        let mut s = quick(false);
+        for _ in 0..ENABLE_BUTTONS_TICK {
+            s.tick();
+        }
+        let title = point(&s, ids::TITLE);
+        assert_eq!(s.mouse_clicked(title.0, title.1, 0), Action::None);
+        assert_eq!(
+            s.key_typed(None, crate::widget::keys::ESCAPE, Modifiers::NONE),
+            ScreenAction::None
+        );
+        assert!(s.quit_confirmation.is_none());
+        assert!(s.respawn_enabled());
+        assert!(!s.buttons_enabled());
+
+        s.init(
+            &ScreenCtx::new(ScaledResolution::new(1920, 1080, 1, false), 0.0),
+            &lang(),
+        );
+        assert!(s.respawn_enabled());
+        let respawn = point(&s, ids::RESPAWN);
+        assert_eq!(s.mouse_clicked(respawn.0, respawn.1, 0), Action::Respawn);
     }
 
     #[test]

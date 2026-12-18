@@ -47,6 +47,18 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   recordings of it
 - A mod menu on Right Shift (rebindable) with search, profiles and pins: PvP and HUD mods (FPS,
   keystrokes, zoom, crosshair, hitboxes, nametags, markers and more)
+- 60 TPS PvP Mode (mod menu, PvP > Feel; on by default): on a server that offers it, the players
+  of a fight can play in a 60 TPS group, where their movement, clicks, swings and item use run 60
+  times a second instead of 20 and they see each other move 60 times a second; the rest of the
+  world stays at 20 ticks a second. Movement and knockback were measured against the original
+  game: what has to match comes out within 1%. On other servers nothing changes, in 1.7.10 mode
+  the game always runs at 20 ticks a second, F3 shows the mode, and replays record a 60 TPS fight
+  at 60 ticks a second
+- Four small fixes, on by default, each with its own switch in the mod menu: Slim Arm Fix (slim
+  arms hang from the shoulder like classic arms, and a held item sits in the middle of the hand),
+  Quick Respawn (Respawn works the moment you die), XP Orb Fix (XP orbs fly to the middle of the
+  body instead of into the face; only what you see changes) and Safe Chat Links (pointing at a
+  link or command in chat shows what a click does)
 - Bed Wars mods, off until you switch them on: Build Height shows how many blocks you can still
   stack before the map's build limit and draws the top layer you can build on darker (the limits
   of 183 maps are built in; Custom height covers other maps and servers), and Bed Wars Resources
@@ -78,6 +90,11 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - On Hypixel only, while Build Height or Bed Wars Resources needs to know the game and map:
   answers Hypixel's Mod API greeting (`hypixel:hello`) with one `hypixel:register` message
   asking for the player's location; never on other servers, in 1.7.10 mode or in replays
+- On a server that announces the `AERO|TPS` channel (one that offers 60 TPS PvP Mode): registers
+  the channel and answers with the version of the mode it speaks and whether the switch is on
+  (also when it is off); in a 60 TPS group it confirms each switch between 20 and 60 ticks a
+  second and once a second says how many movement packets it has sent. A server that doesn't
+  announce the channel gets none of it, and nothing is sent in 1.7.10 mode or in replays
 - An update check against this repository's releases for the downloaded client (installed or
   portable), each time it starts and whenever the player clicks Check now; with a signing key
   compiled in, it downloads, verifies and installs signed updates
@@ -90,7 +107,9 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   switched off: a lower frame rate in the background, Borderless Fullscreen, Modern Keybinds (it
   changes how your input is read), Aim Delay Fix (in 1.8.9 mode, clicks and the block outline go
   where the crosshair points; vanilla aims them where you looked on the last game tick, a tick
-  behind a fast turn), Centered Inventory (the inventory stays centred when potion
+  behind a fast turn), 60 TPS PvP Mode (it changes nothing on servers that don't offer it), the
+  four fixes above (Slim Arm Fix, Quick Respawn, XP Orb Fix, Safe Chat Links), Centered Inventory
+  (the inventory stays centred when potion
   effects are listed beside it), Item Renderer (the held item's sealed edges and resource packs'
   custom item textures), 1.7 Animations (1.7's block-hit, held item
   positions and poses; its "Using items stops mining" lets go of attack for you when you block,
@@ -99,7 +118,8 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   and three chat settings (chat kept between servers, a 1,000-line history, shadows under chat
   symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where vanilla
   starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
-  1.7 Animations included. Nine differences have no switch: the client brand above; chat you
+  1.7 Animations included. Ten differences have no switch: the client brand above; the answer to
+  a server that offers 60 TPS PvP Mode (above), sent with the mode switched off too; chat you
   type can be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10
   disconnects you for a longer message); the Aero title screen; the F5 camera passes through
   cobwebs; the GUI scale follows your monitor's height, so that a setting looks as it does at
@@ -185,7 +205,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-render` | wgpu renderer: window shell, terrain mesher, entities, particles, sky, post effects |
 | `mc-ui` | Font rendering, widgets, screens and container UIs |
 | `mc-world` | Client world: chunk storage, block access, lighting, entity arena |
-| `mc-physics` | Player physics, collision and client-side prediction |
+| `mc-physics` | Player physics, collision and client-side prediction, at 20 or 60 ticks a second |
 | `mc-protocol` | Protocol 47 (1.8.9) and protocol 5 (1.7.10) packets, codec, encryption and compression |
 | `mc-version` | The Minecraft version a connection plays: 1.8.9 (the default) or 1.7.10 |
 | `mc-zlib` | Deflate that writes the same bytes as Java's `Deflater` (zlib, built from source) |

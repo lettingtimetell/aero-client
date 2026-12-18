@@ -56,11 +56,13 @@
 pub mod attribute;
 pub mod collision;
 pub mod entity_collision;
+pub mod fast60;
 pub mod fluid;
 pub mod movement;
 pub mod opaque;
 pub mod player;
 pub mod prediction;
+pub mod rate;
 pub mod scene;
 pub mod state;
 pub mod v5;
@@ -80,6 +82,8 @@ pub use movement::{
 pub use opaque::{is_entity_inside_opaque_block, physics_state_inside_opaque_block};
 pub use player::{tick_player, tick_player_with_entities};
 pub use prediction::{PositionCorrection, Predictor};
+pub use fast60::Landing;
+pub use rate::TickRate;
 pub use state::{MoveInput, PhysicsState, StepSound, WaterEntry};
 
 use thiserror::Error;

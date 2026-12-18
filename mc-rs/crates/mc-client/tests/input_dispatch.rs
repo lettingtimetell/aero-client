@@ -726,6 +726,10 @@ fn window_zero_fills_both_the_hotbar_and_the_inventory_screen() {
 #[test]
 fn zero_health_raises_the_death_screen_and_respawn_asks_the_server_to_revive() {
     let Some(mut rig) = rig() else { return };
+    // Vanilla's first second; Quick Respawn (on by default) is checked below.
+    rig.client
+        .mod_settings_mut()
+        .set_enabled(mc_mods::mods::quick_respawn::DESCRIPTOR.id, false);
 
     rig.client
         .session_mut()
@@ -769,6 +773,47 @@ fn zero_health_raises_the_death_screen_and_respawn_asks_the_server_to_revive() {
             .any(|s| s.action == c2s::ClientStatusAction::PerformRespawn),
         "without C16PacketClientStatus(PERFORM_RESPAWN) the server keeps the player dead \
          forever, which is worse than showing no screen at all: {:?}",
+        status.iter().map(|s| s.action).collect::<Vec<_>>()
+    );
+}
+
+/// Quick Respawn (on by default): the death screen's Respawn button takes the first click at
+/// once. The death screen that comes back while the server answers keeps vanilla's wait, so a
+/// second quick click sends nothing more.
+#[test]
+fn quick_respawn_sends_the_first_click_at_once_and_only_once() {
+    let Some(mut rig) = rig() else { return };
+
+    rig.client
+        .session_mut()
+        .expect("session")
+        .state_mut()
+        .local
+        .health = 0.0;
+    rig.pump();
+    assert_eq!(rig.client.ui.name(), "game_over");
+
+    let resolution = rig.client.resolution(WIDTH, HEIGHT);
+    let respawn = (
+        resolution.scaled_width() / 2,
+        resolution.scaled_height() / 4 + 72 + 10,
+    );
+    rig.click(respawn.0, respawn.1);
+    rig.click(respawn.0, respawn.1);
+    assert_eq!(rig.client.ui.name(), "game_over", "still dead until S07");
+    for _ in 0..5 {
+        rig.pump();
+    }
+    let seen = rig.finish();
+    let status: Vec<c2s::ClientStatus> = all_of(&seen);
+    let respawns = status
+        .iter()
+        .filter(|s| s.action == c2s::ClientStatusAction::PerformRespawn)
+        .count();
+    assert_eq!(
+        respawns,
+        1,
+        "{:?}",
         status.iter().map(|s| s.action).collect::<Vec<_>>()
     );
 }

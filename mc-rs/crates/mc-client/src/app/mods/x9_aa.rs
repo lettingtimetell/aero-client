@@ -425,14 +425,22 @@ impl Client {
         };
         // X6's first-person spectating view: that entity is not drawn.
         let hidden = super::x6_entities::first_person_view_entity(session, self.third_person_view);
+        // The 60 TPS mode: a fast entity's `render_position(0.0)` to `(1.0)` is one sub-tick's
+        // move, and the player's own samples are one sub-tick apart, three per tick.
+        let sub_ticks_per_second = ticks_per_second * f64::from(mc_render::frame::FAST_SUB_TICKS);
         for (id, tracked) in state.entities.iter() {
             if hidden == Some(id) {
                 continue;
             }
             let now = tracked.render_position(world, partial_ticks);
+            let steps_per_second = if tracked.tps_fast {
+                sub_ticks_per_second
+            } else {
+                ticks_per_second
+            };
             let velocity = (tracked.render_position(world, 1.0)
                 - tracked.render_position(world, 0.0))
-                * ticks_per_second;
+                * steps_per_second;
             push(id, now, velocity, tracked.dimensions());
         }
         if self.third_person_view != 0 && session.render_view_is_local() {
@@ -442,11 +450,16 @@ impl Client {
                     .filter(|_| self.camera_prev_corrections == predictor.corrections);
                 let pos = predictor.state.pos;
                 let start = prev.unwrap_or(pos);
-                let feet = start + (pos - start) * f64::from(partial_ticks);
+                let feet = start + (pos - start) * f64::from(self.tps_partial(partial_ticks));
+                let steps_per_second = if self.tps_rate().is_fast() {
+                    sub_ticks_per_second
+                } else {
+                    ticks_per_second
+                };
                 push(
                     LOCAL_PLAYER_KEY,
                     feet,
-                    (pos - start) * ticks_per_second,
+                    (pos - start) * steps_per_second,
                     PLAYER_SIZE,
                 );
             }

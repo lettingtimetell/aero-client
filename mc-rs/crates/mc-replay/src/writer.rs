@@ -22,7 +22,7 @@
 //! [`Writer::tick`] appends the states it returns.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -159,6 +159,8 @@ enum Job {
     /// A clip that starts from a state (`crate::snapshot`).
     StateClip(StateClipJob, mpsc::Sender<Result<Finished, String>>),
     Clear,
+    /// The file holds records of this format version ([`Writer::raise_format_version`]).
+    FormatVersion(u32),
     Finish(Option<ReplayMeta>, mpsc::Sender<Result<Finished, String>>),
     /// Tests only: run this on the worker thread (to make the worker panic).
     #[cfg(test)]
@@ -743,6 +745,14 @@ impl Writer {
         }
     }
 
+    /// The file holds records that only a reader of format `version`
+    /// plays right (see [`crate::FORMAT_VERSION_SUB_TICKS`]). Its header says so from now on:
+    /// the version is marked in place, so a recording that never gets its footer says so too.
+    /// Nothing for a memory writer: a clip takes its version from the metadata it is saved with.
+    pub fn raise_format_version(&mut self, version: u32) {
+        let _ = self.tx.send(Job::FormatVersion(version));
+    }
+
     /// Memory writer: drop everything held (a disconnect).
     pub fn clear(&mut self) {
         self.block.raw.clear();
@@ -852,6 +862,26 @@ impl FileSink {
         self.file
             .as_mut()
             .ok_or_else(|| ReplayError::Io(std::io::Error::other("the replay file is not open")))
+    }
+
+    /// Raise the metadata's format version, and the container version in the header written
+    /// already when that changes it.
+    fn raise_format_version(&mut self, version: u32) -> Result<(), ReplayError> {
+        if version <= self.meta.format_version {
+            return Ok(());
+        }
+        let before = format::container_version(&self.meta);
+        self.meta.format_version = version;
+        let after = format::container_version(&self.meta);
+        if after == before || self.file.is_none() {
+            return Ok(());
+        }
+        let end = self.offset;
+        let handle = self.file()?;
+        handle.seek(SeekFrom::Start(format::HEADER_VERSION_AT))?;
+        handle.write_all(&after.to_le_bytes())?;
+        handle.seek(SeekFrom::Start(end))?;
+        Ok(())
     }
 }
 
@@ -1008,6 +1038,13 @@ fn worker(
                     shared.stored_bytes.store(0, Ordering::Relaxed);
                     shared.overflowed.store(false, Ordering::Relaxed);
                     shared.ready.store(false, Ordering::Relaxed);
+                }
+            }
+            Job::FormatVersion(version) => {
+                if let Sink::File(file) = &mut sink {
+                    if let Err(error) = file.raise_format_version(version) {
+                        shared.fail(error.to_string());
+                    }
                 }
             }
             Job::Finish(meta, reply) => {
@@ -1530,8 +1567,7 @@ pub(crate) fn rewrite_footer(
 ) -> Result<(), ReplayError> {
     let mut file = OpenOptions::new().write(true).open(path)?;
     file.set_len(blocks_end)?;
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(blocks_end))?;
+    file.seek(SeekFrom::Start(blocks_end))?;
     file.write_all(&format::encode_footer(entries, meta, blocks_end))?;
     file.sync_all()?;
     Ok(())

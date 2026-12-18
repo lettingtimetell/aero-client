@@ -30,12 +30,16 @@ run from the repository root unless a step says `cd mc-rs`.
   and the same picture. Check a change against what the 1.8.9 client really does (its classes and
   methods may be named in comments and tests, for example `java: RenderGuardian.doRender`), not
   against a comment in this code. The parity tests (`mc-parity`, the `*_java_parity` and
-  `*_oracle` tests) encode this; extend them when you change behaviour. Two differences in what
+  `*_oracle` tests) encode this; extend them when you change behaviour. Three differences in what
   the client sends are deliberate. The client brand: after joining a server the client always
-  sends `Aero` in the `MC|Brand` message where vanilla sends `vanilla`. And typed chat (the chat
+  sends `Aero` in the `MC|Brand` message where vanilla sends `vanilla`. Typed chat (the chat
   box, the sleep screen's, macros) is sent up to 256
   characters, always, where vanilla cuts at 100; a server's `run_command` click keeps vanilla's
-  100. Four differences in what it shows are deliberate too: the Aero title screen, an F5 camera
+  100. And a server that announces the `AERO|TPS` channel (60 TPS PvP Mode) gets the channel's
+  `REGISTER` and a `HELLO` even with the mode switched off, saying that the client stays at 20
+  ticks a second; a server that doesn't announce it gets nothing, and in 1.7.10 mode and in
+  replays nothing is sent. Four differences in what it shows are deliberate too: the Aero title
+  screen, an F5 camera
   that passes through cobwebs, a GUI scale that follows the monitor's height, and an Options
   screen without Snooper Settings (the client sends no usage data). In 1.7.10 mode
   the same rule goes for vanilla 1.7.10's packets and game logic (cited as `java17:`), and code
@@ -544,6 +548,7 @@ Add `push` and `pull_request` to its `on:` block once a run is green.
 | `MC_NO_AUDIO` | `1` mutes the client (set for everything cargo runs by `mc-rs\.cargo\config.toml`) |
 | `MC_PIPELINED_SUBMIT` | `1` encodes, submits and presents frames on a second thread (the launcher's default); `0` for the serial loop |
 | `MC_BACKGROUND_WINDOW` | `1` opens the window without focus and ignores input (benchmarks and smoke tests) |
+| `MC_BACKGROUND_INPUT` | with `MC_BACKGROUND_WINDOW=1`: `1` lets the background window take the keyboard, mouse button, wheel and pointer events posted to it (automated end-to-end runs); it still never takes focus or moves the cursor, and ignores raw mouse motion |
 | `MC_FRAME_TRACE` | path of a per-frame timing CSV to write |
 | `MC_DX12_SHADER_CACHE` | `0` keeps no compiled DirectX 12 shaders on disk; by default they go to `<game folder>\cache\dx12-shaders` (at most 64 MiB), so only the first start on DirectX 12 compiles them (`mc-rs/vendor/wgpu-hal/AERO-PATCH.md`) |
 | `AERO_MSA_CLIENT_ID` | at build time: the Azure application ID compiled in for the client's own Microsoft sign-in (section 10) |

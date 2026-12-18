@@ -250,6 +250,33 @@ pub struct FirstPersonRenderState {
     pub item_use_count: i32,
     /// `ItemStack.getMaxItemUseDuration()` for the item in use.
     pub max_item_use_duration: i32,
+    /// The local player's simulation rate. In the 60 TPS mode each update is one sub-tick and
+    /// `item_use_count` counts sub-ticks (see [`Self::set_tick_rate`]).
+    pub tick_rate: mc_physics::TickRate,
+    /// The equip animation on vanilla's tick cadence while updates come every sub-tick.
+    pub equip_ticks: EquipTicks,
+}
+
+/// Vanilla's equip progress on its own tick cadence, for the 60 TPS mode
+/// (see [`FirstPersonRenderState::update_equipped_item_matching`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EquipTicks {
+    /// `prevEquippedProgress` at the last tick update.
+    pub prev: f32,
+    /// `equippedProgress` at the last tick update, or `0` after a reset since.
+    pub current: f32,
+    /// Sub-ticks taken since the last tick update; `0` runs one on the next sub-tick.
+    pub step: i32,
+}
+
+impl EquipTicks {
+    /// `resetEquippedProgress` on the tick path: the progress drops to zero and the next
+    /// sub-tick runs vanilla's update from there, as vanilla's update follows its reset in the
+    /// same tick.
+    pub fn reset(&mut self) {
+        self.current = 0.0;
+        self.step = 0;
+    }
 }
 
 impl Default for FirstPersonRenderState {
@@ -267,6 +294,8 @@ impl Default for FirstPersonRenderState {
             use_action: FirstPersonUseAction::Idle,
             item_use_count: 0,
             max_item_use_duration: 32,
+            tick_rate: mc_physics::TickRate::Vanilla,
+            equip_ticks: EquipTicks::default(),
         }
     }
 }
@@ -293,12 +322,23 @@ impl FirstPersonRenderState {
     /// `matches` is `itemToRender.getIsItemStackEqual(current)` with both-null counting as equal.
     /// Java latches an `ItemStack` *object* and compares it by value, so a stack mutated in place
     /// keeps matching, and an equal-valued replacement matches without being latched.
+    ///
+    /// In the 60 TPS mode this is called every sub-tick. The equip move is a clamped `±0.4` a
+    /// tick with the swap below `0.1`, so a third of it per sub-tick would cross the threshold
+    /// early and finish a switch in 233 ms instead of 300. Instead vanilla's update runs on its
+    /// own cadence of three sub-ticks, and each sub-tick exposes the next third of that tick's
+    /// segment: drawn with the sub-tick partial, the hand follows vanilla's interpolated path
+    /// exactly. While the hand is at rest the cadence restarts every sub-tick, so a change
+    /// starts moving on the sub-tick it is seen.
     pub fn update_equipped_item_matching(
         &mut self,
         matches: bool,
         current: Option<u64>,
         current_slot: i32,
     ) -> bool {
+        if self.tick_rate.is_fast() {
+            return self.update_equipped_item_sub_tick(matches, current, current_slot);
+        }
         self.prev_equipped_progress = self.equipped_progress;
         let different = !matches;
         let target = if different { 0.0 } else { 1.0 };
@@ -313,14 +353,100 @@ impl FirstPersonRenderState {
         old != self.item_to_render
     }
 
+    /// One sub-tick of [`Self::update_equipped_item_matching`] in the 60 TPS mode.
+    fn update_equipped_item_sub_tick(
+        &mut self,
+        matches: bool,
+        current: Option<u64>,
+        current_slot: i32,
+    ) -> bool {
+        let steps = self.tick_rate.sub_ticks() as i32;
+        let path = &mut self.equip_ticks;
+        if path.prev == path.current {
+            // At rest the cadence carries nothing: a change starts its tick now.
+            path.step = 0;
+        }
+        let old = self.item_to_render;
+        if path.step == 0 {
+            // Vanilla's update, on the tick path.
+            path.prev = path.current;
+            let target = if matches { 1.0 } else { 0.0 };
+            path.current +=
+                (target - path.current).clamp(-FIRST_PERSON_EQUIP_DELTA, FIRST_PERSON_EQUIP_DELTA);
+            if path.current < FIRST_PERSON_EQUIP_SWAP_THRESHOLD {
+                self.item_to_render = current;
+                self.equipped_item_slot = current_slot;
+            }
+        }
+        let point = |k: i32| {
+            if k >= steps {
+                path.current
+            } else {
+                path.prev + (path.current - path.prev) * (k as f32 / steps as f32)
+            }
+        };
+        self.prev_equipped_progress = point(path.step);
+        self.equipped_progress = point(path.step + 1);
+        path.step = (path.step + 1) % steps;
+        old != self.item_to_render
+    }
+
+    /// Switches the simulation rate the updates come at. Entering the 60 TPS mode the tick
+    /// path starts from the current progress; leaving it, vanilla's update carries on from the
+    /// progress drawn last. The same rate changes nothing.
+    pub fn set_tick_rate(&mut self, rate: mc_physics::TickRate) {
+        if rate == self.tick_rate {
+            return;
+        }
+        if rate.is_fast() {
+            self.equip_ticks = EquipTicks {
+                prev: self.prev_equipped_progress,
+                current: self.equipped_progress,
+                step: 0,
+            };
+        }
+        self.tick_rate = rate;
+    }
+
     /// Java's `resetEquippedProgress` entry point.
     pub fn reset_equipped_progress(&mut self) {
         self.equipped_progress = 0.0;
+        if self.tick_rate.is_fast() {
+            self.equip_ticks.reset();
+        }
     }
 
     /// Java's byte-identical `resetEquippedProgress2` entry point.
     pub fn reset_equipped_progress2(&mut self) {
         self.equipped_progress = 0.0;
+        if self.tick_rate.is_fast() {
+            self.equip_ticks.reset();
+        }
+    }
+
+    /// `(item_use_count, partial_ticks)` as world ticks, for the item-use transforms.
+    ///
+    /// Java's transforms read the use time left as `count - partial + 1` ticks. At the vanilla
+    /// rate that is the pair given. In the 60 TPS mode `item_use_count` counts sub-ticks and
+    /// `partial` is a sub-tick's, so the time left is `(count - partial + 1) / 3` ticks; this
+    /// returns the whole count and the partial in `[0, 1)` that give exactly that, and every
+    /// transform keeps its own arithmetic. On every third sub-tick it is vanilla's pair.
+    #[must_use]
+    pub fn item_use_ticks(&self, partial: f32) -> (i32, f32) {
+        if !self.tick_rate.is_fast() {
+            return (self.item_use_count, partial);
+        }
+        let steps = self.tick_rate.sub_ticks() as i32;
+        // count + 1 - steps = steps * m + s with 0 <= s < steps, so
+        // (count - partial + 1) / steps = m + 1 + (s - partial) / steps.
+        let shifted = self.item_use_count.saturating_add(1 - steps);
+        let m = shifted.div_euclid(steps);
+        let s = shifted.rem_euclid(steps);
+        if s == 0 {
+            (m, partial / steps as f32)
+        } else {
+            (m + 1, ((steps - s) as f32 + partial) / steps as f32)
+        }
     }
 
     /// Interpolate equip progress for a render frame, returning Java's `f = 1 - progress`.
@@ -3010,6 +3136,13 @@ impl FirstPersonPhase {
     fn rebuild_vertices(&mut self, pitch: f32, system_time_ms: u64) {
         let equip = self.render_state.equip_amount(self.partial_ticks);
         let swing = self.render_state.swing_amount(self.partial_ticks);
+        // The item-use transforms count world ticks. In the 60 TPS mode the state counts
+        // sub-ticks; at the vanilla rate this is the state's own pair.
+        let (use_count, use_partial) = self.render_state.item_use_ticks(self.partial_ticks);
+        let use_state = FirstPersonRenderState {
+            item_use_count: use_count,
+            ..self.render_state
+        };
 
         // Java's RenderPlayer.renderRightArm/renderLeftArm resets the shared ModelPlayer with
         // setRotationAngles(0, 0, 0, 0, 0, 0.0625, entity) before replaying either arm. In
@@ -3085,9 +3218,9 @@ impl FirstPersonPhase {
                 equip,
                 swing,
                 self.render_state.use_action,
-                self.render_state.item_use_count,
+                use_count,
                 self.render_state.max_item_use_duration,
-                self.partial_ticks,
+                use_partial,
             );
             let model_transform =
                 pose * first_person_builtin_item_transform(&model.transforms.first_person);
@@ -3129,9 +3262,9 @@ impl FirstPersonPhase {
                 equip,
                 swing,
                 self.render_state.use_action,
-                self.render_state.item_use_count,
+                use_count,
                 self.render_state.max_item_use_duration,
-                self.partial_ticks,
+                use_partial,
             );
             // "1.7 Animations". `None` hands `pose` back untouched (vanilla).
             let pose = old_animations::held_item_pose(
@@ -3139,8 +3272,8 @@ impl FirstPersonPhase {
                 pose,
                 equip,
                 swing,
-                &self.render_state,
-                self.partial_ticks,
+                &use_state,
+                use_partial,
                 self.item_gui_3d,
             );
             // Java's ItemRenderer wrapper or RenderItem preTransform supplies the outer scale
@@ -5468,6 +5601,114 @@ mod tests {
         assert!(state.equipped_progress < FIRST_PERSON_EQUIP_SWAP_THRESHOLD);
         assert_eq!(state.item_to_render, Some(2));
         assert_eq!(state.equipped_item_slot, 4);
+    }
+
+    /// A hotbar switch in the 60 TPS mode, updated every sub-tick, draws vanilla's equip path:
+    /// at sub-tick `3t + k` with partial `p` the hand is where vanilla's is after tick `t` at
+    /// partial `(k + p) / 3`, and the model swaps on the same tick (the third update).
+    #[test]
+    fn fast60_equip_follows_vanillas_path_every_sub_tick() {
+        // Settle with item 1 raised, then switch to item 2 at tick 0 / sub-tick 0.
+        let settle = |state: &mut FirstPersonRenderState, updates| {
+            for _ in 0..updates {
+                state.update_equipped_item(Some(1), 0);
+            }
+        };
+        let mut vanilla = FirstPersonRenderState::default();
+        settle(&mut vanilla, 6);
+        let mut fast = FirstPersonRenderState::default();
+        fast.set_tick_rate(mc_physics::TickRate::Fast60);
+        settle(&mut fast, 18);
+        assert_eq!(
+            (vanilla.equipped_progress, fast.equipped_progress),
+            (1.0, 1.0)
+        );
+
+        let mut vanilla_swap = None;
+        let mut fast_swap = None;
+        for tick in 0..8 {
+            if vanilla.update_equipped_item(Some(2), 1) {
+                vanilla_swap = Some(tick);
+            }
+            for k in 0..3 {
+                if fast.update_equipped_item(Some(2), 1) {
+                    fast_swap = Some(3 * tick + k);
+                }
+                for p in [0.0f32, 0.25, 0.5, 0.999] {
+                    let want = vanilla.equip_amount((k as f32 + p) / 3.0);
+                    let got = fast.equip_amount(p);
+                    assert!(
+                        (want - got).abs() < 1.0e-6,
+                        "tick {tick} sub-tick {k} partial {p}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+        assert_eq!(vanilla_swap, Some(2));
+        assert_eq!(fast_swap, Some(6));
+        assert_eq!(fast.item_to_render, Some(2));
+        assert_eq!(fast.equipped_progress, 1.0);
+    }
+
+    /// A reset on any sub-tick snaps the hand down and raises it over vanilla's three ticks.
+    #[test]
+    fn fast60_equip_reset_snaps_down_and_rises_over_three_ticks() {
+        let mut state = FirstPersonRenderState::default();
+        state.set_tick_rate(mc_physics::TickRate::Fast60);
+        for _ in 0..20 {
+            state.update_equipped_item(Some(1), 0);
+        }
+        state.reset_equipped_progress2();
+        let mut progress = Vec::new();
+        for _ in 0..10 {
+            state.update_equipped_item(Some(1), 0);
+            progress.push(state.equipped_progress);
+        }
+        let want = [
+            0.4 / 3.0,
+            0.8 / 3.0,
+            0.4,
+            0.4 + 0.4 / 3.0,
+            0.4 + 0.8 / 3.0,
+            0.8,
+            0.8 + 0.2 / 3.0,
+            0.8 + 0.4 / 3.0,
+            1.0,
+            1.0,
+        ];
+        for (got, want) in progress.iter().zip(want) {
+            assert!((got - want).abs() < 1.0e-6, "{progress:?}");
+        }
+    }
+
+    /// The use count in sub-ticks maps to the tick pair with the same time left, and on every
+    /// third sub-tick to vanilla's pair; at the vanilla rate the pair is untouched.
+    #[test]
+    fn fast60_item_use_ticks_keep_the_time_left() {
+        let vanilla = FirstPersonRenderState {
+            item_use_count: 17,
+            ..FirstPersonRenderState::default()
+        };
+        assert_eq!(vanilla.item_use_ticks(0.4), (17, 0.4));
+        let mut fast = FirstPersonRenderState::default();
+        fast.set_tick_rate(mc_physics::TickRate::Fast60);
+        for count in -10..300 {
+            fast.item_use_count = count;
+            for partial in [0.0f32, 0.3, 0.75, 0.999] {
+                let (ticks, tick_partial) = fast.item_use_ticks(partial);
+                assert!((0.0..1.0).contains(&tick_partial), "{count} {partial}");
+                let left = ticks as f32 - tick_partial + 1.0;
+                let want = (count as f32 - partial + 1.0) / 3.0;
+                assert!((left - want).abs() < 1.0e-4, "{count} {partial}");
+                if (count - 2) % 3 == 0 {
+                    assert_eq!(
+                        (ticks, tick_partial),
+                        ((count - 2) / 3, partial / 3.0),
+                        "{count} {partial}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
