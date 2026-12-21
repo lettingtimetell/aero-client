@@ -15,8 +15,8 @@
 //! | Socket | `IP_TOS` 24 and `TCP_NODELAY` false (Nagle's algorithm on), each set in a `try` that ignores a refusal (`NetworkManager.provideLanClient`, `:239-262`) | `IP_TOS` 24, then `TCP_NODELAY` true (Nagle's algorithm off), each refusal ignored, through tokio's `TcpSocket`. Nagle off is a deliberate change from vanilla 1.7.10, the same as 1.8.9 mode (see `configure_socket`) |
 //! | Read timeout | `ReadTimeoutHandler(20)` (`:262`) | [`READ_TIMEOUT_V5`] |
 //! | Compression | none: no codec exists, login `0x03` and play `0x46` are unknown ids | never enabled |
-//! | Handled on the network thread | only `hasPriority()` packets: `S00 KeepAlive` and `S40 Disconnect` (`channelRead0`, `:103-116`) | the same; nothing else bypasses the queue |
-//! | Everything else | queued, drained by the tick at most 1001 at a time (`processReceivedPackets`, `:188-215`) | [`ToGame::PacketV5`] (the session queues it for its tick) |
+//! | Handled on the network thread | only `hasPriority()` packets: `S00 KeepAlive` and `S40 Disconnect` (`channelRead0`, `:103-116`) | the same, plus HitFix's plugin messages (`HitFixDisable`, `HitFixEnable`, `HitFixcheck`; see [`crate::net::hitfix`]), which still go to the game after; nothing else bypasses the queue |
+//! | Everything else | queued, drained by the tick at most 1001 at a time (`processReceivedPackets`, `:188-215`) | [`ToGame::PacketV5`] (the session queues it for its tick; with HitFix in effect the frame drains it too) |
 //! | Chunk packets | inflated in `readPacketData` on the network thread | inflated by the decoder, then converted to the 1.8.9 form ([`crate::net::chunk_v5`]) and unpacked in the background like a 1.8.9 column |
 //!
 //! Outbound, a [`ToNet::SendV5`] is written exactly as built; a [`ToNet::Send`] from code shared
@@ -52,6 +52,7 @@ use super::{
 use crate::error::ClientError;
 use crate::net::capture::CaptureSink;
 use crate::net::channel::{DisconnectOrigin, DisconnectReason, ToGame, ToNet};
+use crate::net::hitfix::{HitFixLink, ServerMessage};
 
 /// How long the server may go silent. java17: `new ReadTimeoutHandler(20)`
 /// (`network/NetworkManager.java:262`); 1.8.9 waits 30 s.
@@ -70,6 +71,7 @@ pub(super) async fn run(
     to_game: Sender<ToGame>,
     from_game: UnboundedReceiver<ToNet>,
     raw_tap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hitfix: std::sync::Arc<HitFixLink>,
 ) {
     let address = format!("{}:{}", opts.host, opts.port);
     let protocol = GameVersion::V1_7_10.protocol();
@@ -100,6 +102,7 @@ pub(super) async fn run(
                 inbound_activity,
                 READ_TIMEOUT_V5,
                 &mut capture,
+                &hitfix,
             )
             .await;
             (reason, DisconnectOrigin::Play)
@@ -251,6 +254,10 @@ fn configure_socket(socket: &tokio::net::TcpSocket) {
 ///
 /// As [`super::play_loop`]: `read_payload` is a `select!` arm, `send_payload` only runs inside an
 /// arm's body, so a frame is never abandoned half written.
+///
+/// HitFix (`crate::net::hitfix`): the server's HitFix messages are handled as they are read,
+/// like the two priority handlers below, and still go to the game.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn play_loop<R, W>(
     mut reader: ConnectionReader<R>,
     mut writer: ConnectionWriter<W>,
@@ -259,6 +266,7 @@ pub(super) async fn play_loop<R, W>(
     mut inbound_activity: UnboundedReceiver<ActivityInstant>,
     timeout_budget: Duration,
     capture: &mut CaptureSink,
+    hitfix: &HitFixLink,
 ) -> DisconnectReason
 where
     R: AsyncRead + Unpin,
@@ -362,6 +370,16 @@ where
                             S2CPlay5::Respawn(respawn) => {
                                 chunk_sky =
                                     crate::sync::state::dimension_has_sky_light(respawn.dimension);
+                            }
+                            // HitFix: the server's switch, or its question, answered now.
+                            S2CPlay5::PluginMessage(message) => {
+                                if let ServerMessage::Answer(answer) =
+                                    hitfix.on_server_message(&message.channel, &message.data)
+                                {
+                                    if let Err(err) = send(&mut writer, &answer, capture).await {
+                                        return failed(VERSION, PLAY, &err);
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -719,6 +737,7 @@ mod tests {
         let login = to_game.clone();
         let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reader, writer) = Connection::new(ReadActivity::new(a, activity_tx)).split();
+        let hitfix = handle.hitfix_link();
         let task = tokio::spawn(async move {
             play_loop(
                 reader,
@@ -728,6 +747,7 @@ mod tests {
                 activity_rx,
                 READ_TIMEOUT_V5,
                 &mut CaptureSink::disabled(),
+                &hitfix,
             )
             .await
         });
@@ -1028,6 +1048,110 @@ mod tests {
             .expect("connects");
         assert!(v47.get_ref().nodelay().expect("nodelay"), "1.8.9 control");
         drop(accept.await);
+    }
+
+    fn hitfix_message(channel: &str, data: &[u8]) -> Vec<u8> {
+        payload(&S2CPlay5::PluginMessage(s2c::PluginMessage {
+            channel: channel.to_owned(),
+            data: data.to_vec(),
+        }))
+    }
+
+    /// The next plugin message the game receives.
+    async fn game_gets_plugin_message(handle: &mut crate::net::NetHandle) -> s2c::PluginMessage {
+        let wait = async {
+            loop {
+                match handle.try_recv() {
+                    Some(ToGame::PacketV5(packet)) => {
+                        if let S2CPlay5::PluginMessage(message) = *packet {
+                            return message;
+                        }
+                    }
+                    Some(_) => {}
+                    None => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("the game gets it")
+    }
+
+    /// HitFix's messages are handled by the connection as they arrive, before the game has
+    /// applied anything: a check is answered at once on `HitFixYes` with the same bytes (also
+    /// while the server has HitFix off), `HitFixDisable` and `HitFixEnable` set the server's
+    /// switch. Each still reaches the game afterwards. Another channel is only passed on.
+    #[tokio::test]
+    async fn hitfix_messages_are_handled_as_they_arrive_and_still_reach_the_game() {
+        let (mut handle, _login, mut server, task) = rig();
+
+        server
+            .send_payload(&hitfix_message("HitFixcheck", &[9, 8, 7]))
+            .await
+            .expect("send");
+        // 0x17, the channel as a VarInt-prefixed string, then the i16 length and the bytes.
+        let mut answer = vec![0x17, 9];
+        answer.extend_from_slice(b"HitFixYes");
+        answer.extend_from_slice(&3i16.to_be_bytes());
+        answer.extend_from_slice(&[9, 8, 7]);
+        assert_eq!(next_frame_with_id(&mut server, 0x17).await, answer);
+        let seen = game_gets_plugin_message(&mut handle).await;
+        assert_eq!(
+            (seen.channel.as_str(), seen.data),
+            ("HitFixcheck", vec![9, 8, 7])
+        );
+
+        assert!(!handle.hitfix().off_by_server());
+        server
+            .send_payload(&hitfix_message("HitFixDisable", &[]))
+            .await
+            .expect("send");
+        assert_eq!(
+            game_gets_plugin_message(&mut handle).await.channel,
+            "HitFixDisable"
+        );
+        assert!(
+            handle.hitfix().off_by_server(),
+            "set before the game saw it"
+        );
+
+        // Still answered while the server has it off.
+        server
+            .send_payload(&hitfix_message("HitFixcheck", &[]))
+            .await
+            .expect("send");
+        let mut answer = vec![0x17, 9];
+        answer.extend_from_slice(b"HitFixYes");
+        answer.extend_from_slice(&0i16.to_be_bytes());
+        assert_eq!(next_frame_with_id(&mut server, 0x17).await, answer);
+        assert_eq!(
+            game_gets_plugin_message(&mut handle).await.channel,
+            "HitFixcheck"
+        );
+
+        server
+            .send_payload(&hitfix_message("HitFixEnable", &[]))
+            .await
+            .expect("send");
+        assert_eq!(
+            game_gets_plugin_message(&mut handle).await.channel,
+            "HitFixEnable"
+        );
+        assert!(!handle.hitfix().off_by_server());
+
+        // Another channel, even this one, is passed on and answered by nobody.
+        server
+            .send_payload(&hitfix_message("HitFixYes", &[1]))
+            .await
+            .expect("send");
+        assert_eq!(
+            game_gets_plugin_message(&mut handle).await.channel,
+            "HitFixYes"
+        );
+        handle.disconnect().expect("disconnect");
+        assert_eq!(task.await.expect("pump"), DisconnectReason::ClosedByClient);
+        // Nothing else was sent: the stream ends after the two answers.
+        assert!(server.read_payload().await.is_err(), "no further frame");
     }
 
     /// 1.7.10's chat grammar: text and translations only. A `score` or `selector` component, at

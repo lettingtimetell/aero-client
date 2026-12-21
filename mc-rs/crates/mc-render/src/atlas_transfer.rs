@@ -22,6 +22,12 @@ use std::cell::RefCell;
 const MAX_PACKED_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RECORDS: usize = 8192;
 
+/// Every record starts at a multiple of this many bytes: D3D12's texture data placement
+/// alignment. Without `UnrestrictedBufferTextureCopyPitchSupported` (Windows 10's D3D12 runtime),
+/// a buffer-texture copy from any other offset goes through an intermediate buffer of its own.
+/// Elsewhere the alignment only adds a gap of up to 508 bytes before a record.
+const RECORD_ALIGNMENT: u64 = 512;
+
 /// Preflight failures select the entire original flush before owner mutation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchFallback {
@@ -76,6 +82,8 @@ fn record_layout(upload: &AtlasAnimationUpload, offset: u64) -> Option<RecordLay
     })
 }
 
+/// Lay the records out in order in one span, each at the first multiple of [`RECORD_ALIGNMENT`]
+/// after the one before, and return their layouts and the span's length in bytes.
 fn plan(
     uploads: &[AtlasAnimationUpload],
     device_max_buffer_size: u64,
@@ -93,8 +101,11 @@ fn plan(
         .map_err(|_| BatchFallback::Allocation)?;
     let mut total = 0_u64;
     for upload in uploads {
-        let layout = record_layout(upload, total).ok_or(BatchFallback::Layout)?;
-        total = total
+        let offset = total
+            .checked_next_multiple_of(RECORD_ALIGNMENT)
+            .ok_or(BatchFallback::Layout)?;
+        let layout = record_layout(upload, offset).ok_or(BatchFallback::Layout)?;
+        total = offset
             .checked_add(layout.span)
             .ok_or(BatchFallback::Layout)?;
         if total > cap {
@@ -135,8 +146,10 @@ fn pack_record(
 /// ATLAS-5 / PRESENT-10: persistent staging memory for [`AtlasTransferBatch::new_with_staging`].
 ///
 /// A `wgpu::util::StagingBelt` whose chunks are re-mapped once the GPU has consumed them, so a
-/// steady-state flush neither creates nor zero-fills a buffer. One chunk holds a vanilla 16×
-/// tick-frame's packed span (about 55 KB at 4 mip levels, ATLAS-1); a larger flush (catch-up
+/// steady-state flush neither creates nor zero-fills a buffer. One chunk holds any vanilla 16×
+/// flush's packed span: at 4 mip levels, at most about 103 KiB, when all eleven animated sprites
+/// update at once (ATLAS-1 measured about 55 KB for a tick-frame before records started on
+/// 512-byte boundaries, which adds less than 512 bytes per record). A larger flush (catch-up
 /// before coalescing, 64× packs) gets a chunk sized to fit, which is then recycled too.
 pub struct AtlasStaging {
     belt: wgpu::util::StagingBelt,
@@ -391,7 +404,8 @@ pub fn share_atlas_shadow(
 pub struct BatchStats {
     /// One fresh mapped staging buffer for a successful nonempty preflight.
     pub buffer_creations: u64,
-    /// Full allocated span, including alignment gaps and unaccepted reserved records.
+    /// Full allocated span, including the row padding, the gaps that start each record at a
+    /// multiple of 512 bytes, and unaccepted reserved records.
     pub packed_span_bytes: u64,
     /// Logical bytes packed once for each record accepted by at least one owner.
     pub staged_payload_bytes: u64,
@@ -480,12 +494,13 @@ impl<'a> AtlasTransferBatch<'a> {
 
     /// [`Self::new`], staging into a span of the persistent `staging` belt instead of a fresh
     /// mapped buffer (ATLAS-5). The span is not zero-filled: copies read only each record's
-    /// `row_bytes` per row, never the alignment gaps or spans no owner accepted, so stale bytes
-    /// there are unobservable. `buffer_creations` stays zero; the belt allocates a chunk only
-    /// when none of its recycled chunks has room.
+    /// `row_bytes` per row, never the row padding, the gaps before records or spans no owner
+    /// accepted, so stale bytes there are unobservable. `buffer_creations` stays zero; the belt
+    /// allocates a chunk only when none of its recycled chunks has room.
     ///
-    /// The span starts at a 512-byte boundary (D3D12's placement alignment), so each record
-    /// keeps the same offset alignment it had at the start of a fresh buffer.
+    /// The span starts at a 512-byte boundary (D3D12's placement alignment), like every record
+    /// in it, so every copy reads from a multiple of 512 bytes into the chunk, as from a fresh
+    /// buffer.
     pub fn new_with_staging(
         gpu: &Gpu,
         staging: &'a mut AtlasStaging,
@@ -493,9 +508,10 @@ impl<'a> AtlasTransferBatch<'a> {
         anaglyph: bool,
     ) -> Result<Self, BatchFallback> {
         let (layouts, total) = plan(uploads, gpu.device.limits().max_buffer_size)?;
-        // Every record span is a multiple of 4 bytes, so `total` meets the belt's alignment.
+        // Every record starts at a multiple of 512 bytes and spans a multiple of 4, so `total`
+        // is a multiple of 4, as the belt needs.
         let size = wgpu::BufferSize::new(total).ok_or(BatchFallback::Layout)?;
-        let alignment = wgpu::BufferSize::new(512).expect("nonzero");
+        let alignment = wgpu::BufferSize::new(RECORD_ALIGNMENT).expect("nonzero");
         let slice = staging.belt.allocate(size, alignment);
         let (buffer, base) = (slice.buffer().clone(), slice.offset());
         let mapped = slice
@@ -708,6 +724,70 @@ mod tests {
                 }
             }
             assert_eq!(records, original);
+        }
+    }
+
+    /// Each record starts at the first multiple of 512 bytes after the one before (D3D12's
+    /// texture data placement alignment, so no copy needs an intermediate buffer), and keeps
+    /// every other layout rule: mixed sizes, one-row records and the levels of mipmapped sprites.
+    #[test]
+    fn every_record_starts_at_a_multiple_of_512_bytes() {
+        let mut records = vec![
+            upload(3, 5),
+            upload(1, 1),
+            upload(65, 2),
+            upload(7, 1),
+            upload(64, 2),
+            upload(1, 1),
+            upload(1, 1),
+            upload(128, 4),
+            upload(2, 2),
+        ];
+        for side in [16, 32, 64] {
+            for level in 0..=4 {
+                records.push(upload(side >> level, side >> level));
+            }
+        }
+        let (layouts, total) = plan(&records, u64::MAX).unwrap();
+        let mut end = 0_u64;
+        for (index, (record, layout)) in records.iter().zip(&layouts).enumerate() {
+            assert!(
+                layout.offset.is_multiple_of(512),
+                "record {index}: {layout:?}"
+            );
+            assert_eq!(layout.offset, end.next_multiple_of(512), "record {index}");
+            assert_eq!(Some(*layout), record_layout(record, layout.offset));
+            end = layout.offset + layout.span;
+        }
+        assert_eq!(total, end);
+        // A gap counts toward the cap: the second 1x1 record starts at 512 and ends at 516.
+        let pair = [upload(1, 1), upload(1, 1)];
+        assert_eq!(plan(&pair, 515), Err(BatchFallback::Limit));
+        assert_eq!(plan(&pair, 516).map(|(_, total)| total), Ok(516));
+    }
+
+    /// Every animated sprite of the vanilla block atlas in one flush (nine 16x16, water and lava
+    /// flow at 32x32), at 4 mip levels, and the same flush in packs of up to 256x: the vanilla
+    /// flush fits one staging chunk, and none of them reaches the packed-byte cap.
+    #[test]
+    fn whole_atlas_flushes_fit_a_chunk_and_stay_under_the_cap_up_to_256x() {
+        let flush = |scale: u32| {
+            let mut records = Vec::new();
+            for side in [16; 9].into_iter().chain([32; 2]) {
+                for level in 0..=4 {
+                    let size = (side * scale) >> level;
+                    records.push(upload(size, size));
+                }
+            }
+            records
+        };
+        let (_, vanilla) = plan(&flush(1), u64::MAX).unwrap();
+        assert_eq!(vanilla, 105_224);
+        assert!(vanilla <= AtlasStaging::CHUNK_BYTES);
+        for scale in [2, 4, 8, 16] {
+            let (_, total) = plan(&flush(scale), u64::MAX)
+                .unwrap_or_else(|fallback| panic!("{}x: {fallback:?}", 16 * scale));
+            assert!(total < MAX_PACKED_BYTES, "{}x: {total}", 16 * scale);
         }
     }
 }

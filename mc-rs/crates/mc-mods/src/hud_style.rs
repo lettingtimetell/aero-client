@@ -73,6 +73,7 @@ pub const READOUTS: &[&str] = &[
     "potion_status",
     "armor_status",
     "item_info",
+    "pot_counter",
     "toggle_sprint",
     "bedwars_resources",
     "build_height",

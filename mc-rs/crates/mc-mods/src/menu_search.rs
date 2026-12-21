@@ -892,6 +892,10 @@ mod tests {
             ("experience orbs", Mod("xp_orb_fix")),
             ("phishing", Mod("safe_chat_links")),
             ("chat links", Mod("safe_chat_links")),
+            // Saturation, by the bar it draws on.
+            ("hunger", Mod("saturation")),
+            ("drumstick", Mod("saturation")),
+            ("food bar", Mod("saturation")),
         ];
         let index = index();
         let mut results = SearchResults::default();
@@ -910,6 +914,18 @@ mod tests {
             wrong.join("\n")
         );
         assert!(golden.len() >= 40);
+    }
+
+    /// "Saturation" names a mod and a Color Grading setting: the mod comes first, and the setting
+    /// is still listed.
+    #[test]
+    fn saturation_finds_the_mod_first_and_color_gradings_setting_too() {
+        let index = index();
+        let results = index.search("saturation", &[]);
+        assert_eq!(describe(results.best()), Some(Mod("saturation")));
+        let grading = catalog::index_of("color_grading").unwrap();
+        let option = catalog::all()[grading].option_index("saturation").unwrap();
+        assert!(results.option_hit(grading, option));
     }
 
     /// Every mod is the best result for its own name, typed as shown or without spaces (so no

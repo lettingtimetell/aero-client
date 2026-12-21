@@ -75,6 +75,10 @@ impl Drop for super::CommandEncoder {
     fn drop(&mut self) {
         use crate::CommandEncoder;
         unsafe { self.discard_encoding() }
+        // Aero Client patch (intermediate copy buffers freed): an encoder dropped without a last
+        // `reset_all` gives its intermediate copy buffers back too. None of its command buffers
+        // can still run: they must not outlive it.
+        self.free_intermediate_copy_bufs();
 
         let mut rtv_pool = self.rtv_pool.lock();
         for handle in self.temp_rtv_handles.drain(..) {
@@ -87,6 +91,21 @@ impl Drop for super::CommandEncoder {
 }
 
 impl super::CommandEncoder {
+    // Aero Client patch (intermediate copy buffers freed; see AERO-PATCH.md beside Cargo.toml).
+    /// Release the intermediate buffers of unaligned buffer-texture copies and give their memory
+    /// back to the allocator. Dropping such a buffer releases its resource but leaves its
+    /// allocation live, so each one used to stay allocated for the life of the device. Call only
+    /// when no command list recorded with them can still run on the GPU.
+    fn free_intermediate_copy_bufs(&mut self) {
+        let mut buffers = mem::take(&mut self.intermediate_copy_bufs);
+        let context = super::suballocation::DeviceAllocationContext::from(&*self);
+        for buffer in buffers.drain(..) {
+            context.free_resource(buffer.resource, buffer.allocation);
+        }
+        // Keep the list's capacity for the next recording.
+        self.intermediate_copy_bufs = buffers;
+    }
+
     unsafe fn begin_pass(&mut self, kind: super::PassKind, label: crate::Label) {
         let list = self.list.as_ref().unwrap();
         self.pass.kind = kind;
@@ -440,7 +459,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(super::CommandBuffer { raw })
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
-        self.intermediate_copy_bufs.clear();
+        // Aero Client patch (intermediate copy buffers freed): give the memory back, not only
+        // the resources. The caller guarantees the GPU is done with every command buffer built
+        // here (the command allocator is reset below on the same terms).
+        self.free_intermediate_copy_bufs();
         for cmd_buf in command_buffers {
             self.free_lists.push(cmd_buf.raw);
         }

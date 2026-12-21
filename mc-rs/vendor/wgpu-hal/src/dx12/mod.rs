@@ -97,6 +97,15 @@ mod view;
 // Aero Client patch (shader cache on disk): where compiled shaders are kept between starts.
 pub use shader_disk_cache::set_dir as set_shader_cache_dir;
 
+// Aero Client patch (intermediate copy buffers freed; see AERO-PATCH.md beside Cargo.toml).
+/// Tests only: while set, an adapter opened afterwards reports no
+/// `UnrestrictedBufferTextureCopyPitchSupported`, as Windows 10's D3D12 runtime does, so a
+/// buffer-texture copy at a buffer offset that is not a multiple of 512 goes through an
+/// intermediate buffer. Nothing outside tests sets it.
+#[doc(hidden)]
+pub static TEST_ONLY_RESTRICTED_COPY_PITCH: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
 use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 

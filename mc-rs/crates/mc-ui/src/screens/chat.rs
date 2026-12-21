@@ -388,6 +388,8 @@ pub struct ChatLog {
     /// The Unix time (milliseconds) the `chat` mod's timestamps show
     /// instead of the wall clock ([`ChatLog::set_stamp_clock`]).
     stamp_clock: Option<i64>,
+    /// Toggle Chat's key hid the lines drawn over the game ([`ChatLog::set_hidden`]).
+    hidden: bool,
 }
 
 impl Default for ChatLog {
@@ -402,6 +404,7 @@ impl Default for ChatLog {
             stack: m2::StackState::default(),
             max_lines: MAX_LINES,
             stamp_clock: None,
+            hidden: false,
         }
     }
 }
@@ -438,6 +441,20 @@ impl ChatLog {
     /// when it is watched, and every viewing, seek and export of a moment reads the same.
     pub fn set_stamp_clock(&mut self, unix_ms: Option<i64>) {
         self.stamp_clock = unix_ms;
+    }
+
+    /// Toggle Chat: hide the lines drawn over the game, or show them again. Hidden, [`Self::draw`]
+    /// draws nothing until the chat is opened (T, `/`, the bed's chat), which shows every line as
+    /// usual. Messages still arrive and are kept. Vanilla's "Chat: Hidden"
+    /// ([`ChatLayout::visibility`]) is a separate setting and is never changed by this.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
+    /// Whether Toggle Chat hid the lines drawn over the game ([`Self::set_hidden`]).
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
     }
 
     /// Set the history length. A smaller cap drops the oldest
@@ -707,7 +724,8 @@ impl ChatLog {
         chat_open: bool,
     ) {
         mc_core::profile_scope!("hud.chat");
-        if layout.visibility == 2 {
+        // Vanilla's "Chat: Hidden", or Toggle Chat's key while the chat is closed.
+        if layout.visibility == 2 || (self.hidden && !chat_open) {
             return;
         }
         let box_width = mc_math::ceil_f32(layout.width() as f32 / layout.scale);
@@ -2120,6 +2138,58 @@ mod tests {
         layout.visibility = 0;
         log.draw(&mut d, &mut font, &ctx(), 0, &layout, false);
         assert!(!d.is_empty());
+    }
+
+    /// Toggle Chat: hidden, the closed chat draws nothing although vanilla's own setting still
+    /// says shown; opened, it draws exactly as usual. A line that arrives while hidden is kept
+    /// and shows once the chat is shown again.
+    #[test]
+    fn toggle_chat_hides_only_the_closed_chat() {
+        let mut font = uniform_font();
+        let (mut log, layout) = log_with(5, &font);
+        assert!(!log.is_hidden(), "shown by default");
+        let draw = |log: &ChatLog, font: &mut FontRenderer, open: bool| {
+            let mut d = DrawList::new();
+            log.draw(&mut d, font, &ctx(), 0, &layout, open);
+            d
+        };
+        let shown_closed = draw(&log, &mut font, false);
+        let shown_open = draw(&log, &mut font, true);
+        assert!(!shown_closed.is_empty());
+
+        log.set_hidden(true);
+        assert!(log.is_hidden());
+        assert_eq!(layout.visibility, 0, "vanilla's setting is untouched");
+        assert!(draw(&log, &mut font, false).is_empty(), "hidden: nothing");
+        let open = draw(&log, &mut font, true);
+        assert_eq!(open.vertices(), shown_open.vertices(), "open: as usual");
+        assert_eq!(open.batches().len(), shown_open.batches().len());
+
+        log.add_message(
+            ChatComponent::text("while hidden"),
+            0,
+            0,
+            &layout,
+            &font,
+            &lang(),
+            false,
+        );
+        assert_eq!(log.received_count(), 6, "kept");
+        assert!(draw(&log, &mut font, false).is_empty());
+        log.clear();
+        assert!(log.is_hidden(), "clearing the lines keeps the switch");
+        log.add_message(
+            ChatComponent::text("after a clear"),
+            0,
+            0,
+            &layout,
+            &font,
+            &lang(),
+            false,
+        );
+        log.set_hidden(false);
+        assert!(!draw(&log, &mut font, false).is_empty(), "shown again");
+        assert_eq!(log.lines()[0].text, "§rafter a clear§r");
     }
 
     #[test]

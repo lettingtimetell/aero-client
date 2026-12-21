@@ -2260,6 +2260,10 @@ pub struct Client {
     /// When the window most recently lost focus while `pauseOnLostFocus` was enabled.
     /// java: `Minecraft.runGameLoop`'s `systemTime` focus timeout.
     focus_lost_at: Option<Instant>,
+    /// The game came back in front since the cursor was last reconciled
+    /// ([`Client::note_game_in_front`]): vanilla's `setIngameFocus` grabbed then, so a screen
+    /// opened after it ungrabs and re-centres ([`Client::reconcile_cursor_grab`]).
+    grab_pending: bool,
 
     runtime: NetRuntime,
     pub(crate) session: Option<Session>,
@@ -2802,6 +2806,8 @@ pub struct Client {
     /// Build Height and Bed Wars Resources, and the Mod API location they read. See
     /// `app/mods/bw_bedwars.rs`.
     pub(crate) bw: mods::bw_bedwars::BwState,
+    /// Pot Counter's settings and count. See `app/mods/pot_counter.rs`.
+    pub(crate) pots: mods::pot_counter::PotState,
     /// The per-tick cape chase, Cape Physics and 3D Skins.
     /// See `app/mods/x5_cosmetics.rs`.
     pub(crate) x5: mods::x5_cosmetics::X5State,
@@ -2883,9 +2889,14 @@ pub struct Client {
     pub(crate) quick_respawn: mods::quick_respawn::QuickRespawnState,
     /// XP Orb Fix: the switch as the entity tracker gets it. See `app/mods/xp_orb_fix.rs`.
     pub(crate) xp_orb_fix: mods::xp_orb_fix::XpOrbFixState,
+    /// HitFix: the switch as the frame's 1.7.10 drain reads it. See `app/mods/hitfix.rs`.
+    pub(crate) hitfix: mods::hitfix::HitFixState,
     /// Safe Chat Links: the switch as the chat tooltip reads it. See
     /// `app/mods/safe_chat_links.rs`.
     pub(crate) safe_chat_links: mods::safe_chat_links::SafeChatLinksState,
+    /// Toggle Chat: its key's state and whether the chat is hidden (never saved). See
+    /// `app/mods/toggle_chat.rs`.
+    pub(crate) toggle_chat: mods::toggle_chat::ToggleChat,
 }
 
 /// The pair of numbers vanilla recomputes on each one-second boundary for the debug line.
@@ -4544,6 +4555,7 @@ impl Client {
             smooth_camera: SmoothCamera::default(),
             smooth_camera_v5: ui_v5::SmoothCameraV5::default(),
             focus_lost_at: None,
+            grab_pending: false,
             loader,
             boot_ui: None,
             loading_announced: false,
@@ -4736,6 +4748,7 @@ impl Client {
             discord_presence: Default::default(),
             w5: Default::default(),
             bw: Default::default(),
+            pots: Default::default(),
             x5: Default::default(),
             w4: Default::default(),
             x4: Default::default(),
@@ -4767,7 +4780,9 @@ impl Client {
             slim_arm_fix: Default::default(),
             quick_respawn: Default::default(),
             xp_orb_fix: Default::default(),
+            hitfix: Default::default(),
             safe_chat_links: Default::default(),
+            toggle_chat: Default::default(),
         })
     }
 
@@ -6159,12 +6174,19 @@ impl Client {
                 // `handleRespawn` replaces EntityPlayerSP even in the same dimension; do not
                 // carry the old entity's ten-tick Peaceful food phase into the replacement.
                 self.local_player_ticks_existed = 0;
+                // Nor the old one's steps still being drawn (the 60 TPS mode).
+                self.tps_clear_view_y();
                 if *changed_world {
                     self.appearance.reset_capes();
                 }
                 self.server_brand = None;
                 if matches!(self.ui, Ui::GameOver(_)) {
                     self.ui = Ui::InGame;
+                    // Into another world, the terrain screen below replaces the death screen
+                    // instead, as vanilla opens it before its `displayGuiScreen(null)`.
+                    if !*changed_world {
+                        self.note_game_in_front();
+                    }
                 }
                 // java: `handleRespawn` replaces `EntityPlayerSP`, so none of the discarded
                 // player's potion effects may survive into the new local player. Keep both the
@@ -7522,6 +7544,8 @@ impl Client {
     fn refresh_hotbar(&mut self) {
         // Every change to window 0 ends here: Bed Wars Resources counts again.
         self.bw.resources_dirty = true;
+        // And so does Pot Counter.
+        self.pots.dirty = true;
         for slot in 0..9usize {
             self.player_hud.hotbar[slot] = self
                 .player_container
@@ -9620,6 +9644,21 @@ impl Client {
             self.chat.reset_scroll();
         }
         self.ui = screen;
+        // java: `displayGuiScreen(null)` ends in `setIngameFocus`.
+        self.note_game_in_front();
+    }
+
+    /// The game is in front again (java `setIngameFocus`, which grabs the mouse): noted for
+    /// [`Client::reconcile_cursor_grab`], so a screen opened before the frame reconciles still
+    /// ungrabs and re-centres. Not where the game only stands in for a moment (a server's close
+    /// that ends on the death screen, a respawn that opens the terrain screen): vanilla goes
+    /// from screen to screen there. Nor while a replay is open: every screen its recording
+    /// opens or closes turns into the game it is watched in (`tw_rb_redirect_screen`), even
+    /// with a screen of the viewer's own up.
+    fn note_game_in_front(&mut self) {
+        if matches!(self.ui, Ui::InGame) && !self.replay_is_active() {
+            self.grab_pending = true;
+        }
     }
 
     /// Recompute what the interaction crosshair is on. java: `Minecraft.runTick` calls
@@ -10006,10 +10045,19 @@ impl Client {
     /// the shell's pointer (`MouseHelper.ungrabMouseCursor`), so the GUI cursor is re-sampled at
     /// once: the new screen's first input pass and first draw see the centre, as vanilla's
     /// `drawScreen` does, rather than the pointer's last in-game position.
+    ///
+    /// A screen can close and another open from the game between two reconciles (a server
+    /// closing its window and opening the next in one tick, the inventory key in the tick that
+    /// closed a window, a respawn and a window in one tick). Vanilla's `setIngameFocus` grabbed
+    /// in between, so the new screen still ungrabs and re-centres: the grab the shell never saw
+    /// is requested first ([`Client::note_game_in_front`]).
     fn reconcile_cursor_grab(&mut self, input: &mut InputState, width: u32, height: u32) -> bool {
         // The replay controls keep the cursor free over `Ui::InGame` (an
         // `Option` test when no replay is open).
         let wants_cursor = self.ui.wants_cursor() || self.replay_view_wants_cursor();
+        if std::mem::take(&mut self.grab_pending) && wants_cursor {
+            input.request_cursor(mc_render::CursorMode::Grabbed);
+        }
         let releasing = wants_cursor && input.grabbed();
         input.request_cursor(if wants_cursor {
             mc_render::CursorMode::Free
@@ -16322,6 +16370,8 @@ impl Client {
             phase.render_arm_pitch = arm_pitch;
             phase.view_bobbing = view_bobbing;
             phase.combined_light = combined_light;
+            // (Zoom's "Show held item": the item zooms with the view)
+            phase.hand_zoom = self.hand_zoom();
             // (1.7 animations: the held-item transform inputs; the
             // matrices themselves are `mc_render::pipeline::first_person_*_matrix`)
             phase.old_animations =
@@ -16921,6 +16971,8 @@ impl Client {
         let mut pig_carrot_durability_events = Vec::new();
         // java: `updateArmSwingProgress` re-reads `getArmSwingAnimationEnd()` each tick (H3).
         let local_swing_ticks = self.first_person_swing_ticks();
+        // The 60 TPS mode: whether the player's sub-tick stepped up or took its tick's Y first.
+        let mut view_y_step = false;
         let ground_contact = if let Some(session) = &mut self.session {
             session.set_local_swing_animation_end(local_swing_ticks);
             // java: `World.updateEntities` reaches `EntityPlayerSP.onUpdate`, which simulates the
@@ -16935,6 +16987,7 @@ impl Client {
             // being watched: the recorded state is written back over it. One `Option` test and
             // one `bool` otherwise.)
             mods::tw_replay_play::player_ticked(&mut self.tw_play, session, input);
+            view_y_step = session.take_view_y_step();
             pig_carrot_durability_events = session.take_pig_carrot_durability_events();
             self.player_hud.horse_jump_power = session.horse_jump_power();
             let ground_contact = session.take_ground_contact();
@@ -16956,6 +17009,7 @@ impl Client {
         } else {
             None
         };
+        self.tps_note_view_y(view_y_step);
         self.tick_peaceful_food_regeneration(peaceful_regen_tick);
         for event in pig_carrot_durability_events {
             let current_generation = self
@@ -17831,8 +17885,9 @@ impl Client {
             // <<NW-MODS:fov-underwater>> (the held item's squeeze, as the world camera's)
             f = self.underwater_fov(f, f * 60.0 / 70.0);
         }
-        // The zoom leaves this FOV alone. Divided like the world's, it would magnify the held
-        // item off screen, and the fire and in-wall overlays drawn with it would grow too.
+        // The zoom leaves this FOV alone: the fire and in-wall overlays and the F3 axes are drawn
+        // with it and keep their size. With Zoom's "Show held item" on, the held item alone is
+        // magnified, by the first-person phase.
         f
     }
 
@@ -17872,11 +17927,13 @@ impl Client {
     /// The snapshot is withheld when it is stale — see [`Client::camera_prev_corrections`] —
     /// which makes the interpolation an identity, exactly as vanilla's teleport paths do by
     /// assigning `prevPos` alongside `pos`.
+    ///
+    /// The 60 TPS mode draws a step-up over a world tick ([`Client::tps_view_point`]).
     fn interpolated_eye(&self, state: &mc_physics::PhysicsState, partial_ticks: f32) -> DVec3 {
         let prev = self
             .camera_prev_pos
             .filter(|_| self.camera_prev_corrections == self.corrections());
-        interpolated_eye(prev, state, partial_ticks)
+        self.tps_view_point(interpolated_eye(prev, state, partial_ticks), partial_ticks)
     }
 
     /// The interpolated feet of the entity that owns the current view.
@@ -17893,7 +17950,8 @@ impl Client {
                     let prev = self
                         .camera_prev_pos
                         .filter(|_| self.camera_prev_corrections == predictor.corrections);
-                    interpolated_feet(prev, &predictor.state, partial_ticks)
+                    let feet = interpolated_feet(prev, &predictor.state, partial_ticks);
+                    self.tps_view_point(feet, partial_ticks)
                 })
             } else {
                 session
@@ -18541,13 +18599,14 @@ impl Client {
                 let prev = self
                     .camera_prev_pos
                     .filter(|_| self.camera_prev_corrections == predictor.corrections);
-                interpolated_player_eye(
-                    prev,
-                    &predictor.state,
-                    session.state().local.sleeping,
-                    eye_partial,
-                )
-                .y
+                let sleeping = session.state().local.sleeping;
+                let eye = interpolated_player_eye(prev, &predictor.state, sleeping, eye_partial);
+                // The camera's own eye, a step-up drawn over a world tick (`app/tps60.rs`).
+                if sleeping {
+                    eye.y
+                } else {
+                    self.tps_view_point(eye, eye_partial).y
+                }
             })
         });
         if let (Some(render), Some(eye_y)) = (self.render.as_ref(), sky_eye_y) {
@@ -18638,7 +18697,11 @@ impl Client {
                     third_person: self.third_person_view > 0,
                 };
                 if tps_fast {
-                    angler.at(tps_partial)
+                    // Both ends at the drawn point, a step-up drawn over a world tick.
+                    let mut angler = angler.at(tps_partial);
+                    angler.pos = self.tps_view_point(angler.pos, tps_partial);
+                    angler.prev_pos = angler.pos;
+                    angler
                 } else {
                     angler
                 }
@@ -18700,6 +18763,8 @@ impl Client {
         // Per-frame mod hooks (camera is final here, the UI is not built yet). This frame's menu
         // events are in `self.mods.events` until `drive_mods_frame` below clears them.
         self.m1_frame();
+        // Saturation: the hunger bar's yellow reaches the HUD (a u64 compare while unchanged).
+        self.saturation_frame();
         self.m2_frame();
         self.m3_frame();
         // The Borderless Fullscreen switch's restart offer (one `bool` compare while it stays).
@@ -19392,9 +19457,14 @@ impl Client {
             let local_leash_holder = session.predictor().map(|predictor| {
                 let holder = crate::app::entrender::LocalLeashHolder {
                     network_id: session.state().local.entity_id,
-                    // The 60 TPS mode: the player moves every sub-tick (`tps_partial`).
-                    position: predictor.state.prev_pos
-                        + (predictor.state.pos - predictor.state.prev_pos) * f64::from(tps_partial),
+                    // The 60 TPS mode: the player moves every sub-tick (`tps_partial`), a step-up
+                    // drawn over a world tick (`app/tps60.rs`).
+                    position: self.tps_view_point(
+                        predictor.state.prev_pos
+                            + (predictor.state.pos - predictor.state.prev_pos)
+                                * f64::from(tps_partial),
+                        tps_partial,
+                    ),
                     tick_position: predictor.state.pos,
                     width: predictor.state.width,
                     height: predictor.state.height,
@@ -20730,10 +20800,13 @@ impl Client {
                     // interpolated camera and snapped back every tick: "teleporty" F5 while
                     // moving, jumping or riding. Use `place_camera`'s own teleport-aware
                     // snapshot so a server correction snaps body and camera together.
-                    let local_render_position = interpolated_feet(
-                        self.camera_prev_pos
-                            .filter(|_| self.camera_prev_corrections == predictor.corrections),
-                        &predictor.state,
+                    let local_render_position = self.tps_view_point(
+                        interpolated_feet(
+                            self.camera_prev_pos
+                                .filter(|_| self.camera_prev_corrections == predictor.corrections),
+                            &predictor.state,
+                            partial_ticks,
+                        ),
                         partial_ticks,
                     );
                     let mut body_position = local_render_position;
@@ -24021,6 +24094,7 @@ impl Client {
             difficulty,
             shader: self.active_shader.clone(),
             tps: self.tps_debug_line(),
+            hitfix: self.hitfix_debug_line(),
         }
     }
 
@@ -24491,6 +24565,7 @@ impl Client {
             | Ui::Achievements(_)
             | Ui::Stats(_) => {
                 self.ui = Ui::InGame;
+                self.note_game_in_front();
             }
             // java: both screens' Cancel button — `GuiScreenServerList`/`GuiScreenAddServer`
             // return to the `GuiMultiplayer` that opened them, not the main menu.
@@ -27405,6 +27480,8 @@ impl mc_render::ShellApp for Client {
         // The 60 TPS setting reaches the session before the packets that might ask for it.
         self.tps_push_setting();
         self.poll_in_place();
+        // HitFix: a 1.7.10 session's queued packets now, where 1.8.9's poll applies its own.
+        self.drain_v5_in_frame();
         // `handlePlayerPosLook` changes the rotation the imminent tick reads. The shell Camera is
         // a second owner, so converge it here rather than waiting until the render-only half.
         self.sync_camera_to_position_correction(&self.last_events, camera);
@@ -27637,6 +27714,8 @@ impl mc_render::ShellApp for Client {
         self.w9_shell_frame(ctx.input);
         // (Chat Macros keys: a u64 compare and a `bool` while off)
         self.x2_shell_frame(ctx.input);
+        // Toggle Chat's key (`app/mods/toggle_chat.rs`; a u64 compare and a few `bool`s while off)
+        self.toggle_chat_shell_frame(ctx.input);
         // (the replay start/pause/stop/clip keys; a `bool` while off)
         self.rec_shell_frame(ctx.input);
         Client::frame(self, ctx.gpu, ctx.camera, ctx.partial_ticks);
@@ -43495,6 +43574,184 @@ mod tests {
         assert!(!input.take_cursor_recentre());
         assert_eq!(input.cursor(), (800.0, 10.0));
         assert_eq!(client.cursor, (400, 5));
+    }
+
+    /// Between two reconciles a screen can close and another open from the game: the server
+    /// closing its window and opening the next in one tick (a plugin's `closeInventory` then
+    /// `openInventory`), or the inventory key in the tick whose packets closed a window. Vanilla
+    /// grabbed in between (`setIngameFocus`), so the new screen ungrabs and re-centres as any
+    /// screen opened from the game does. A window replacing the open one keeps the pointer, and
+    /// a screen that opens and closes again before the frame leaves the game grabbed.
+    #[test]
+    fn a_screen_opened_from_the_game_between_two_reconciles_still_recentres() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (session, _to_game, _to_net) = offline_session(mc_world::World::new());
+        client.session = Some(session);
+        let mut input = in_game_with_parked_pointer(&mut client, (20.0, 470.0));
+        // The server's menu opens, and the pointer goes to one of its slots.
+        client.react_to_window(&server_chest(5));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.take_cursor_recentre());
+        input.on_cursor_moved(100.0, 100.0);
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+
+        // One tick: the server closes it and opens the next.
+        client.react_to_window(&crate::sync::WindowEvent::Close { window_id: 5 });
+        client.react_to_window(&server_chest(6));
+        assert!(matches!(client.ui, Ui::Container(_)));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(
+            input.take_cursor_recentre(),
+            "the shell is asked to warp the OS pointer"
+        );
+        assert_eq!(input.cursor(), (427.0, 239.0));
+        assert_eq!(client.cursor_window, (427, 240));
+
+        // A window replacing the open one is a screen-to-screen change: no ungrab.
+        input.on_cursor_moved(100.0, 100.0);
+        client.react_to_window(&server_chest(7));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(!input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (100.0, 100.0));
+
+        // The inventory key in the tick whose packets closed the window.
+        client.react_to_window(&crate::sync::WindowEvent::Close { window_id: 7 });
+        client.press_inventory_key();
+        assert!(matches!(client.ui, Ui::Container(_)));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (427.0, 239.0));
+
+        // Back in game, a screen opened and closed before the frame: nothing to release.
+        client.show_screen(None);
+        assert!(!client.reconcile_cursor_grab(&mut input, 854, 480));
+        input.on_cursor_moved(100.0, 100.0);
+        client.show_screen(Some(Ui::Pause(Box::new(PauseScreen::new()))));
+        client.show_screen(None);
+        assert!(!client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.grabbed());
+        assert!(!input.take_cursor_recentre());
+        // Nor does it leave a release behind for a later screen-to-screen change.
+        client.react_to_window(&server_chest(8));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.take_cursor_recentre());
+        input.on_cursor_moved(100.0, 100.0);
+        client.react_to_window(&server_chest(9));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(!input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (100.0, 100.0));
+    }
+
+    /// The server opening a small chest as window `window_id`.
+    fn server_chest(window_id: u8) -> crate::sync::WindowEvent {
+        crate::sync::WindowEvent::Open(mc_protocol::play::s2c::OpenWindow {
+            window_id,
+            inventory_type: "minecraft:chest".to_owned(),
+            window_title: "Chest".to_owned(),
+            slot_count: 27,
+            entity_id: None,
+        })
+    }
+
+    /// Only the game really back in front makes the next screen re-centre. A server's close
+    /// reaches the death screen for a dead player through the game for a moment, but vanilla goes
+    /// from the window to the death screen, and a respawn into another world opens the terrain
+    /// screen over the death screen: neither ungrabs. A respawn in the same world puts the game
+    /// in front, so a window the server opens in that tick re-centres.
+    #[test]
+    fn a_screen_reached_without_the_game_in_front_keeps_the_pointer() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (session, _to_game, _to_net) = offline_session(mc_world::World::new());
+        client.session = Some(session);
+        let mut input = in_game_with_parked_pointer(&mut client, (20.0, 470.0));
+        let set_health = |client: &mut Client, health: f32| {
+            client
+                .session
+                .as_mut()
+                .expect("session")
+                .state_mut()
+                .local
+                .health = health;
+        };
+        client.react_to_window(&server_chest(5));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.take_cursor_recentre());
+        input.on_cursor_moved(100.0, 100.0);
+
+        // Dead with the window open, and the server closes it.
+        set_health(&mut client, 0.0);
+        client.react_to_window(&crate::sync::WindowEvent::Close { window_id: 5 });
+        assert!(matches!(client.ui, Ui::GameOver(_)));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(!input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (100.0, 100.0));
+
+        // Respawned into another world.
+        set_health(&mut client, 20.0);
+        client.react(&ClientEvent::Respawned {
+            dimension: -1,
+            changed_world: true,
+        });
+        assert!(matches!(client.ui, Ui::Loading));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(!input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (100.0, 100.0));
+
+        // Dead again, then respawned in the same world with the server's window in that tick.
+        set_health(&mut client, 0.0);
+        client.show_screen(None);
+        assert!(matches!(client.ui, Ui::GameOver(_)));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        set_health(&mut client, 20.0);
+        client.react(&ClientEvent::Respawned {
+            dimension: 0,
+            changed_world: false,
+        });
+        client.react_to_window(&server_chest(6));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (427.0, 239.0));
+    }
+
+    /// While a replay is open, every screen its recording opens or closes turns into the game it
+    /// is watched in, and a replayed tick runs as in game under a screen of the viewer's own.
+    /// None of that is the game coming back in front: the viewer's screen keeps the pointer.
+    #[test]
+    fn a_replays_recorded_screens_leave_the_viewers_pointer_alone() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let records: Vec<mc_replay::Record> = (0..10u64)
+            .map(|i| mc_replay::Record {
+                time: i * 100_000,
+                stream: mc_replay::StreamId::Packet,
+                payload: vec![0x02, 0, 0],
+            })
+            .collect();
+        let meta = mc_replay::ReplayMeta {
+            duration: 1_000_000,
+            ..mc_replay::ReplayMeta::default()
+        };
+        client.replay_open_records(meta, records).expect("opens");
+        let mut input = in_game_with_parked_pointer(&mut client, (20.0, 470.0));
+        // The viewer opens the pause menu and moves the pointer.
+        client.show_screen(Some(Ui::Pause(Box::new(PauseScreen::new()))));
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(input.take_cursor_recentre());
+        input.on_cursor_moved(100.0, 100.0);
+
+        // A replayed tick under it, in which the recorded player closes a screen.
+        let viewer = std::mem::replace(&mut client.ui, Ui::InGame);
+        client.show_screen(None);
+        assert!(matches!(client.ui, Ui::InGame));
+        client.ui = viewer;
+        assert!(client.reconcile_cursor_grab(&mut input, 854, 480));
+        assert!(!input.take_cursor_recentre());
+        assert_eq!(input.cursor(), (100.0, 100.0));
     }
 
     // ---- the tab-list overlay ----------------------------------------

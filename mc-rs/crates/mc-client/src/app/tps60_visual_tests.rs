@@ -700,3 +700,7 @@ fn a_leash_holder_taken_at_a_partial_draws_there_at_any_partial() {
     // The same holder at a whole world partial, as the vanilla rate never collapses it.
     assert_eq!(holder.look_at(0.0).yaw, holder.prev_yaw);
 }
+
+/// Step-ups drawn over a world tick, frame by frame at both rates.
+#[path = "tps60_step_view_tests.rs"]
+mod step_view;

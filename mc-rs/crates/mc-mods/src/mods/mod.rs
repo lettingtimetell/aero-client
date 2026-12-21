@@ -39,13 +39,19 @@ pub mod no_hurt_cam;
 pub mod old_animations;
 pub mod particles;
 pub mod ping;
+// The healing potions you carry.
+pub mod pot_counter;
 pub mod potion_status;
 pub mod raw_input;
 pub mod reach_display;
+// The hunger bar's saturation, in yellow.
+pub mod saturation;
 pub mod scoreboard;
 pub mod spotify;
 pub mod tall_grass;
 pub mod time_changer;
+// A key that hides or shows the chat.
+pub mod toggle_chat;
 pub mod toggle_sprint;
 // The 60 TPS PvP mode's switch.
 pub mod tps60_pvp;
@@ -62,6 +68,7 @@ pub mod anti_aliasing;
 pub mod cape_physics;
 pub mod chat_macros;
 pub mod hitboxes;
+pub mod hitfix;
 pub mod markers;
 pub mod menu_blur;
 pub mod modern_keybinds;

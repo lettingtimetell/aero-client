@@ -29,7 +29,7 @@ use crate::screens::container::render::{
     ItemIconParts,
 };
 use crate::screens::container::stack_ext::{self, ItemStack};
-use crate::widget::draw::{DrawList, UiTexture, UnblendedText};
+use crate::widget::draw::{DrawList, UiTexture, UnblendedText, GUI_TEXTURE_SIZE};
 use crate::widget::draw_centered_string;
 use crate::widget::Transform;
 use std::cell::Cell;
@@ -363,6 +363,97 @@ pub fn air_bubbles(air: i32) -> (i32, i32) {
     (full, popping)
 }
 
+/// The Saturation mod's yellow: the tint of the hunger bar's outline and the colour of its
+/// number.
+pub const SATURATION_COLOR: u32 = 0xFFFF_D21E;
+
+/// The column of a food icon where the Saturation mod's half outline starts: the right five of
+/// the nine columns, the part vanilla's half drumstick keeps.
+const SATURATION_HALF_FROM: i32 = 4;
+
+/// The Saturation mod's switches for the hunger bar ([`Hud::saturation_overlay`]). Both off,
+/// the default, is vanilla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaturationOverlay {
+    /// Outline the food icons the saturation covers in yellow ([`saturation_points`]).
+    pub enabled: bool,
+    /// Also write the saturation to the right of the bar ([`saturation_text`]). Only drawn with
+    /// `enabled`.
+    pub show_number: bool,
+}
+
+/// The saturation the Saturation mod shows: the server's value, at most the food level (vanilla
+/// never has more; a server that sends more is shown up to it) and at most the bar's 20 points.
+/// NaN, zero, negative values and an empty bar show nothing.
+#[must_use]
+pub fn saturation_shown(food: i32, saturation: f32) -> f32 {
+    if food <= 0 || saturation.is_nan() || saturation <= 0.0 {
+        return 0.0;
+    }
+    saturation.min(food.min(20) as f32)
+}
+
+/// How many food points of the bar the Saturation mod outlines, counted from the bar's right end
+/// (where the food points fill from): one per saturation point, with a fraction left over
+/// counted as a whole point, since it still absorbs a whole 4 of exhaustion. Each outlined half
+/// icon is therefore one round of exhaustion before the food level drops.
+#[must_use]
+pub fn saturation_points(food: i32, saturation: f32) -> i32 {
+    saturation_shown(food, saturation).ceil() as i32
+}
+
+/// How much of food icon `slot` (0 is the rightmost) the Saturation mod outlines when it covers
+/// `points` food points ([`saturation_points`]): 0 none, 1 its right half, 2 all of it.
+#[must_use]
+pub fn saturation_cover(slot: i32, points: i32) -> i32 {
+    (points - slot * 2).clamp(0, 2)
+}
+
+/// The Saturation mod's number for `(food, saturation)`: [`saturation_shown`] to one decimal,
+/// without a trailing `.0` ("5", "12.8"). A value that rounds to 0 but is not 0 reads "0.1", so
+/// the number never says 0 while the bar still shows yellow.
+#[must_use]
+pub fn saturation_text(buf: &mut [u8; 8], food: i32, saturation: f32) -> &str {
+    use std::io::Write as _;
+    let shown = saturation_shown(food, saturation);
+    let mut tenths = (shown * 10.0).round() as i32;
+    if shown > 0.0 {
+        tenths = tenths.max(1);
+    }
+    let len = {
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        if tenths % 10 == 0 {
+            write!(cursor, "{}", tenths / 10)
+        } else {
+            write!(cursor, "{}.{}", tenths / 10, tenths % 10)
+        }
+        .expect("at most \"20\" or \"19.9\" is written");
+        cursor.position() as usize
+    };
+    std::str::from_utf8(&buf[..len]).expect("ASCII digits and a point")
+}
+
+/// The Saturation mod's outline on the food icon at `(x, y)`: the icons sheet's white food
+/// outline (`u = 25, v = 27`, the same shape as the container, which vanilla's own code never
+/// draws) tinted [`SATURATION_COLOR`]. Drawn over the container and under the drumstick, so the
+/// container's black outline turns yellow and the drumstick is untouched. `cover` 2 draws all of
+/// it, 1 its right half ([`saturation_cover`]).
+fn draw_saturation_outline(d: &mut DrawList, x: i32, y: i32, cover: i32) {
+    let from = if cover >= 2 { 0 } else { SATURATION_HALF_FROM };
+    d.blit_tinted(
+        UiTexture::icons(),
+        x + from,
+        y,
+        (25 + from) as f32,
+        27.0,
+        9 - from,
+        9,
+        GUI_TEXTURE_SIZE,
+        GUI_TEXTURE_SIZE,
+        SATURATION_COLOR,
+    );
+}
+
 /// Kill switch for the pass-ordered hotbar items
 /// ([`Hud::draw_hotbar_items_in_order`]) and Tab list rows (`TabListOverlay::draw`):
 /// `MC_NW_F3_PASSES=0` draws them element by element, as before. Read once per process.
@@ -482,6 +573,11 @@ pub struct Hud {
     /// skips `renderSelectedItem`), only the drawing stops: [`Hud::highlight_ticks`] runs on.
     /// `false` (vanilla) by default.
     pub hide_held_item_name: bool,
+    /// The Saturation mod: the hunger bar outlines the player's saturation in yellow
+    /// ([`Hud::draw_player_stats`]) and, with its number on, writes it beside the bar
+    /// ([`Hud::draw_saturation_number`]). Set every frame by the client; off (the default) is
+    /// vanilla.
+    pub saturation_overlay: SaturationOverlay,
     /// The name of the item just selected, shown above the hotbar for 40 ticks.
     ///
     /// Already formatted: [`Hud::update_held_item`]'s caller resolves the display name and
@@ -567,6 +663,7 @@ impl Default for Hud {
             health_flash_active: false,
             hide_lost_health_hearts: false,
             hide_held_item_name: false,
+            saturation_overlay: SaturationOverlay::default(),
             held_item_name: String::new(),
             highlight_ticks: 0,
             highlighting: None,
@@ -1279,6 +1376,13 @@ impl Hud {
         // Hunger, drawn right to left.
         let food_family = if state.hungry { 16 + 36 } else { 16 };
         let food_container = if state.hungry { 13 } else { 0 };
+        // The Saturation mod: how many food points, from the right end, get the yellow outline.
+        // 0 while it is off, which draws nothing more.
+        let saturation_points = if self.saturation_overlay.enabled {
+            saturation_points(state.food, state.saturation)
+        } else {
+            0
+        };
         for i in 0..10 {
             let mut y = base_y;
             // java: `updateCounter % (foodLevel * 3 + 1)` in wrapping
@@ -1290,6 +1394,10 @@ impl Hud {
             }
             let x = right - i * 8 - 9;
             d.blit(tex, x, y, 16 + food_container * 9, 27, 9, 9);
+            let cover = saturation_cover(i, saturation_points);
+            if cover > 0 {
+                draw_saturation_outline(d, x, y, cover);
+            }
             if i * 2 + 1 < state.food {
                 d.blit(tex, x, y, food_family + 36, 27, 9, 9);
             } else if i * 2 + 1 == state.food {
@@ -1304,6 +1412,28 @@ impl Hud {
                 d.blit(tex, right - i * 8 - 9, top_y, u, 18, 9, 9);
             }
         }
+    }
+
+    /// The Saturation mod's "Show the number": [`saturation_text`] in [`SATURATION_COLOR`], with
+    /// a shadow, two pixels right of the hunger bar's right end and level with its icons. Drawn
+    /// only where the bar is (not in creative mode; the caller skips spectators), and only while
+    /// the mod and its number are on.
+    pub fn draw_saturation_number(
+        &self,
+        d: &mut DrawList,
+        font: &mut FontRenderer,
+        ctx: &ScreenCtx,
+        state: &PlayerHud,
+    ) {
+        let overlay = self.saturation_overlay;
+        if !(overlay.enabled && overlay.show_number && state.survival) {
+            return;
+        }
+        let mut buf = [0_u8; 8];
+        let text = saturation_text(&mut buf, state.food, state.saturation);
+        let x = ctx.width / 2 + 91 + 2;
+        let y = ctx.height - 39 + 1;
+        font.draw_string_with_shadow(d, text, x as f32, y as f32, SATURATION_COLOR as i32);
     }
 
     /// Draw the full-screen sleep fade, if the player's live timer is nonzero.
@@ -1537,6 +1667,7 @@ impl Hud {
                 self.draw_hotbar_items(d, font, atlas, &hotbar_ctx, state);
             }
             self.draw_player_stats(d, &hotbar_ctx, state);
+            self.draw_saturation_number(d, font, &hotbar_ctx, state);
         }
         if separate_hotbar {
             d.pop_transform();
@@ -3766,5 +3897,358 @@ mod tests {
         let mut empty = DrawList::new();
         hud.draw_scoreboard(&mut empty, &mut font, &c, &Sidebar::default());
         assert!(empty.batches().is_empty());
+    }
+
+    // ---- the Saturation mod --------------------------------------------------------------
+
+    /// A HUD with the Saturation mod on (`show_number` as given).
+    fn saturation_hud(show_number: bool) -> Hud {
+        let mut hud = Hud::new();
+        hud.saturation_overlay = SaturationOverlay {
+            enabled: true,
+            show_number,
+        };
+        hud
+    }
+
+    /// Whether a quad is one of the mod's outlines: the only tinted quads the stat rows draw.
+    fn is_outline(quad: &[crate::widget::draw::UiVertex]) -> bool {
+        quad[0].color == crate::widget::draw::unpack_argb(SATURATION_COLOR)
+    }
+
+    /// A quad's top-left corner and the icons.png texel its first vertex samples.
+    fn corner_and_texel(quad: &[crate::widget::draw::UiVertex]) -> ((i32, i32), (i32, i32)) {
+        let texel = |uv: f32| (uv * 256.0).round() as i32;
+        (
+            (quad[0].pos[0] as i32, quad[0].pos[1] as i32),
+            (texel(quad[0].uv[0]), texel(quad[0].uv[1])),
+        )
+    }
+
+    /// One food point per saturation point, from the bar's right end; a fraction counts as a
+    /// whole point (it still absorbs a whole 4 of exhaustion); never more than the food level or
+    /// the bar's 20 points.
+    #[test]
+    fn saturation_covers_its_points_from_the_right_end() {
+        // (food, saturation, outlined food points)
+        let cases: [(i32, f32, i32); 15] = [
+            (20, 0.0, 0),
+            (20, 0.4, 1),
+            (20, 5.0, 5),
+            (17, 12.8, 13),
+            (20, 20.0, 20),
+            (6, 6.0, 6),
+            (6, 20.0, 6),
+            (19, 19.0, 19),
+            (1, 0.8, 1),
+            (0, 5.0, 0),
+            (-3, 5.0, 0),
+            (20, -1.0, 0),
+            (20, f32::NAN, 0),
+            (25, 30.0, 20),
+            (i32::MAX, f32::INFINITY, 20),
+        ];
+        for (food, saturation, points) in cases {
+            assert_eq!(
+                saturation_points(food, saturation),
+                points,
+                "food {food}, saturation {saturation}"
+            );
+        }
+        // Icon by icon from the right: 5 points are two whole icons and the right half of a third.
+        let covers: Vec<i32> = (0..10).map(|slot| saturation_cover(slot, 5)).collect();
+        assert_eq!(covers, [2, 2, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let total = |points: i32| {
+            (0..10)
+                .map(|slot| saturation_cover(slot, points))
+                .sum::<i32>()
+        };
+        assert_eq!(total(20), 20, "a full bar");
+        assert_eq!(total(0), 0, "an empty one");
+        assert_eq!(total(13), 13);
+    }
+
+    /// Off, the bar is exactly vanilla's for every food level, saturation, Hunger and shake frame
+    /// (the shake's random numbers included); on, it is the same quads in the same order with
+    /// only the outlines added, one per icon the saturation reaches.
+    #[test]
+    fn off_the_bar_is_vanillas_and_on_only_adds_the_outlines() {
+        assert_eq!(Hud::new().saturation_overlay, SaturationOverlay::default());
+        assert!(!SaturationOverlay::default().enabled);
+        let c = ctx();
+        let mut off = Hud::new();
+        let mut on = saturation_hud(true);
+        let mut added_total = 0;
+        // Counter 0 and 61 shake a 20-food bar at 0 saturation (`updateCounter % 61 == 0`).
+        for counter in [0, 1, 7, 60, 61] {
+            off.update_counter = counter;
+            on.update_counter = counter;
+            for food in [0, 1, 6, 7, 19, 20, 1_431_655_765] {
+                for saturation in [0.0, 0.4, 5.0, 12.8, 20.0, -2.0, f32::NAN] {
+                    for hungry in [false, true] {
+                        let state = PlayerHud {
+                            food,
+                            saturation,
+                            hungry,
+                            ..PlayerHud::default()
+                        };
+                        let mut vanilla = DrawList::new();
+                        off.draw_player_stats(&mut vanilla, &c, &state);
+                        assert!(!vanilla.vertices().chunks(6).any(is_outline));
+                        let mut with = DrawList::new();
+                        on.draw_player_stats(&mut with, &c, &state);
+                        let kept: Vec<_> = with
+                            .vertices()
+                            .chunks(6)
+                            .filter(|quad| !is_outline(quad))
+                            .flatten()
+                            .copied()
+                            .collect();
+                        assert_eq!(
+                            kept,
+                            vanilla.vertices(),
+                            "food {food}, saturation {saturation}, hungry {hungry}"
+                        );
+                        let added = (with.vertices().len() - vanilla.vertices().len()) / 6;
+                        let icons = (saturation_points(food, saturation) + 1) / 2;
+                        assert_eq!(added as i32, icons, "food {food}, saturation {saturation}");
+                        added_total += added;
+                    }
+                }
+            }
+        }
+        assert!(added_total > 0);
+
+        // And the vanilla food row itself, hand-derived from `renderPlayerStats`: 7 food points
+        // are three full drumsticks and a half one, right to left from `width / 2 + 91 - 9`.
+        let mut d = DrawList::new();
+        Hud::new().draw_player_stats(
+            &mut d,
+            &c,
+            &PlayerHud {
+                food: 7,
+                saturation: 3.0,
+                ..PlayerHud::default()
+            },
+        );
+        let food_row: Vec<_> = d
+            .vertices()
+            .chunks(6)
+            .map(corner_and_texel)
+            .filter(|(_, (_, v))| *v == 27)
+            .collect();
+        let right = c.width / 2 + 91;
+        let y = c.height - 39;
+        let mut expected = Vec::new();
+        for i in 0..10 {
+            let x = right - i * 8 - 9;
+            expected.push(((x, y), (16, 27)));
+            match i {
+                0..=2 => expected.push(((x, y), (52, 27))),
+                3 => expected.push(((x, y), (61, 27))),
+                _ => {}
+            }
+        }
+        assert_eq!(food_row, expected);
+    }
+
+    /// The outline is the white food outline (`u = 25`) in the mod's yellow, drawn right after
+    /// the container and before the drumstick of the same icon: whole icons first, then the
+    /// right half of the icon the saturation ends in.
+    #[test]
+    fn the_outline_sits_between_the_container_and_the_drumstick() {
+        let c = ctx();
+        let mut d = DrawList::new();
+        saturation_hud(false).draw_player_stats(
+            &mut d,
+            &c,
+            &PlayerHud {
+                food: 20,
+                saturation: 5.0,
+                ..PlayerHud::default()
+            },
+        );
+        let quads: Vec<_> = d.vertices().chunks(6).collect();
+        assert_eq!(
+            quads.len(),
+            40 + 3,
+            "the vanilla 40, plus two whole and one half outline"
+        );
+        let right = c.width / 2 + 91;
+        let y = c.height - 39;
+        let outlines: Vec<_> = quads
+            .iter()
+            .enumerate()
+            .filter(|(_, quad)| is_outline(quad))
+            .map(|(n, quad)| (n, corner_and_texel(quad)))
+            .collect();
+        let whole = |i: i32| ((right - i * 8 - 9, y), (25, 27));
+        let half = |i: i32| ((right - i * 8 - 9 + 4, y), (29, 27));
+        assert_eq!(
+            outlines.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
+            [whole(0), whole(1), half(2)]
+        );
+        for (n, ((x, y), (u, _))) in outlines {
+            // A half outline starts 4 columns into its icon, as its texel does into the sprite.
+            let icon_x = x - (u - 25);
+            assert_eq!(corner_and_texel(quads[n - 1]), ((icon_x, y), (16, 27)));
+            assert_eq!(corner_and_texel(quads[n + 1]), ((icon_x, y), (52, 27)));
+        }
+        // The half outline is the right five columns: 4..9 of the icon.
+        let half_quad = quads
+            .iter()
+            .copied()
+            .filter(|q| is_outline(q))
+            .nth(2)
+            .unwrap();
+        let width = half_quad.iter().map(|v| v.pos[0]).fold(f32::MIN, f32::max)
+            - half_quad.iter().map(|v| v.pos[0]).fold(f32::MAX, f32::min);
+        assert!((width - 5.0).abs() < 1e-6);
+    }
+
+    /// The Hunger effect keeps its green drumsticks: the outline only replaces the edge of the
+    /// green container (`u = 133`), and the green drumstick (`u = 88`) is drawn over it.
+    #[test]
+    fn the_hunger_effect_keeps_its_green_drumsticks_inside_the_outline() {
+        let c = ctx();
+        let mut d = DrawList::new();
+        saturation_hud(false).draw_player_stats(
+            &mut d,
+            &c,
+            &PlayerHud {
+                food: 20,
+                saturation: 20.0,
+                hungry: true,
+                ..PlayerHud::default()
+            },
+        );
+        let food_row: Vec<_> = d
+            .vertices()
+            .chunks(6)
+            .filter(|quad| corner_and_texel(quad).1 .1 == 27)
+            .map(|quad| (corner_and_texel(quad).1 .0, is_outline(quad)))
+            .collect();
+        let icon = [(16 + 13 * 9, false), (25, true), (16 + 36 + 36, false)];
+        assert_eq!(food_row, icon.repeat(10));
+    }
+
+    /// The outline is drawn with the bar wherever the bar goes: under a separate hotbar scale
+    /// each outline still lands on its own container.
+    #[test]
+    fn the_outline_follows_the_bar_at_its_own_scale() {
+        let global = ScreenCtx::new(ScaledResolution::new(1920, 1080, 3, false), 0.0);
+        let mut hud = saturation_hud(false);
+        hud.hotbar_resolution = Some(ScaledResolution::new(1920, 1080, 1, false));
+        let mut d = DrawList::new();
+        hud.draw(
+            &mut d,
+            &mut uniform_font(),
+            None,
+            &global,
+            &PlayerHud {
+                food: 20,
+                saturation: 20.0,
+                ..PlayerHud::default()
+            },
+        );
+        let quads: Vec<_> = d.vertices().chunks(6).collect();
+        let outlines: Vec<usize> = (0..quads.len()).filter(|&n| is_outline(quads[n])).collect();
+        assert_eq!(outlines.len(), 10);
+        for n in outlines {
+            assert_eq!(quads[n - 1][0].pos, quads[n][0].pos, "on its container");
+            assert_eq!(quads[n - 1][3].pos, quads[n][3].pos);
+        }
+    }
+
+    /// "Show the number": one decimal without a trailing `.0`, the same clamped value the bar
+    /// shows, in the mod's yellow two pixels right of the bar; only with the mod and the number
+    /// on, and only where the bar is drawn.
+    #[test]
+    fn the_number_reads_one_decimal_beside_the_bar() {
+        let mut buf = [0_u8; 8];
+        let cases: [(i32, f32, &str); 11] = [
+            (20, 5.0, "5"),
+            (17, 12.8, "12.8"),
+            (20, 0.0, "0"),
+            (6, 20.0, "6"),
+            (20, 0.01, "0.1"),
+            (20, 0.399_999_98, "0.4"),
+            (20, 19.96, "20"),
+            (20, f32::NAN, "0"),
+            (0, 5.0, "0"),
+            (20, -4.0, "0"),
+            (i32::MAX, f32::MAX, "20"),
+        ];
+        for (food, saturation, text) in cases {
+            assert_eq!(saturation_text(&mut buf, food, saturation), text);
+        }
+
+        let c = ctx();
+        let state = PlayerHud {
+            food: 17,
+            saturation: 12.8,
+            ..PlayerHud::default()
+        };
+        let draw = |overlay: SaturationOverlay, state: &PlayerHud| {
+            let mut hud = Hud::new();
+            hud.saturation_overlay = overlay;
+            let mut d = DrawList::new();
+            hud.draw_saturation_number(&mut d, &mut uniform_font(), &c, state);
+            d
+        };
+        let both = SaturationOverlay {
+            enabled: true,
+            show_number: true,
+        };
+        assert!(draw(SaturationOverlay::default(), &state).is_empty());
+        assert!(draw(
+            SaturationOverlay {
+                show_number: false,
+                ..both
+            },
+            &state
+        )
+        .is_empty());
+        assert!(draw(
+            SaturationOverlay {
+                enabled: false,
+                ..both
+            },
+            &state
+        )
+        .is_empty());
+        let creative = PlayerHud {
+            survival: false,
+            ..state.clone()
+        };
+        assert!(draw(both, &creative).is_empty(), "no bar, no number");
+        let d = draw(both, &state);
+        let left = d
+            .vertices()
+            .iter()
+            .map(|v| v.pos[0])
+            .fold(f32::MAX, f32::min);
+        assert!((left - (c.width / 2 + 93) as f32).abs() < 1e-6, "{left}");
+        let yellow = crate::widget::draw::unpack_argb(SATURATION_COLOR);
+        assert!(d.vertices().iter().any(|v| v.color == yellow));
+
+        // The whole HUD draws it after the stat rows, and not for a spectator.
+        let font_batches = |spectator: bool| {
+            let mut d = DrawList::new();
+            saturation_hud(true).draw_with_spectator(
+                &mut d,
+                &mut uniform_font(),
+                None,
+                &c,
+                &state,
+                spectator,
+            );
+            d.batches()
+                .iter()
+                .filter(|batch| matches!(batch.texture, UiTexture::Font(_)))
+                .count()
+        };
+        assert_eq!(font_batches(false), 1);
+        assert_eq!(font_batches(true), 0);
     }
 }

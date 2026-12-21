@@ -816,6 +816,9 @@ struct Live {
     /// A focus loss released the game's grab ([`release_grab_on_focus_loss`]):
     /// the next grab centres the pointer first, as LWJGL 2's `updateCursor` does on reactivation.
     regrab_centre: bool,
+    /// The last frame released the grab with a re-centre (Windows): the next frame reads where
+    /// the pointer is, once ([`settle_release_pointer`]).
+    release_settle: bool,
     /// The window is in real (exclusive) fullscreen, as `apply_fullscreen` last set it: not the
     /// borderless fallback, not while suspended.
     exclusive_active: bool,
@@ -1058,6 +1061,7 @@ impl<A: ShellApp> Runner<'_, A> {
             applied_os_pointer: false,
             blank_cursor,
             regrab_centre: false,
+            release_settle: false,
             exclusive_active: false,
             exclusive_suspended: false,
             clip_plan: ClipPlan::NotOurs,
@@ -1241,10 +1245,12 @@ impl<A: ShellApp> Runner<'_, A> {
         self.apply_pending_resize();
         // Raw Mouse Input off: read the pointer and re-centre it now, right after the event
         // pump, as LWJGL 2's `Display.update` polls the mouse after pumping messages; the ticks
-        // and the frame's look come after this (`poll_pointer_look`).
+        // and the frame's look come after this (`poll_pointer_look`). After a release, where
+        // the pointer really is (`settle_release_pointer`).
         if !self.background_window {
             if let Some(state) = self.state.as_mut() {
                 poll_pointer_look(state, &mut self.input);
+                settle_release_pointer(state, &mut self.input, self.focused);
             }
         }
         // Before this frame's cap is read (one `bool` test unless it moved).
@@ -2021,6 +2027,7 @@ fn apply_cursor(state: &mut Live, input: &mut InputState, focused: bool) {
             #[cfg(windows)]
             if recentre {
                 warp_to_release_point(&state.window);
+                state.release_settle = true;
             }
             state.window.set_cursor_visible(true);
             state.applied_cursor = Some(CursorMode::Free);
@@ -2594,13 +2601,60 @@ fn guard_clip(state: &mut Live, input: &mut InputState, focused: bool, now: Inst
 }
 
 /// Move the OS pointer to vanilla's release point. `inner_size` is physical pixels, as
-/// `Display.getWidth/getHeight` are.
-fn warp_to_release_point(window: &Window) {
+/// `Display.getWidth/getHeight` are. Where the window system says where the pointer is
+/// (Windows), the warp is then checked ([`confirm_warp`]).
+fn warp_to_release_point(window: &Arc<Window>) {
     let centre = cursor_centre(window.inner_size());
     if let Err(e) = window.set_cursor_position(centre) {
         // Winit cannot move the pointer on several backends. Releasing/showing the cursor must
         // still succeed there.
         tracing::warn!(error = %e, "cursor re-centre unavailable while ungrabbing");
+        return;
+    }
+    confirm_warp(&mut Arc::clone(window), centre);
+}
+
+/// Read the pointer back right after a warp to `to`, and if it is not there, warp again: one
+/// pixel aside, then to `to`, as SDL's `WIN_SetCursorPos` does because Windows can ignore a
+/// `SetCursorPos` that still reports success. One read where the warp worked; nothing where the
+/// window system does not say where the pointer is.
+fn confirm_warp(window: &mut impl PointerWindow, to: PhysicalPosition<i32>) {
+    let target = (f64::from(to.x), f64::from(to.y));
+    if window.pointer().is_none_or(|at| at == target) {
+        return;
+    }
+    window.warp(PhysicalPosition::new(to.x.saturating_add(1), to.y));
+    window.warp(to);
+    if let Some(at) = window.pointer().filter(|&at| at != target) {
+        tracing::debug!(?to, ?at, "the pointer did not reach the release point");
+    }
+}
+
+/// The frame after a re-centred release, right after the event pump: where the pointer is, if
+/// it is in the window, replaces the last `CursorMoved`. Once per release, only while the
+/// window has focus and the pointer is still free.
+fn settle_release_pointer(state: &mut Live, input: &mut InputState, focused: bool) {
+    if !std::mem::take(&mut state.release_settle)
+        || !focused
+        || state.applied_cursor != Some(CursorMode::Free)
+    {
+        return;
+    }
+    let size = state.window.inner_size();
+    settle_release(&state.window, input, size);
+}
+
+/// A move event from before the release warp can reach the window after it: Windows 10 and
+/// later do not always post one for `SetCursorPos`, so nothing comes after it to correct it, and
+/// the screen's cursor would wait where the pointer no longer is until the hand moves. The
+/// pointer's position (`GetCursorPos`) is the one to use. Nothing where the window system does
+/// not say, or for a pointer outside the window's `size`, which no move event would report.
+fn settle_release(window: &impl PointerWindow, input: &mut InputState, size: PhysicalSize<u32>) {
+    let Some((x, y)) = window.pointer() else {
+        return;
+    };
+    if (0.0..f64::from(size.width)).contains(&x) && (0.0..f64::from(size.height)).contains(&y) {
+        input.on_cursor_moved(x, y);
     }
 }
 
@@ -7183,6 +7237,10 @@ mod tests {
         warps: u32,
         /// A report would have taken the pointer past the client area's edge.
         clipped: bool,
+        /// How many of the next warps leave the pointer where it is, still reporting success.
+        ignored_warps: u32,
+        /// Whether a warp posts a move event: Windows 10 and later do not always.
+        warp_moves: bool,
     }
 
     impl DesktopPointer {
@@ -7201,6 +7259,8 @@ mod tests {
                 last_reported: None,
                 warps: 0,
                 clipped: false,
+                ignored_warps: 0,
+                warp_moves: true,
             }
         }
 
@@ -7262,7 +7322,13 @@ mod tests {
 
         fn warp(&mut self, to: PhysicalPosition<i32>) -> bool {
             self.warps += 1;
-            self.move_to((to.x, to.y));
+            if self.ignored_warps > 0 {
+                self.ignored_warps -= 1;
+            } else if self.warp_moves {
+                self.move_to((to.x, to.y));
+            } else {
+                self.pointer = (to.x, to.y);
+            }
             true
         }
     }
@@ -7514,5 +7580,144 @@ mod tests {
         assert!(poll.contains("poll_pointer(&mut state.window, input);"));
         let window = body("impl PointerWindow for Arc<Window> {", "\n}\n");
         assert!(window.contains("os_cursor::pointer_in_client(window_hwnd(self)?)"));
+    }
+
+    /// A release warp that Windows ignores while reporting success is read back at once and made
+    /// again (one pixel aside and back, as SDL's `WIN_SetCursorPos` does), so the screen opens
+    /// with the pointer at the release point. A warp that worked costs one read and no other
+    /// warp. The control: where the window system does not say where the pointer is, nothing can
+    /// tell, and the pointer stays where the grab left it.
+    #[test]
+    fn a_release_warp_that_windows_ignores_is_made_again_at_once() {
+        let centre = cursor_centre(PhysicalSize::new(1920, 1080));
+        let at_centre = (centre.x, centre.y);
+        // The look's last frame left the pointer right of and above its centre.
+        let in_game = |readable: bool, ignored_warps: u32| {
+            let mut window = DesktopPointer::new(true, true);
+            window.mouse((37, -12));
+            window.readable = readable;
+            window.ignored_warps = ignored_warps;
+            window
+        };
+
+        let mut window = in_game(true, 0);
+        window.warp(centre);
+        confirm_warp(&mut window, centre);
+        assert_eq!(window.pointer, at_centre);
+        assert_eq!(window.warps, 1, "a warp that worked is not made again");
+
+        let mut window = in_game(true, 1);
+        window.warp(centre);
+        assert_eq!(window.pointer, (997, 528), "ignored");
+        confirm_warp(&mut window, centre);
+        assert_eq!(window.pointer, at_centre);
+        assert_eq!(window.warps, 3);
+
+        let mut window = in_game(false, 1);
+        window.warp(centre);
+        confirm_warp(&mut window, centre);
+        assert_eq!(window.pointer, (997, 528));
+        assert_eq!(window.warps, 1);
+    }
+
+    /// The frame after a re-centred release takes the screen's cursor from where the pointer is.
+    /// The hand turned while the frame that opened the screen was worked on, and when Windows
+    /// posts no move for the warp, that turn's move event is the last the window gets: the
+    /// screen's cursor waited where the pointer no longer was until the hand moved again. A
+    /// warp that posts its move, the hand moving on after the warp, and a pointer outside the
+    /// window are left as the events have them.
+    #[test]
+    fn the_frame_after_a_release_takes_the_cursor_from_the_pointer() {
+        let size = PhysicalSize::new(1920, 1080);
+        let centre = cursor_centre(size);
+        let opened = |warp_moves: bool| {
+            let mut window = DesktopPointer::new(true, true);
+            window.warp_moves = warp_moves;
+            let mut input = InputState::new();
+            input.set_window_size(size.width, size.height);
+            input.on_focus(true);
+            input.set_os_pointer_look(true);
+            input.request_cursor(CursorMode::Grabbed);
+            recentre_pointer(&mut window, &mut input);
+            // In game: a turn, the event pump and the poll's warp back to the look centre.
+            window.mouse((5, 2));
+            window.pump(&mut input);
+            poll_pointer(&mut window, &mut input);
+            // The hand turns on while the frame is worked on, and the frame opens a screen.
+            window.mouse((150, 40));
+            input.request_cursor(CursorMode::Free);
+            assert!(input.take_cursor_recentre());
+            window.warp(centre);
+            confirm_warp(&mut window, centre);
+            // The next frame's event pump.
+            window.pump(&mut input);
+            (window, input)
+        };
+
+        let (window, mut input) = opened(false);
+        assert_eq!(window.pointer, (centre.x, centre.y));
+        assert_eq!(input.cursor(), (1110.0, 580.0), "the turn's move came last");
+        settle_release(&window, &mut input, size);
+        assert_eq!(input.cursor(), (960.0, 539.0));
+
+        let (window, mut input) = opened(true);
+        assert_eq!(input.cursor(), (960.0, 539.0), "the warp's move came last");
+        settle_release(&window, &mut input, size);
+        assert_eq!(input.cursor(), (960.0, 539.0));
+
+        let (mut window, mut input) = opened(false);
+        window.mouse((-30, 10));
+        window.pump(&mut input);
+        settle_release(&window, &mut input, size);
+        assert_eq!(input.cursor(), (930.0, 549.0));
+
+        let (mut window, mut input) = opened(false);
+        window.pointer = (-40, 300);
+        settle_release(&window, &mut input, size);
+        assert_eq!(input.cursor(), (1110.0, 580.0));
+    }
+
+    /// The wiring of the two checks above: the release warp is read back right after it is made,
+    /// the Windows release arms the next frame's settle (and only it), and `draw` settles right
+    /// after the pump's poll, before the ticks, once, while focused and free.
+    #[test]
+    fn the_shell_checks_its_release_warp_and_settles_the_next_frame() {
+        let source = include_str!("shell.rs");
+        let body = |from: &str, to: &str| {
+            source
+                .split_once(from)
+                .unwrap_or_else(|| panic!("{from}"))
+                .1
+                .split_once(to)
+                .unwrap_or_else(|| panic!("{to}"))
+                .0
+                .to_owned()
+        };
+        let warp = body("fn warp_to_release_point(", "\n}\n");
+        let made = warp
+            .find("window.set_cursor_position(centre)")
+            .expect("the warp");
+        let read = warp
+            .find("confirm_warp(&mut Arc::clone(window), centre);")
+            .expect("the read back");
+        assert!(made < read);
+        let free = body(
+            "CursorPlan::Free { recentre } =>",
+            "state.applied_cursor = Some(CursorMode::Free)",
+        );
+        let (others, windows) = free
+            .split_once("#[cfg(windows)]")
+            .expect("the Windows warp");
+        assert!(windows.contains("state.release_settle = true;"));
+        assert!(!others.contains("release_settle"));
+        let draw = body("fn draw(&mut self)", "fn apply_cursor");
+        let at = |needle: &str| draw.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let poll = at("poll_pointer_look(state, &mut self.input);");
+        let settle = at("settle_release_pointer(state, &mut self.input, self.focused);");
+        assert!(poll < settle && settle < at("self.app.before_ticks(&mut self.camera);"));
+        let settle = body("fn settle_release_pointer(", "\n}\n");
+        assert!(settle.contains("std::mem::take(&mut state.release_settle)"));
+        assert!(settle.contains("|| !focused"));
+        assert!(settle.contains("state.applied_cursor != Some(CursorMode::Free)"));
     }
 }

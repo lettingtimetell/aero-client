@@ -313,6 +313,10 @@ impl super::Adapter {
                 && features13
                     .UnrestrictedBufferTextureCopyPitchSupported
                     .as_bool()
+                // Aero Client patch (intermediate copy buffers freed): tests can open the adapter
+                // as Windows 10's D3D12 runtime reports it.
+                && !super::TEST_ONLY_RESTRICTED_COPY_PITCH
+                    .load(core::sync::atomic::Ordering::Relaxed)
         };
 
         let mut max_sampler_descriptor_heap_size =

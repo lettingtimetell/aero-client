@@ -59,6 +59,13 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   Quick Respawn (Respawn works the moment you die), XP Orb Fix (XP orbs fly to the middle of the
   body instead of into the face; only what you see changes) and Safe Chat Links (pointing at a
   link or command in chat shows what a click does)
+- HitFix (mod menu, PvP > Feel; on by default; 1.7.10 mode only): what the server sends is
+  applied every frame, as 1.8.9 does, instead of once a tick as in vanilla 1.7.10, so hits,
+  health and blocks show sooner. A server can switch it off for its connection. Off is vanilla
+  1.7.10's timing
+- Toggle Chat (Chat & Menus > Chat; a key, not set until you pick one, hides or shows the chat),
+  Saturation (HUD > Vanilla HUD; the hunger bar shows your saturation in yellow) and Pot Counter
+  (HUD > Gear; the Instant Health potions you carry), off until you switch them on
 - Bed Wars mods, off until you switch them on: Build Height shows how many blocks you can still
   stack before the map's build limit and draws the top layer you can build on darker (the limits
   of 183 maps are built in; Custom height covers other maps and servers), and Bed Wars Resources
@@ -95,6 +102,9 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   (also when it is off); in a 60 TPS group it confirms each switch between 20 and 60 ticks a
   second and once a second says how many movement packets it has sent. A server that doesn't
   announce the channel gets none of it, and nothing is sent in 1.7.10 mode or in replays
+- In 1.7.10 mode, on a server that sends a HitFix check (a plugin message on `HitFixcheck`):
+  answers at once on `HitFixYes` with the same bytes, with HitFix on or off. A server that
+  doesn't send the check gets nothing, and nothing is sent in 1.8.9 mode or in replays
 - An update check against this repository's releases for the downloaded client (installed or
   portable), each time it starts and whenever the player clicks Check now; with a signing key
   compiled in, it downloads, verifies and installs signed updates
@@ -108,7 +118,8 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   changes how your input is read), Aim Delay Fix (in 1.8.9 mode, clicks and the block outline go
   where the crosshair points; vanilla aims them where you looked on the last game tick, a tick
   behind a fast turn), 60 TPS PvP Mode (it changes nothing on servers that don't offer it), the
-  four fixes above (Slim Arm Fix, Quick Respawn, XP Orb Fix, Safe Chat Links), Centered Inventory
+  four fixes above (Slim Arm Fix, Quick Respawn, XP Orb Fix, Safe Chat Links), HitFix (1.7.10
+  mode only; off applies what the server sends once a tick, as vanilla 1.7.10), Centered Inventory
   (the inventory stays centred when potion
   effects are listed beside it), Item Renderer (the held item's sealed edges and resource packs'
   custom item textures), 1.7 Animations (1.7's block-hit, held item
@@ -118,8 +129,9 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   and three chat settings (chat kept between servers, a 1,000-line history, shadows under chat
   symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where vanilla
   starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
-  1.7 Animations included. Ten differences have no switch: the client brand above; the answer to
-  a server that offers 60 TPS PvP Mode (above), sent with the mode switched off too; chat you
+  1.7 Animations included. Eleven differences have no switch: the client brand above; the answer
+  to a server that offers 60 TPS PvP Mode (above), sent with the mode switched off too; in 1.7.10
+  mode, the answer to a server's HitFix check (above), sent with HitFix off too; chat you
   type can be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10
   disconnects you for a longer message); the Aero title screen; the F5 camera passes through
   cobwebs; the GUI scale follows your monitor's height, so that a setting looks as it does at
@@ -193,7 +205,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `launch-mc-rs.ps1`, `launch-mc-rs.cmd` | Starts the installed client |
 | `package-aero-client.ps1` | Builds `release/Aero Client.zip`, the portable client for other players |
 | `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, the Linux archive script, and the generic Windows/Linux/macOS packaging scripts |
-| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with two DirectX 12 patches (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
+| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with three DirectX 12 patches (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
 | `mc-rs/optimization/` | The ms/frame benchmark tool (`quick_ab.py`), the PGO training inputs and the benchmark fixtures the tests replay |
 | `parity/wire/` | Packets as the real 1.8.9 client (serverbound) and the real 1.7.10 client write them, read by the wire tests of `mc-parity`, `mc-protocol` and `mc-client` |
 
@@ -262,10 +274,11 @@ General Public License for more details.
   read profile textures (`json.rs` and `adapters.rs` in `mc-rs/crates/mc-auth/src/textures/`,
   translated from Gson 2.2.4, Apache-2.0).
 - wgpu-hal 30.0.0 in `mc-rs/vendor/wgpu-hal/`: MIT OR Apache-2.0 (`LICENSE.MIT` and
-  `LICENSE.APACHE` in that folder). It is the crates.io release with two DirectX 12 patches: one
-  new file, `src/dx12/shader_disk_cache.rs`, and changes in `src/dx12/mod.rs`,
-  `src/dx12/device.rs` and `src/dx12/shader_compilation.rs`, each marked `Aero Client patch`;
-  `AERO-PATCH.md` in that folder says what the patches do and why.
+  `LICENSE.APACHE` in that folder). It is the crates.io release with three DirectX 12 patches:
+  one new file, `src/dx12/shader_disk_cache.rs`, and changes in `src/dx12/mod.rs`,
+  `src/dx12/device.rs`, `src/dx12/shader_compilation.rs`, `src/dx12/command.rs` and
+  `src/dx12/adapter.rs`, each marked `Aero Client patch`; `AERO-PATCH.md` in that folder says
+  what the patches do and why.
 - The other Rust dependencies listed in `mc-rs/Cargo.lock` are downloaded by cargo, each under its
   own licence; every one is compatible with GPL-3.0-or-later. The portable zip carries their
   licence and notice texts, and the ones above, in `app\licenses\THIRD-PARTY-NOTICES.txt`; the GPL

@@ -216,11 +216,12 @@ pub(crate) async fn run(
     immediate_to_game: tokio::sync::mpsc::UnboundedSender<ToGame>,
     from_game: UnboundedReceiver<ToNet>,
     raw_tap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hitfix: std::sync::Arc<crate::net::hitfix::HitFixLink>,
 ) {
     // The connection's version picks the whole task body, once: 1.7.10 has its own login and
-    // play pump (`task_v5.rs`); 1.8.9 is everything below.
+    // play pump (`task_v5.rs`); 1.8.9 is everything below, which never reads `hitfix`.
     match opts.version {
-        GameVersion::V1_7_10 => return v5::run(opts, to_game, from_game, raw_tap).await,
+        GameVersion::V1_7_10 => return v5::run(opts, to_game, from_game, raw_tap, hitfix).await,
         GameVersion::V1_8_9 => {}
     }
     // Plan §13's S22 -> S21 row. Off unless the caller asked or `MC_CAPTURE` names a file;
@@ -1694,9 +1695,10 @@ mod tests {
             }
             // The server hangs up after the handshake: the login fails and `run` returns.
             let raw_tap = handle.raw_tap_flag();
+            let hitfix = handle.hitfix_link();
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
-                run(opts, to_game, immediate_to_game, from_game, raw_tap),
+                run(opts, to_game, immediate_to_game, from_game, raw_tap, hitfix),
             )
             .await;
             assert_eq!(server.await.expect("server task"), protocol, "{version:?}");
@@ -3534,6 +3536,7 @@ mod tests {
             let (handle, to_game, _immediate, from_game) = NetHandle::new_live_pair();
             let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
             let (reader, writer) = Connection::new(ReadActivity::new(a, activity_tx)).split();
+            let hitfix = handle.hitfix_link();
             let task = tokio::spawn(async move {
                 v5::play_loop(
                     reader,
@@ -3543,6 +3546,7 @@ mod tests {
                     activity_rx,
                     v5::READ_TIMEOUT_V5,
                     &mut CaptureSink::disabled(),
+                    &hitfix,
                 )
                 .await
             });
@@ -3625,9 +3629,10 @@ mod tests {
         let (mut handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
         let opts = ConnectOptions::offline("127.0.0.1", port, "Player").with_version(version);
         let raw_tap = handle.raw_tap_flag();
+        let hitfix = handle.hitfix_link();
         tokio::time::timeout(
             Duration::from_secs(5),
-            run(opts, to_game, immediate_to_game, from_game, raw_tap),
+            run(opts, to_game, immediate_to_game, from_game, raw_tap, hitfix),
         )
         .await
         .expect("the login ends");

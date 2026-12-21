@@ -64,6 +64,12 @@ GOOD TO KNOW
   - Four small fixes are on by default, each with its own switch in the mod menu: Slim Arm Fix,
     Quick Respawn, XP Orb Fix and Safe Chat Links (point at a link in chat to see what a click
     does).
+  - HitFix (mod menu, PvP > Feel, on by default) is for 1.7.10 mode: what the server sends
+    shows the frame it arrives, as in 1.8.9, not up to a tick later, so hits, health and blocks
+    show sooner. A server can turn it off. Off: once a tick, as in the original 1.7.10.
+  - New mods, off until you switch them on: Toggle Chat (Chat & Menus > Chat; pick a key that
+    hides or shows the chat), Saturation (HUD > Vanilla HUD; your saturation in yellow on the
+    hunger bar) and Pot Counter (HUD > Gear; the Instant Health potions you carry).
   - 1.7.10 servers: on the title screen, click 1.7.10 in the "1.7.10 | 1.8.9" switch above
     Multiplayer. It counts from the next server you join, and stays until you click 1.8.9 again.
     You don't need to install Minecraft 1.7.10: it uses the same game files.
@@ -85,7 +91,8 @@ GOOD TO KNOW
     "vanilla"). With Build Height or Bed Wars Resources on (mod menu, HUD > Bed Wars), it also
     asks Hypixel, and only Hypixel, which game and map you are in. On a server that offers
     60 TPS PvP Mode, it also says whether the mode is on and, in a 60 TPS group, sends your
-    movement up to 60 times a second.
+    movement up to 60 times a second. In 1.7.10 mode, a server that checks for HitFix gets an
+    answer that says Aero Client has it, with HitFix on or off.
 
 
 IF SOMETHING GOES WRONG

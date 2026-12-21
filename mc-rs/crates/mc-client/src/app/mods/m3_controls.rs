@@ -8,7 +8,8 @@
 //!   (edges sampled).
 //! * `zoom`: the world FOV multiplier is divided, the look delta scaled,
 //!   the wheel consumed (`mouse_wheel`), the smooth camera ORed in (the two
-//!   smooth-camera sites), the held item hidden.
+//!   smooth-camera sites), the held item hidden or, with "Show held item"
+//!   on, magnified by the same divisor.
 //! * `dynamic_fov`: the per-tick target of `updateFovModifierHand` is flattened.
 //!   The mod is "Dynamic
 //!   FOV", default on: on at 100 % with bow zoom is vanilla and keeps no state; off flattens
@@ -320,7 +321,7 @@ pub(crate) struct Zoom {
     smooth_camera: bool,
     /// The `sensitivity` option as a fraction (`1.0` = unchanged).
     sensitivity: f32,
-    /// "Show held item": the held item stays drawn while zoomed.
+    /// "Show held item": the held item stays drawn while zoomed, magnified with the view.
     show_hand: bool,
     /// The key is held, in game, with the mod on.
     pub(crate) active: bool,
@@ -429,10 +430,22 @@ impl Zoom {
     }
 
     /// Whether the held item is hidden: zoomed, with "Show held item" off. With the option on it
-    /// stays drawn at its usual size, since the zoom never changes `Client::hand_fov`.
+    /// stays drawn, magnified by [`Self::hand_zoom`].
     #[must_use]
     pub(crate) fn hides_hand(&self) -> bool {
         !self.show_hand && self.divisor > ZOOM_HIDES_HAND_ABOVE
+    }
+
+    /// What the held item's FOV is divided by: the world's divisor while
+    /// "Show held item" is on, so the item zooms with the view, easing and scrolling alike.
+    /// `1.0` with the option off (the item is hidden instead) and whenever nothing is zoomed.
+    #[must_use]
+    pub(crate) fn hand_zoom(&self) -> f32 {
+        if self.show_hand {
+            self.divisor
+        } else {
+            1.0
+        }
     }
 }
 
@@ -716,6 +729,14 @@ impl Client {
     #[must_use]
     pub(crate) fn zoom_fov(&self, f: f32) -> f32 {
         self.m3.zoom.fov(f)
+    }
+
+    /// What the first-person phase divides the held item's FOV by this
+    /// frame ([`Zoom::hand_zoom`]). `Client::hand_fov` itself stays unzoomed, so the fire and
+    /// in-wall overlays and the F3 axes keep their size.
+    #[must_use]
+    pub(crate) fn hand_zoom(&self) -> f32 {
+        self.m3.zoom.hand_zoom()
     }
 
     /// The `mouseSensitivity` both mouse-look sites use (the frame's
@@ -1478,11 +1499,12 @@ mod tests {
         assert!(!hand_hidden(&client), "Show held item: the hand is drawn");
     }
 
-    /// Only the world zooms. The held item's FOV stays vanilla's 70 with "Show held item" on or
-    /// off: divided like the world's, it would push the item off screen and magnify the fire and
-    /// in-wall overlays drawn with it.
+    /// With "Show held item" on, the held item zooms with the view: the
+    /// first-person phase divides its FOV by the world's divisor. Off, it is hidden instead and
+    /// never magnified. `Client::hand_fov` stays vanilla's 70 either way: the fire and in-wall
+    /// overlays and the F3 axes are drawn with it and keep their size.
     #[test]
-    fn the_zoom_leaves_the_held_items_fov_alone() {
+    fn the_held_item_zooms_with_the_view_only_with_show_held_item_on() {
         let Some((mut client, _dir)) = offline_client() else {
             return;
         };
@@ -1494,16 +1516,141 @@ mod tests {
             client.mods.settings.set_bool(ZOOM, SHOW_HAND, show_hand);
             client.m3.sync(&client.mods.settings);
             assert_eq!(client.hand_fov(at, 0.0), vanilla, "not zoomed");
+            assert_eq!(
+                client.hand_zoom().to_bits(),
+                1.0_f32.to_bits(),
+                "not zoomed"
+            );
 
             client.m3.zoom.drive(true, 0.004);
             assert_eq!(client.m3.zoom.divisor, 4.0, "zoomed");
             assert_eq!(client.m3.zoom.hides_hand(), !show_hand);
             assert_eq!(client.hand_fov(at, 0.0), vanilla, "show_hand {show_hand}");
             assert_eq!(client.zoom_fov(1.0), 0.25, "the world zooms");
+            let magnified = if show_hand { 4.0 } else { 1.0 };
+            assert_eq!(client.hand_zoom(), magnified, "show_hand {show_hand}");
 
             client.m3.zoom.drive(false, 0.004);
             assert_eq!(client.hand_fov(at, 0.0), vanilla, "released");
+            assert_eq!(client.hand_zoom().to_bits(), 1.0_f32.to_bits(), "released");
         }
+    }
+
+    /// "Show held item" on: the held item's divisor is the world's at
+    /// every frame of the smooth zoom and after each wheel notch. With the option off, or the
+    /// mod off, it stays 1.
+    #[test]
+    fn the_held_items_zoom_follows_the_eased_and_scrolled_divisor() {
+        let mut settings = enabled(ZOOM);
+        settings.set_bool(ZOOM, SHOW_HAND, true);
+        let mut state = M3State::new(&settings);
+        let zoom = &mut state.zoom;
+        assert_eq!(zoom.hand_zoom().to_bits(), 1.0_f32.to_bits(), "not zoomed");
+
+        // Easing in: the item follows every frame's divisor, not just the target.
+        zoom.drive(true, 0.01);
+        let first = 4.0 + (1.0 - 4.0) * (-0.01_f32 / ZOOM_EASE_SECONDS).exp();
+        assert!((zoom.divisor - first).abs() < 1e-6);
+        assert_eq!(zoom.hand_zoom(), zoom.divisor, "part way in");
+        let mut previous = zoom.hand_zoom();
+        for _ in 0..20 {
+            zoom.drive(true, 0.005);
+            assert_eq!(zoom.hand_zoom(), zoom.divisor);
+            assert!(zoom.hand_zoom() >= previous);
+            previous = zoom.hand_zoom();
+        }
+        // A wheel notch: the item eases to the new amount with the view.
+        assert!(zoom.wheel(1.0));
+        zoom.drive(true, 0.005);
+        assert_eq!(zoom.hand_zoom(), zoom.divisor);
+        for _ in 0..400 {
+            zoom.drive(true, 0.001);
+        }
+        assert!(
+            (zoom.hand_zoom() - 5.0).abs() < 1e-5,
+            "{}",
+            zoom.hand_zoom()
+        );
+        // Easing out, then exactly vanilla again.
+        zoom.drive(false, 0.01);
+        assert!(zoom.hand_zoom() > 1.0);
+        assert_eq!(zoom.hand_zoom(), zoom.divisor, "part way out");
+        for _ in 0..400 {
+            zoom.drive(false, 0.001);
+        }
+        assert_eq!(zoom.hand_zoom().to_bits(), 1.0_f32.to_bits(), "released");
+
+        // "Show held item" off: hidden while zoomed, never magnified.
+        settings.set_bool(ZOOM, SHOW_HAND, false);
+        state.sync(&settings);
+        state.zoom.drive(true, 0.01);
+        assert!(state.zoom.divisor > 1.0);
+        assert!(state.zoom.hides_hand());
+        assert_eq!(state.zoom.hand_zoom().to_bits(), 1.0_f32.to_bits());
+        // The mod off: back to 1 at once, whatever the option says.
+        settings.set_bool(ZOOM, SHOW_HAND, true);
+        settings.set_enabled(ZOOM, false);
+        state.sync(&settings);
+        state.zoom.drive(true, 0.01);
+        assert_eq!(state.zoom.hand_zoom().to_bits(), 1.0_f32.to_bits());
+    }
+
+    /// Through the live frame: `drive_first_person` hands the
+    /// first-person phase the zoom's divisor every frame while "Show held item" is on, part way
+    /// through the smooth zoom too, and exactly 1 with the option off or nothing zoomed.
+    #[test]
+    fn the_first_person_phase_gets_the_zoom_every_frame() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let gpu = match mc_render::Gpu::headless(64, 64, mc_render::GpuOptions::default()) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("skip: no GPU adapter: {error}");
+                return;
+            }
+        };
+        let mut phases = mc_render::PhaseList::new();
+        client.install(&gpu, &mut phases, 64, 64);
+        let mut camera = mc_render::Camera::default();
+        client.ui = Ui::InGame;
+        client.mods.settings.set_enabled(ZOOM, true);
+        client.mods.settings.set_bool(ZOOM, SHOW_HAND, true);
+        let bindings = KeyBindings::vanilla();
+        let mut input = InputState::new();
+        let mut frame = |client: &mut Client, input: &mut InputState| {
+            client.m3_shell_frame(input, &bindings, 0.01);
+            client.frame(&gpu, &mut camera, 0.0);
+            client
+                .render
+                .as_ref()
+                .expect("installed")
+                .first_person
+                .with(|phase| phase.hand_zoom)
+        };
+        let unzoomed = 1.0_f32.to_bits();
+
+        assert_eq!(frame(&mut client, &mut input).to_bits(), unzoomed);
+        input.on_key(KeyCode::KeyC, true, false);
+        let first = frame(&mut client, &mut input);
+        assert!(first > 1.0 && first < 4.0, "smooth zoom, part way: {first}");
+        assert_eq!(first, client.m3.zoom.divisor);
+        let second = frame(&mut client, &mut input);
+        assert!(second > first);
+        assert_eq!(second, client.m3.zoom.divisor, "the next frame's divisor");
+        // Off: hidden while zoomed, never magnified.
+        client.mods.settings.set_bool(ZOOM, SHOW_HAND, false);
+        assert_eq!(frame(&mut client, &mut input).to_bits(), unzoomed);
+        assert!(client.m3.zoom.divisor > 1.0, "still zoomed");
+        client.mods.settings.set_bool(ZOOM, SHOW_HAND, true);
+        assert_eq!(frame(&mut client, &mut input), client.m3.zoom.divisor);
+        // Released: eased back to exactly 1, so the item is vanilla's again.
+        input.on_key(KeyCode::KeyC, false, false);
+        for _ in 0..40 {
+            frame(&mut client, &mut input);
+        }
+        assert_eq!(client.m3.zoom.divisor, 1.0);
+        assert_eq!(frame(&mut client, &mut input).to_bits(), unzoomed);
     }
 
     /// While a replay is watched, Ctrl and Shift steer its free camera

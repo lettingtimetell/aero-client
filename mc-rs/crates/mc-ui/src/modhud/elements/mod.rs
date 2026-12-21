@@ -15,6 +15,8 @@ pub mod fps;
 pub mod item_info;
 pub mod keystrokes;
 pub mod ping;
+// The healing potions carried.
+pub mod pot_counter;
 pub mod potion_status;
 pub mod reach_display;
 pub mod scoreboard;
@@ -49,5 +51,6 @@ pub fn registry() -> Vec<Box<dyn HudElement>> {
         Box::<titles::TitlesElement>::default(),
         Box::<bedwars_resources::BedWarsResourcesElement>::default(),
         Box::<build_height::BuildHeightElement>::default(),
+        Box::<pot_counter::PotCounterElement>::default(),
     ]
 }

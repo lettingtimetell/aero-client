@@ -2,12 +2,13 @@
 
 This folder is wgpu-hal 30.0.0 exactly as published on crates.io: package SHA-256
 `cf765132d8d5f50e192e7880464890c13f4e7457aafe8e5466e8174586e9f101`, the checksum in `Cargo.lock`
-before this patch, built from upstream commit `8bf3e5ff4ab45e2c150e0d6c70d01d25f5b126c1`, with two
+before this patch, built from upstream commit `8bf3e5ff4ab45e2c150e0d6c70d01d25f5b126c1`, with three
 DirectX 12 patches. The first (the frame-latency slots, just below) changes one file,
-`src/dx12/mod.rs`. The second (compiled shaders kept on disk, at the end) adds
+`src/dx12/mod.rs`. The second (compiled shaders kept on disk, after it) adds
 `src/dx12/shader_disk_cache.rs` and changes a few lines of `src/dx12/mod.rs`, `src/dx12/device.rs`
-and `src/dx12/shader_compilation.rs`. Every changed line is marked `Aero Client patch`. This note is
-new.
+and `src/dx12/shader_compilation.rs`. The third (intermediate copy buffers freed, at the end)
+changes a few lines of `src/dx12/command.rs`, `src/dx12/mod.rs` and `src/dx12/adapter.rs`. Every
+changed line is marked `Aero Client patch`. This note is new.
 The workspace uses the folder through `[patch.crates-io]` in `mc-rs/Cargo.toml`, and lists it under
 `exclude` so that it stays outside the workspace. Its own license files (`LICENSE.MIT`,
 `LICENSE.APACHE`) stay in the folder, and the third-party notices pick them up as for any other crate.
@@ -148,3 +149,86 @@ and it adds 15.8 MB (7.2 MB zipped).
 wgpu 30.0.0 keeps no compiled shaders on DirectX 12. If a later wgpu caches compiled shaders (or
 pipelines) itself, compare the time to the title screen and the world-entry frames against the
 client's `MC_DX12_SHADER_CACHE=0`, and drop this patch if wgpu's own cache does as well.
+
+# Third patch: intermediate copy buffers freed
+
+Files: a few lines of `src/dx12/command.rs` (the fix), and of `src/dx12/mod.rs` and
+`src/dx12/adapter.rs` (a switch for tests), each marked `Aero Client patch`.
+
+## The bug
+
+A buffer-texture copy on DirectX 12 must read or write the buffer at an offset that is a multiple
+of 512 (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`), unless the device reports
+`UnrestrictedBufferTextureCopyPitchSupported` (`D3D12_OPTIONS13`). Windows 11 reports it; Windows
+10's D3D12 runtime does not. Without it, `copy_buffer_to_texture` and `copy_texture_to_buffer` take
+a region at any other offset through an intermediate buffer (`buf_tex_intermediate`): a new placed
+buffer from the device's gpu-allocator, kept in the encoder's `intermediate_copy_bufs` until
+`reset_all`. `reset_all` only cleared that list. Dropping a buffer releases its D3D12 resource, but
+its allocation goes back to gpu-allocator only through `free_resource`, which is what
+`Device::destroy_buffer` calls. So every such copy kept its allocation (64 KiB for a small copy)
+for the life of the device, and wgpu's buffer memory counter never went down.
+
+The client's animated block-atlas uploads copied each record from an offset that was only a
+multiple of 4, so on Windows 10 nearly all of them took that path: about 500 copies a second in a
+world. Seen on Windows 10 with DirectX 12: GPU memory climbed for as long as a world was open, the
+game slowed down more and more, and then it stopped with `internal error: failed to allocate
+intermediate buffer for offset alignment: OutOfMemory`. gpu-allocator's leak report at the end
+listed hundreds of thousands of live allocations, every one an "Unlabeled buffer", most of them
+64 KiB: over 20 GiB.
+
+## The fix
+
+`reset_all` gives every intermediate buffer back through `DeviceAllocationContext::free_resource`,
+as `destroy_buffer` does, and so does dropping an encoder that still holds some (one dropped while
+it records, say). That is safe because of when wgpu-core 30.0.0 calls `reset_all`: only from
+`InnerCommandEncoder`'s `Drop` (`command/mod.rs`). A submitted encoder waits in the lifetime
+tracker (`ActiveSubmission::encoders`, `device/life.rs`) until `triage_submissions` is given a
+fence value at or past its submission: `Device::maintain` reads that value from the device's fence
+(`device/resource.rs`), and `Queue`'s `Drop` waits for the queue to go idle first. An encoder that
+was never submitted (dropped unfinished or unsubmitted, or turned away by submit's validation)
+built nothing the GPU ever saw. `reset_all` already resets the `ID3D12CommandAllocator` on those
+same terms. The one exception is a failed hal `submit` (the device is lost): wgpu-core then drops
+that submission's encoders at once, and the command allocator was reset at that point before this
+patch too.
+
+The client now also starts every atlas record at a multiple of 512 bytes (`atlas_transfer.rs` in
+`mc-render`), so those copies need no intermediate buffer at all. This patch covers every other
+copy from an unaligned offset.
+
+`TEST_ONLY_RESTRICTED_COPY_PITCH` (a hidden static in `src/dx12/mod.rs`, read in
+`src/dx12/adapter.rs` when an adapter is opened) makes the adapter report no
+`UnrestrictedBufferTextureCopyPitchSupported`, as on Windows 10, so that the path can be tested on
+Windows 11. Only tests set it: a static, unlike an environment variable, cannot be switched on from
+outside the program.
+
+## Tests
+
+`crates/mc-render/tests/dx12_intermediate_copy_buffers.rs`, its own test binary with the switch on,
+on the DirectX 12 adapter `MC_GPU_ADAPTER` names (otherwise the default one):
+
+- 8 rounds of 64 copies from buffer offset 256: right after encoding, each round holds one
+  intermediate buffer per copy; once the GPU is done, the allocator is back where it started, and
+  every texel arrived.
+- Atlas animation batches through the staging belt, on such a device: no copy makes an
+  intermediate buffer, and every texel at every mip level is what plain queue writes leave.
+
+## Measured
+
+An integrated GPU on DirectX 12 with the switch on, 8 rounds of 64 copies of a 16x16
+RGBA8 region from buffer offset 256, the allocator's live bytes once the GPU was done:
+
+| | before the rounds | after them | left behind |
+|---|---|---|---|
+| 30.0.0 | 5,242,880 | 38,797,312 | 512 buffers, 33,554,432 bytes (64 KiB each) |
+| this patch | 1,048,576 | 1,048,576 | none |
+
+30.0.0's "before" already holds the first round's 64 buffers. On WARP the patched run also ended
+where it started (983,040 bytes). With the atlas records packed as before this change (4-byte
+offsets), 8 of a batch's 9 copies made an intermediate buffer.
+
+## Upstream
+
+wgpu pull request #11069 ("[dx12] Free intermediate copy buffers through the allocator", merged
+2026-11-30) makes the same change, in `reset_all` and in `Drop`. It is in wgpu 31.0.0
+(2026-12-04), not in a 30.x release. When the client moves to wgpu 31 or later, drop this patch.
+Its switch for tests goes with it, so the test then needs another way to force the path.

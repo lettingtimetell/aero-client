@@ -112,7 +112,8 @@ fn decode_inbound(wire: &[u8]) -> S2CPlay5 {
 
 /// A real client on a temp game dir with the mods at their defaults except `modern_keybinds`,
 /// `old_animations`, `quick_respawn` and `xp_orb_fix` (all off), as the 1.8.9 oracles run it,
-/// holding a 1.7.10 session already past login.
+/// and `hitfix` off (it applies 1.7.10 packets in the frame too), holding a 1.7.10 session
+/// already past login.
 fn client_v17() -> Option<(
     Client,
     tempfile::TempDir,
@@ -122,7 +123,7 @@ fn client_v17() -> Option<(
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false},"hitfix":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {

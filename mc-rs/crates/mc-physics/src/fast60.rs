@@ -391,6 +391,7 @@ pub(crate) fn tick_player(
     s.water_entry = None;
     s.touched_cactus = false;
     s.in_portal = false;
+    s.view_y_step = false;
     if s.portal_cooldown > 0 {
         s.portal_cooldown -= 1;
     }
@@ -597,6 +598,10 @@ pub(crate) fn tick_player(
 /// The sweep with the sub-step's velocity in `s.vel`, so that vanilla's collision response
 /// (zeroing a blocked axis, a slime's bounce, a web's stop) acts on it. Returns that velocity
 /// after the move.
+///
+/// A box that ends higher than the move asked (or higher at all, for a move that was not up)
+/// stepped up: a collision only shortens a move. That marks the sub-tick for drawing
+/// ([`PhysicsState::view_y_step`]).
 fn sweep(
     w: &World,
     s: &mut PhysicsState,
@@ -608,9 +613,17 @@ fn sweep(
 ) -> DVec3 {
     s.vel = velocity;
     s.soul_sand_seen = 0;
+    let start_y = s.aabb().min.y;
     move_entity_full_with_context(w, s, delta, entity_collisions, border, outside_border);
+    if s.aabb().min.y - start_y > delta.y.max(0.0) + STEP_SEEN {
+        s.view_y_step = true;
+    }
     s.vel
 }
+
+/// How much higher than asked a sweep must leave the box to count as a step-up: far above a
+/// box's rounding, far below the smallest step a block's shape makes (a carpet's 1/16).
+const STEP_SEEN: f64 = 1e-6;
 
 /// The step-up gate and height for one sub-step's move, and how far below the box its retry
 /// starts.
@@ -871,6 +884,8 @@ fn travel(
             let y_first = tick_y_first(w, s, delta, entity_collisions, border, *outside_border);
             if let Some(dy) = y_first {
                 delta.y = dy;
+                // The tick's Y in one sub-tick: drawn over the tick, as vanilla draws it.
+                s.view_y_step = true;
             }
 
             let post = sweep(w, s, vel, delta, entity_collisions, border, outside_border);

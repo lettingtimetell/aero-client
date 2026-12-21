@@ -510,6 +510,13 @@ fn the_title_screen_has_no_switch_and_nothing_in_the_menu_switches_it_off() {
     };
     h.click_target(|t| *t == Target::Nav(category("chat_menus")), 1000);
     h.build(1016);
+    // Chat & Menus is longer than its window: scroll the title screen's row into view the way
+    // the menu reveals a row, without waiting for the eased scroll.
+    let list = Pane::List.index();
+    h.screen.reveal = Some(title);
+    h.build(1016);
+    h.screen.scroll[list] = h.screen.scroll_target[list];
+    h.build(1016);
     let row = h.screen.row_rect(title).expect("its row in Chat & Menus");
     let beside = h.screen.switch_rect(above).expect("the row above's switch");
     let row_switch = h.screen.switch_rect(title).is_some();
@@ -538,7 +545,8 @@ fn the_title_screen_has_no_switch_and_nothing_in_the_menu_switches_it_off() {
     }
     h.key(KEY_ESCAPE, 1080);
     h.type_text("title screen", 1080);
-    h.build(1096);
+    // The search starts the list at the top again; let the eased scroll get there.
+    settle(&mut h, 1096);
     assert!(h.screen.row_rect(title).is_some(), "a search result");
     let search_switch = h.screen.switch_rect(title).is_some();
     assert!(switched_off.is_empty(), "switched it off: {switched_off:?}");

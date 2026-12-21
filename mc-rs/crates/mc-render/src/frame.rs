@@ -1052,7 +1052,9 @@ pub struct Camera {
     ///
     /// java: `getFOVModifier(partialTicks, false)`: [`HAND_FOV`] with only the death zoom and the
     /// underwater `60/70` squeeze applied. Neither [`Camera::fov`] nor the sprint/speed/bow part
-    /// of [`Camera::fov_modifier`] reaches it.
+    /// of [`Camera::fov_modifier`] reaches it. The Zoom mod's magnification of the held item
+    /// comes on top, for the item and arm alone
+    /// ([`crate::pipeline::FirstPersonPhase::hand_zoom`]).
     pub hand_fov: f32,
     /// Near plane distance.
     pub near: f32,

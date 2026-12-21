@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 76] = [
+pub static ALL: [&ModDescriptor; 80] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -18,6 +18,8 @@ pub static ALL: [&ModDescriptor; 76] = [
     &mods::potion_status::DESCRIPTOR,
     &mods::reach_display::DESCRIPTOR,
     &mods::item_info::DESCRIPTOR,
+    // The healing potions you carry.
+    &mods::pot_counter::DESCRIPTOR,
     &mods::keystrokes::DESCRIPTOR,
     &mods::spotify::DESCRIPTOR,
     // Bed Wars: the resources you carry, and the build limit.
@@ -26,6 +28,8 @@ pub static ALL: [&ModDescriptor; 76] = [
     &mods::old_animations::DESCRIPTOR,
     &mods::no_hurt_cam::DESCRIPTOR,
     &mods::tps60_pvp::DESCRIPTOR,
+    // 1.7.10 mode: packets applied every frame, as in 1.8.9.
+    &mods::hitfix::DESCRIPTOR,
     &mods::hitboxes::DESCRIPTOR,
     &mods::stuck_arrows::DESCRIPTOR,
     // Experience orbs fly to the body, not the eyes (new in 1.2.0).
@@ -74,6 +78,8 @@ pub static ALL: [&ModDescriptor; 76] = [
     &mods::chat::DESCRIPTOR,
     // What a chat link or command does, in its tooltip (new in 1.2.0).
     &mods::safe_chat_links::DESCRIPTOR,
+    // A key that hides or shows the chat.
+    &mods::toggle_chat::DESCRIPTOR,
     &mods::auto_gg::DESCRIPTOR,
     &mods::discord_presence::DESCRIPTOR,
     &mods::tab_list::DESCRIPTOR,
@@ -81,6 +87,8 @@ pub static ALL: [&ModDescriptor; 76] = [
     &mods::action_bar::DESCRIPTOR,
     // 2026-11-28.
     &mods::held_item_name::DESCRIPTOR,
+    // The hunger bar's saturation, in yellow.
+    &mods::saturation::DESCRIPTOR,
     &mods::scrollable_tooltips::DESCRIPTOR,
     &mods::centered_inventory::DESCRIPTOR,
     &mods::independent_gui::DESCRIPTOR,
@@ -170,8 +178,10 @@ mod tests {
     /// which trails a fast turn by a tick; a saved off is kept. `tps60_pvp` (60 TPS PvP Mode)
     /// changes nothing until a server offers the mode. `slim_arm_fix`, `quick_respawn`,
     /// `xp_orb_fix` and `safe_chat_links` (new in 1.2.0) each fix one small vanilla annoyance:
-    /// off is vanilla 1.8.9, and a saved off is kept.
-    const DEFAULT_ON: [&str; 20] = [
+    /// off is vanilla 1.8.9, and a saved off is kept. `hitfix` (HitFix) gives 1.7.10 mode
+    /// 1.8.9's timing for the packets it receives; off is vanilla 1.7.10's, a saved off is kept,
+    /// and a server can turn it off for its connection.
+    const DEFAULT_ON: [&str; 21] = [
         "borderless_fullscreen",
         "fog",
         "vignette",
@@ -197,6 +207,8 @@ mod tests {
         "quick_respawn",
         "xp_orb_fix",
         "safe_chat_links",
+        // 1.7.10 mode: packets applied every frame, as in 1.8.9.
+        "hitfix",
     ];
 
     /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is

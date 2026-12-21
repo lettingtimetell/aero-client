@@ -676,6 +676,8 @@ pub struct InputState {
     /// A focused grabbed → free transition happened and the shell has not warped the OS pointer
     /// to [`cursor_release_point`] yet. See [`Self::take_cursor_recentre`].
     cursor_recentre: bool,
+    /// A focus loss let go of the game's grab and no request has come since ([`Self::on_focus`]).
+    grab_released_by_focus: bool,
     /// Raw Mouse Input is OFF and the window system can do it: grabbed look reads OS
     /// pointer positions instead of raw device counts. See [`Self::set_os_pointer_look`].
     os_pointer_look: bool,
@@ -707,6 +709,7 @@ impl Default for InputState {
             focused: false,
             window_size: (0, 0),
             cursor_recentre: false,
+            grab_released_by_focus: false,
             os_pointer_look: false,
             os_pointer_look_wanted: false,
             os_pointer_look_available: true,
@@ -792,9 +795,16 @@ impl InputState {
     /// The OS warp is a separate best-effort window operation. If a backend rejects it, that
     /// failure cannot be observed or repaired by this raw-input layer; the shell must still
     /// release/show the cursor and report the platform limitation.
+    ///
+    /// A focus loss lets go of the grab without the game asking ([`Self::on_focus`]), while
+    /// vanilla's `inGameHasFocus` stays set until a screen opens. So the first request after it
+    /// decides: a free one is still the game's ungrab, and re-centres if the focus is back by
+    /// then (a focus that left and came back in one event pump, and a screen opened in the
+    /// frame after).
     pub fn request_cursor(&mut self, mode: CursorMode) {
-        if self.cursor_mode != Some(mode) {
-            let was_grabbed = self.cursor_mode == Some(CursorMode::Grabbed);
+        let released_by_focus = std::mem::take(&mut self.grab_released_by_focus);
+        if self.cursor_mode != Some(mode) || (released_by_focus && mode == CursorMode::Free) {
+            let was_grabbed = self.cursor_mode == Some(CursorMode::Grabbed) || released_by_focus;
             self.cursor_mode = Some(mode);
             match mode {
                 CursorMode::Grabbed => {
@@ -1184,11 +1194,17 @@ impl InputState {
 
     /// Record a focus change. Losing focus clears all held state — otherwise alt-tabbing while
     /// walking leaves the player sprinting forever.
+    ///
+    /// It also lets go of the grab, which [`Self::request_cursor`] then knows was the focus's
+    /// doing and not the game's.
     pub fn on_focus(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
             self.clear_held();
+            let released =
+                self.cursor_mode == Some(CursorMode::Grabbed) || self.grab_released_by_focus;
             self.request_cursor(CursorMode::Free);
+            self.grab_released_by_focus = released;
         }
     }
 
@@ -2201,6 +2217,74 @@ mod tests {
             !input.take_cursor_recentre(),
             "a grab cancels the pending warp"
         );
+    }
+
+    /// The focus leaves and comes back in one event pump (another window or an overlay in front
+    /// for an instant), and the frame after it opens a screen from the game: the focus let go of
+    /// the grab, but vanilla's `inGameHasFocus` was still set, so the screen re-centres as any
+    /// screen opened from the game does. The controls: a screen opened while the focus is still
+    /// away, a grab first (the game back in play), and a focus loss over a screen.
+    #[test]
+    fn a_screen_opened_right_after_a_focus_flicker_still_recentres() {
+        let in_game = || {
+            let mut input = InputState::new();
+            input.on_focus(true);
+            input.set_window_size(854, 480);
+            input.request_cursor(CursorMode::Grabbed);
+            input.on_cursor_moved(20.0, 470.0);
+            input
+        };
+
+        let mut input = in_game();
+        input.on_focus(false);
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Free);
+        assert_eq!(input.cursor(), (427.0, 239.0));
+        assert!(input.take_cursor_recentre(), "the shell is asked to warp");
+        // The pointer moves over the screen; asking again is not another release.
+        input.on_cursor_moved(100.0, 100.0);
+        input.request_cursor(CursorMode::Free);
+        assert_eq!(input.cursor(), (100.0, 100.0));
+        assert!(!input.take_cursor_recentre());
+
+        // Two focus losses before the focus comes back are still the one release.
+        let mut input = in_game();
+        input.on_focus(false);
+        input.on_focus(false);
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Free);
+        assert!(input.take_cursor_recentre());
+
+        // Still unfocused: the pointer is another application's, so nothing moves, and the
+        // focus coming back later does not make that release a re-centre.
+        let mut input = in_game();
+        input.on_focus(false);
+        input.request_cursor(CursorMode::Free);
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Free);
+        assert_eq!(input.cursor(), (20.0, 470.0));
+        assert!(!input.take_cursor_recentre());
+
+        // The game in play again first: the grab, then an ordinary release.
+        let mut input = in_game();
+        input.on_focus(false);
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Grabbed);
+        assert!(!input.take_cursor_recentre());
+        input.on_cursor_moved(30.0, 40.0);
+        input.request_cursor(CursorMode::Free);
+        assert!(input.take_cursor_recentre());
+
+        // A focus loss over a screen lets go of no grab.
+        let mut input = in_game();
+        input.request_cursor(CursorMode::Free);
+        assert!(input.take_cursor_recentre());
+        input.on_cursor_moved(100.0, 100.0);
+        input.on_focus(false);
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Free);
+        assert_eq!(input.cursor(), (100.0, 100.0));
+        assert!(!input.take_cursor_recentre());
     }
 
     #[test]

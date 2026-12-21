@@ -516,6 +516,10 @@ pub struct PhysicsState {
     /// sub-tick was assigned in between (knockback), and the tick's plan made from the old one
     /// ([`PhysicsState::tick_floor_y`], [`PhysicsState::tick_end_y`]) no longer holds.
     pub sub_tick_vel_y: f64,
+    /// 60 TPS, for drawing only (the physics never reads it): this sub-tick stepped up, or moved
+    /// its tick's whole Y first, a vertical move vanilla draws over its whole tick. Cleared when
+    /// a sub-tick starts; never set at the vanilla rate.
+    pub view_y_step: bool,
 
     /// The bounding box, and the **authoritative** copy of the entity's location.
     ///
@@ -630,6 +634,7 @@ impl PhysicsState {
             y_hold: None,
             tick_collided_horizontally: false,
             sub_tick_vel_y: 0.0,
+            view_y_step: false,
             bb: Aabb::new(DVec3::ZERO, DVec3::ZERO),
         };
         s.set_position(feet);
@@ -776,6 +781,7 @@ impl PhysicsState {
         self.y_hold = None;
         self.tick_collided_horizontally = self.collided_horizontally;
         self.sub_tick_vel_y = self.vel.y;
+        self.view_y_step = false;
     }
 
     /// The air-control factor `moveEntityWithHeading` actually uses this tick.

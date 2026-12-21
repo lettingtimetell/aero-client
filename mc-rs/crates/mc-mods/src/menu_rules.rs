@@ -664,6 +664,13 @@ pub static RULES: &[OptionRule] = &[
         Cond::On("background"),
         NEEDS_BACKGROUND,
     ),
+    // Pot Counter: the box color needs the box.
+    dim(
+        crate::mods::pot_counter::ID,
+        "background_color",
+        Cond::On("background"),
+        NEEDS_BACKGROUND,
+    ),
     // Particles: the list and particle physics work with the mod off; its switch
     // turns on the PvP extras, so these three wait for it.
     dim("particles", "always_crit", Cond::ModOn, NEEDS_MOD_ON),

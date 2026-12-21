@@ -450,18 +450,23 @@ impl Client {
                     .filter(|_| self.camera_prev_corrections == predictor.corrections);
                 let pos = predictor.state.pos;
                 let start = prev.unwrap_or(pos);
-                let feet = start + (pos - start) * f64::from(self.tps_partial(partial_ticks));
+                let body_partial = self.tps_partial(partial_ticks);
+                // The 60 TPS mode draws a step-up over a world tick (`app/tps60.rs`): the body's
+                // point and its rate of change.
+                let feet = self.tps_view_point(
+                    start + (pos - start) * f64::from(body_partial),
+                    body_partial,
+                );
                 let steps_per_second = if self.tps_rate().is_fast() {
                     sub_ticks_per_second
                 } else {
                     ticks_per_second
                 };
-                push(
-                    LOCAL_PLAYER_KEY,
-                    feet,
-                    (pos - start) * steps_per_second,
-                    PLAYER_SIZE,
-                );
+                let mut velocity = (pos - start) * steps_per_second;
+                if let Some(rate) = self.tps_view_lift_rate(body_partial) {
+                    velocity.y += rate * steps_per_second;
+                }
+                push(LOCAL_PLAYER_KEY, feet, velocity, PLAYER_SIZE);
             }
         }
     }

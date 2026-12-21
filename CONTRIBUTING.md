@@ -30,15 +30,18 @@ run from the repository root unless a step says `cd mc-rs`.
   and the same picture. Check a change against what the 1.8.9 client really does (its classes and
   methods may be named in comments and tests, for example `java: RenderGuardian.doRender`), not
   against a comment in this code. The parity tests (`mc-parity`, the `*_java_parity` and
-  `*_oracle` tests) encode this; extend them when you change behaviour. Three differences in what
+  `*_oracle` tests) encode this; extend them when you change behaviour. Four differences in what
   the client sends are deliberate. The client brand: after joining a server the client always
   sends `Aero` in the `MC|Brand` message where vanilla sends `vanilla`. Typed chat (the chat
   box, the sleep screen's, macros) is sent up to 256
   characters, always, where vanilla cuts at 100; a server's `run_command` click keeps vanilla's
-  100. And a server that announces the `AERO|TPS` channel (60 TPS PvP Mode) gets the channel's
+  100. A server that announces the `AERO|TPS` channel (60 TPS PvP Mode) gets the channel's
   `REGISTER` and a `HELLO` even with the mode switched off, saying that the client stays at 20
   ticks a second; a server that doesn't announce it gets nothing, and in 1.7.10 mode and in
-  replays nothing is sent. Four differences in what it shows are deliberate too: the Aero title
+  replays nothing is sent. And in 1.7.10 mode a server's HitFix check (a plugin message on
+  `HitFixcheck`) is answered at once on `HitFixYes` with the same bytes, with HitFix on or off; a
+  server that doesn't send it gets nothing, and in 1.8.9 mode and in replays nothing is sent.
+  Four differences in what it shows are deliberate too: the Aero title
   screen, an F5 camera
   that passes through cobwebs, a GUI scale that follows the monitor's height, and an Options
   screen without Snooper Settings (the client sends no usage data). In 1.7.10 mode
@@ -69,7 +72,7 @@ run from the repository root unless a step says `cd mc-rs`.
 
 ## 2. Pull request checklist
 
-- `cargo fmt --all --check` is clean.
+- `cargo fmt --all --check` is clean, apart from the older files that section 7 mentions.
 - `cargo clippy -p <crate> --all-targets -- -D warnings` is clean for every crate you touched.
 - `cargo test -p <crate>` passes for every crate you touched, with your Minecraft 1.8.9 files in
   place (section 4). A test you did not run is not evidence.
@@ -241,10 +244,11 @@ cargo clippy -p <crate> --all-targets -- -D warnings
 cargo test -p <crate>
 ```
 
-- `cargo clippy --workspace --all-targets -- -D warnings` checks everything at once. It currently
-  stops on four known findings in test and experiment code (`mc-render`'s
-  `entity/render/indexed_experiment.rs`, `mc-ui`'s `tests/x6_nametags.rs`); add `--keep-going` to
-  see every crate's result.
+- `cargo clippy --workspace --all-targets -- -D warnings` checks everything at once, and is
+  clean.
+- `cargo fmt --all --check` still reports some older files that were published unformatted (it
+  lists them). Until they are formatted, check the files you change with
+  `rustfmt --edition 2021 --check <file>`.
 - **Run `setup-vanilla-files.ps1` first** (section 4). Tests that need the vanilla files *fail*
   rather than skip when they are missing, on purpose: a skipping test passes and proves nothing.
   Most of them honour `MC_JARS_DIR`, but a few only look at `MCP-919-main\jars\`, which is why the
@@ -532,7 +536,7 @@ each platform takes only its own file); no release has carried Linux files so fa
 workflow), on Windows runners, and has not been run on GitHub yet. Its jobs:
 
 - **lint**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`
-  (red until the four known findings of section 7 are fixed);
+  (clippy is clean; the format check is red until the older files of section 7 are formatted);
 - **test**: the tests that pass without Minecraft files (section 7), the parity suite, a wider
   round-trip fuzzing pass, the benchmark tool's Python tests and the payload guard's self-test;
 - **package**: the generic packaging scripts for Windows, Linux and macOS (the Linux and macOS

@@ -543,6 +543,21 @@ pub fn first_person_projection(cam: &Camera) -> Mat4 {
     )
 }
 
+/// The camera the held item and the empty arm are projected with while the
+/// Zoom mod magnifies them: [`Camera::hand_fov`] divided by `hand_zoom`, the zoom's current
+/// divisor, as the world's field of view is divided. Every other field is `cam`'s.
+///
+/// A `hand_zoom` of `1.0` returns `cam` bit for bit (dividing by one is exact), and so does
+/// anything that is not a finite number above zero.
+#[must_use]
+pub fn zoomed_hand_camera(cam: &Camera, hand_zoom: f32) -> Camera {
+    let mut zoomed = *cam;
+    if hand_zoom.is_finite() && hand_zoom > 0.0 {
+        zoomed.hand_fov = cam.hand_fov / hand_zoom;
+    }
+    zoomed
+}
+
 /// `ItemRenderer.rotateWithPlayerRotations`, kept as a matrix even though the vanilla
 /// `rotateArroundXAndY` helper has a push/pop and therefore no net transform.
 #[must_use]
@@ -2055,6 +2070,11 @@ pub struct FirstPersonPhase {
     /// `World.getCombinedLight(eye, 0)` from `ItemRenderer.setLightMapFromPlayer`, packed as Java
     /// packs it: sky light in bits 20..24, block light in bits 4..8. Full bright by default.
     pub combined_light: u32,
+    /// The Zoom mod's magnification of the held item and the empty arm, set
+    /// by the client every frame: they are projected with [`Camera::hand_fov`] divided by it
+    /// ([`zoomed_hand_camera`]). `1.0`, the default, is vanilla. The fire and in-wall overlays
+    /// keep the unzoomed [`Camera::hand_fov`].
+    pub hand_zoom: f32,
     /// The "1.7 Animations" switches for the held item, set by the client every
     /// frame. `None` (the default) is vanilla 1.8.9; see [`old_animations::held_item_pose`].
     pub old_animations: Option<old_animations::OldAnimations>,
@@ -2436,6 +2456,7 @@ impl FirstPersonPhase {
             clear_depth_for_overlay: false,
             view_bobbing: Mat4::IDENTITY,
             combined_light: crate::entity::render::FULL_BRIGHT_COMBINED_LIGHT,
+            hand_zoom: 1.0,
             old_animations: None,
             skin3d_sleeve: None,
             lightmap: None,
@@ -3696,8 +3717,10 @@ impl RenderPhase for FirstPersonPhase {
         // Model/arm poses are baked into their geometry. The camera's separate renderHand
         // projection and arm-rotation delta stay in this transform uniform, retaining proper
         // perspective interpolation in the vertex stage.
+        // (the Zoom mod's magnification; `cam` itself at 1.0)
+        let hand_cam = zoomed_hand_camera(cam, self.hand_zoom);
         let camera_matrix = first_person_camera_matrix(
-            cam,
+            &hand_cam,
             self.view_bobbing,
             self.prev_render_arm_pitch,
             self.render_arm_pitch,
@@ -5397,6 +5420,53 @@ mod tests {
             ..Default::default()
         };
         assert!(first_person_projection(&underwater).y_axis.y > y_scale);
+    }
+
+    /// The Zoom mod's "Show held item": the held item's FOV is divided by
+    /// the zoom's divisor, as the world's is, and nothing else about the camera changes.
+    #[test]
+    fn the_zoomed_hand_camera_divides_the_hand_fov_and_nothing_else() {
+        let cam = Camera {
+            pitch: 12.0,
+            yaw: -40.0,
+            hand_fov: 60.0,
+            ..Default::default()
+        };
+        let same = |a: &Camera, b: &Camera| format!("{a:?}") == format!("{b:?}");
+        // Not zoomed: bit for bit the camera it was given, so the projection is vanilla's.
+        let unzoomed = zoomed_hand_camera(&cam, 1.0);
+        assert!(same(&unzoomed, &cam));
+        assert_eq!(unzoomed.hand_fov.to_bits(), cam.hand_fov.to_bits());
+        assert_eq!(
+            first_person_projection(&unzoomed),
+            first_person_projection(&cam)
+        );
+        for nonsense in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let kept = zoomed_hand_camera(&cam, nonsense);
+            assert_eq!(
+                kept.hand_fov.to_bits(),
+                cam.hand_fov.to_bits(),
+                "{nonsense}"
+            );
+        }
+
+        // 4x: only the hand FOV moves.
+        let zoomed = zoomed_hand_camera(&cam, 4.0);
+        assert_eq!(zoomed.hand_fov, 15.0);
+        let restored = Camera {
+            hand_fov: cam.hand_fov,
+            ..zoomed
+        };
+        assert!(same(&restored, &cam));
+        // A narrower FOV draws the item bigger: the projection's y scale is cot(fov / 2).
+        let y_scale = |c: &Camera| first_person_projection(c).y_axis.y;
+        let expected = (30.0_f32).to_radians().tan() / (7.5_f32).to_radians().tan();
+        let grew = y_scale(&zoomed) / y_scale(&cam);
+        assert!((grew - expected).abs() < 1e-4, "{grew} vs {expected}");
+        // Any divisor on the way in or out, as the smooth zoom eases.
+        let easing = zoomed_hand_camera(&cam, 2.37);
+        assert!((easing.hand_fov - 60.0 / 2.37).abs() < 1e-5);
+        assert!(y_scale(&cam) < y_scale(&easing) && y_scale(&easing) < y_scale(&zoomed));
     }
 
     /// GL_RESCALE_NORMAL is the identity on directions for every

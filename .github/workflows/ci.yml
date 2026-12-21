@@ -4,7 +4,7 @@
 # needs your own Minecraft 1.8.9 files (CONTRIBUTING.md, sections 4 and 7), which must never be
 # committed, so the jobs below run the checks and the tests that pass without them. This workflow
 # has not been run on GitHub's runners yet: add `push` and `pull_request` triggers once a run is
-# green and the known clippy findings are fixed.
+# green.
 name: ci
 
 on:
@@ -45,8 +45,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # Fails on four known findings in test and experiment code until they are fixed
-      # (CONTRIBUTING.md, section 7). --keep-going reports every crate, not just the first.
+      # --keep-going reports every crate, not just the first.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 

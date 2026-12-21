@@ -178,6 +178,10 @@ pub struct HudData {
     pub bedwars_resources: [u32; 4],
     /// The server reports a Bed Wars game, for Bed Wars Resources' "In Bed Wars".
     pub in_bedwars: bool,
+    // Pot Counter
+    /// The healing potions carried, as Pot Counter's "Count" option counts them (filled only
+    /// while `pot_counter` is on).
+    pub pot_count: u32,
 }
 
 impl HudData {

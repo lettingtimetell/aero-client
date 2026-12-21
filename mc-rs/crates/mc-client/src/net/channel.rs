@@ -287,6 +287,9 @@ pub struct NetHandle {
     /// ([`ToGame::RawPacket`]). Shared with the connection task (or read by a capture source);
     /// one relaxed load per packet while it is clear.
     raw_tap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// HitFix's server switch for this connection, set by a 1.7.10 connection task
+    /// ([`crate::net::hitfix`]); clear on a new handle.
+    hitfix: std::sync::Arc<crate::net::hitfix::HitFixLink>,
 }
 
 impl NetHandle {
@@ -323,6 +326,7 @@ impl NetHandle {
                 outbound: to_net_tx,
                 closed: false,
                 raw_tap: std::sync::Arc::default(),
+                hitfix: std::sync::Arc::default(),
             },
             to_game_tx,
             immediate_tx,
@@ -346,6 +350,7 @@ impl NetHandle {
             outbound: to_net_tx,
             closed: false,
             raw_tap: std::sync::Arc::default(),
+            hitfix: std::sync::Arc::default(),
         }
     }
 
@@ -365,6 +370,16 @@ impl NetHandle {
     /// The tap flag, for the connection task this handle belongs to.
     pub(crate) fn raw_tap_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::Arc::clone(&self.raw_tap)
+    }
+
+    /// HitFix's server switch for this connection (`crate::net::hitfix`).
+    pub(crate) fn hitfix(&self) -> &crate::net::hitfix::HitFixLink {
+        &self.hitfix
+    }
+
+    /// HitFix's server switch, shared with the connection task that sets it.
+    pub(crate) fn hitfix_link(&self) -> std::sync::Arc<crate::net::hitfix::HitFixLink> {
+        std::sync::Arc::clone(&self.hitfix)
     }
 
     /// The capture driving this handle, if it is a replay rather than a live connection.
@@ -390,6 +405,7 @@ impl NetHandle {
             outbound: to_net_tx,
             closed: false,
             raw_tap: std::sync::Arc::default(),
+            hitfix: std::sync::Arc::default(),
         }
     }
 

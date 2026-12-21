@@ -1240,6 +1240,14 @@ impl Session {
         self.predictor.as_mut()?.state.ground_contact.take()
     }
 
+    /// Whether the player's last sub-tick stepped up or moved its tick's whole Y first
+    /// ([`mc_physics::PhysicsState::view_y_step`]), for drawing; cleared by the read.
+    pub(crate) fn take_view_y_step(&mut self) -> bool {
+        self.predictor
+            .as_mut()
+            .is_some_and(|predictor| std::mem::take(&mut predictor.state.view_y_step))
+    }
+
     /// The outbound bookkeeping, for digging and placing.
     pub fn outbound_mut(&mut self) -> &mut OutboundState {
         &mut self.outbound

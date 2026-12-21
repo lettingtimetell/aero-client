@@ -450,12 +450,16 @@ impl Client {
             return None;
         }
         // The body's own point: at 60 Hz the player moves every sub-tick, so the label takes
-        // the sub-tick's partial as the body does.
-        let feet = super::super::interpolated_feet(
-            self.camera_prev_pos
-                .filter(|_| self.camera_prev_corrections == predictor.corrections),
-            &predictor.state,
-            self.tps_partial(partial_ticks),
+        // the sub-tick's partial as the body does, and its step-ups.
+        let body_partial = self.tps_partial(partial_ticks);
+        let feet = self.tps_view_point(
+            super::super::interpolated_feet(
+                self.camera_prev_pos
+                    .filter(|_| self.camera_prev_corrections == predictor.corrections),
+                &predictor.state,
+                body_partial,
+            ),
+            body_partial,
         );
         Some((
             board.format_player_name(username),
@@ -572,11 +576,16 @@ impl Client {
                         crate::sync::watched::Watched::new(TrackedKind::Player, &local.metadata)
                             .is_invisible();
                     if !invisible {
-                        let feet = super::super::interpolated_feet(
-                            self.camera_prev_pos
-                                .filter(|_| self.camera_prev_corrections == predictor.corrections),
-                            &predictor.state,
-                            self.tps_partial(partial_ticks),
+                        let body_partial = self.tps_partial(partial_ticks);
+                        let feet = self.tps_view_point(
+                            super::super::interpolated_feet(
+                                self.camera_prev_pos.filter(|_| {
+                                    self.camera_prev_corrections == predictor.corrections
+                                }),
+                                &predictor.state,
+                                body_partial,
+                            ),
+                            body_partial,
                         );
                         let eye = (predictor.state.eye_pos().y - predictor.state.pos.y) as f32;
                         hitboxes.push(

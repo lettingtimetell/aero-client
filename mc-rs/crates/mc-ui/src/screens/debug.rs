@@ -268,6 +268,10 @@ pub struct DebugInfo {
     /// The 60 TPS PvP mode's line ("60 TPS: off", "60 TPS: capable" or "60 TPS: 60 Hz, ..."),
     /// the left column's last; `None` without a connection that could take part.
     pub tps: Option<String>,
+    /// HitFix's line ("HitFix: on", "HitFix: off" or "HitFix: off (server)"), the left column's
+    /// last; `None` without a 1.7.10 connection. It never shares the column with [`Self::tps`],
+    /// which only a 1.8.9 connection has.
+    pub hitfix: Option<String>,
     /// Java-side memory numbers: `(used, allocated, max)` in bytes.
     ///
     /// Rust has no `Runtime.maxMemory()`, so these arrive from the caller — `mc-client` can
@@ -312,6 +316,7 @@ impl Default for DebugInfo {
             difficulty: None,
             shader: None,
             tps: None,
+            hitfix: None,
             memory: (0, 0, 0),
             cpu: "<unknown>".into(),
             display: (854, 480, "<unknown>".into()),
@@ -604,6 +609,7 @@ impl DebugOverlay {
                 pos.z & 15
             ));
             list.extend(info.tps.clone());
+            list.extend(info.hitfix.clone());
             return list;
         }
         let facing = entity_horizontal_facing(info.rotation.0);
@@ -660,6 +666,7 @@ impl DebugOverlay {
             list.push(format!("Looking at: {} {} {}", p.x, p.y, p.z));
         }
         list.extend(info.tps.clone());
+        list.extend(info.hitfix.clone());
         list
     }
 
@@ -1052,6 +1059,28 @@ mod tests {
             let lines = o.left_column(&i, None);
             assert_eq!(lines.last().map(String::as_str), Some("60 TPS: capable"));
             let without = DebugInfo { tps: None, ..i };
+            assert_eq!(o.left_column(&without, None).len(), lines.len() - 1);
+        }
+    }
+
+    /// HitFix's line ends the left column, reduced or not, and is absent without it.
+    #[test]
+    fn the_hitfix_line_ends_the_left_column_when_there_is_one() {
+        let o = DebugOverlay::new();
+        let vanilla = o.left_column(&info(), None);
+        assert!(!vanilla.iter().any(|line| line.starts_with("HitFix")));
+        for reduced in [false, true] {
+            let i = DebugInfo {
+                reduced,
+                hitfix: Some("HitFix: off (server)".into()),
+                ..info()
+            };
+            let lines = o.left_column(&i, None);
+            assert_eq!(
+                lines.last().map(String::as_str),
+                Some("HitFix: off (server)")
+            );
+            let without = DebugInfo { hitfix: None, ..i };
             assert_eq!(o.left_column(&without, None).len(), lines.len() - 1);
         }
     }

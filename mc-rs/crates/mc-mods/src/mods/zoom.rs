@@ -7,9 +7,10 @@
 //! Client half: `m3_controls.rs` (the FOV divisor,
 //! its easing, the scroll wheel, the zoomed sensitivity, the smooth camera and the held item).
 //!
-//! The held item has its own FOV (java: `getFOVModifier(partialTicks, false)`), which the zoom
-//! leaves alone: divided like the world's, it would magnify the item off screen. So while zoomed
-//! the item is hidden, or with "Show held item" on, stays drawn at its usual size.
+//! The held item has its own FOV (java: `getFOVModifier(partialTicks, false)`). While zoomed the
+//! item is hidden, or with "Show held item" on, stays drawn with its FOV divided by the same
+//! amount as the world's, so it grows and shrinks with the zoom (smooth zoom and scrolling
+//! included). The fire and in-wall overlays keep their usual size.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -75,8 +76,8 @@ static OPTIONS: [OptionDescriptor; 7] = [
         label: "Show held item",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(false),
-        description: "Keeps your held item on screen, at its usual size, while you zoom. Off: \
-                      it is hidden while zoomed.",
+        description: "Keeps your held item on screen while you zoom, magnified with the view. \
+                      Off: it is hidden while zoomed.",
     },
 ];
 

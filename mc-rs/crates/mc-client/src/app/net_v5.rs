@@ -9,6 +9,10 @@
 //! A 1.8.9 session never reaches past the first test of either hook: its packets are applied by
 //! the frame poll, unchanged. A 1.7.10 session's are applied here, at most
 //! [`PACKETS_PER_DRAIN`] per tick (`crate::session`'s 1.7.10 module explains where and why).
+//! With HitFix (`mc_mods::mods::hitfix`) on and not switched off by the server, a live 1.7.10
+//! session's are also applied at the start of every frame, right after the frame poll and before
+//! the ticks, at most [`PACKETS_PER_DRAIN`] at a time ([`Client::drain_v5_in_frame`]): where
+//! 1.8.9 applies its own.
 
 use mc_render::Camera;
 
@@ -40,6 +44,22 @@ impl Client {
             .is_some_and(Session::drains_v5_before_world)
         {
             self.drain_v5(PACKETS_PER_DRAIN, Some(camera));
+        }
+    }
+
+    /// HitFix's drain, once a frame right after the frame poll, before the ticks: the place
+    /// 1.8.9 applies its packets (`Minecraft.runGameLoop` runs the scheduled tasks before the
+    /// elapsed ticks). Only while the player has HitFix on and [`Session::hitfix_drains_in_frame`];
+    /// otherwise the tick's drains alone apply packets, as in vanilla 1.7.10. No camera: the
+    /// frame's `sync_camera_to_position_correction` that follows reads these events too.
+    pub(super) fn drain_v5_in_frame(&mut self) {
+        if self.hitfix_setting()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(Session::hitfix_drains_in_frame)
+        {
+            self.drain_v5(PACKETS_PER_DRAIN, None);
         }
     }
 
@@ -308,6 +328,66 @@ mod tests {
         );
         client.poll_in_place();
         assert_eq!(world_time(&client), 7);
+    }
+
+    /// HitFix (on by default): a live 1.7.10 session with a world has its queued packets
+    /// applied by the frame, right after the poll and before any tick, at most 1001 a frame, in
+    /// order. Off, by the player's switch or by the server's, the frame applies none: the tick
+    /// does, as in vanilla 1.7.10. Before a world the frame applies none either way.
+    #[test]
+    fn hitfix_applies_packets_in_the_frame_and_off_leaves_them_to_the_tick() {
+        use mc_render::ShellApp;
+
+        let Some((mut client, _dir, to_game, _to_net)) = client_with_session(GameVersion::V1_7_10)
+        else {
+            return;
+        };
+        let mut camera = Camera::default();
+        to_game.try_send(join_game_v5()).expect("room");
+        to_game.try_send(time_v5(5)).expect("room");
+        ShellApp::before_ticks(&mut client, &mut camera);
+        assert_eq!(
+            phase(&client),
+            Phase::LoggingIn,
+            "no world: the tick's drain"
+        );
+        client.drain_v5_before_world(&mut camera);
+        assert_eq!(phase(&client), Phase::Playing);
+        assert_eq!(world_time(&client), 5);
+
+        for time in 0..1500 {
+            to_game.try_send(time_v5(time)).expect("room");
+        }
+        ShellApp::before_ticks(&mut client, &mut camera);
+        assert_eq!(world_time(&client), 1000, "1001 in the first frame");
+        ShellApp::before_ticks(&mut client, &mut camera);
+        assert_eq!(world_time(&client), 1499, "the rest in the next");
+
+        // The player's switch off: the tick applies them.
+        client.mods.settings.set_enabled("hitfix", false);
+        to_game.try_send(time_v5(2000)).expect("room");
+        ShellApp::before_ticks(&mut client, &mut camera);
+        assert_eq!(world_time(&client), 1499);
+        client.drain_v5_in_world(&mut camera);
+        assert_eq!(world_time(&client), 2000);
+
+        // On again, but the server switched it off: the tick again.
+        client.mods.settings.set_enabled("hitfix", true);
+        fn hitfix(client: &Client) -> &crate::net::hitfix::HitFixLink {
+            client.session.as_ref().expect("session").hitfix()
+        }
+        hitfix(&client).set_off_by_server(true);
+        to_game.try_send(time_v5(3000)).expect("room");
+        ShellApp::before_ticks(&mut client, &mut camera);
+        assert_eq!(world_time(&client), 2000);
+        client.drain_v5_in_world(&mut camera);
+        assert_eq!(world_time(&client), 3000);
+
+        // The server lets go: the frame again.
+        hitfix(&client).set_off_by_server(false);
+        to_game.try_send(time_v5(4000)).expect("room");
+        ShellApp::before_ticks(&mut client, &mut camera);
+        assert_eq!(world_time(&client), 4000);
     }
 
     /// java17's `handleJoinGame` keeps the client's difficulty option (which its C15 reports);

@@ -7,6 +7,7 @@
 pub mod capture;
 pub mod channel;
 pub(crate) mod chunk_v5;
+pub(crate) mod hitfix;
 pub mod ping;
 pub mod replay;
 pub mod task;
@@ -117,12 +118,21 @@ impl NetRuntime {
         let (handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
         // The replay recorder's tap flag, shared with the task.
         let raw_tap = handle.raw_tap_flag();
+        // HitFix: the server's switch, set by a 1.7.10 task and read by the game.
+        let hitfix = handle.hitfix_link();
         // The task owns its own lifetime: it always finishes by sending a
         // [`ToGame::Disconnected`], so there is nothing for a caller to join on.
         let report = to_game.clone();
         spawn_connection(
             &self.handle,
-            task::run(options, to_game, immediate_to_game, from_game, raw_tap),
+            task::run(
+                options,
+                to_game,
+                immediate_to_game,
+                from_game,
+                raw_tap,
+                hitfix,
+            ),
             report,
         );
         handle

@@ -215,6 +215,23 @@ impl Session {
         self.version.is_1_7_10() && matches!(self.phase, Phase::Playing)
     }
 
+    /// Whether HitFix (`mc_mods::mods::hitfix`), when the player has it on, applies the queued
+    /// packets at the start of every frame as well as in the tick: a live 1.7.10 connection with
+    /// a world that the server has not switched HitFix off for. Vanilla 1.7.10 applies them in
+    /// the tick only (`PlayerControllerMP.updateController`).
+    #[must_use]
+    pub(crate) fn hitfix_drains_in_frame(&self) -> bool {
+        self.pulls_v5_in_tick()
+            && self.drains_v5_in_world()
+            && !self.handle.hitfix().off_by_server()
+    }
+
+    /// HitFix's server switch for this session's connection (`crate::net::hitfix`).
+    #[must_use]
+    pub(crate) fn hitfix(&self) -> &crate::net::hitfix::HitFixLink {
+        self.handle.hitfix()
+    }
+
     /// Whether the tick's connecting-screen drain runs: a 1.7.10 session that has logged in but
     /// has no world yet (`GuiConnecting.updateScreen`).
     #[must_use]

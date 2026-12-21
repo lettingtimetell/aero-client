@@ -51,6 +51,8 @@ pub(crate) mod w4_fog_vignette;
 pub(crate) mod w5_grass;
 // Build Height and Bed Wars Resources, and the Mod API location they read.
 pub(crate) mod bw_bedwars;
+// Pot Counter: the healing potions the player carries.
+pub(crate) mod pot_counter;
 pub(crate) mod w9_spotify;
 // Discord Rich Presence: the presence's switch, status and exit.
 pub(crate) mod discord_presence;
@@ -134,6 +136,12 @@ pub(crate) mod quick_respawn;
 pub(crate) mod safe_chat_links;
 pub(crate) mod slim_arm_fix;
 pub(crate) mod xp_orb_fix;
+// 1.7.10 mode: packets every frame and sent at once.
+pub(crate) mod hitfix;
+// Saturation: the hunger bar's saturation, in yellow.
+pub(crate) mod saturation;
+// Toggle Chat: a key that hides or shows the chat over the game.
+pub(crate) mod toggle_chat;
 
 /// A change is written once settings have been still for this long...
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -296,6 +304,8 @@ fn write_settings_file(path: &Path, text: &str) {
 struct FrameworkSnapshot {
     seen: u64,
     keystrokes: bool,
+    /// What the Saturation mod draws on the hunger bar (`saturation.rs`).
+    saturation: mc_ui::screens::hud::SaturationOverlay,
 }
 
 /// Everything the framework keeps on the client (`Client::mods`).
@@ -471,6 +481,7 @@ impl ModRuntime {
         self.snapshot = FrameworkSnapshot {
             seen: generation,
             keystrokes: self.settings.enabled("keystrokes"),
+            saturation: saturation::overlay(&self.settings),
         };
     }
 
@@ -734,6 +745,8 @@ impl Client {
         self.w9.fill_hud(&mut data.spotify);
         // Blocks left (from the feet set above), resource totals, in Bed Wars
         self.bw.publish(data, self.session.as_ref());
+        // Pot Counter: the healing potions carried, counted again after an inventory change.
+        self.pot_counter_fill();
     }
 }
 

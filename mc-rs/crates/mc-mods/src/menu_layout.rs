@@ -53,7 +53,8 @@ pub static CATEGORIES: &[MenuCategory] = &[
             },
             MenuSection {
                 title: "Gear",
-                mods: &["armor_status", "potion_status", "item_info"],
+                // Pot Counter: the healing potions you carry.
+                mods: &["armor_status", "potion_status", "item_info", "pot_counter"],
             },
             MenuSection {
                 title: "Overlays",
@@ -66,6 +67,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
             MenuSection {
                 title: "Vanilla HUD",
                 // Held Item Name (2026-11-28).
+                // Saturation: the vanilla hunger bar, with its saturation in yellow.
                 mods: &[
                     "crosshair",
                     "scoreboard",
@@ -73,6 +75,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
                     "titles",
                     "action_bar",
                     "held_item_name",
+                    "saturation",
                 ],
             },
         ],
@@ -84,7 +87,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
         sections: &[
             MenuSection {
                 title: "Feel",
-                mods: &["old_animations", "no_hurt_cam", "tps60_pvp"],
+                mods: &["old_animations", "no_hurt_cam", "tps60_pvp", "hitfix"],
             },
             MenuSection {
                 title: "Clarity",
@@ -169,6 +172,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
                 mods: &[
                     "chat",
                     "safe_chat_links",
+                    "toggle_chat",
                     "chat_macros",
                     "auto_gg",
                     "discord_presence",
@@ -219,7 +223,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
             },
             MenuSection {
                 title: "Also here",
-                mods: &["chat_macros"],
+                mods: &["chat_macros", "toggle_chat"],
             },
         ],
     },
@@ -347,6 +351,23 @@ pub static MOD_META: &[ModMeta] = &[
         ],
     ),
     meta_row(
+        "pot_counter",
+        "How many healing potions you carry",
+        &[
+            "pots",
+            "potion counter",
+            "pot count",
+            "instant health",
+            "splash",
+            "health pots",
+            "heals",
+            "potpvp",
+            "pot pvp",
+            "nodebuff",
+            "refill",
+        ],
+    ),
+    meta_row(
         "keystrokes",
         "WASD and mouse clicks as you press them",
         &["keys", "wasd", "key display", "cps", "keystroke", "inputs"],
@@ -448,6 +469,20 @@ pub static MOD_META: &[ModMeta] = &[
             "hotbar name",
         ],
     ),
+    meta_row(
+        "saturation",
+        "Saturation in yellow on the hunger bar",
+        &[
+            "food",
+            "food bar",
+            "food level",
+            "drumstick",
+            "drumsticks",
+            "exhaustion",
+            "starving",
+            "hunger overlay",
+        ],
+    ),
     // ---- PvP ----
     meta_row(
         "old_animations",
@@ -485,6 +520,19 @@ pub static MOD_META: &[ModMeta] = &[
             "60 hz",
             "sub-tick",
             "hit registration",
+            "latency",
+        ],
+    ),
+    meta_row(
+        "hitfix",
+        "1.7.10 packets applied every frame",
+        &[
+            "hit fix",
+            "hit delay",
+            "hit registration",
+            "1.7.10",
+            "1.7",
+            "packets",
             "latency",
         ],
     ),
@@ -861,6 +909,18 @@ pub static MOD_META: &[ModMeta] = &[
             "run command",
             "suggest command",
             "fake link",
+        ],
+    ),
+    meta_row(
+        "toggle_chat",
+        "Hide or show the chat with a key",
+        &[
+            "hide chat",
+            "show chat",
+            "chat off",
+            "clean screen",
+            "streamer",
+            "screenshot",
         ],
     ),
     meta_row(
