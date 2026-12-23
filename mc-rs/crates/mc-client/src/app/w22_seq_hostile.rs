@@ -170,7 +170,7 @@ fn census(rig: &Rig) -> Vec<(&'static str, usize)> {
     let state = rig.state();
     vec![
         ("tracked entities", state.entities.len()),
-        ("parked spawns", state.entities.pending_spawn_count()),
+        ("entities out of the list", state.entities.reentry_count()),
         ("waiting leashes", state.entities.waiting_leash_count()),
         ("tab list", state.players.len()),
         ("loaded chunks", state.world.loaded_chunk_count()),
@@ -855,7 +855,7 @@ fn the_linear_scoreboard_matches_the_former_per_player_scans_packet_for_packet()
 
 /// java: `WorldClient.removeEntityFromWorld` is a map removal and the world list drops the
 /// dead entity on its next tick. Spawning N entities and destroying them in one S13 must stay
-/// near-linear, whether their column is loaded or not.
+/// near-linear, whether their column is loaded, was never sent or has just unloaded.
 #[test]
 fn spawning_and_destroying_many_entities_costs_near_linear_time() {
     let Some(mut rig) = Rig::joined() else {
@@ -863,8 +863,9 @@ fn spawning_and_destroying_many_entities_costs_near_linear_time() {
     };
     let _watchdog = Watchdog::arm("entity mass destroy", Duration::from_secs(300));
     let mut timings = Vec::new();
-    // Column 40 was never sent: those entities wait for their chunk. Column -40 is also
+    // Column 40 was never sent: those entities are in the world all the same. Column -40 is also
     // absent, and a leash names a holder that never spawns (a leash to an untracked player).
+    // Column 3 is there for the spawns and unloads before the S13.
     for (count, column_x) in [
         (2_000_usize, 0),
         (8_000, 0),
@@ -872,8 +873,13 @@ fn spawning_and_destroying_many_entities_costs_near_linear_time() {
         (8_000, 40),
         (2_000, -40),
         (8_000, -40),
+        (2_000, 3),
+        (8_000, 3),
     ] {
         let ids: Vec<i32> = (0..count as i32).map(|index| 100_000 + index).collect();
+        if column_x == 3 {
+            rig.apply([floor_column(3, 0)]);
+        }
         if column_x < 0 {
             rig.apply([
                 zombie(99_999, 8 * 32, 8 * 32),
@@ -893,6 +899,12 @@ fn spawning_and_destroying_many_entities_costs_near_linear_time() {
             "all {count} tracked"
         );
         let start = Instant::now();
+        if column_x == 3 {
+            rig.apply([unload_column(3, 0)]);
+            assert_eq!(rig.state().entities.reentry_count(), count);
+            rig.ticks(1);
+            assert_eq!(rig.state().entities.reentry_count(), count - 10);
+        }
         rig.apply([destroy(ids)]);
         rig.ticks(1);
         let destroyed = start.elapsed();
@@ -900,6 +912,7 @@ fn spawning_and_destroying_many_entities_costs_near_linear_time() {
             rig.apply([destroy(vec![99_999])]);
         }
         assert_eq!(rig.state().entities.len(), 0);
+        assert_eq!(rig.state().entities.reentry_count(), 0);
         eprintln!(
             "SEQ {count} entities in column {column_x}: spawn {spawned:?}, \
              destroy {destroyed:?}"
@@ -1337,6 +1350,286 @@ fn unloading_absent_columns_and_editing_outside_the_world_keep_nothing() {
         rig.client.mesh_queue_len()
     );
     eprintln!("SEQ absent columns and out-of-world edits: {took:?}");
+}
+
+/// java: `WorldClient.onEntityRemoved` keeps the living entities of an unloading column, and the
+/// next tick has them in the world again. They are the same objects, so nothing the client keeps
+/// for one of them may go with its column: a Wither's heads and maximum health, a cart's fuel, a
+/// leash, what it wears and is called. It goes when the server takes the entity itself away.
+#[test]
+fn what_belongs_to_an_entity_outlives_its_column() {
+    let Some(mut rig) = Rig::joined() else {
+        return;
+    };
+    let _watchdog = Watchdog::arm("unloaded entities", Duration::from_secs(300));
+    let at = |entity_id: i32, entity_type: u8, metadata: Vec<MetadataEntry>| {
+        S2CPlay::SpawnMob(s2c::SpawnMob {
+            entity_id,
+            entity_type,
+            x: 24 * 32,
+            y: 16 * 32,
+            z: 8 * 32,
+            yaw: Angle(0),
+            pitch: Angle(0),
+            head_yaw: Angle(0),
+            velocity_x: 0,
+            velocity_y: 0,
+            velocity_z: 0,
+            metadata,
+        })
+    };
+    let (wither, mob, cart, holder) = (900, 901, 902, 903);
+    rig.apply([floor_column(1, 0)]);
+    rig.ticks(1);
+    let before = census(&rig);
+    let furnace_cart = S2CPlay::SpawnObject(s2c::SpawnObject {
+        entity_id: cart,
+        object_type: 10,
+        x: 24 * 32,
+        y: 16 * 32,
+        z: 10 * 32,
+        pitch: Angle(0),
+        yaw: Angle(0),
+        data: 2,
+        velocity: Some((0, 0, 0)),
+    });
+    let sword = mc_protocol::ItemStack {
+        item_id: 276,
+        count: 1,
+        damage: 0,
+        nbt: None,
+    };
+    let name = MetadataEntry {
+        index: 2,
+        value: MetadataValue::String("Boss".into()),
+    };
+    let aim = MetadataEntry {
+        index: 18,
+        value: MetadataValue::Int(mob),
+    };
+    rig.apply([
+        at(wither, 64, vec![name, aim]),
+        max_health(wither, 300.0),
+        at(mob, 54, Vec::new()),
+        S2CPlay::EntityEquipment(s2c::EntityEquipment {
+            entity_id: mob,
+            equipment_slot: 0,
+            item: Some(sword),
+        }),
+        furnace_cart,
+        at(holder, 54, Vec::new()),
+        attach(mob, holder, s2c::AttachType::Leash),
+    ]);
+    rig.ticks(3);
+    if let Some(shadow) = rig.client.furnace_minecart_predictions.get_mut(&cart) {
+        shadow.fuel = 3_600;
+    }
+    let ids = [wither, mob, cart, holder];
+    let same = |rig: &Rig| {
+        let state = rig.state();
+        let generations = ids.map(|id| state.entities.get(id).expect("still here").entity);
+        let boss = state.entities.get(wither).expect("wither");
+        let called = boss.with_watched(&state.world, |w| w.custom_name().map(str::to_owned));
+        let called = called.flatten();
+        let worn = state.entities.get(mob).expect("mob").equipment[0].clone();
+        let led = state
+            .entities
+            .get(mob)
+            .and_then(crate::sync::entities::TrackedEntity::leash_holder_entity);
+        (generations, called, worn, led)
+    };
+    let kept = |rig: &Rig| {
+        let client = &rig.client;
+        (
+            client.wither_heads.get(&wither).copied(),
+            client.wither_max_health.get(&wither).copied(),
+            client.max_health_attributes.contains_key(&wither),
+            client.furnace_minecart_predictions.contains_key(&cart),
+        )
+    };
+    let was = same(&rig);
+    assert!(was.1.is_some() && was.2.is_some() && was.3.is_some());
+    let (heads, health, attribute, fuel) = kept(&rig);
+    assert!(heads.is_some() && health.is_some() && attribute && fuel);
+
+    rig.apply([unload_column(1, 0)]);
+    assert_eq!(rig.state().entities.reentry_count(), ids.len());
+    assert_eq!(rig.state().entities.iter().count(), 0);
+    for tick in 0..30 {
+        assert_eq!(same(&rig), was, "tick {tick}");
+        let (heads, still, attribute, fuel) = kept(&rig);
+        assert!(heads.is_some() && attribute && fuel, "tick {tick}");
+        assert_eq!(still, health, "tick {tick}");
+        let left = rig
+            .client
+            .furnace_minecart_predictions
+            .get(&cart)
+            .map(|shadow| shadow.fuel);
+        assert!(left.is_some_and(|left| left > 3_000), "fuel left: {left:?}");
+        if tick == 20 {
+            rig.apply([floor_column(1, 0)]);
+        }
+        rig.ticks(1);
+        assert_eq!(rig.state().entities.reentry_count(), 0, "tick {tick}");
+    }
+    assert!(ids.iter().all(|&id| rig.state().entities.is_resident(id)));
+
+    rig.apply([
+        unload_column(1, 0),
+        destroy(ids.to_vec()),
+        floor_column(1, 0),
+    ]);
+    rig.ticks(2);
+    let growth = census_growth(&before, &census(&rig));
+    assert!(growth.is_empty(), "state left behind: {growth:?}");
+}
+
+/// java: the client's chunk provider has every column (`ChunkProviderClient.chunkExists`), so an
+/// entity ticks wherever a packet puts it. Every kind of them does at either end of what a packet
+/// can say, where no column is, without a panic, and leaves nothing behind.
+#[test]
+fn every_kind_of_entity_ticks_at_the_ends_of_the_coordinates() {
+    let Some(mut rig) = Rig::joined() else {
+        return;
+    };
+    let _watchdog = Watchdog::arm("far entities", Duration::from_secs(300));
+    rig.ticks(2);
+    let before = census(&rig);
+    let ends = [i32::MIN, i32::MIN + 1, -1, i32::MAX - 1, i32::MAX];
+    let objects = [
+        1, 2, 10, 50, 51, 60, 61, 62, 63, 64, 65, 66, 70, 71, 72, 73, 75, 76, 77, 78, 90,
+    ];
+    let mobs = (48..=68_u8).chain(90..=101).chain([120]);
+    let mobs: Vec<u8> = mobs.collect();
+    for (round, &end) in ends.iter().enumerate() {
+        let other = ends[ends.len() - 1 - round];
+        let mut next = 300_000 + round as i32 * 1_000;
+        let mut ids = Vec::new();
+        let mut id = || {
+            next += 1;
+            ids.push(next);
+            next
+        };
+        for y in [end, 64 * 32] {
+            for object_type in objects {
+                let spawn = S2CPlay::SpawnObject(s2c::SpawnObject {
+                    entity_id: id(),
+                    object_type,
+                    x: end,
+                    y,
+                    z: other,
+                    pitch: Angle(0),
+                    yaw: Angle(0),
+                    data: 1,
+                    velocity: Some((i16::MIN, 0, i16::MAX)),
+                });
+                rig.queue(spawn);
+            }
+            for &entity_type in &mobs {
+                let spawn = S2CPlay::SpawnMob(s2c::SpawnMob {
+                    entity_id: id(),
+                    entity_type,
+                    x: end,
+                    y,
+                    z: other,
+                    yaw: Angle(0),
+                    pitch: Angle(0),
+                    head_yaw: Angle(0),
+                    velocity_x: i16::MAX,
+                    velocity_y: 0,
+                    velocity_z: i16::MIN,
+                    metadata: Vec::new(),
+                });
+                rig.queue(spawn);
+            }
+            let orb = S2CPlay::SpawnExperienceOrb(s2c::SpawnExperienceOrb {
+                entity_id: id(),
+                x: end,
+                y,
+                z: other,
+                xp_value: 1,
+            });
+            rig.queue(orb);
+        }
+        rig.client.poll_in_place();
+        rig.ticks(4);
+        for &entity_id in &ids {
+            rig.queue(S2CPlay::EntityTeleport(s2c::EntityTeleport {
+                entity_id,
+                x: other,
+                y: end,
+                z: end,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                on_ground: false,
+            }));
+        }
+        rig.client.poll_in_place();
+        rig.ticks(10);
+        rig.apply([destroy(ids)]);
+        rig.ticks(2);
+        assert_eq!(rig.state().entities.len(), 0);
+    }
+    rig.ticks(420);
+    let growth = census_growth(&before, &census(&rig));
+    assert!(growth.is_empty(), "state left behind: {growth:?}");
+}
+
+/// Entities without a column tick like any other, so thousands of them must cost a tick no more
+/// than as many in a loaded one: the question whether their column has come is a single look at
+/// the world, and out there they meet nothing.
+#[test]
+fn entities_without_a_column_cost_a_tick_no_more_than_those_in_one() {
+    let Some(mut rig) = Rig::joined() else {
+        return;
+    };
+    let _watchdog = Watchdog::arm("entities without a column", Duration::from_secs(600));
+    rig.apply([floor_column(1, 0)]);
+    let mut cost = |column_x: i32| {
+        let ids: Vec<i32> = (400_000..403_000).collect();
+        for &id in &ids {
+            let (x, z) = (column_x * 16 + id % 16, (id / 16) % 16);
+            rig.queue(match id % 3 {
+                0 => zombie(id, x * 32, z * 32),
+                1 => S2CPlay::SpawnExperienceOrb(s2c::SpawnExperienceOrb {
+                    entity_id: id,
+                    x: x * 32,
+                    y: 16 * 32,
+                    z: z * 32,
+                    xp_value: 1,
+                }),
+                _ => S2CPlay::SpawnObject(s2c::SpawnObject {
+                    entity_id: id,
+                    object_type: 2,
+                    x: x * 32,
+                    y: 16 * 32,
+                    z: z * 32,
+                    pitch: Angle(0),
+                    yaw: Angle(0),
+                    data: 1,
+                    velocity: Some((0, 0, 0)),
+                }),
+            });
+        }
+        rig.client.poll_in_place();
+        rig.ticks(2);
+        let resident = |id: &i32| rig.state().entities.is_resident(*id);
+        assert_eq!(ids.iter().any(resident), column_x == 1);
+        let start = Instant::now();
+        rig.ticks(20);
+        let took = start.elapsed();
+        assert_eq!(rig.state().entities.len(), ids.len(), "all of them ticked");
+        rig.apply([destroy(ids)]);
+        rig.ticks(1);
+        took
+    };
+    // The first run of each warms the caches up.
+    let [_, _, loaded, missing] = [1, 40, 1, 40].map(&mut cost);
+    eprintln!("SEQ 20 ticks of 3000 entities: {loaded:?} in a column, {missing:?} without one");
+    assert!(
+        missing < loaded * 2 || missing < Duration::from_millis(200),
+        "{loaded:?} in a column, {missing:?} without one"
+    );
 }
 
 // ---- scenarios: orders vanilla survives ----------------------------------------------------

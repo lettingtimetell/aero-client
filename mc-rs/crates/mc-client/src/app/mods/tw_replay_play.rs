@@ -65,6 +65,10 @@ mod v5;
 pub(crate) mod mhud;
 #[cfg(test)]
 mod mhud_checks;
+#[cfg(test)]
+mod ray_traced_checks;
+#[cfg(test)]
+mod unlock_checks;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -89,6 +93,7 @@ use self::codec::{
 };
 use self::sub_tick::FastTicks;
 use super::super::{Client, Ui};
+use super::replay_voices::ReplayVoices;
 use crate::net::ToGame;
 use crate::session::Session;
 
@@ -97,6 +102,9 @@ pub(crate) const SPEED_RANGE: (f32, f32) = (0.1, 8.0);
 /// A seek that has not finished after this much work in one frame continues next frame, so the
 /// window keeps drawing (and can show progress) during a long rebuild.
 const SEEK_SLICE: Duration = Duration::from_millis(45);
+/// A seek no further than this is a step (a frame, a tick, a nudge of the timeline): the picture
+/// goes on from the one before. Further away it starts over ([`Client::picture_cut`]).
+const STEP_MICROS: ReplayTime = 250_000;
 /// Free camera: blocks per second at the default speed.
 const FREE_CAMERA_SPEED: f32 = 10.0;
 /// Free camera: the speed range the mouse wheel moves through.
@@ -115,6 +123,8 @@ pub(crate) const RECORD_FORMAT_VERSION: &str = "1";
 pub(crate) struct ReplayPlayState {
     /// `Some` while a replay is being watched. Boxed: one pointer on `Client` when idle.
     pub(crate) playback: Option<Box<Playback>>,
+    /// Bumped wherever the picture leaves the run of the replay ([`Client::picture_cut`]).
+    pub(crate) jumps: u32,
     /// The recording side: what this tick and frame write.
     capture: Capture,
     /// The recorded mouse pointer is not drawn over recorded screens (the
@@ -378,6 +388,8 @@ pub(crate) struct Playback {
     /// The recorded player's clicks, FPS, Toggle Sprint status and hits,
     /// indexed by replay time (`mhud.rs`): no seek or restore has to carry them.
     hud: mhud::ReplayHud,
+    /// Who speaks when in the voice chat, by replay time (`replay_voices`).
+    voices: ReplayVoices,
     /// The file's saved states, and whether the world was built from
     /// one (`saved_state.rs`).
     pub(crate) saved: saved_state::SavedStates,
@@ -402,6 +414,8 @@ struct SeekJob {
     from_ticks: u64,
     to_ticks: u64,
     started: Instant,
+    /// Frames were drawn on the way already.
+    sliced: bool,
 }
 
 /// Client state a replay changes and closing it puts back.
@@ -652,6 +666,7 @@ impl Playback {
     fn new(meta: ReplayMeta, records: RecordStore, restore: Restore) -> Self {
         let (clock, tick_times, fast_ticks) = index_records(&records);
         let hud = mhud::ReplayHud::index(&records);
+        let voices = ReplayVoices::index(&records);
         let saved = saved_state::SavedStates::index(&meta, &records);
         let last_record = records.last().map_or(0, |record| record.time);
         let (start, end) = meta.window();
@@ -693,6 +708,7 @@ impl Playback {
             state_clock: None,
             rc: checkpoint::Checkpoints::for_span(end.saturating_sub(start)),
             hud,
+            voices,
             saved,
         }
     }
@@ -1381,6 +1397,7 @@ impl Client {
             pitch: camera.pitch,
             fov_degrees: camera.effective_fov(),
         });
+        self.replay_voices_frame();
     }
 
     /// `Client::frame`, last thing: undo this frame's camera-mode overrides.
@@ -1521,7 +1538,7 @@ impl Client {
 
     /// `build_ui`: the in-game HUD's millisecond clock. While a replay is watched it is the
     /// replay's own time, so the HUD's wall-clock animations (the damaged-heart blink, the tab
-    /// list, toasts) depend on where the replay is, not on how fast the frames were drawn.
+    /// list) depend on where the replay is, not on how fast the frames were drawn.
     ///
     /// It is the same per-frame clock the enchantment glint uses: while recording, the wall
     /// clock pinned at the frame's start (and written into the frame record); while watching,
@@ -1582,7 +1599,7 @@ impl Client {
             .map_or(0.0, |last| now.duration_since(last).as_secs_f64());
         playback.last_wall = Some(now);
         if playback.seek.is_some() {
-            self.tw_rb_seek_slice();
+            self.tw_rb_seek_slice(Instant::now() + SEEK_SLICE);
             return;
         }
         playback.advance_wall(wall);
@@ -2042,6 +2059,9 @@ impl Client {
             self.third_person_view = 1;
             self.hide_gui = true;
         }
+        if self.tw_export.harness_hides_names() {
+            self.hide_gui = true;
+        }
         sample.partial
     }
 
@@ -2123,10 +2143,16 @@ impl Client {
             return;
         };
         let target = target.min(playback.view.1);
+        // (A seek that is given up half way has left the world somewhere else.)
+        let on_the_way = playback.seek.is_some_and(|job| job.sliced);
+        let far = on_the_way || target.abs_diff(playback.time) > STEP_MICROS;
         let backward = target < playback.time || playback.target(target) < playback.applied;
         // An exact seek never goes on from a world a saved state built:
         // it starts again from an exact checkpoint or the first record.
         let restart = backward || (how == SeekHow::Exact && playback.saved.approximate);
+        if far {
+            self.tw_rb_jump();
+        }
         // A viewer's seek may start from a saved state much nearer the
         // target than where it would start otherwise.
         let jumped = how == SeekHow::Viewer && self.tw_rpl_jump_for_seek(target, backward);
@@ -2149,11 +2175,12 @@ impl Client {
             from_ticks: playback.applied.tick.max(first_tick),
             to_ticks: playback.target_ticks(target),
             started: Instant::now(),
+            sliced: false,
         });
     }
 
-    /// One frame's slice of a seek.
-    fn tw_rb_seek_slice(&mut self) {
+    /// One frame's slice of a seek, worked on until `deadline`.
+    fn tw_rb_seek_slice(&mut self, deadline: Instant) {
         let Some(job) = self
             .tw_play
             .playback
@@ -2162,16 +2189,19 @@ impl Client {
         else {
             return;
         };
-        let deadline = Instant::now() + SEEK_SLICE;
         if self.tw_rb_advance_to(job.target, false, Some(deadline)) {
-            if let Some(playback) = self.tw_play.playback.as_deref_mut() {
-                playback.seek = None;
-                playback.last_wall = Some(Instant::now());
-                tracing::debug!(
-                    target = job.target,
-                    ms = job.started.elapsed().as_secs_f64() * 1e3,
-                    "replay seek done"
-                );
+            self.tw_rb_seek_done(job);
+            tracing::debug!(
+                target = job.target,
+                ms = job.started.elapsed().as_secs_f64() * 1e3,
+                "replay seek done"
+            );
+        } else {
+            // This frame shows a moment on the way.
+            self.tw_rb_jump();
+            let playback = self.tw_play.playback.as_deref_mut();
+            if let Some(seek) = playback.and_then(|playback| playback.seek.as_mut()) {
+                seek.sliced = true;
             }
         }
     }
@@ -2185,12 +2215,25 @@ impl Client {
             .and_then(|playback| playback.seek)
         {
             if self.tw_rb_advance_to(job.target, false, None) {
-                if let Some(playback) = self.tw_play.playback.as_deref_mut() {
-                    playback.seek = None;
-                    playback.last_wall = Some(Instant::now());
-                }
+                self.tw_rb_seek_done(job);
             }
         }
+    }
+
+    /// The world is where `job` was to take it.
+    fn tw_rb_seek_done(&mut self, job: SeekJob) {
+        if job.sliced {
+            self.tw_rb_jump();
+        }
+        if let Some(playback) = self.tw_play.playback.as_deref_mut() {
+            playback.seek = None;
+            playback.last_wall = Some(Instant::now());
+        }
+    }
+
+    /// The next frame does not follow from the last one ([`Client::picture_cut`]).
+    fn tw_rb_jump(&mut self) {
+        self.tw_play.jumps = self.tw_play.jumps.wrapping_add(1);
     }
 }
 
@@ -2269,6 +2312,7 @@ impl Client {
         self.tps_replay_reset();
         self.tw_rb_new_session();
         self.ui = Ui::Loading;
+        self.tw_rb_jump();
         // Tick counters and texture animations as at the replay's start.
         self.tw_rc_replay_start();
         // The state prefix (a clip's lead-in, a recording started mid-world) is applied at once.
@@ -2284,6 +2328,7 @@ impl Client {
         let Some(playback) = self.tw_play.playback.take() else {
             return;
         };
+        self.tw_rb_jump();
         // Leave through the ordinary path (state machine, world teardown, title screen).
         self.leave_server(false);
         if self.session.is_some() {
@@ -2307,6 +2352,12 @@ impl Client {
     /// Whether a replay is being watched.
     pub fn replay_is_active(&self) -> bool {
         self.tw_play.playback.is_some()
+    }
+
+    /// The voices of the open replay, and the records they are in.
+    pub(crate) fn replay_voices(&self) -> Option<(&ReplayVoices, &RecordStore)> {
+        let playback = self.tw_play.playback.as_deref()?;
+        Some((&playback.voices, &playback.records))
     }
 
     /// The open replay's metadata.
@@ -2630,6 +2681,12 @@ impl Client {
         self.tw_play.playback.as_deref()?.last_camera
     }
 
+    /// How far between the last two ticks a watched replay stands, 0 to 1: everybody is drawn
+    /// there.
+    pub(crate) fn replay_partial(&self) -> Option<f32> {
+        Some(self.tw_play.playback.as_deref()?.sample?.partial)
+    }
+
     /// Whether every dirty terrain section has been meshed and uploaded. An exporter renders a
     /// frame only once this holds (with `set_replay_deterministic_mesh(true)`, each frame meshes
     /// a fixed batch synchronously), so no exported frame shows missing chunks.
@@ -2916,8 +2973,149 @@ mod tests {
             from_ticks: 0,
             to_ticks: 2,
             started: Instant::now(),
+            sliced: false,
         });
         assert_eq!(playback.position(), frames[7]);
         assert_eq!(playback.step_frame_target(true), Some(frames[8]));
+    }
+
+    /// A headless client over the real assets, its game folder a temporary one. `None` without
+    /// the vanilla jar.
+    fn headless_client() -> Option<(Client, tempfile::TempDir)> {
+        use crate::app::config::{ClientConfig, LoginMode};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            login: LoginMode::Offline("Dev".to_owned()),
+            ..ClientConfig::default()
+        }
+        .with_discovered_assets();
+        let jar = config.version_jar.as_ref();
+        if !jar.is_some_and(|path| path.is_file()) {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return None;
+        }
+        let client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+        Some((client, dir))
+    }
+
+    /// What the shader packs and the clouds move by (water, wind, flicker) is the replay's time:
+    /// it stands in a pause, slows down with slow motion and goes back with a seek.
+    #[test]
+    fn the_packs_time_is_the_replays_time() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        let records = Client::replay_debug_repeat_records(&recording(), 40);
+        client
+            .replay_open_records(ReplayMeta::default(), records)
+            .expect("the replay opens");
+        let seconds = |client: &Client| {
+            let clock = client.render_clock();
+            assert!(clock.replay);
+            clock.seconds
+        };
+        // A frame, a tenth of a second after the last one.
+        let frame = |client: &mut Client| {
+            let playback = client.tw_play.playback.as_deref_mut().expect("it is open");
+            playback.last_wall = Instant::now().checked_sub(Duration::from_millis(100));
+            client.tw_rb_playback_frame();
+        };
+        for there in [3_000_000, 9_000_000, 3_000_000] {
+            client.replay_render_at(there);
+            assert_eq!(seconds(&client), there as f64 / 1e6);
+            frame(&mut client);
+            assert_eq!(seconds(&client), there as f64 / 1e6, "paused");
+        }
+        for speed in [1.0f32, 0.1] {
+            client.replay_render_at(3_000_000);
+            client.replay_set_speed(speed);
+            client.replay_play();
+            frame(&mut client);
+            client.replay_pause();
+            let wall = (seconds(&client) - 3.0) / f64::from(speed);
+            assert!((0.099..0.9).contains(&wall), "at {speed}x: {wall}");
+        }
+    }
+
+    /// Whatever keeps something of earlier frames (the ray traced light) starts over where the
+    /// picture leaves the run of the replay, and only there: too often shows as grain, too
+    /// seldom as light from another place.
+    #[test]
+    fn a_jump_cuts_the_picture_and_a_step_does_not() {
+        let Some((mut client, _dir)) = headless_client() else {
+            return;
+        };
+        let mut seen = client.picture_cut();
+        let mut cut = |client: &Client| {
+            let last = std::mem::replace(&mut seen, client.picture_cut());
+            last != seen
+        };
+        // Twenty seconds.
+        let records = Client::replay_debug_repeat_records(&recording(), 40);
+        client
+            .replay_open_records(ReplayMeta::default(), records)
+            .expect("the replay opens");
+        assert!(cut(&client), "a replay opens in another world");
+
+        // A video's frames follow each other, and so do steps either way and a replay that
+        // stands still.
+        client.replay_render_at(3_000_000);
+        assert!(cut(&client), "three seconds on");
+        for frame in 1..=20 {
+            client.replay_render_at(3_000_000 + frame * 16_667);
+            assert!(!cut(&client), "frame {frame}");
+        }
+        client.replay_render_at(client.replay_time());
+        assert!(!cut(&client), "the same moment again");
+        for forward in [true, false, false] {
+            client.replay_step_tick(forward);
+            client.replay_finish_seek();
+            assert!(!cut(&client), "a tick");
+            client.replay_step_frame(forward);
+            client.replay_finish_seek();
+            assert!(!cut(&client), "a frame");
+        }
+
+        // Far away, either way.
+        client.replay_render_at(1_000_000);
+        assert!(cut(&client), "two seconds back");
+        client.replay_render_at(9_000_000);
+        assert!(cut(&client), "eight seconds on");
+
+        // A viewer's seek: cut where the clock jumps to its target, at every moment on the way
+        // that is drawn, and where it arrives.
+        client.replay_seek(15_000_000);
+        assert!(cut(&client), "the clock jumps");
+        for _ in 0..3 {
+            client.tw_rb_seek_slice(Instant::now());
+            assert!(client.replay_seek_progress().is_some(), "still on the way");
+            assert!(cut(&client), "a moment on the way");
+        }
+        client.replay_finish_seek();
+        assert!(client.replay_seek_progress().is_none());
+        assert!(cut(&client), "it arrives");
+
+        // Given up half way for a target beside where it began: the world is elsewhere already.
+        let here = client.replay_time();
+        client.replay_seek(here + 3_000_000);
+        client.tw_rb_seek_slice(Instant::now());
+        assert!(client.replay_seek_progress().is_some(), "still on the way");
+        assert!(cut(&client));
+        client.replay_seek(here + 50_000);
+        assert!(cut(&client), "another way");
+        client.replay_finish_seek();
+        client.replay_render_at(client.replay_time() + 16_667);
+        let _ = cut(&client);
+
+        // It plays on, and leaving it is a cut again.
+        client.replay_play();
+        for _ in 0..10 {
+            client.tw_rb_playback_frame();
+            assert!(!cut(&client), "playing");
+        }
+        client.replay_close();
+        assert!(!client.replay_is_active());
+        assert!(cut(&client), "back to the title screen");
     }
 }

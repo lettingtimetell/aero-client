@@ -272,6 +272,9 @@ pub struct DebugInfo {
     /// last; `None` without a 1.7.10 connection. It never shares the column with [`Self::tps`],
     /// which only a 1.8.9 connection has.
     pub hitfix: Option<String>,
+    /// The voice chat's line ("Voice: UDP, 23 ms"), above those two; `None` while it is off or the
+    /// server has none.
+    pub voice: Option<String>,
     /// Java-side memory numbers: `(used, allocated, max)` in bytes.
     ///
     /// Rust has no `Runtime.maxMemory()`, so these arrive from the caller — `mc-client` can
@@ -317,6 +320,7 @@ impl Default for DebugInfo {
             shader: None,
             tps: None,
             hitfix: None,
+            voice: None,
             memory: (0, 0, 0),
             cpu: "<unknown>".into(),
             display: (854, 480, "<unknown>".into()),
@@ -608,6 +612,7 @@ impl DebugOverlay {
                 pos.y & 15,
                 pos.z & 15
             ));
+            list.extend(info.voice.clone());
             list.extend(info.tps.clone());
             list.extend(info.hitfix.clone());
             return list;
@@ -665,6 +670,7 @@ impl DebugOverlay {
         if let Some(p) = info.looking_at {
             list.push(format!("Looking at: {} {} {}", p.x, p.y, p.z));
         }
+        list.extend(info.voice.clone());
         list.extend(info.tps.clone());
         list.extend(info.hitfix.clone());
         list
@@ -1082,6 +1088,27 @@ mod tests {
             );
             let without = DebugInfo { hitfix: None, ..i };
             assert_eq!(o.left_column(&without, None).len(), lines.len() - 1);
+        }
+    }
+
+    /// The voice chat's line comes last but for the 60 TPS mode's, and is absent without it.
+    #[test]
+    fn the_voice_line_comes_before_the_60_tps_line() {
+        let o = DebugOverlay::new();
+        for reduced in [false, true] {
+            let without = DebugInfo {
+                reduced,
+                tps: Some("60 TPS: capable".into()),
+                ..info()
+            };
+            let with = DebugInfo {
+                voice: Some("Voice: UDP, 23 ms".into()),
+                ..without.clone()
+            };
+            let mut lines = o.left_column(&without, None);
+            assert!(!lines.iter().any(|line| line.starts_with("Voice")));
+            lines.insert(lines.len() - 1, "Voice: UDP, 23 ms".into());
+            assert_eq!(o.left_column(&with, None), lines);
         }
     }
 

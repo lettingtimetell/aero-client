@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 
-use crate::pack::{read_capped, ResourcePack};
+use crate::pack::{read_capped, PackSource, ResourcePack};
 use crate::sprite::{parse_texture_metadata, TextureMetadata};
 use crate::{AssetError, LanguageInfo, ResourceLocation};
 
@@ -180,6 +180,12 @@ impl ResourceManager {
     /// Number of stacked packs.
     pub fn pack_count(&self) -> usize {
         self.packs.len()
+    }
+
+    /// Where the stacked packs read from, bottom first, for a thread that opens them again: packs
+    /// are not `Send`. A pack that cannot be opened again ([`ResourcePack::source`]) is left out.
+    pub fn sources(&self) -> Vec<PackSource> {
+        self.packs.iter().filter_map(|p| p.source()).collect()
     }
 
     /// Every language advertised by the current pack stack, sorted by code.

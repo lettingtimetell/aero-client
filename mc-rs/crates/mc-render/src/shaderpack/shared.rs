@@ -10,9 +10,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::config::CoreConfig;
+use super::climate::{self, ClimateMap};
+use super::config::{CoreConfig, PackMesh, RayTracingSettings};
 use super::frame::{LightColors, PackFrame, PackFrameUniform, PackId};
+use super::materials::MaterialAtlases;
 use super::shadow::{ShadowMap, ShadowView};
+use super::weather::WeatherGpu;
+use crate::sky::clouds::CloudField;
 use crate::Gpu;
 
 /// The shared shader-pack state. Cheap to clone (an `Rc`); every clone sees the same state.
@@ -32,6 +36,28 @@ impl std::fmt::Debug for ShaderCore {
     }
 }
 
+/// The frames of a video ([`ShaderCore::set_video`]): each may take its time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoLight {
+    /// How many are drawn for a second of the replay.
+    pub frames_per_second: f32,
+    /// How many times the light is sampled for a second of the replay (at least once a frame).
+    /// 0: once a frame, as on the screen, and averaged over as many frames.
+    pub samples_per_second: f32,
+}
+
+/// How far the ray-traced passes are, which a thread builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RtPasses {
+    /// No ray-traced pack is on, or none can run here.
+    #[default]
+    None,
+    /// Still being built.
+    Coming,
+    /// Built.
+    Ready,
+}
+
 #[derive(Default)]
 struct CoreState {
     /// The pack switched on in the settings (exclusivity already applied by the glue).
@@ -44,14 +70,53 @@ struct CoreState {
     config: CoreConfig,
     /// Bumped by every [`ShaderCore::set_config`] that changes the config.
     config_generation: u64,
+    /// The ray-traced packs' settings ([`ShaderCore::set_ray_tracing`]); `None` = no ray tracing.
+    ray_tracing: Option<RayTracingSettings>,
+    /// The ray-traced passes gave up ([`ShaderCore::set_ray_tracing_failed`]).
+    ray_tracing_failed: bool,
+    /// How far they are ([`ShaderCore::set_rt_passes`]).
+    rt_passes: RtPasses,
+    /// This frame waits for them ([`ShaderCore::set_waits_for_ray_tracing`]).
+    waits_for_rt: bool,
+    /// What the ray-traced packs' own rain and snow are drawn with, built ahead for the
+    /// [`super::weather::PackWeather`] that wants it.
+    rain: Option<Box<WeatherGpu>>,
+    wants_rain: bool,
+    /// A resource pack's normal and specular maps ([`ShaderCore::set_materials`]).
+    materials: Option<Rc<MaterialAtlases>>,
+    /// The ray-traced water pass draws the water this frame ([`ShaderCore::set_rt_water`]).
+    rt_water: bool,
+    /// The biomes' weather around the eye and this frame's bolt ([`ShaderCore::set_rt_weather`]).
+    climate: Option<ClimateMap>,
+    rt_weather: RtWeather,
+    /// Where the frames start over ([`ShaderCore::set_cut`]), and up to which cut `climate` is.
+    cut: u32,
+    climate_cut: u32,
+    video: Option<VideoLight>,
     gpu: Option<CoreGpu>,
     shadow: ShadowMap,
+}
+
+/// What the ray-traced passes need of the weather beyond the [`PackFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RtWeather {
+    /// Where the latest live lightning bolt stands, world space (its foot).
+    pub bolt: Option<glam::DVec3>,
+    /// Snow in every biome (the Weather Changer's Snow): nothing gets wet.
+    pub snow_everywhere: bool,
+    /// Where vanilla's clouds are, for their shadows and reflections (`None`: none are drawn).
+    pub clouds: Option<CloudField>,
 }
 
 impl CoreState {
     fn running(&self) -> Option<PackId> {
         self.active
             .filter(|_| self.single_sampled && self.frame.in_world)
+    }
+
+    fn lacks_rain(&self) -> bool {
+        let own = self.ray_tracing.is_some_and(|settings| settings.real_rain);
+        own && self.wants_rain && self.rain.is_none()
     }
 }
 
@@ -83,11 +148,234 @@ impl ShaderCore {
         let mut state = self.inner.borrow_mut();
         if state.active != pack {
             state.active = pack;
-            if state.config != CoreConfig::OFF {
+            if state.config != CoreConfig::OFF || state.ray_tracing.is_some() {
                 state.config = CoreConfig::OFF;
+                state.ray_tracing = None;
                 state.config_generation += 1;
             }
+            state.rt_water = false;
+            state.rain = None;
+            state.climate = None;
+            state.rt_weather = RtWeather::default();
         }
+    }
+
+    /// The ray-traced passes: whether their water pass draws the water this frame (set by the
+    /// lighting, before the translucent terrain draws). The terrain then leaves its own water
+    /// out while the eye is in the air.
+    pub fn set_rt_water(&self, on: bool) {
+        self.inner.borrow_mut().rt_water = on;
+    }
+
+    /// Whether the ray-traced water pass draws the water this frame ([`Self::set_rt_water`]),
+    /// while a ray-traced pack runs.
+    #[must_use]
+    pub fn rt_water(&self) -> bool {
+        let state = self.inner.borrow();
+        state.rt_water && state.running().is_some() && state.ray_tracing.is_some()
+    }
+
+    /// The running pack's glue: ray tracing on (`Some`) or off. Sanitized on the way in; a change
+    /// bumps [`Self::config_generation`]. Reset to `None` by any change of pack, and `None` for
+    /// good once the passes gave up.
+    pub fn set_ray_tracing(&self, settings: Option<RayTracingSettings>) {
+        let mut state = self.inner.borrow_mut();
+        let settings = settings
+            .filter(|_| !state.ray_tracing_failed)
+            .map(RayTracingSettings::sanitized);
+        if state.ray_tracing != settings {
+            state.ray_tracing = settings;
+            state.config_generation += 1;
+        }
+    }
+
+    /// Glue, before [`Self::set_rt_weather`]: a number that changes where this frame does not
+    /// follow from the one before it (a sought replay, the first frame of a video). What the
+    /// ray-traced passes keep of earlier frames starts over there.
+    pub fn set_cut(&self, cut: u32) {
+        self.inner.borrow_mut().cut = cut;
+    }
+
+    /// The number of this frame's stretch of frames ([`Self::set_cut`]).
+    #[must_use]
+    pub fn cut(&self) -> u32 {
+        self.inner.borrow().cut
+    }
+
+    /// Glue: whether the frames are a video's. What one shows then does not depend on how fast the
+    /// ones before it were, or on what was watched before the cut: the ray-traced scene does its
+    /// work in an order that is always the same, and a frame that has to be drawn again because it
+    /// was too much for one ([`TerrainRenderer::rt_complete`]) leaves nothing behind.
+    ///
+    /// [`TerrainRenderer::rt_complete`]: crate::terrain::TerrainRenderer::rt_complete
+    pub fn set_video(&self, video: Option<VideoLight>) {
+        self.inner.borrow_mut().video = video;
+    }
+
+    /// The video whose frames these are ([`Self::set_video`]).
+    #[must_use]
+    pub fn video(&self) -> Option<VideoLight> {
+        self.inner.borrow().video
+    }
+
+    /// Glue, once per frame after [`Self::set_frame`], while a ray-traced pack runs: where the
+    /// lightning and the clouds are, and `world`'s biomes around the eye, a few chunks a frame.
+    /// `cloud_mask` reads the clouds' picture ([`crate::sky::CloudsPhase::mask`]), when there is a
+    /// new one.
+    pub fn set_rt_weather(
+        &self,
+        world: Option<&mc_world::World>,
+        weather: RtWeather,
+        cloud_mask: impl FnOnce() -> Vec<u32>,
+    ) {
+        let state = &mut *self.inner.borrow_mut();
+        state.rt_weather = weather;
+        let map = state.climate.get_or_insert_default();
+        if std::mem::replace(&mut state.climate_cut, state.cut) != state.cut {
+            map.start_over();
+        }
+        if let Some(clouds) = weather.clouds {
+            map.set_clouds(clouds.picture, cloud_mask);
+        }
+        if let Some(world) = world {
+            let frame = &state.frame;
+            let radius = (frame.render_distance / 16.0).ceil() as i32 + 1;
+            map.update(
+                world,
+                frame.eye.x,
+                frame.eye.z,
+                radius,
+                climate::CHUNKS_PER_FRAME,
+            );
+        }
+    }
+
+    /// This frame's [`RtWeather`].
+    #[must_use]
+    pub fn rt_weather(&self) -> RtWeather {
+        self.inner.borrow().rt_weather
+    }
+
+    /// Run `f` with the map of the biomes' weather (the ray-traced passes upload it).
+    pub(crate) fn with_climate<R>(&self, f: impl FnOnce(&mut ClimateMap) -> R) -> R {
+        f(self.inner.borrow_mut().climate.get_or_insert_default())
+    }
+
+    /// Glue: the resource pack's material atlases for the Ray Traced pack (`None`: the pack stack
+    /// has none, or the pack is off). Kept across pack switches; the glue drops them itself.
+    pub fn set_materials(&self, materials: Option<Rc<MaterialAtlases>>) {
+        self.inner.borrow_mut().materials = materials;
+    }
+
+    /// The material atlases the glue handed over, if any.
+    #[must_use]
+    pub fn materials(&self) -> Option<Rc<MaterialAtlases>> {
+        self.inner.borrow().materials.clone()
+    }
+
+    /// The ray-traced passes gave up: the graphics driver would not take them, or did not answer in
+    /// time. From here on the pack does what it does on a card without ray tracing.
+    pub fn set_ray_tracing_failed(&self) {
+        self.inner.borrow_mut().ray_tracing_failed = true;
+        self.set_ray_tracing(None);
+    }
+
+    /// Whether the ray-traced passes gave up since the game started, for the pack's menu entry.
+    #[must_use]
+    pub fn ray_tracing_failed(&self) -> bool {
+        self.inner.borrow().ray_tracing_failed
+    }
+
+    /// How far the ray-traced passes are. Until they are built, everything goes on as on a device
+    /// without ray tracing.
+    pub(crate) fn set_rt_passes(&self, passes: RtPasses) {
+        self.inner.borrow_mut().rt_passes = passes;
+    }
+
+    /// Whether a ray-traced pack is on whose passes, or its own rain, are still being built.
+    #[must_use]
+    pub fn ray_tracing_is_coming(&self) -> bool {
+        let state = self.inner.borrow();
+        match state.rt_passes {
+            RtPasses::None => false,
+            RtPasses::Coming => true,
+            RtPasses::Ready => state.lacks_rain(),
+        }
+    }
+
+    /// Whether the graphics driver builds the ray-traced passes, or starts on them in this frame: a
+    /// ray-traced pack is switched on, `gpu` can ray trace, and they, or the pack's own rain, are
+    /// not there yet.
+    #[must_use]
+    pub fn builds_ray_tracing(&self, gpu: &Gpu) -> bool {
+        let state = self.inner.borrow();
+        let on = state.ray_tracing.is_some();
+        let missing = state.rt_passes != RtPasses::Ready || state.lacks_rain();
+        on && missing && gpu.supports_ray_tracing() && gpu.sample_count() <= 1
+    }
+
+    /// Whether what the ray-traced pack draws its own rain and snow with is still to be built.
+    pub(super) fn lacks_rain(&self) -> bool {
+        self.inner.borrow().lacks_rain()
+    }
+
+    /// Keeps what has been built for that until [`Self::take_rain`], if it is still needed.
+    pub(super) fn keep_rain(&self, built: Box<WeatherGpu>) {
+        let mut state = self.inner.borrow_mut();
+        if state.lacks_rain() {
+            state.rain = Some(built);
+        }
+    }
+
+    pub(super) fn take_rain(&self) -> Option<Box<WeatherGpu>> {
+        self.inner.borrow_mut().rain.take()
+    }
+
+    /// The weather: whether it has nothing to draw a pack's rain and snow with.
+    pub(super) fn set_wants_rain(&self, wants: bool) {
+        self.inner.borrow_mut().wants_rain = wants;
+    }
+
+    /// Glue, once per frame before [`Self::set_frame`]: this frame may not go without the ray
+    /// tracing because its passes are still being built. It waits for them instead.
+    pub fn set_waits_for_ray_tracing(&self, waits: bool) {
+        self.inner.borrow_mut().waits_for_rt = waits;
+    }
+
+    pub(crate) fn waits_for_ray_tracing(&self) -> bool {
+        self.inner.borrow().waits_for_rt
+    }
+
+    /// The ray-tracing settings in effect (`None` while no ray-traced pack is switched on).
+    #[must_use]
+    pub fn ray_tracing(&self) -> Option<RayTracingSettings> {
+        self.inner.borrow().ray_tracing
+    }
+
+    /// The ray-tracing settings while a ray-traced pack renders this frame, with its passes.
+    #[must_use]
+    pub fn running_ray_tracing(&self) -> Option<RayTracingSettings> {
+        let state = self.inner.borrow();
+        let ready = state.rt_passes == RtPasses::Ready || state.waits_for_rt;
+        state.running().and(state.ray_tracing).filter(|_| ready)
+    }
+
+    /// The same with passes that may still be being built: the scene they need is built meanwhile.
+    pub(crate) fn coming_ray_tracing(&self) -> Option<RayTracingSettings> {
+        let state = self.inner.borrow();
+        state.running().and(state.ray_tracing)
+    }
+
+    /// What the mesher must write for the switched-on pack: [`CoreConfig::mesh`], plus the light
+    /// and gloss tags while ray tracing is on.
+    #[must_use]
+    pub fn mesh(&self) -> PackMesh {
+        let state = self.inner.borrow();
+        let mut mesh = state.config.mesh();
+        if state.ray_tracing.is_some() && mesh.flags {
+            mesh.rt = true;
+        }
+        mesh
     }
 
     /// The pack switched on in the settings, running or not.
@@ -174,6 +462,12 @@ impl ShaderCore {
             .gpu
             .as_ref()
             .map(|g| g.frame_buffer.clone())
+    }
+
+    /// What [`Self::frame_buffer`] holds.
+    #[must_use]
+    pub(crate) fn frame_uniform(&self) -> Option<PackFrameUniform> {
+        self.inner.borrow().gpu.as_ref().and_then(|g| g.uploaded)
     }
 
     /// The running pack's glue: its core features. Sanitized on the way in; a changed config
@@ -316,5 +610,82 @@ mod tests {
         assert_eq!(core.config(), CoreConfig::OFF);
         assert!(core.config_generation() > generation);
         assert!(!core.allocated());
+    }
+
+    #[test]
+    fn ray_tracing_tags_the_mesh_and_ends_with_its_pack() {
+        use crate::shaderpack::config::{LightingSettings, RayTracingSettings};
+        let core = ShaderCore::new();
+        core.set_active(Some(PackId::RayTraced));
+        core.set_config(CoreConfig {
+            lighting: Some(LightingSettings::default()),
+            ..CoreConfig::OFF
+        });
+        assert!(!core.mesh().rt);
+        core.set_ray_tracing(Some(RayTracingSettings::default()));
+        assert!(core.mesh().rt && core.mesh().flags);
+        core.set_active(Some(PackId::Classic));
+        assert_eq!(core.ray_tracing(), None);
+        assert!(core.mesh().is_vanilla());
+    }
+
+    #[test]
+    fn ray_tracing_runs_once_its_passes_are_built_or_waited_for() {
+        use crate::shaderpack::config::RayTracingSettings;
+        let core = ShaderCore::new();
+        core.set_active(Some(PackId::RayTraced));
+        core.set_ray_tracing(Some(RayTracingSettings::default()));
+        assert_eq!(core.coming_ray_tracing(), None, "no world on screen");
+        {
+            let mut state = core.inner.borrow_mut();
+            state.single_sampled = true;
+            state.frame.in_world = true;
+        }
+        core.set_rt_passes(RtPasses::Coming);
+        assert!(core.coming_ray_tracing().is_some() && core.ray_tracing_is_coming());
+        assert_eq!(core.running_ray_tracing(), None, "still being built");
+        core.set_waits_for_ray_tracing(true);
+        assert!(core.running_ray_tracing().is_some(), "this frame waits");
+        core.set_waits_for_ray_tracing(false);
+        core.set_rt_passes(RtPasses::Ready);
+        assert_eq!(core.running_ray_tracing(), core.coming_ray_tracing());
+        assert!(core.running_ray_tracing().is_some() && !core.ray_tracing_is_coming());
+
+        // The pack's own rain is built after them. What waits for everything waits for it.
+        core.set_wants_rain(true);
+        assert!(core.running_ray_tracing().is_some() && core.ray_tracing_is_coming());
+        core.set_ray_tracing(Some(RayTracingSettings {
+            real_rain: false,
+            ..RayTracingSettings::default()
+        }));
+        assert!(core.running_ray_tracing().is_some() && !core.ray_tracing_is_coming());
+    }
+
+    #[test]
+    fn ray_tracing_that_gave_up_stays_off() {
+        use crate::shaderpack::config::{LightingSettings, RayTracingSettings};
+        let core = ShaderCore::new();
+        core.set_active(Some(PackId::RayTraced));
+        core.set_config(CoreConfig {
+            lighting: Some(LightingSettings::default()),
+            ..CoreConfig::OFF
+        });
+        core.set_ray_tracing(Some(RayTracingSettings::default()));
+        assert!(!core.ray_tracing_failed() && core.mesh().rt);
+        core.set_ray_tracing_failed();
+        assert!(core.ray_tracing_failed());
+        assert_eq!(core.ray_tracing(), None);
+        assert!(
+            !core.mesh().rt && core.mesh().flags,
+            "the pack itself is on"
+        );
+        // The glue sets the settings again with every change of a setting, and after a switch.
+        core.set_ray_tracing(Some(RayTracingSettings::default()));
+        assert_eq!(core.ray_tracing(), None);
+        core.set_active(None);
+        core.set_active(Some(PackId::RayTraced));
+        core.set_ray_tracing(Some(RayTracingSettings::default()));
+        assert_eq!(core.ray_tracing(), None);
+        assert!(core.ray_tracing_failed());
     }
 }

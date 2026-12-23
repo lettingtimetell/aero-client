@@ -535,6 +535,30 @@ fn the_replay_screens_render_at_720p_and_1080p() {
             form_title,
         );
 
+        // ---- the export window with a ray-traced shader pack ----
+        let mut lit = ReplayViewerOverlay::new(info.clone(), h.t0);
+        lit.set_status(status);
+        lit.set_ray_traced(true);
+        let (mut list, mut glass) = (DrawList::new(), GlassFrame::default());
+        let _ = lit.build(&mut h.env(size, 50), &mut list);
+        lit.key(key::E, None, Modifiers::NONE, h.at(60));
+        for ms in (100..=700).step_by(50) {
+            list = DrawList::new();
+            lit.set_status(status);
+            glass = lit.build(&mut h.env(size, ms), &mut list);
+        }
+        render(
+            &mut gpu,
+            &mut h,
+            size,
+            skywars.as_ref(),
+            list,
+            glass,
+            None,
+            "export-form-ray-traced",
+            form_title,
+        );
+
         // ---- the export running, then done ----
         viewer.key(key::ENTER, None, Modifiers::NONE, h.at(800));
         assert!(viewer.export_running());

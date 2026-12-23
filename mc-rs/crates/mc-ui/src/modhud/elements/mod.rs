@@ -24,6 +24,8 @@ pub mod scoreboard;
 pub mod spotify;
 mod spotify_aero;
 pub mod toggle_sprint;
+// Voice Chat: the player's microphone, and who is talking.
+pub mod voice;
 // Action bar and titles
 pub mod action_bar;
 pub mod titles;
@@ -52,5 +54,7 @@ pub fn registry() -> Vec<Box<dyn HudElement>> {
         Box::<bedwars_resources::BedWarsResourcesElement>::default(),
         Box::<build_height::BuildHeightElement>::default(),
         Box::<pot_counter::PotCounterElement>::default(),
+        Box::<voice::VoiceMicrophoneElement>::default(),
+        Box::<voice::VoiceTalkingElement>::default(),
     ]
 }

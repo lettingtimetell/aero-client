@@ -1038,6 +1038,12 @@ impl SkinCache {
         self.inflight.len()
     }
 
+    /// How many skins are held, decoded.
+    #[must_use]
+    pub fn ready_len(&self) -> usize {
+        self.ready.len()
+    }
+
     /// Why a key's fetch failed, if it did.
     #[must_use]
     pub fn failure(&self, key: &str) -> Option<&SkinError> {

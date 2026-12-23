@@ -21,7 +21,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +59,21 @@ pub mod aniso;
 // for the same reason as `aniso`.
 #[path = "pack.rs"]
 pub mod pack;
+#[path = "ready_queue.rs"]
+mod ready_queue;
+// The ray-traced packs' scene (acceleration structures, light list): a
+// child module for the same reason as `pack`.
+#[path = "rt.rs"]
+pub mod rt;
+use ready_queue::{ReadyMeshQueue, ReadyMeshTask};
+
+/// A process-wide counter naming each uploaded [`LayerSlice`]: a slice's geometry never
+/// changes under its serial, so the ray-traced scene rebuilds a section's structure exactly when
+/// the serial it was built from is gone.
+fn next_slice_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Build-time knobs for [`TerrainRenderer::new_with`]. Additive; [`TerrainRenderer::new`] uses
 /// [`TerrainOptions::default`], which is vanilla.
@@ -145,8 +160,11 @@ fn multi_draw_wanted(adapter: &wgpu::AdapterInfo) -> bool {
 /// Bytes in a newly opened terrain vertex arena page.
 ///
 /// Large enough that a real world needs only a handful, because a bind and its resource tracking
-/// are per buffer; a section is far smaller than this. Unused pages are not created.
+/// are per buffer; a section is far smaller than this. Unused pages are not created. Not smaller
+/// than the graphics memory allocator's blocks, so that no page shares one
+/// ([`crate::w21_mr::GPU_BLOCK_BYTES`]).
 const ARENA_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+const _: () = assert!(ARENA_PAGE_BYTES >= crate::w21_mr::GPU_BLOCK_BYTES);
 
 /// The size page 0 may grow to before the arena opens a second page (phase 3b; see
 /// [`VertexArena`]). Growing copies the page once, so it briefly holds the old and the new
@@ -745,6 +763,8 @@ struct LayerSlice {
     /// Bytes per vertex in `buffer`: [`VERTEX_SIZE`] normally or [`PACKED_VERTEX_SIZE`] in the
     /// explicit precision-regression control.
     stride: u64,
+    /// Names this upload ([`next_slice_serial`]); the ray-traced scene keys on it.
+    serial: u64,
     /// Present when this range belongs to the vertex arena rather than to its own buffer.
     _lease: Option<ArenaLease>,
 }
@@ -1264,106 +1284,6 @@ impl UploadTaskDeadline {
     }
 }
 
-/// Completed CPU meshes waiting for their render-thread upload.
-///
-/// Java keeps these as `ListenableFutureTask`s in `ChunkRenderDispatcher.queueChunkUploads`.
-/// A deadline only postpones running a task; it does not turn a completed task back into a
-/// `RenderChunk` rebuild. Keeping the whole [`ChunkMesh`] here is the renderer-side equivalent.
-///
-/// The queue also owns the small amount of cancellation that matters at this seam. A newer
-/// result for the same section supersedes an older retained result, just as
-/// `RenderChunk.makeCompileTaskChunk` finishes the old compile task before installing a new one.
-#[derive(Debug, Default)]
-struct ReadyMeshQueue {
-    tasks: VecDeque<ChunkMesh>,
-    /// Lifecycle revision matching each retained task.  Kept beside the frozen `ChunkMesh`
-    /// payload so the pre-revision CPU-only tests and compatibility methods can continue to
-    /// inspect the mesh directly.
-    revisions: mc_core::FastMap<ChunkSectionPos, MeshRevision>,
-}
-
-impl ReadyMeshQueue {
-    /// Number of completed mesh tasks retained for a later render-thread upload.
-    #[must_use]
-    fn len(&self) -> usize {
-        self.tasks.len()
-    }
-
-    fn push_latest_revisioned(&mut self, result: MeshTaskResult) {
-        let pos = result.pos();
-        if let Some(&current) = self.revisions.get(&pos) {
-            if result.revision() < current {
-                return;
-            }
-        }
-        self.cancel(pos);
-        self.revisions.insert(pos, result.revision());
-        self.tasks.push_back(result.into_mesh());
-    }
-
-    /// Append a completed mesh, cancelling any older task for that section first.
-    #[cfg(test)]
-    fn push_latest(&mut self, mesh: ChunkMesh) {
-        self.cancel(mesh.pos);
-        self.revisions.insert(mesh.pos, 0);
-        self.tasks.push_back(mesh);
-    }
-
-    /// Cancel a completed task for `pos`, returning whether one was present.
-    fn cancel(&mut self, pos: ChunkSectionPos) -> bool {
-        // `revisions` holds an entry exactly while a task for `pos` is queued (every push
-        // cancels first and then inserts; a pop removes it and a rejected pop restores it), so
-        // a position with no entry has no task. Every push calls this, and almost every push is
-        // for a new position: without the probe each one scanned the whole queue, O(n^2) over a
-        // join burst (TDRAW-8).
-        if !self.revisions.contains_key(&pos) {
-            return false;
-        }
-        let mut cancelled = false;
-        self.tasks.retain(|task| {
-            let keep = task.pos != pos;
-            cancelled |= !keep;
-            keep
-        });
-        self.revisions.remove(&pos);
-        cancelled
-    }
-
-    /// Poll the next task if Java's post-task deadline gate permits it.
-    ///
-    /// The caller marks the task complete with [`UploadTaskDeadline::complete_task`] only after
-    /// the actual upload has run. If the gate rejects the task, it is put back at the front so
-    /// the completed mesh remains the first task on the next frame.
-    #[cfg(test)]
-    fn pop_if_permitted(&mut self, deadline: &UploadTaskDeadline) -> Option<ChunkMesh> {
-        let task = self.pop_task_if_permitted(deadline)?;
-        Some(task.mesh)
-    }
-
-    fn pop_task_if_permitted(&mut self, deadline: &UploadTaskDeadline) -> Option<ReadyMeshTask> {
-        let mesh = self.tasks.pop_front()?;
-        let revision = self.revisions.remove(&mesh.pos).unwrap_or(0);
-        if deadline.permits_next(Instant::now()) {
-            Some(ReadyMeshTask { mesh, revision })
-        } else {
-            self.revisions.insert(mesh.pos, revision);
-            self.tasks.push_front(mesh);
-            None
-        }
-    }
-
-    /// Section origins still waiting for upload, in dispatcher queue order.
-    fn positions(&self) -> Vec<ChunkSectionPos> {
-        self.tasks.iter().map(|task| task.pos).collect()
-    }
-}
-
-#[derive(Debug)]
-struct ReadyMeshTask {
-    mesh: ChunkMesh,
-    revision: MeshRevision,
-}
-
 /// Result of one Java-shaped ready-upload dispatch.
 ///
 /// `retained_positions` are informational: the corresponding complete meshes remain owned by
@@ -1461,6 +1381,8 @@ pub struct TerrainRenderer {
     /// The shader packs' terrain variant ([`pack`]): `None` core (the default)
     /// draws with `pipelines` exactly as before.
     pack: pack::PackState,
+    /// The ray-traced packs' scene ([`rt`]): empty and unallocated unless one runs.
+    rt: rt::RtState,
     /// The group-1 layout `bind_groups` were built with and the build options, kept so the AF
     /// pipelines can be built later against the same bind groups and layer state.
     group1_layout: wgpu::BindGroupLayout,
@@ -2296,6 +2218,7 @@ impl TerrainRenderer {
             atlas_mip_level_count: mip_level_count,
             aniso: aniso::AnisoState::default(),
             pack: pack::PackState::default(),
+            rt: rt::RtState::default(),
             group1_layout: layout,
             options,
             anaglyph,
@@ -2635,15 +2558,17 @@ impl TerrainRenderer {
             // No GPU memory for the section (or a lost device): it stays first
             // in the ready queue for a later frame, and this frame uploads nothing more.
             if let Err(mesh) = self.upload_one_to_arena(gpu, task.mesh, camera) {
-                self.ready_uploads.revisions.insert(pos, task.revision);
-                self.ready_uploads.tasks.push_front(*mesh);
+                self.ready_uploads.put_back(ReadyMeshTask {
+                    mesh: *mesh,
+                    revision: task.revision,
+                });
                 break;
             }
             deadline.complete_task();
             uploaded_positions.push(pos);
         }
 
-        let deadline_blocked = !self.ready_uploads.tasks.is_empty();
+        let deadline_blocked = !self.ready_uploads.is_empty();
         let retained_ready_count = self.ready_uploads.len();
 
         UploadDeadlineResult {
@@ -2747,6 +2672,7 @@ impl TerrainRenderer {
                 len,
                 quads: buf.quad_count() as u32,
                 stride,
+                serial: next_slice_serial(),
                 _lease: Some(ArenaLease {
                     arena: Rc::clone(&self.arena),
                     page,
@@ -2760,6 +2686,8 @@ impl TerrainRenderer {
             drop(layers);
             return Err(Box::new(mesh));
         }
+        // The ray-traced packs' light blocks (nothing unless one runs).
+        self.rt_scan_lights(&mesh);
         // An all-air section is still recorded: it has no buffers to draw, but the culling walk
         // reads its visibility matrix on the way past.
         self.install_resident(
@@ -2813,6 +2741,12 @@ impl TerrainRenderer {
         // 20/28 while quantising the faithful CPU bytes on upload.
         let stride = self.vertex_stride;
         let rescale = |packed: u64| packed / VERTEX_SIZE as u64 * stride;
+        // The ray traced pack's scene copies section geometry out of these buffers; without ray
+        // tracing on the device nothing does.
+        let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        if gpu.supports_ray_tracing() {
+            usage |= wgpu::BufferUsages::COPY_SRC;
+        }
         // Sections whose batch the GPU refused. Empty (no allocation) unless one
         // was refused.
         let mut refused: HashSet<ChunkSectionPos> = HashSet::new();
@@ -2833,7 +2767,7 @@ impl TerrainRenderer {
                 &wgpu::util::BufferInitDescriptor {
                     label: Some("terrain batch"),
                     contents,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage,
                 },
             );
             let buffer = match created {
@@ -2861,6 +2795,7 @@ impl TerrainRenderer {
                     len: rescale(slice.len),
                     quads: slice.quads,
                     stride,
+                    serial: next_slice_serial(),
                     _lease: None,
                 });
             }
@@ -2881,6 +2816,7 @@ impl TerrainRenderer {
                 .remove(&mesh.pos)
                 .unwrap_or_else(|| std::array::from_fn(|_| None));
             let bytes: u64 = layers.iter().flatten().map(|s| s.len).sum();
+            self.rt_scan_lights(&mesh);
             // An all-air section is still recorded: it has no buffers to draw, but the culling
             // walk reads its visibility matrix on the way past. A load or replacement cancels a
             // CPU resort snapshot of this section (see `install_resident`): the worker owns only
@@ -2991,6 +2927,7 @@ impl TerrainRenderer {
         &mut self,
         positions: &HashSet<ChunkSectionPos, S>,
     ) {
+        self.rt_world_goes();
         if !prune_revisions_enabled() {
             self.remove_sections(positions);
             return;
@@ -3035,6 +2972,7 @@ impl TerrainRenderer {
         // Dropping the records drops their arena leases; their releases are skipped and the
         // pages reset together below.
         self.chunks.clear();
+        self.rt_forget_all_lights();
         self.arena.borrow_mut().finish_bulk_release();
         self.walk_grid.invalidate();
     }
@@ -3428,6 +3366,7 @@ impl TerrainRenderer {
         let change = ResidentChange::between(Some(key), None);
         self.apply_resident_change(pos, change);
         let removed = self.chunks.remove(&pos).is_some();
+        self.rt_forget_lights(pos);
         self.note_walk_section(pos);
         removed
     }
@@ -6098,11 +6037,11 @@ mod tests {
         ready.push_latest(marked_mesh(pos, 1.0));
         ready.push_latest(marked_mesh(pos, 2.0));
 
-        assert_eq!(ready.tasks.len(), 1);
-        let latest = ready.tasks.front().expect("latest task");
+        assert_eq!(ready.len(), 1);
+        let latest = ready.front().expect("latest task");
         assert_eq!(latest.solid.vertices()[0].pos[0], 2.0);
         assert!(ready.cancel(pos));
-        assert!(ready.tasks.is_empty());
+        assert!(ready.is_empty());
         assert!(!ready.cancel(pos));
     }
 
@@ -6237,7 +6176,7 @@ mod tests {
             "already popped"
         );
         assert_eq!(ready.len(), 62);
-        assert_eq!(ready.revisions.len(), ready.tasks.len());
+        ready.check();
     }
 
     #[test]
@@ -7451,6 +7390,143 @@ mod w21_mr_first_page_tests {
                     "the direct path keeps full pages: {next:?}"
                 );
             }
+        }
+    }
+}
+
+/// What the arena's pages take from the system (`w21_mr::GPU_BLOCK_BYTES`).
+#[cfg(test)]
+mod page_block_tests {
+    use super::*;
+
+    /// A page is a block of graphics memory of its own: pages take what they hold and no more, and
+    /// it goes back with them.
+    #[test]
+    fn a_page_shares_its_block_with_nothing() {
+        let Ok(gpu) = Gpu::headless(8, 8, crate::context::GpuOptions::default()) else {
+            eprintln!("skip: no GPU adapter in this environment");
+            return;
+        };
+        let reserved = || {
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            crate::w21_mr::graphics_use(&gpu.device).map(|used| used.reserved)
+        };
+        let Some(before) = reserved() else {
+            eprintln!("skip: this backend has no allocator report");
+            return;
+        };
+        let page = ARENA_PAGE_BYTES + (1 << 20);
+        let mut arena = VertexArena::default();
+        let pages = [(); 2].map(|()| {
+            let full = arena.allocate(&gpu, ARENA_PAGE_BYTES);
+            full.ok().expect("room for a page").page
+        });
+        assert_eq!(pages, [0, 1]);
+        let taken = reserved().expect("a report") - before;
+        assert!(taken <= 2 * page, "{taken} bytes for two pages");
+        for page in pages {
+            arena.release(page, 0, ARENA_PAGE_BYTES);
+        }
+        // One empty page stays for the next upload.
+        let kept = reserved().expect("a report") - before;
+        assert!(kept <= page, "{kept} bytes after the pages went");
+    }
+
+    /// What ten worlds in a row leave behind in the process's commit and on the graphics card. Each
+    /// fills the arena section by section, as large as render distance 16 makes it, and goes again.
+    /// A driver that kept what it is given back would show here as a climb:
+    /// `cargo test -p mc-render --lib what_ten_worlds -- --ignored --nocapture`, once as it is and
+    /// once with `MC_W21_MR_GPU_BLOCKS=perf`.
+    #[test]
+    #[ignore = "prints figures"]
+    fn what_ten_worlds_leave_behind() {
+        use crate::memory_limit::look::{Card, Reader};
+        const SECTION: u64 = 40 * 1024;
+        const SECTIONS: u64 = (320 << 20) / SECTION;
+        let gpu = Gpu::headless(8, 8, crate::context::GpuOptions::default()).expect("a GPU");
+        let mut reader = Reader::new(Some(Card::of(&gpu.adapter_info())));
+        let mut figures = |when: &str| {
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let look = reader.look().expect("the system's figures");
+            let blocks = crate::w21_mr::graphics_use(&gpu.device).map_or(0, |used| used.reserved);
+            println!(
+                "{when:<9} commit {:>5} MiB, card {:>5} MiB, blocks {:>5} MiB",
+                look.committed >> 20,
+                look.graphics.map_or(0, |graphics| graphics.used) >> 20,
+                blocks >> 20
+            );
+        };
+        println!(
+            "{} on {:?}",
+            gpu.adapter_info().name,
+            gpu.adapter_info().backend
+        );
+        figures("before");
+        let mut arena = VertexArena {
+            grow_enabled: gpu.supports_multi_draw_indirect()
+                && multi_draw_wanted(&gpu.adapter_info()),
+            ..VertexArena::default()
+        };
+        let geometry = vec![0x5a_u8; SECTION as usize];
+        for world in 1..=10 {
+            let mut held = Vec::new();
+            for section in 0..SECTIONS {
+                let place = arena.allocate(&gpu, SECTION).ok().expect("room");
+                gpu.queue
+                    .write_buffer(&place.buffer, place.offset, &geometry);
+                held.push((place.page, place.offset));
+                if section % 64 == 63 {
+                    gpu.queue.submit([]);
+                    let _ = gpu.device.poll(wgpu::PollType::Poll);
+                }
+            }
+            figures(&format!("in {world}"));
+            for (page, offset) in held {
+                arena.release(page, offset, SECTION);
+            }
+            gpu.queue.submit([]);
+            figures(&format!("left {world}"));
+        }
+    }
+}
+
+/// The ray traced pack's scene copies section geometry out of the vertex buffers
+/// ([`rt`]). Only a device that ray traces pays for that with a buffer usage.
+#[cfg(test)]
+mod batch_usage_tests {
+    use super::*;
+
+    #[test]
+    fn batches_can_be_copied_out_of_only_where_the_device_ray_traces() {
+        let options = crate::context::GpuOptions::default();
+        for gpu in [
+            Gpu::headless(8, 8, options),
+            Gpu::headless_ray_tracing(8, 8, options),
+        ] {
+            let Ok(gpu) = gpu else {
+                eprintln!("skip: no GPU adapter in this environment");
+                return;
+            };
+            let atlas = Atlas {
+                texture: [255u8, 255, 255, 255].repeat(4),
+                mipmaps: Vec::new(),
+                w: 2,
+                h: 2,
+            };
+            let mut renderer = TerrainRenderer::new(&gpu, &atlas);
+            let pos = ChunkSectionPos::new(1, 2, 3);
+            let mut mesh = ChunkMesh::empty(pos);
+            let vertex = TerrainVertex::new([0.0; 3], [0.0; 2], [255; 4], [0; 4]);
+            mesh.solid.push_quad([vertex; 4]);
+            assert!(renderer.upload(&gpu, mesh, DVec3::ZERO));
+            let slice = renderer.chunks[&pos].layers[0].as_ref().expect("uploaded");
+            let usage = slice.buffer.usage();
+            assert!(usage.contains(wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST));
+            assert_eq!(
+                usage.contains(wgpu::BufferUsages::COPY_SRC),
+                gpu.supports_ray_tracing()
+            );
         }
     }
 }

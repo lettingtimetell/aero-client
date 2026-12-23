@@ -2934,6 +2934,7 @@ impl super::Adapter {
 
             texture_identity_factory: super::ResourceIdentityFactory::new(),
             texture_view_identity_factory: super::ResourceIdentityFactory::new(),
+            idle_pools: Default::default(), // Aero Client patch (memory of idle encoders)
             empty_descriptor_set_layout,
         });
 

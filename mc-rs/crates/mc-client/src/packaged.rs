@@ -877,6 +877,11 @@ pub fn report_exit(packaged: &Packaged, code: u8, ui: &dyn StartUi) {
     }
 }
 
+/// After a game that closed itself in good order: `message` says why.
+pub fn report_closed(message: &str, ui: &dyn StartUi) {
+    ui.message(message, Icon::Warning, Buttons::Ok);
+}
+
 #[cfg(test)]
 mod log_summary_tests {
     use super::*;

@@ -426,6 +426,7 @@ fn mesh_walk_impl<const FAST: bool>(
                         let layer = super::cull_face::render_layer_of(state, settings);
                         let local = [x as f32, y as f32, z as f32];
                         let buffer = mesh.buffer_mut(layer);
+                        let first = buffer.vertices().len();
                         let darken_from = (shade_row
                             && super::layer_shade::is_darkened_block(state))
                         .then(|| buffer.vertices().len());
@@ -444,6 +445,10 @@ fn mesh_walk_impl<const FAST: bool>(
                                 &mut buffer.vertices_mut()[from..],
                                 settings.layer_shade.keep,
                             );
+                        }
+                        // The translucent layer is sorted by distance and blended.
+                        if settings.pack.rt && layer != RenderLayer::Translucent {
+                            super::phase::rt::covers::mark(&mut buffer.vertices_mut()[first..]);
                         }
                     }
                 });

@@ -11,6 +11,7 @@
 pub mod controls;
 pub mod graphics_api;
 pub mod language;
+pub mod memory_limit;
 pub mod model;
 pub mod packs;
 pub mod sounds;
@@ -23,7 +24,7 @@ use crate::font::FontRenderer;
 use crate::screen_stack::ScreenCtx;
 use crate::screens::common::{draw_world_background, TITLE_COLOR};
 use crate::screens::Action;
-use crate::widget::draw::DrawList;
+use crate::widget::draw::{DrawList, Rect};
 use crate::widget::{draw_centered_string, Button, ScrollList, ScrollbarX, Slider};
 
 pub use model::{OptionId, OptionKind};
@@ -493,7 +494,8 @@ pub fn step_slider(
 ///
 /// Rows are laid out **paired**: option `i` goes in column `i % 2` of row `i / 2`, at
 /// `width / 2 - 155 + (i % 2) * 160`. That is the same formula the non-scrolling screens use;
-/// only the vertical origin differs.
+/// only the vertical origin differs. An option of ours that spans both columns
+/// ([`spans_both_columns`]) has a row to itself.
 // java: GuiOptionsRowList.java:20
 #[derive(Debug)]
 pub struct OptionList {
@@ -510,6 +512,15 @@ pub struct OptionList {
     graphics_api: Option<graphics_api::GraphicsApiStatus>,
     /// That option's tooltip (as of the last layout).
     graphics_api_tooltip: Vec<String>,
+    /// The running session's side of [`OptionId::MemoryLimit`], when the list holds it.
+    memory_limit: Option<memory_limit::MemoryLimitStatus>,
+    /// That option's tooltip (as of the last layout).
+    memory_limit_tooltip: Vec<String>,
+}
+
+/// Whether `option` takes a whole row of the list: its label is too long for one column.
+fn spans_both_columns(option: OptionId) -> bool {
+    matches!(option, OptionId::GraphicsApi | OptionId::MemoryLimit)
 }
 
 impl OptionList {
@@ -530,25 +541,49 @@ impl OptionList {
             last_slider: None,
             graphics_api: None,
             graphics_api_tooltip: Vec::new(),
+            memory_limit: None,
+            memory_limit_tooltip: Vec::new(),
         }
     }
 
-    /// An option's label: vanilla's, or for the Graphics API what the session adds to it.
+    /// An option's label: vanilla's, or for the Graphics API and the Memory Limit what the
+    /// session adds to it.
     fn label(&self, option: OptionId, settings: &GameSettings, lang: &Language) -> String {
-        match (option, &self.graphics_api) {
-            (OptionId::GraphicsApi, Some(status)) => {
+        match (option, &self.graphics_api, &self.memory_limit) {
+            (OptionId::GraphicsApi, Some(status), _) => {
                 graphics_api::label(settings.graphics_api, status)
+            }
+            (OptionId::MemoryLimit, _, Some(status)) => {
+                memory_limit::label(settings.memory_limit, status)
             }
             _ => option.display_string(settings, lang),
         }
     }
 
-    /// The Graphics API row's button, when the list has one.
-    fn graphics_api_button(&self) -> Option<&Button> {
+    /// The button of `option`'s row, when the list has one.
+    fn button(&self, option: OptionId) -> Option<&Button> {
         self.rows.iter().find_map(|row| match row {
-            OptionRow::Button(OptionId::GraphicsApi, button) => Some(button),
+            OptionRow::Button(id, button) if *id == option => Some(button),
             _ => None,
         })
+    }
+
+    /// The cell option `index` starts at, two cells to a row: `index` itself in a list of
+    /// vanilla's options, later where options before it take a whole row. For `index` past the
+    /// last option: the cells the list takes.
+    fn cell(&self, index: usize) -> usize {
+        let mut cell = 0;
+        for (i, option) in self.options.iter().enumerate() {
+            let wide = spans_both_columns(*option);
+            if wide {
+                cell += cell % 2;
+            }
+            if i == index {
+                break;
+            }
+            cell += if wide { 2 } else { 1 };
+        }
+        cell
     }
 
     /// Build the fixed two-column grid used by `ScreenChatOptions`.
@@ -573,6 +608,9 @@ impl OptionList {
             status.refresh_screen_mode(settings);
             self.graphics_api_tooltip = graphics_api::tooltip(settings.graphics_api, status);
         }
+        if let Some(status) = &self.memory_limit {
+            self.memory_limit_tooltip = memory_limit::tooltip(settings.memory_limit, status);
+        }
         let (w, h) = (ctx.width, ctx.height);
         let (top, bottom) = if self.scrolling {
             (32, h - 32)
@@ -590,12 +628,12 @@ impl OptionList {
             && self.list.bottom == bottom;
         let old_rows = std::mem::take(&mut self.rows);
         self.list.set_dimensions(w, h, top, bottom);
-        self.list.size = self.options.len().div_ceil(2);
+        self.list.size = self.cell(self.options.len()).div_ceil(2);
         if !keep_gesture {
             self.list.enabled = true;
         }
         for (i, opt) in self.options.iter().copied().enumerate() {
-            let x = w / 2 - 155 + (i as i32 % 2) * 160;
+            let x = w / 2 - 155 + (self.cell(i) as i32 % 2) * 160;
             let y = self.row_y(i);
             self.rows.push(match opt.kind() {
                 OptionKind::Float { .. } => {
@@ -618,8 +656,8 @@ impl OptionList {
                     }
                     OptionRow::Slider(opt, slider)
                 }
-                // Alone on the last row, across both columns: its label is the longest.
-                OptionKind::Cycle { .. } if opt == OptionId::GraphicsApi => OptionRow::Button(
+                // Alone on its row, across both columns: its label is too long for one.
+                OptionKind::Cycle { .. } if spans_both_columns(opt) => OptionRow::Button(
                     opt,
                     Button::sized(
                         i as i32,
@@ -641,10 +679,10 @@ impl OptionList {
     fn row_y(&self, index: usize) -> i32 {
         if self.scrolling {
             // java: GuiOptionsRowList's entries are drawn at the slot's y; the slot pitch is 25.
-            self.list.top + 4 - self.list.scroll_pixels() + (index as i32 / 2) * 25
+            self.list.top + 4 - self.list.scroll_pixels() + (self.cell(index) as i32 / 2) * 25
         } else {
             // java: ScreenChatOptions.initGui, with no GuiSlot offset or scrolling.
-            self.list.top + (index as i32 / 2) * 24
+            self.list.top + (self.cell(index) as i32 / 2) * 24
         }
     }
 
@@ -953,6 +991,17 @@ impl OptionListScreen {
         self
     }
 
+    /// Video Settings with the Memory Limit option as the last row (see [`memory_limit`]), for a
+    /// session as `status` says.
+    #[must_use]
+    pub fn with_memory_limit(mut self, status: memory_limit::MemoryLimitStatus) -> Self {
+        if !self.list.options.contains(&OptionId::MemoryLimit) {
+            self.list.options.push(OptionId::MemoryLimit);
+        }
+        self.list.memory_limit = Some(status);
+        self
+    }
+
     /// Whether the Graphics API option, as `settings` has it, takes a restart to apply.
     fn restart_needed(&self, settings: &GameSettings) -> bool {
         self.list
@@ -961,14 +1010,25 @@ impl OptionListScreen {
             .is_some_and(|status| status.restart_needed(settings.graphics_api))
     }
 
-    /// Whether the pointer is on the Graphics API option inside the list's viewport. Its
-    /// rectangle as laid out now, not the button's hover flag: a row scrolled out of view keeps
-    /// the flag of the last time it was drawn.
-    fn graphics_api_hovered(&self, mouse: (i32, i32)) -> bool {
+    /// Whether the pointer is on `option`'s button inside the list's viewport. Its rectangle as
+    /// laid out now, not the button's hover flag: a row scrolled out of view keeps the flag of
+    /// the last time it was drawn.
+    fn hovered(&self, option: OptionId, mouse: (i32, i32)) -> bool {
         let (top, bottom) = (self.list.list.top, self.list.list.bottom);
-        self.list.graphics_api_button().is_some_and(|button| {
+        self.list.button(option).is_some_and(|button| {
             button.visible && button.contains(mouse.0, mouse.1) && (top..=bottom).contains(&mouse.1)
         })
+    }
+
+    /// The row of the option of ours under the pointer, and its tooltip.
+    fn hovered_tooltip(&self, mouse: (i32, i32)) -> Option<(Rect, &[String])> {
+        [
+            (OptionId::GraphicsApi, &self.list.graphics_api_tooltip),
+            (OptionId::MemoryLimit, &self.list.memory_limit_tooltip),
+        ]
+        .into_iter()
+        .find(|(option, _)| self.hovered(*option, mouse))
+        .and_then(|(option, lines)| Some((self.list.button(option)?.rect, lines.as_slice())))
     }
 
     /// The line under the title while a restart is needed, or "Leave and restart?" is up.
@@ -1141,14 +1201,17 @@ impl OptionListScreen {
             self.restart.restart.draw(d, font, mouse.0, mouse.1);
             self.restart.cancel.draw(d, font, mouse.0, mouse.1);
         }
-        // The Graphics API option's tooltip, over everything.
-        if self.graphics_api_hovered(mouse) && !self.restart.confirming {
+        // The tooltip of the Graphics API or the Memory Limit, over everything but the option.
+        if let Some((row, lines)) = self
+            .hovered_tooltip(mouse)
+            .filter(|_| !self.restart.confirming)
+        {
             use crate::screens::container::tooltip_box;
-            let lines = &self.list.graphics_api_tooltip;
             if let Some(mut layout) =
                 tooltip_box::layout(font, lines, mouse.0, mouse.1, ctx.width, ctx.height)
             {
                 layout.x = tooltip_left(layout.x, layout.width, ctx.width);
+                layout.y = tooltip_top(row, layout.height, ctx.height);
                 tooltip_box::draw_layout(d, font, lines, &layout);
             }
         }
@@ -1166,6 +1229,18 @@ fn tooltip_left(x: i32, width: i32, screen_width: i32) -> i32 {
         min
     } else {
         x.clamp(min, max)
+    }
+}
+
+/// Where a tooltip `height` high starts so that its option stays in view, because each click changes
+/// what the button says: below `row`, or above it where the screen ends.
+fn tooltip_top(row: Rect, height: i32, screen_height: i32) -> i32 {
+    // The panel reaches 4 pixels past the text here too.
+    let below = row.y + row.height + 6;
+    if below + height + 4 <= screen_height {
+        below
+    } else {
+        (row.y - 6 - height).max(4)
     }
 }
 
@@ -2302,7 +2377,7 @@ mod tests {
     /// The Graphics API row's button.
     fn graphics_api_button(s: &OptionListScreen) -> Button {
         s.list
-            .graphics_api_button()
+            .button(OptionId::GraphicsApi)
             .expect("the Graphics API row")
             .clone()
     }
@@ -2319,7 +2394,7 @@ mod tests {
         let mut plain = OptionListScreen::video(false);
         plain.init(&ctx(), &settings, &lang());
         assert_eq!(plain.list.rows.len(), VIDEO_OPTIONS.len());
-        assert!(plain.list.graphics_api_button().is_none());
+        assert!(plain.list.button(OptionId::GraphicsApi).is_none());
 
         let mut s = OptionListScreen::video(false).with_graphics_api(vulkan_session());
         s.init(&ctx(), &settings, &lang());
@@ -2329,6 +2404,72 @@ mod tests {
         assert_eq!(button.text, "Graphics API: Auto (Vulkan)");
         assert!(s.restart_notice(&settings).is_none());
         assert_eq!(s.done.rect.width, 200, "vanilla's Done while nothing waits");
+    }
+
+    /// The Memory Limit has the last row to itself, below the Graphics API where that is there and
+    /// below vanilla's rows where it is not; its tooltip shows over it only.
+    #[test]
+    fn the_memory_limit_row_is_the_last_one_across_both_columns() {
+        let status = memory_limit::MemoryLimitStatus {
+            ram: 16 << 30,
+            auto: 12 << 30,
+            used: Some(1 << 30),
+        };
+        let settings = GameSettings::default();
+        for with_api in [false, true] {
+            let mut s = OptionListScreen::video(false);
+            if with_api {
+                s = s.with_graphics_api(vulkan_session());
+            }
+            let mut s = s.with_memory_limit(status);
+            s.init(&ctx(), &settings, &lang());
+            let button = option_button(&s, OptionId::MemoryLimit);
+            assert_eq!((button.rect.x, button.rect.width), (854 / 2 - 155, 310));
+            assert_eq!(button.text, "Memory Limit: Auto (12 GB)");
+            let rows = VIDEO_OPTIONS.len() / 2 + usize::from(with_api);
+            assert_eq!(button.rect.y, s.list.list.top + 4 + rows as i32 * 25);
+            assert_eq!(s.list.list.size, rows + 1, "the list scrolls to its end");
+            let on = (button.rect.x + 5, button.rect.y + 5);
+            assert_eq!(
+                s.hovered_tooltip(on),
+                Some((button.rect, s.list.memory_limit_tooltip.as_slice()))
+            );
+            assert!(s.hovered_tooltip((button.rect.x - 5, on.1)).is_none());
+            if with_api {
+                let api = graphics_api_button(&s);
+                assert_eq!(api.rect.y + 25, button.rect.y);
+                assert_eq!(
+                    s.hovered_tooltip((api.rect.x + 5, api.rect.y + 5)),
+                    Some((api.rect, s.list.graphics_api_tooltip.as_slice()))
+                );
+            }
+        }
+    }
+
+    /// A press on the Memory Limit goes to the next value at once: no restart, saved like every
+    /// other option.
+    #[test]
+    fn a_press_on_the_memory_limit_applies_at_once() {
+        use mc_render::memory_limit::MemoryLimit;
+        let status = memory_limit::MemoryLimitStatus {
+            ram: 16 << 30,
+            auto: 12 << 30,
+            used: None,
+        };
+        let mut settings = GameSettings::default();
+        let mut s = OptionListScreen::video(true).with_memory_limit(status);
+        s.init(&ctx(), &settings, &lang());
+        let button = option_button(&s, OptionId::MemoryLimit);
+        assert_eq!(click(&mut s, &button, &mut settings), Action::SaveSettings);
+        assert_eq!(settings.memory_limit, MemoryLimit::Gigabytes(3));
+        assert_eq!(
+            option_button(&s, OptionId::MemoryLimit).text,
+            "Memory Limit: 3 GB"
+        );
+        assert!(!s.restart.shown);
+        settings.memory_limit = MemoryLimit::Off;
+        click(&mut s, &button, &mut settings);
+        assert_eq!(settings.memory_limit, MemoryLimit::Auto);
     }
 
     /// "Particle Settings..." shares the bottom row with Done, as vanilla's two-button rows do;
@@ -2430,7 +2571,7 @@ mod tests {
         let button = graphics_api_button(&s);
         let on = (button.rect.x + 5, button.rect.y + 5);
         assert!(on.1 > s.list.list.bottom, "out of view at first");
-        assert!(!s.graphics_api_hovered(on));
+        assert!(!s.hovered(OptionId::GraphicsApi, on));
         for _ in 0..10 {
             s.list.mouse_wheel(-1.0, &settings, &lang());
         }
@@ -2440,9 +2581,9 @@ mod tests {
             (s.list.list.top..=s.list.list.bottom).contains(&on.1),
             "scrolled into view"
         );
-        assert!(s.graphics_api_hovered(on));
+        assert!(s.hovered(OptionId::GraphicsApi, on));
         assert!(
-            !s.graphics_api_hovered((button.rect.x - 5, on.1)),
+            !s.hovered(OptionId::GraphicsApi, (button.rect.x - 5, on.1)),
             "beside it"
         );
     }
@@ -2463,6 +2604,25 @@ mod tests {
             4,
             "wider than the screen: from the left"
         );
+    }
+
+    /// The option stays in view beside its tooltip, whose panel stays on the screen.
+    #[test]
+    fn the_tooltip_leaves_its_option_in_view() {
+        let row = |y| Rect::new(165, y, 310, 20);
+        for (y, screen_height) in [(262, 360), (40, 240), (190, 240), (100, 200)] {
+            for height in [8, 50, 60] {
+                let top = tooltip_top(row(y), height, screen_height);
+                let panel = (top - 4, top + height + 4);
+                assert!(
+                    panel.0 >= y + 20 || panel.1 <= y,
+                    "{panel:?} hides the option at {y}"
+                );
+                assert!(panel.0 >= 0 && panel.1 <= screen_height, "{panel:?}");
+            }
+        }
+        assert_eq!(tooltip_top(row(262), 50, 360), 288, "below it");
+        assert_eq!(tooltip_top(row(190), 50, 240), 134, "above it");
     }
 
     /// In a world or a replay, Restart now asks "Leave and restart?" first; Cancel goes back.

@@ -441,7 +441,7 @@ impl Client {
         let riding = session.riding();
         let end = eye + look * reach;
         let mut best: Option<(f64, DVec3)> = None;
-        for (network_id, tracked) in state.entities.iter() {
+        for (network_id, tracked) in state.entities.iter_in_columns() {
             if network_id == view_entity || riding == Some(network_id) {
                 continue;
             }
@@ -909,8 +909,8 @@ mod tests {
             return;
         };
         let _net = join(&mut client, DVec3::new(0.5, 64.0, 0.5), 0.0, 0.0);
-        // The creepers' column must be loaded, or they are not in the world yet (vanilla queues
-        // an entity spawned in an unloaded chunk) and the ray could not meet them anyway.
+        // The creepers' column must be loaded, or the ray could not meet them anyway: it asks the
+        // chunks for their entities.
         load_column(&mut client, 0, 0);
         load_column(&mut client, 0, 1);
         set_stone(&mut client, BlockPos::new(0, 65, 20));
@@ -922,15 +922,11 @@ mod tests {
         spawn_creeper(&mut client, 70, DVec3::new(0.5, 64.0, 10.0), true);
         let resident = |client: &Client, id: i32| {
             let session = client.session.as_ref().unwrap();
-            session
-                .state()
-                .entities
-                .iter()
-                .any(|(network_id, _)| network_id == id)
+            session.state().entities.is_resident(id)
         };
         assert!(
             resident(&client, 70),
-            "in the world, so only its invisibility hides it"
+            "in a loaded column, so only its invisibility hides it"
         );
         tap(&mut client, &mut input, KeyCode::KeyZ);
         let placed = positions(&client);

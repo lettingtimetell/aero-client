@@ -7,8 +7,10 @@
 //! the export's timeline. Distance attenuation and panning are recomputed every 10 ms against the
 //! recorded listener (the player's eyes, where the sound was heard), with vanilla's linear falloff
 //! (`mc_audio::attenuate`) and the game's pan (`mc_audio::pan`). The microphone (the IMA
-//! ADPCM frames) joins as one centred voice. `mc_video::mix` does the resampling, panning and
-//! limiting; the encoder thread pulls the result as it encodes.
+//! ADPCM frames) joins as one centred voice, and the voice chat as it is played in the viewer
+//! ([`super::voices`]). `mc_video::mix` does the resampling, panning and limiting; the encoder
+//! thread pulls the result as it encodes. Every channel can be an audio track of its own, a file
+//! beside the video ([`super::files`]) or both.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,6 +20,9 @@ use mc_math::DVec3;
 use mc_replay::ReplayTime;
 use mc_video::mix::{Clip, Limiter, OfflineMixer, Voice};
 use mc_video::AudioSource;
+
+use super::files::SoundFile;
+use super::voices::ChatMix;
 
 /// The export's audio rate.
 pub(super) const RATE: u32 = 48_000;
@@ -58,7 +63,7 @@ pub(super) struct PlacedSound {
 
 /// The peak limiter's ceiling: -2 dBFS. AAC at 128 kbit/s overshoots dense, loud mixes by about
 /// 1.5 dB (measured: a -1 dBFS ceiling decoded to +0.5 dBFS peaks).
-const CEILING: f32 = 0.79;
+pub(super) const CEILING: f32 = 0.79;
 
 /// A centred voice channel (the microphone, desktop audio),
 /// mixed on its own so it can also be written as a track of its own.
@@ -72,16 +77,49 @@ pub(super) struct VoiceChannel {
 /// One centred channel while mixing.
 struct VoiceMix {
     mixer: OfflineMixer,
-    track: Option<Limiter>,
+    alone: Option<Alone>,
     buffer: Vec<f32>,
+}
+
+/// A channel that is written on its own as well.
+struct Alone {
+    /// Its own: the mix's follows other peaks.
+    limiter: Limiter,
+    /// This chunk of it, as it is written.
+    samples: Vec<i16>,
+    /// It is an audio track of the video.
+    track: bool,
+    /// Its file beside the video.
+    file: Option<SoundFile>,
+}
+
+impl Alone {
+    fn new(track: bool) -> Alone {
+        Alone {
+            limiter: Limiter::new(CEILING),
+            samples: Vec::new(),
+            track,
+            file: None,
+        }
+    }
+
+    /// The channel's next chunk.
+    fn take(&mut self, sound: &[f32]) {
+        self.samples.resize(sound.len(), 0);
+        self.limiter.process(sound, &mut self.samples);
+        if let Some(file) = &mut self.file {
+            file.write(&self.samples);
+        }
+    }
 }
 
 /// The mix, pulled by the encoder thread.
 ///
 /// The sound is kept in channels until the end, the game's placed sounds in one mixer
-/// and each centred voice (the microphone, desktop audio) in its own; the mix is their sum
-/// through the peak limiter. With separate tracks, each channel also goes through a limiter of
-/// its own into a track ([`AudioSource::fill_track`], game first, then the voices in order).
+/// and each centred voice (the microphone, desktop audio) in its own; the mix is their sum with
+/// the voice chat, through the peak limiter. With separate tracks or files, each channel also goes
+/// through a limiter of its own into a track ([`AudioSource::fill_track`], game first, then the
+/// voices in order, then the people of the voice chat), a file or both.
 pub(super) struct MixSource {
     mixer: OfflineMixer,
     placements: Vec<Placement>,
@@ -91,12 +129,11 @@ pub(super) struct MixSource {
     buffer: Vec<f32>,
     /// The game channel's level (1 leaves the game's own gains as they are).
     game_gain: f32,
-    /// The game channel's own track, when written.
-    game_track: Option<Limiter>,
-    game_buffer: Vec<f32>,
+    /// The game channel on its own, when written.
+    game_alone: Option<Alone>,
     voices: Vec<VoiceMix>,
-    /// This chunk of every track, in track order.
-    tracks: Vec<Vec<i16>>,
+    /// The voice chat, and each of its solos on its own.
+    chat: Option<(ChatMix, Vec<Alone>)>,
 }
 
 impl MixSource {
@@ -150,12 +187,10 @@ impl MixSource {
             .into_iter()
             .map(|channel| VoiceMix {
                 mixer: OfflineMixer::new(RATE, vec![channel.voice]),
-                track: channel.track.then(|| Limiter::new(CEILING)),
+                alone: channel.track.then(|| Alone::new(true)),
                 buffer: Vec::new(),
             })
             .collect();
-        let track_count =
-            usize::from(game_track) + voices.iter().filter(|v| v.track.is_some()).count();
         Self {
             mixer: OfflineMixer::new(RATE, game),
             placements,
@@ -164,11 +199,40 @@ impl MixSource {
             frame: 0,
             buffer: Vec::new(),
             game_gain,
-            game_track: game_track.then(|| Limiter::new(CEILING)),
-            game_buffer: Vec::new(),
+            game_alone: game_track.then(|| Alone::new(true)),
             voices,
-            tracks: vec![Vec::new(); track_count],
+            chat: None,
         }
+    }
+
+    /// The same with the voice chat on top.
+    pub(super) fn with_chat(mut self, chat: ChatMix) -> Self {
+        let solos = chat.solos().iter();
+        let solos = solos.map(|solo| Alone::new(solo.track)).collect();
+        self.chat = Some((chat, solos));
+        self
+    }
+
+    /// The same with every channel in a file too. `files` has one for the game's sound, if `game`
+    /// says so, then one for each of the other channels, then one for each of the voice chat's
+    /// solos that wants one.
+    pub(super) fn with_files(mut self, game: bool, files: Vec<SoundFile>) -> Self {
+        let mut files = files.into_iter();
+        if game {
+            let alone = self.game_alone.get_or_insert_with(|| Alone::new(false));
+            alone.file = files.next();
+        }
+        for voice in &mut self.voices {
+            let alone = voice.alone.get_or_insert_with(|| Alone::new(false));
+            alone.file = files.next();
+        }
+        if let Some((chat, solos)) = &mut self.chat {
+            let wants = std::iter::zip(chat.solos(), solos).filter(|(solo, _)| solo.file);
+            for (_, alone) in wants {
+                alone.file = files.next();
+            }
+        }
+        self
     }
 }
 
@@ -204,12 +268,8 @@ impl AudioSource for MixSource {
             let gain = self.game_gain;
             self.buffer.iter_mut().for_each(|s| *s *= gain);
         }
-        let mut track = 0;
-        if let Some(limiter) = self.game_track.as_mut() {
-            self.game_buffer.clone_from(&self.buffer);
-            self.tracks[track].resize(out.len(), 0);
-            limiter.process(&self.game_buffer, &mut self.tracks[track]);
-            track += 1;
+        if let Some(alone) = &mut self.game_alone {
+            alone.take(&self.buffer);
         }
         for voice in &mut self.voices {
             voice.buffer.resize(out.len(), 0.0);
@@ -219,10 +279,14 @@ impl AudioSource for MixSource {
             for (mix, s) in self.buffer.iter_mut().zip(&voice.buffer) {
                 *mix += s;
             }
-            if let Some(limiter) = voice.track.as_mut() {
-                self.tracks[track].resize(out.len(), 0);
-                limiter.process(&voice.buffer, &mut self.tracks[track]);
-                track += 1;
+            if let Some(alone) = &mut voice.alone {
+                alone.take(&voice.buffer);
+            }
+        }
+        if let Some((chat, solos)) = &mut self.chat {
+            chat.add_to(&mut self.buffer);
+            for (index, alone) in solos.iter_mut().enumerate() {
+                alone.take(chat.sound_of(index));
             }
         }
         self.limiter.process(&self.buffer, out);
@@ -230,8 +294,11 @@ impl AudioSource for MixSource {
     }
 
     fn fill_track(&mut self, track: usize, out: &mut [i16]) {
-        match self.tracks.get(track) {
-            Some(samples) if samples.len() == out.len() => out.copy_from_slice(samples),
+        let voices = self.voices.iter().filter_map(|voice| voice.alone.as_ref());
+        let people = self.chat.iter().flat_map(|(_, solos)| solos);
+        let channels = self.game_alone.iter().chain(voices).chain(people);
+        match channels.filter(|alone| alone.track).nth(track) {
+            Some(alone) if alone.samples.len() == out.len() => out.copy_from_slice(&alone.samples),
             _ => out.fill(0),
         }
     }

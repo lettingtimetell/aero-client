@@ -15,7 +15,7 @@ members = ["crates/*"]
 exclude = ["crates/logs", "vendor/wgpu-hal"]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
 publish = false           # never published to crates.io
 license = "GPL-3.0-or-later"
@@ -45,6 +45,7 @@ mc-shell    = { path = "crates/mc-shell" }   # the packaged start's Windows call
 mc-version  = { path = "crates/mc-version" } # the version played: 1.8.9 (default) or 1.7.10
 mc-zlib     = { path = "crates/mc-zlib" }    # deflate that writes java.util.zip.Deflater's bytes
 mc-discord  = { path = "crates/mc-discord" } # Discord Rich Presence over the Discord app's pipe
+mc-voice    = { path = "crates/mc-voice" }   # voice chat: network, Opus, mixing, room echo, muffling
 
 # ---- external ----
 thiserror          = "2.0"
@@ -182,11 +183,13 @@ codegen-units = 16
 incremental = true
 debug = "line-tables-only"
 
-# wgpu-hal 30.0.0 with three DirectX 12 patches (vendor/wgpu-hal/AERO-PATCH.md): an image dropped
+# wgpu-hal 30.0.0 with four patches (vendor/wgpu-hal/AERO-PATCH.md). DirectX 12: an image dropped
 # without a present gives back the frame-latency slot its acquire took, so a resize no longer
 # shrinks the frame queue for good; compiled shaders are kept on disk, so later starts skip the
 # shader compiler; and the intermediate buffer of a copy from an unaligned buffer offset (one per
-# such copy on Windows 10) goes back to the allocator once the GPU is done with it. Delete the
-# folder and this entry once a wgpu release does all three itself.
+# such copy on Windows 10) goes back to the allocator once the GPU is done with it. Vulkan: only
+# the encoders used last keep the driver's memory of their recordings while they wait for the next
+# one, and none keeps that of a very big recording. Delete the folder and this entry once a wgpu
+# release does all four itself.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }

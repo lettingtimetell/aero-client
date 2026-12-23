@@ -18,6 +18,7 @@ use super::keybinds::{KeysState, KeysTarget};
 use super::list::{Found, MenuOrder};
 use super::paint::Rect;
 use super::profiles::{ProfilesState, ProfilesTarget};
+use super::voice::{VoicePage, VoiceSlider, VoiceState, VoiceTarget};
 use super::widgets::ms_since;
 
 /// What window 2 lists, picked in window 1.
@@ -33,6 +34,8 @@ pub enum View {
     Category(u8),
     /// Every mod, A to Z.
     AllMods,
+    /// A page of the Voice screen.
+    Voice(VoicePage),
 }
 
 /// Where the menu is: the list in window 2 and the mod in window 3. The client keeps the last
@@ -115,6 +118,8 @@ pub(super) enum Target {
     Text(usize, usize),
     Button(usize, usize),
     Swatch(usize, usize),
+    /// A device's badge: opens or closes the list to pick another one from.
+    Device(usize, usize),
     Preset(usize, usize, u32),
     /// A colour slider: channel 0 hue, 1 saturation, 2 value, 3 alpha.
     ColorSlider(usize, usize, u8, Rect),
@@ -151,12 +156,16 @@ pub(super) enum Target {
     /// The extras: the HUD style choice in window 3, the HUD editor's tray
     /// (`extras.rs`).
     Extras(ExtrasTarget),
+    /// The Voice screen's own targets.
+    Voice(VoiceTarget),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Drag {
     Slider(usize, usize, Rect),
     ColorSlider(usize, usize, u8, Rect),
+    /// A volume or the threshold on the Voice screen.
+    Voice(VoiceSlider, Rect),
     /// The HUD editor: a press on an element, armed until it moves 2 GUI px.
     Hud {
         slot: usize,
@@ -239,6 +248,8 @@ pub struct ModMenuScreen {
     pub(super) pressed: Option<(Target, u8)>,
     pub(super) drag: Option<Drag>,
     pub(super) color_editor: Option<(usize, usize)>,
+    /// The device setting whose list is open.
+    pub(super) device_list: Option<(usize, usize)>,
     pub(super) color_hsv: [f32; 4],
     pub(super) capture: Option<(usize, usize)>,
     pub(super) text_focus: Option<(usize, usize)>,
@@ -285,6 +296,8 @@ pub struct ModMenuScreen {
     pub(super) profiles: ProfilesState,
     /// The extras' state (the HUD style's fold, the HUD editor's tray).
     pub(super) extras: ExtrasState,
+    /// The Voice screen's state.
+    pub(super) voice: VoiceState,
 }
 
 impl ModMenuScreen {
@@ -329,6 +342,7 @@ impl ModMenuScreen {
             pressed: None,
             drag: None,
             color_editor: None,
+            device_list: None,
             color_hsv: [0.0, 0.0, 1.0, 1.0],
             capture: None,
             text_focus: None,
@@ -353,6 +367,7 @@ impl ModMenuScreen {
             keys: KeysState::default(),
             profiles: ProfilesState::default(),
             extras: ExtrasState::default(),
+            voice: VoiceState::default(),
         }
     }
 
@@ -375,7 +390,7 @@ impl ModMenuScreen {
     #[must_use]
     pub fn place(&self) -> MenuPlace {
         MenuPlace {
-            view: self.view.unwrap_or(View::MySetup),
+            view: self.view_without_voice().unwrap_or(View::MySetup),
             selected: self.selected,
         }
     }
@@ -390,6 +405,7 @@ impl ModMenuScreen {
             self.text_focus = None;
             self.menu_key_capture = false;
             self.name_focus = None;
+            self.voice_blur();
         }
     }
 
@@ -435,6 +451,7 @@ impl ModMenuScreen {
         self.text_focus.is_some()
             || self.name_focus.is_some()
             || self.profiles_typing()
+            || self.voice_typing()
             || !self.search.is_empty()
             || self.mode == Mode::HudEditor
     }
@@ -533,6 +550,7 @@ impl ModMenuScreen {
             self.scroll_target[details] = 0.0;
             self.cursors[details] = None;
             self.color_editor = None;
+            self.device_list = None;
             self.capture = None;
             self.text_focus = None;
             self.name_focus = None;

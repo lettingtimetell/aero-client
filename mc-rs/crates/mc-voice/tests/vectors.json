@@ -1,0 +1,565 @@
+{
+ "protocol": 1,
+ "channel": "aero:voice",
+ "client_messages": {
+  "HELLO": {
+   "fields": {
+    "lowest": 1,
+    "highest": 1,
+    "state": 1,
+    "capabilities": 1
+   },
+   "bytes": "010101010001"
+  },
+  "STATE": {
+   "fields": {
+    "state": 2
+   },
+   "bytes": "0202"
+  },
+  "STATE udp works": {
+   "fields": {
+    "state": 9
+   },
+   "bytes": "0209"
+  },
+  "GROUP_CREATE": {
+   "fields": {
+    "request": 7,
+    "name": "Team Süd",
+    "options": 3,
+    "password": "geheim"
+   },
+   "bytes": "030007095465616d2053c3bc64030667656865696d"
+  },
+  "GROUP_JOIN": {
+   "fields": {
+    "request": 8,
+    "group": 513,
+    "password": ""
+   },
+   "bytes": "040008020100"
+  },
+  "GROUP_LEAVE": {
+   "fields": {
+    "request": 9,
+    "group": 513
+   },
+   "bytes": "0500090201"
+  },
+  "GROUP_INVITE": {
+   "fields": {
+    "request": 10,
+    "group": 513,
+    "player": 42
+   },
+   "bytes": "06000a0201002a"
+  },
+  "GROUP_ANSWER": {
+   "fields": {
+    "request": 11,
+    "group": 513,
+    "accept": 1
+   },
+   "bytes": "07000b020101"
+  },
+  "GROUP_KICK": {
+   "fields": {
+    "request": 12,
+    "group": 513,
+    "player": 42
+   },
+   "bytes": "08000c0201002a"
+  },
+  "GROUP_EDIT all": {
+   "fields": {
+    "request": 13,
+    "group": 513,
+    "name": "Neu",
+    "options": 1,
+    "password": "",
+    "owner": 42
+   },
+   "bytes": "09000d020107034e65750100002a"
+  },
+  "GROUP_EDIT owner": {
+   "fields": {
+    "request": 14,
+    "group": 513,
+    "owner": 43
+   },
+   "bytes": "09000e020104002b"
+  },
+  "BYE": {
+   "fields": {},
+   "bytes": "0a"
+  },
+  "AUDIO": {
+   "fields": {
+    "payloads": [
+     "FRAME nearby",
+     "FRAME last whisper"
+    ]
+   },
+   "bytes": "10000e02ffff010000f8fffe01020304050006020001850000"
+  }
+ },
+ "server_messages": {
+  "WELCOME": {
+   "fields": {
+    "protocol": 1,
+    "session": 2309737967,
+    "key_up": "000102030405060708090a0b0c0d0e0f",
+    "key_down": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "udp_port": 25565,
+    "udp_host": "",
+    "transport": 1,
+    "own_id": 42,
+    "rules": {
+     "flags": 31,
+     "range": 32,
+     "whisper_range": 4,
+     "falloff": 0,
+     "kbps": 40,
+     "frame_bytes": 400,
+     "notice": ""
+    }
+   },
+   "bytes": "010189abcdef000102030405060708090a0b0c0d0e0ff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff63dd0001002a001f200400002801900000"
+  },
+  "RULES muted": {
+   "fields": {
+    "flags": 10,
+    "range": 255,
+    "whisper_range": 1,
+    "falloff": 1,
+    "kbps": 24,
+    "frame_bytes": 200,
+    "notice": "You are muted: spam"
+   },
+   "bytes": "02000aff0101001800c80013596f7520617265206d757465643a207370616d"
+  },
+  "REFUSED": {
+   "fields": {
+    "reason": 2,
+    "text": "No voice for you"
+   },
+   "bytes": "030200104e6f20766f69636520666f7220796f75"
+  },
+  "PLAYERS replace": {
+   "fields": {
+    "operation": 0,
+    "players": [
+     {
+      "id": 42,
+      "uuid": "00112233-4455-6677-8899-aabbccddeeff",
+      "entity": -5,
+      "name": "Alice",
+      "state": 0
+     },
+     {
+      "id": 43,
+      "uuid": "0f0e0d0c-0b0a-0908-0706-050403020100",
+      "entity": 123456,
+      "name": "Bob_2",
+      "state": 5
+     }
+    ]
+   },
+   "bytes": "04000002002a00112233445566778899aabbccddeefffffffffb05416c69636500002b0f0e0d0c0b0a090807060504030201000001e24005426f625f3205"
+  },
+  "PLAYERS update": {
+   "fields": {
+    "operation": 1,
+    "players": [
+     {
+      "id": 43,
+      "uuid": "0f0e0d0c-0b0a-0908-0706-050403020100",
+      "entity": 123456,
+      "name": "Bob_2",
+      "state": 1
+     }
+    ]
+   },
+   "bytes": "04010001002b0f0e0d0c0b0a090807060504030201000001e24005426f625f3201"
+  },
+  "PLAYERS remove": {
+   "fields": {
+    "operation": 2,
+    "ids": [
+     43
+    ]
+   },
+   "bytes": "04020001002b"
+  },
+  "GROUPS add": {
+   "fields": {
+    "operation": 1,
+    "groups": [
+     {
+      "id": 513,
+      "name": "Red",
+      "flags": 105,
+      "owner": 0,
+      "count": 2,
+      "members": [
+       42,
+       43
+      ]
+     },
+     {
+      "id": 514,
+      "name": "Friends",
+      "flags": 6,
+      "owner": 43,
+      "count": 5,
+      "members": null
+     }
+    ]
+   },
+   "bytes": "050100020201035265646900000002002a002b020207467269656e647306002b0005"
+  },
+  "GROUPS remove": {
+   "fields": {
+    "operation": 2,
+    "ids": [
+     514
+    ]
+   },
+   "bytes": "050200010202"
+  },
+  "INVITED": {
+   "fields": {
+    "group": 514,
+    "group_name": "Friends",
+    "inviter": 43,
+    "inviter_name": "Bob_2"
+   },
+   "bytes": "06020207467269656e6473002b05426f625f32"
+  },
+  "RESULT": {
+   "fields": {
+    "request": 8,
+    "code": 3,
+    "text": ""
+   },
+   "bytes": "070008030000"
+  },
+  "BYE": {
+   "fields": {
+    "reason": 1,
+    "text": "Reloading"
+   },
+   "bytes": "0801000952656c6f6164696e67"
+  },
+  "READY": {
+   "fields": {},
+   "bytes": "09"
+  },
+  "AUDIO": {
+   "fields": {
+    "payloads": [
+     "FRAME nearby",
+     "FRAME group last"
+    ]
+   },
+   "bytes": "10001202002bffff0000000020f8fffe0102030405000a02002a00030180020100"
+  }
+ },
+ "client_payloads": {
+  "PING": {
+   "fields": {
+    "id": 16909060
+   },
+   "bytes": "0101020304"
+  },
+  "FRAME nearby": {
+   "fields": {
+    "sequence": 65535,
+    "target": 1,
+    "group": 0,
+    "opus": "f8fffe0102030405"
+   },
+   "bytes": "02ffff010000f8fffe0102030405"
+  },
+  "FRAME nearby and group": {
+   "fields": {
+    "sequence": 0,
+    "target": 3,
+    "group": 513,
+    "opus": "f8fffe0102030405"
+   },
+   "bytes": "020000030201f8fffe0102030405"
+  },
+  "FRAME last whisper": {
+   "fields": {
+    "sequence": 1,
+    "target": 133,
+    "group": 0,
+    "opus": ""
+   },
+   "bytes": "020001850000"
+  }
+ },
+ "server_payloads": {
+  "PONG": {
+   "fields": {
+    "id": 16909060
+   },
+   "bytes": "0101020304"
+  },
+  "FRAME nearby": {
+   "fields": {
+    "speaker": 43,
+    "sequence": 65535,
+    "kind": 0,
+    "flags": 0,
+    "group": 0,
+    "range": 32,
+    "position": null,
+    "opus": "f8fffe0102030405"
+   },
+   "bytes": "02002bffff0000000020f8fffe0102030405"
+  },
+  "FRAME nearby far whisper": {
+   "fields": {
+    "speaker": 43,
+    "sequence": 2,
+    "kind": 0,
+    "flags": 3,
+    "group": 0,
+    "range": 4,
+    "position": [
+     100.0,
+     64.0,
+     -200.0
+    ],
+    "opus": "f8fffe0102030405"
+   },
+   "bytes": "02002b0002000300000442c8000042800000c3480000f8fffe0102030405"
+  },
+  "FRAME group last": {
+   "fields": {
+    "speaker": 42,
+    "sequence": 3,
+    "kind": 1,
+    "flags": 128,
+    "group": 513,
+    "range": 0,
+    "position": null,
+    "opus": ""
+   },
+   "bytes": "02002a00030180020100"
+  },
+  "FRAME announcement at a place": {
+   "fields": {
+    "speaker": 0,
+    "sequence": 4,
+    "kind": 2,
+    "flags": 2,
+    "group": 0,
+    "range": 48,
+    "position": [
+     0.5,
+     70.0,
+     0.5
+    ],
+    "opus": "f8fffe0102030405"
+   },
+   "bytes": "020000000402020000303f000000428c00003f000000f8fffe0102030405"
+  }
+ },
+ "datagrams": {
+  "up PING, counter 1": {
+   "key": "000102030405060708090a0b0c0d0e0f",
+   "session": 2309737967,
+   "counter": 1,
+   "payload": "0101020304",
+   "datagram": "ae0189abcdef0000000000000001bbd4ad60c9e03fd8019a306327ee28f60da641626b"
+  },
+  "up FRAME, counter 300": {
+   "key": "000102030405060708090a0b0c0d0e0f",
+   "session": 2309737967,
+   "counter": 300,
+   "payload": "02ffff010000f8fffe0102030405",
+   "datagram": "ae0189abcdef000000000000012ce439e7614fb699ae5146a1cb06f7b6fe120ff4403104d94ee804e3db2686"
+  },
+  "down FRAME, counter 2^40": {
+   "key": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+   "session": 2309737967,
+   "counter": 1099511627776,
+   "payload": "02002b0002000300000442c8000042800000c3480000f8fffe0102030405",
+   "datagram": "ae0189abcdef0000010000000000429e0f139d104f2889d657731e7a98660ef0aee451814e904f1b816ef225050d179727116c4169c6eea2beffa624"
+  }
+ },
+ "loudness": [
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 0.0,
+   "gain": 1.0
+  },
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 2.0,
+   "gain": 0.5
+  },
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 4.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 8.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 16.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 31.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 0,
+   "range": 4,
+   "distance": 40.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 0.0,
+   "gain": 1.0
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 2.0,
+   "gain": 0.9375
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 4.0,
+   "gain": 0.875
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 8.0,
+   "gain": 0.375
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 16.0,
+   "gain": 0.125
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 31.0,
+   "gain": 0.004032
+  },
+  {
+   "falloff": 0,
+   "range": 32,
+   "distance": 40.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 0.0,
+   "gain": 1.0
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 2.0,
+   "gain": 0.5
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 4.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 8.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 16.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 31.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 1,
+   "range": 4,
+   "distance": 40.0,
+   "gain": 0.0
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 0.0,
+   "gain": 1.0
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 2.0,
+   "gain": 0.9375
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 4.0,
+   "gain": 0.875
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 8.0,
+   "gain": 0.75
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 16.0,
+   "gain": 0.5
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 31.0,
+   "gain": 0.03125
+  },
+  {
+   "falloff": 1,
+   "range": 32,
+   "distance": 40.0,
+   "gain": 0.0
+  }
+ ]
+}

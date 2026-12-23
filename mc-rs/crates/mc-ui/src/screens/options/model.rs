@@ -12,6 +12,7 @@
 
 use mc_assets::Language;
 use mc_render::context::BackendOverride;
+use mc_render::memory_limit::{self, MemoryLimit};
 use mc_render::settings::{
     native_render_distance_max, GameSettings, ViewBobbing, FRAMERATE_UNLIMITED, MAX_FRAMERATE_LIMIT,
 };
@@ -195,6 +196,10 @@ pub enum OptionId {
     /// `GameSettings::graphics_api`). The client adds it below Video Settings' vanilla rows on
     /// Windows ([`super::OptionListScreen::with_graphics_api`]).
     GraphicsApi,
+    /// `memoryLimit` — **not a vanilla option**: Auto, a size or Off (see
+    /// `GameSettings::memory_limit`). The client adds it as Video Settings' last row
+    /// ([`super::OptionListScreen::with_memory_limit`]).
+    MemoryLimit,
 }
 
 /// How an option is presented: a slider, an on/off toggle, or a cycle through named values.
@@ -316,6 +321,7 @@ impl OptionId {
             // the key on a miss, so the key is the English label itself.
             OptionId::Fullbright => "Fullbright",
             OptionId::GraphicsApi => "Graphics API",
+            OptionId::MemoryLimit => "Memory Limit",
         }
     }
 
@@ -375,6 +381,10 @@ impl OptionId {
             O::GuiScale => OptionKind::Cycle { count: 4 },
             O::GraphicsApi => OptionKind::Cycle {
                 count: BackendOverride::ALL.len() as i32,
+            },
+            // Auto, the sizes and Off.
+            O::MemoryLimit => OptionKind::Cycle {
+                count: memory_limit::SIZES.len() as i32 + 2,
             },
             _ => OptionKind::Boolean,
         }
@@ -486,6 +496,17 @@ impl OptionId {
                 .iter()
                 .position(|api| *api == s.graphics_api)
                 .map_or(0, |index| index as i32),
+            O::MemoryLimit => match s.memory_limit {
+                MemoryLimit::Auto => 0,
+                MemoryLimit::Gigabytes(gigabytes) => {
+                    let smaller = memory_limit::SIZES
+                        .iter()
+                        .filter(|size| **size < gigabytes)
+                        .count();
+                    smaller.min(memory_limit::SIZES.len() - 1) as i32 + 1
+                }
+                MemoryLimit::Off => memory_limit::SIZES.len() as i32 + 1,
+            },
             _ => 0,
         }
     }
@@ -543,6 +564,11 @@ impl OptionId {
                 let count = BackendOverride::ALL.len() as i32;
                 let next = (self.cycle_value(s) + by).rem_euclid(count);
                 s.graphics_api = BackendOverride::ALL[next as usize];
+            }
+            // Auto, the sizes this PC has room for, Off and round again.
+            O::MemoryLimit => {
+                let ram = mc_render::w21_mb::total_physical_memory().unwrap_or(u64::MAX / 4);
+                s.memory_limit = s.memory_limit.step(by, ram);
             }
             O::ForceUnicodeFont => {
                 s.force_unicode_font = !s.force_unicode_font;
@@ -734,6 +760,8 @@ impl OptionId {
             // The plain value; Video Settings adds what Auto picks and the recommendation
             // (`super::graphics_api::label`).
             OptionKind::Cycle { .. } if self == O::GraphicsApi => prefix + s.graphics_api.label(),
+            // The plain value; Video Settings adds what Auto allows (`super::memory_limit::label`).
+            OptionKind::Cycle { .. } if self == O::MemoryLimit => prefix + &s.memory_limit.label(),
             // Vanilla's own ON and OFF, then the Aero state.
             OptionKind::Cycle { .. } if self == O::ViewBobbing => {
                 prefix

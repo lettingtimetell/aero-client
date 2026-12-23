@@ -7228,6 +7228,12 @@ impl PlayerController {
         self.item_in_use_count -= 1;
     }
 
+    /// The stack in use and the hotbar slot it was taken from.
+    #[must_use]
+    pub fn item_in_use_owner(&self) -> Option<(&ItemStack, u8)> {
+        self.item_in_use.as_ref().zip(self.item_in_use_slot)
+    }
+
     /// Whether the current hotbar stack is the exact inventory object latched for item use.
     ///
     /// Java performs this reference comparison before `updateItemUse`, so presentation callers

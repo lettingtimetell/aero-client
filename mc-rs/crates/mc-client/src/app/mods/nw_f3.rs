@@ -174,7 +174,7 @@ impl Client {
             // read every frame, exactly as the per-frame build does (#27: one entity pass).
             let mut entity_by_uuid: HashMap<Uuid, &crate::sync::entities::TrackedEntity> =
                 HashMap::with_capacity(state.players.len());
-            for (_, tracked) in state.entities.iter() {
+            for (_, tracked) in state.entities.players() {
                 if let Some(uuid) = tracked.uuid {
                     entity_by_uuid.entry(uuid).or_insert(tracked);
                 }

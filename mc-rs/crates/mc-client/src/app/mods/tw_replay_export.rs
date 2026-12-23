@@ -21,6 +21,14 @@
 //! 5. **Window.** The window shows the latest frame scaled to fit, with a progress panel
 //!    ([`Client::tw_export_draw_preview`]); Esc cancels.
 //!
+//! # Sound
+//!
+//! The mix holds the game's sound, the microphone, desktop audio ([`audio`]) and the voice chat
+//! ([`voices`]). On request each of them and each person is on their own too, as an audio track
+//! after the mix, as a WAV file in a folder beside the video ([`files`]) or as both.
+//!
+//! # Size
+//!
 //! With a maximum file size the bitrate comes from `mc_video::size::plan`; a file that still
 //! comes out too big is rendered again at a lower bitrate (at most `size::MAX_PASSES` passes, and
 //! none once the encoder cannot make it smaller: `size::another_pass_helps`).
@@ -39,15 +47,21 @@
 
 mod audio;
 mod clips;
+mod files;
 // GPU refusals and device loss, as messages and logs.
 mod gpu_report;
 mod panel;
+#[cfg(test)]
+mod sound_tests;
+mod voices;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mc_mods::mods::replay as replay_mod;
 use mc_render::export::{ExportCapture, PreviewCompositor, PreviewLayout};
+use mc_render::shaderpack::VideoLight;
 use mc_render::shell::DiagnosticClock;
 use mc_render::{AcquiredFrame, Gpu};
 use mc_replay::ReplayTime;
@@ -66,6 +80,18 @@ const ENCODER_QUEUE: usize = 6;
 /// converge), and at most (terrain that never settles must not hang the export).
 const SETTLE_MIN_FRAMES: u32 = 12;
 const SETTLE_MAX_FRAMES: u32 = 2400;
+/// With a ray traced pack: frames of the standing first picture that its light gathers over before
+/// it is captured, from the one on in which the rays find the whole world. As many as light of the
+/// game's own quality wants, or, where each frame gathers more, this many seconds' worth of the
+/// video, within these limits.
+const LIGHT_FRAMES: u32 = 64;
+const LIGHT_SECONDS: f64 = 0.25;
+const LIGHT_FRAMES_RANGE: (u32, u32) = (8, 256);
+/// Why an export ends when its ray traced pack gives up on the way
+/// ([`mc_render::shaderpack::ShaderCore::ray_tracing_failed`]): the rest of the video would look
+/// different.
+const RAYS_GAVE_UP: &str = "Ray tracing stopped working. Nothing was saved. Export again to make \
+                            the video without it.";
 /// How long (since the export began) the settle also waits for skin and
 /// cape downloads still on their way, so players appear in their own skins from the first frame
 /// of a replay this PC has not shown before (a friend's). An offline PC or a slow profile server
@@ -96,6 +122,9 @@ pub(crate) struct ExportRequest {
     pub(crate) target: ExportTarget,
     /// Rendered frames blended into each output frame (1 = no motion blur).
     pub(crate) motion_blur: u32,
+    /// With a ray traced pack: how many times its light is sampled for a second of the video (0 =
+    /// once a frame, as in the game).
+    pub(crate) ray_samples: u32,
     /// Include the game's sound.
     pub(crate) game_audio: bool,
     /// Include the recorded microphone.
@@ -111,6 +140,14 @@ pub(crate) struct ExportRequest {
     /// One more audio track per included sound (game, microphone, desktop audio)
     /// after the mixed one, for video editors.
     pub(crate) separate_tracks: bool,
+    /// Include the voice chat.
+    pub(crate) voices: bool,
+    /// Voice chat level, 0..=2 (the `voice_chat_volume` option over 100).
+    pub(crate) voice_volume: f32,
+    /// A sound file for each included sound and each person, in a folder beside the video.
+    pub(crate) separate_files: bool,
+    /// People have only their voice in tracks and files of their own, not as it is heard.
+    pub(crate) plain_voices: bool,
     /// The finished file. Its folder is created if missing.
     pub(crate) path: PathBuf,
 }
@@ -169,12 +206,15 @@ pub(crate) struct ExportProgress {
     pub(crate) pass: u32,
     /// Wall time since the export started.
     pub(crate) elapsed: Duration,
-    /// Estimated time left, once rendering has started.
+    /// Estimated time left, as soon as the first frames say something about it ([`Pace`]).
     pub(crate) eta: Option<Duration>,
     /// For example "NVIDIA H.264 Encoder MFT (GPU)".
     pub(crate) encoder: String,
     /// 0..=1 over the whole export.
     pub(crate) fraction: f32,
+    /// What became of the sound files beside the finished video: the name of their folder, or why
+    /// there are none. `None` if nobody wanted any.
+    pub(crate) sound_files: Option<Result<String, String>>,
 }
 
 /// Which clock drives the export.
@@ -198,30 +238,70 @@ struct AudioPlan {
     game_gain: f32,
     /// Write each included channel as a track of its own too.
     tracks: bool,
+    /// The voice chat, if somebody is heard in it.
+    chat: Option<Arc<voices::VoicePlan>>,
+    /// The sound files, as long as the export runs, and what became of them.
+    files: Option<files::SoundFiles>,
+    kept: Option<Result<String, String>>,
 }
 
 impl AudioPlan {
+    /// The included channels in the order [`audio::MixSource`] has them, without the voice chat:
+    /// their names, and whether they are the same left and right.
+    fn channels(&self) -> impl Iterator<Item = (&str, bool)> {
+        let channels = [
+            (self.game, "Game sound", false),
+            (self.mic.is_some(), "Microphone", true),
+            (self.desktop.is_some(), "Desktop", true),
+        ];
+        let included = channels.into_iter().filter(|(included, ..)| *included);
+        included.map(|(_, name, same)| (name, same))
+    }
+
+    /// The channels of the voice chat's people.
+    fn solos(&self) -> impl Iterator<Item = &voices::Solo> {
+        self.chat.iter().flat_map(|chat| chat.solos())
+    }
+
     /// The names of the tracks after the mixed one, in the order
-    /// [`audio::MixSource`] fills them (game, microphone, desktop audio; the ones included).
-    /// Names fit the 12 bytes Media Foundation leaves (`mc_video::tracks`).
+    /// [`audio::MixSource`] fills them.
     fn track_names(&self) -> Vec<String> {
         if !self.tracks {
             return Vec::new();
         }
-        let mut names = Vec::new();
-        if self.game {
-            names.push("Game sound".to_owned());
-        }
-        if self.mic.is_some() {
-            names.push("Microphone".to_owned());
-        }
-        if self.desktop.is_some() {
-            names.push("Desktop".to_owned());
-        }
-        names
+        let people = self.solos().filter(|solo| solo.track);
+        let people = people.map(|solo| solo.name.as_str());
+        let names = self.channels().map(|(name, _)| name).chain(people);
+        names.map(str::to_owned).collect()
     }
 
-    fn source(&self, start: ReplayTime) -> Box<dyn mc_video::AudioSource> {
+    /// Every channel and every person get a sound file beside `video` as well.
+    fn add_files(&mut self, video: &Path) {
+        let plain = self.chat.as_ref().is_some_and(|chat| chat.is_plain());
+        let people = self.solos().filter(|solo| solo.file);
+        let people = people.map(|solo| (solo.name.as_str(), plain));
+        let files = files::SoundFiles::new(video, self.channels().chain(people));
+        self.files = Some(files);
+    }
+
+    /// The video is done: its sound files get their place.
+    fn keep_files(&mut self) {
+        let Some(files) = self.files.take() else {
+            return;
+        };
+        let kept = files.keep().map(|folder| nw_rq_file_name(&folder));
+        match &kept {
+            Ok(_) => tracing::info!("export: sound files written"),
+            Err(error) => tracing::warn!(%error, "export: no sound files"),
+        }
+        self.kept = Some(kept);
+    }
+
+    /// The sound from `start` on, for one pass of the export.
+    ///
+    /// # Errors
+    /// A message for the player, if the sound files cannot be written.
+    fn source(&self, start: ReplayTime) -> Result<Box<dyn mc_video::AudioSource>, String> {
         let sounds = self
             .sounds
             .iter()
@@ -241,20 +321,77 @@ impl AudioPlan {
                 track: self.tracks,
             })
             .collect();
-        Box::new(audio::MixSource::with_channels(
+        let mut mix = audio::MixSource::with_channels(
             start,
             sounds,
             self.listeners.clone(),
             self.game_gain,
             self.tracks && self.game,
             voices,
-        ))
+        );
+        if let Some(chat) = &self.chat {
+            mix = mix.with_chat(voices::ChatMix::new(chat, start));
+        }
+        if let Some(files) = &self.files {
+            mix = mix.with_files(self.game, files.open()?);
+        }
+        Ok(Box::new(mix))
     }
 }
 
 /// What the export changed on the client, put back when it ends.
 struct Saved {
     deterministic_mesh: bool,
+}
+
+/// How fast frames are done, for the time the rest of them takes.
+///
+/// The first ones do not count. The exporter has several under way at once, so these seem done
+/// before they are, and what only they need (the encoder starting, the capture's buffers) says
+/// nothing about the rest.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    began: Instant,
+    /// The frame it is counted from, and when that one was done.
+    from: Option<(u64, Instant)>,
+    /// The last frame done, and when.
+    last: (u64, Instant),
+}
+
+impl Pace {
+    /// The frame it is counted from: more than that never wait for the encoder at once.
+    const UNDER_WAY: u64 = (READBACK_RING + ENCODER_QUEUE) as u64;
+    /// The same for frames so slow that the first second ([`Self::ENOUGH`]) is over before that:
+    /// there the graphics card takes the time, and it works on fewer at once.
+    const SLOW: u64 = 4;
+    /// How long it is measured before it says anything.
+    const ENOUGH: Duration = Duration::from_secs(1);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            began: now,
+            from: None,
+            last: (0, now),
+        }
+    }
+
+    /// `done` frames are done now.
+    fn frame(&mut self, done: u64, now: Instant) {
+        self.last = (done, now);
+        let slow = now.duration_since(self.began) >= Self::ENOUGH;
+        let counted_from = if slow { Self::SLOW } else { Self::UNDER_WAY };
+        if self.from.is_none() && done >= counted_from {
+            self.from = Some(self.last);
+        }
+    }
+
+    /// How long `frames` more take. `None` until there is enough to go by, which is a few seconds
+    /// after the first one at the latest, unless a frame alone takes that long.
+    fn time_for(&self, frames: u64) -> Option<Duration> {
+        let (first, since) = self.from?;
+        let (done, spent) = (self.last.0 - first, self.last.1.duration_since(since));
+        (done >= 2 && spent >= Self::ENOUGH).then(|| spent.mul_f64(frames as f64 / done as f64))
+    }
 }
 
 /// One running export.
@@ -267,7 +404,11 @@ struct Job {
     clock: Clock,
     phase: ExportPhase,
     started: Instant,
-    render_started: Option<Instant>,
+    /// How fast this pass goes, from its first captured frame on.
+    pace: Option<Pace>,
+    /// The same for the frames its light gathers over. Where light takes long, they take as long as
+    /// the video's, and so say how long that will take before it begins.
+    light_pace: Option<Pace>,
     pass: u32,
     /// The constant bitrate of a size-limited pass.
     bitrate: Option<u32>,
@@ -285,6 +426,12 @@ struct Job {
     /// Rendered frames captured this pass.
     sub_done: u64,
     settle_frames: u32,
+    /// Frames its light gathered over so far ([`Job::light_frames_wanted`]).
+    light_frames: u32,
+    /// How often the frame being rendered was drawn again, for the rays to find all of its world.
+    waited_for_rays: u32,
+    /// A ray traced pack draws its frames.
+    ray_traced: bool,
     encoder: Option<EncoderThread>,
     capture: Option<ExportCapture>,
     finishing: Option<std::thread::JoinHandle<Result<EncodeSummary, VideoError>>>,
@@ -317,6 +464,53 @@ impl Job {
         self.request.start + rate.frame_start_micros(index)
     }
 
+    /// Frames rendered for one second of the replay.
+    fn rendered_rate(&self) -> f64 {
+        self.request.fps.as_f64() * f64::from(self.blur)
+    }
+
+    /// How many frames of the first picture a ray traced pack's light gathers over.
+    fn light_frames_wanted(&self) -> u32 {
+        light_frames(self.request.ray_samples, self.rendered_rate())
+    }
+
+    /// What a ray traced pack is told about this job's frames. Until the first picture's light
+    /// begins, each is one sample: what they show is thrown away.
+    fn video_light(&self) -> VideoLight {
+        let gathers = self.light_frames > 0 || self.phase == ExportPhase::Rendering;
+        VideoLight {
+            frames_per_second: self.rendered_rate() as f32,
+            samples_per_second: if gathers {
+                self.request.ray_samples as f32
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// One more frame is done, of those the light gathers over or of the video.
+    fn frame_done(&mut self, now: Instant) {
+        let unknown = self.time_left().is_none();
+        let (pace, done) = if self.phase == ExportPhase::Rendering {
+            (&mut self.pace, self.sub_done)
+        } else {
+            (&mut self.light_pace, u64::from(self.light_frames))
+        };
+        pace.get_or_insert(Pace::new(now)).frame(done, now);
+        if let Some(left) = self.time_left().filter(|_| unknown) {
+            tracing::info!(?left, "export: the time left is known");
+        }
+    }
+
+    /// The time this pass still takes, as far as its frames say.
+    fn time_left(&self) -> Option<Duration> {
+        let frames = self.sub_total.saturating_sub(self.sub_done);
+        let before = self.light_frames_wanted().saturating_sub(self.light_frames);
+        self.pace
+            .and_then(|pace| pace.time_for(frames))
+            .or_else(|| self.light_pace?.time_for(frames + u64::from(before)))
+    }
+
     fn progress(&self) -> ExportProgress {
         let frames_done = self.sub_done / u64::from(self.blur.max(1));
         let within = if self.sub_total == 0 {
@@ -330,21 +524,16 @@ impl Job {
             _ => within,
         };
         // A later pass is shown as starting over: the bar would otherwise sit at 100%.
-        let eta = self.render_started.and_then(|started| {
-            (within > 0.02).then(|| {
-                let spent = started.elapsed().as_secs_f64();
-                Duration::from_secs_f64(spent / within * (1.0 - within))
-            })
-        });
         ExportProgress {
             phase: self.phase.clone(),
             frames_done,
             frames_total: self.frames_total,
             pass: self.pass,
             elapsed: self.started.elapsed(),
-            eta,
+            eta: self.time_left(),
             encoder: self.encoder_name.clone(),
             fraction: fraction as f32,
+            sound_files: self.audio.as_ref().and_then(|plan| plan.kept.clone()),
         }
     }
 }
@@ -352,8 +541,10 @@ impl Job {
 /// `MC_RD_EXPORT`: start an export by itself (tests and sample exports). `key=value` pairs
 /// separated by `;`: `seconds` (5), `start` (µs into the range, 0), `fps` (60), `size`
 /// (`1280x720`), `blur` (1), `codec` (`h264`/`h265`), `quality` (0-3, 2) or `maxmb` (a size
-/// limit in MB), `audio` (1), `out` (file), `grabs` (folder for PNG frame grabs), `exit` (1:
-/// quit when done), `wait` (frames to wait after the world is ready, 60).
+/// limit in MB), `audio` (1), `voices` (1), `tracks`, `files` and `plain` (0: each sound and each
+/// person in a track, in a file, and people as they were said), `out` (file), `grabs` (folder for
+/// PNG frame grabs), `exit` (1: quit when done), `wait` (frames to wait after the world is ready,
+/// 60).
 #[derive(Debug, Clone)]
 pub(crate) struct Harness {
     request: ExportRequest,
@@ -380,9 +571,13 @@ pub(crate) struct Harness {
     more_starts: Vec<u64>,
     /// `camera=pov|follow|free`: the replay camera to export through.
     camera: Option<super::tw_replay_play::ReplayCameraMode>,
+    /// `hide=1`: as with F1, no name tags and no interface over the world.
+    hide: bool,
     /// `lose=<n>`: destroy the GPU device after `n` rendered frames, to play a
     /// driver reset (the AMD export crash) through the real client.
     lose_at: Option<u64>,
+    /// `rtfail=<n>`: the ray traced pack gives up after `n` rendered frames.
+    rays_fail_at: Option<u64>,
     /// `options=main|video|chat` with `shots=<folder>`: instead of exporting,
     /// watch the replay with the viewer's controls (at `start`), open the game's options over it
     /// (and that page), go back, and save a picture of the window at each step.
@@ -407,6 +602,7 @@ impl Harness {
                 codec: VideoCodec::H264,
                 target: ExportTarget::Quality(2),
                 motion_blur: 1,
+                ray_samples: replay_mod::EXPORT_RAY_TRACING_SAMPLES[1],
                 game_audio: true,
                 mic: false,
                 mic_volume: 1.0,
@@ -414,6 +610,10 @@ impl Harness {
                 desktop: false,
                 desktop_volume: 1.0,
                 separate_tracks: false,
+                voices: true,
+                voice_volume: 1.0,
+                separate_files: false,
+                plain_voices: false,
                 path: std::env::temp_dir().join("mc-rd-export.mp4"),
             },
             wait_frames: 60,
@@ -430,7 +630,9 @@ impl Harness {
             waited: 0,
             more_starts: Vec::new(),
             camera: None,
+            hide: false,
             lose_at: None,
+            rays_fail_at: None,
             options: None,
             shots: None,
             options_step: 0,
@@ -453,6 +655,7 @@ impl Harness {
                     }
                 }
                 "blur" => harness.request.motion_blur = value.parse().unwrap_or(1).max(1),
+                "rays" => harness.request.ray_samples = value.parse().unwrap_or(0),
                 "codec" => {
                     harness.request.codec = if value.eq_ignore_ascii_case("h265") {
                         VideoCodec::H265
@@ -472,6 +675,9 @@ impl Harness {
                 // The sound channels and separate tracks.
                 "desktop" => harness.request.desktop = value == "1",
                 "tracks" => harness.request.separate_tracks = value == "1",
+                "voices" => harness.request.voices = value != "0",
+                "files" => harness.request.separate_files = value == "1",
+                "plain" => harness.request.plain_voices = value == "1",
                 "game_volume" => {
                     harness.request.game_volume = value.parse().unwrap_or(100.0) / 100.0;
                 }
@@ -490,7 +696,9 @@ impl Harness {
                         .map(|s| (s.max(0.0) * 1e6) as u64)
                         .collect();
                 }
+                "hide" => harness.hide = value == "1",
                 "lose" => harness.lose_at = value.parse().ok(),
+                "rtfail" => harness.rays_fail_at = value.parse().ok(),
                 "options" => harness.options = Some(value.to_ascii_lowercase()),
                 "shots" => harness.shots = Some(PathBuf::from(value)),
                 "camera" => {
@@ -554,6 +762,8 @@ pub(crate) struct ReplayExportState {
     clock: std::cell::Cell<RenderClock>,
     clock_frame: std::cell::Cell<u64>,
     clock_jump: std::cell::Cell<bool>,
+    /// Videos (and passes of one) whose first picture's light began ([`Client::picture_cut`]).
+    cuts: u32,
     /// Frames seen (`tw_export_frame`), so the clock is read at most once a frame.
     frame: u64,
     /// The adapter the game renders with (read once, on the first frame): the
@@ -562,6 +772,13 @@ pub(crate) struct ReplayExportState {
     /// An export that ended because the device was lost: its message, for the
     /// crash report the shell's stop makes on the next frame ([`Client::tw_export_device_lost`]).
     lost_export: Option<String>,
+}
+
+impl ReplayExportState {
+    /// `MC_RD_EXPORT` with `hide=1`.
+    pub(super) fn harness_hides_names(&self) -> bool {
+        matches!(&self.harness, Some(Some(harness)) if harness.hide)
+    }
 }
 
 impl std::fmt::Debug for ReplayExportState {
@@ -589,6 +806,23 @@ pub(crate) fn resolution_for_choice(index: usize, window: (u32, u32)) -> (u32, u
 #[must_use]
 pub(crate) fn blur_for_choice(index: usize) -> u32 {
     1 << index.min(5)
+}
+
+/// How many frames of its first picture an export's light gathers over, where it is sampled `samples`
+/// times (0 = as in the game) and `rate` frames are rendered for a second of the video.
+fn light_frames(samples: u32, rate: f64) -> u32 {
+    if samples == 0 {
+        return LIGHT_FRAMES;
+    }
+    let (least, most) = LIGHT_FRAMES_RANGE;
+    ((rate * LIGHT_SECONDS) as u32).clamp(least, most)
+}
+
+/// Samples of the ray traced light a second for an `export_ray_tracing` choice.
+#[must_use]
+pub(crate) fn ray_samples_for_choice(index: usize) -> u32 {
+    let samples = replay_mod::EXPORT_RAY_TRACING_SAMPLES;
+    samples.get(index).copied().unwrap_or(0)
 }
 
 /// The adapter the game renders with, as the encoder looks it up (its PCI
@@ -803,6 +1037,7 @@ impl Client {
             codec,
             target: ExportTarget::Quality(settings.choice("replay", ids::EXPORT_QUALITY)),
             motion_blur: blur_for_choice(settings.choice("replay", ids::EXPORT_MOTION_BLUR)),
+            ray_samples: ray_samples_for_choice(settings.choice("replay", ids::EXPORT_RAY_TRACING)),
             game_audio: settings.bool("replay", ids::EXPORT_AUDIO),
             mic: settings.bool("replay", ids::EXPORT_MIC),
             mic_volume: settings.f32("replay", ids::MIC_VOLUME) / 100.0,
@@ -810,6 +1045,10 @@ impl Client {
             desktop: settings.bool("replay", ids::EXPORT_DESKTOP),
             desktop_volume: settings.f32("replay", ids::DESKTOP_VOLUME) / 100.0,
             separate_tracks: settings.bool("replay", ids::EXPORT_TRACKS),
+            voices: settings.bool("replay", ids::EXPORT_VOICES),
+            voice_volume: settings.f32("replay", ids::VOICE_VOLUME) / 100.0,
+            separate_files: settings.bool("replay", ids::EXPORT_FILES),
+            plain_voices: settings.choice("replay", ids::EXPORT_VOICE_SOUND) == 1,
             path: folder.join(format!("{}.mp4", safe_file_name(&title))),
         }
     }
@@ -890,7 +1129,7 @@ impl Client {
         let blur = request.motion_blur;
         // Decode and place the sounds first: no sound at all (the legacy clock, a silent range
         // with the mic off) means no audio track rather than a silent one.
-        let audio = self.tw_export_audio_plan(&request, clock);
+        let mut audio = self.tw_export_audio_plan(&request, clock);
         let aac = audio.as_ref().map(|_| AacBitrate::Kbps128);
         // Separate tracks are more AAC streams at the mix's rate (one per channel, plus
         // mc-video's copy of the mix at the end); a size limit leaves room for them first.
@@ -923,6 +1162,9 @@ impl Client {
         }
         // Never overwrite an earlier export: "name (2).mp4" instead (the outcome names the file).
         request.path = unused_path(request.path);
+        if let (true, Some(plan)) = (request.separate_files, audio.as_mut()) {
+            plan.add_files(&request.path);
+        }
         let saved = Saved {
             deterministic_mesh: self.replay_deterministic_mesh,
         };
@@ -938,7 +1180,8 @@ impl Client {
             clock,
             phase: ExportPhase::Starting,
             started: Instant::now(),
-            render_started: None,
+            pace: None,
+            light_pace: None,
             pass: 1,
             bitrate,
             last_pass_bytes: None,
@@ -949,6 +1192,9 @@ impl Client {
             sub_next: 0,
             sub_done: 0,
             settle_frames: 0,
+            light_frames: 0,
+            waited_for_rays: 0,
+            ray_traced: false,
             encoder: None,
             capture: None,
             finishing: None,
@@ -989,10 +1235,14 @@ impl Client {
     /// The sounds and listener of `request`'s range, decoded and placed (nothing for the legacy
     /// clock, which has no recorded sounds).
     fn tw_export_audio_plan(&mut self, request: &ExportRequest, clock: Clock) -> Option<AudioPlan> {
-        if clock != Clock::Replay || !(request.game_audio || request.mic || request.desktop) {
+        if clock != Clock::Replay {
             return None;
         }
         let started = Instant::now();
+        let chat = self.tw_export_voice_plan(request);
+        if !(request.game_audio || request.mic || request.desktop || chat.is_some()) {
+            return None;
+        }
         let mut sounds = Vec::new();
         let mut cache = audio::ClipCache::default();
         if request.game_audio {
@@ -1138,7 +1388,9 @@ impl Client {
             listeners = listeners.len(),
             mic = mic.is_some(),
             desktop = desktop.is_some(),
+            voices = chat.is_some(),
             tracks = request.separate_tracks,
+            files = request.separate_files,
             ms = started.elapsed().as_millis(),
             "export: audio mix prepared",
         );
@@ -1150,6 +1402,9 @@ impl Client {
             game: request.game_audio,
             game_gain: request.game_volume.clamp(0.0, 2.0),
             tracks: request.separate_tracks,
+            chat,
+            files: None,
+            kept: None,
         })
     }
 
@@ -1269,6 +1524,7 @@ impl Client {
                 .map_or_else(Vec::new, AudioPlan::track_names);
         }
         let source = job.audio.as_ref().map(|plan| plan.source(request.start));
+        let source = source.transpose()?;
         // H.264 encoders stop at 4096 pixels across (the render matrix: 8K with
         // H.264 failed with only "no encoder accepts these settings"); say what to change.
         let too_wide_for_h264 =
@@ -1302,7 +1558,9 @@ impl Client {
         job.sub_next = 0;
         job.sub_done = 0;
         job.settle_frames = 0;
-        job.render_started = None;
+        job.light_frames = 0;
+        job.pace = None;
+        job.light_pace = None;
         job.phase = ExportPhase::Starting;
         Ok(())
     }
@@ -1402,6 +1660,19 @@ impl Client {
         clock
     }
 
+    /// The running export's frames, for the light of a ray traced pack.
+    pub(crate) fn export_light(&self) -> Option<VideoLight> {
+        self.tw_export.job.as_deref().map(Job::video_light)
+    }
+
+    /// A number that changes wherever a frame does not follow from the one before it: a replay
+    /// opened, closed or sought further than a step, the first frame of a video. Whatever keeps
+    /// something of earlier frames starts over there, and only there: a replay that stands still,
+    /// runs fast or goes back by a step goes on.
+    pub(crate) fn picture_cut(&self) -> u32 {
+        self.tw_play.jumps.wrapping_add(self.tw_export.cuts)
+    }
+
     // -----------------------------------------------------------------------------------------
     // Hooks (driver.rs)
     // -----------------------------------------------------------------------------------------
@@ -1499,11 +1770,14 @@ impl Client {
             }
             return;
         }
-        let (cancel_at, lose_at) = match self.tw_export.harness.as_ref() {
-            Some(Some(harness)) => (harness.cancel, harness.lose_at),
-            _ => (None, None),
+        let (cancel_at, lose_at, rays_fail_at) = match self.tw_export.harness.as_ref() {
+            Some(Some(harness)) => (harness.cancel, harness.lose_at, harness.rays_fail_at),
+            _ => (None, None, None),
         };
         let settled = self.replay_terrain_settled();
+        let ray_traced = self.tw_shaders.core().running_ray_tracing().is_some();
+        let rays_gave_up = self.tw_shaders.core().ray_tracing_failed();
+        let rays_ready = self.rays_have_the_world();
         // Skins requested by the settle frames, still downloading.
         let downloads_pending = self.appearance.worker_running()
             && (self.appearance.skins.inflight_len() > 0
@@ -1511,6 +1785,11 @@ impl Client {
         let Some(job) = self.tw_export.job.as_deref_mut() else {
             return;
         };
+        job.ray_traced |= ray_traced;
+        if job.ray_traced && rays_gave_up && job.phase != ExportPhase::Finishing {
+            self.tw_export_fail(RAYS_GAVE_UP.to_owned());
+            return;
+        }
         match job.phase {
             ExportPhase::Starting => {
                 // The first frame at the export's size has been drawn.
@@ -1522,8 +1801,22 @@ impl Client {
             ExportPhase::Settling => {
                 job.settle_frames += 1;
                 let skins_ready = !downloads_pending || job.started.elapsed() >= SKIN_WAIT;
-                let ready = (settled && skins_ready && job.settle_frames >= SETTLE_MIN_FRAMES)
+                let ready = (settled
+                    && rays_ready
+                    && skins_ready
+                    && job.settle_frames >= SETTLE_MIN_FRAMES)
                     || job.settle_frames >= SETTLE_MAX_FRAMES;
+                if ready && ray_traced && job.light_frames < job.light_frames_wanted() {
+                    // The light so far is of a world that was still coming in: it starts over, so
+                    // the video's first frame is as settled as the ones after it, and the same in
+                    // every export of the range.
+                    if job.light_frames == 0 {
+                        self.tw_export.cuts = self.tw_export.cuts.wrapping_add(1);
+                    }
+                    job.light_frames += 1;
+                    job.frame_done(Instant::now());
+                    return;
+                }
                 if ready {
                     if !settled {
                         tracing::warn!("export: terrain still loading; starting anyway");
@@ -1531,7 +1824,6 @@ impl Client {
                     // Every target exists at the export's size now.
                     gpu_report::log_memory(gpu, "export: GPU memory at the export's size");
                     job.phase = ExportPhase::Rendering;
-                    job.render_started = Some(Instant::now());
                     // The first captured frame starts the render clock's integrators afresh (the
                     // clouds' history and jitter, the fog's ease): what the video shows then
                     // depends on the replay alone, not on how many frames the world took to
@@ -1547,7 +1839,12 @@ impl Client {
                 }
                 return;
             }
-            ExportPhase::Rendering => {}
+            // More new blocks than the rays' scene takes in one frame: the same moment again.
+            ExportPhase::Rendering if !rays_ready && job.waited_for_rays < SETTLE_MAX_FRAMES => {
+                job.waited_for_rays += 1;
+                return;
+            }
+            ExportPhase::Rendering => job.waited_for_rays = 0,
             _ => return,
         }
         let Some(texture) = frame.color_texture(gpu) else {
@@ -1592,6 +1889,7 @@ impl Client {
         }
         job.sub_next += 1;
         job.sub_done += 1;
+        job.frame_done(Instant::now());
         if cancel_at == Some(job.sub_done) {
             tracing::info!(frames = job.sub_done, "MC_RD_EXPORT: cancelling as asked");
             self.export_cancel();
@@ -1620,6 +1918,13 @@ impl Client {
                 "MC_RD_EXPORT: destroying the GPU device (lose=)"
             );
             gpu.device.destroy();
+        }
+        if rays_fail_at == Some(job.sub_done) {
+            tracing::warn!(
+                frames = job.sub_done,
+                "MC_RD_EXPORT: ray tracing gives up (rtfail=)"
+            );
+            self.tw_shaders.core().set_ray_tracing_failed();
         }
         let finished = job.sub_done >= job.sub_total;
         if let Some(message) = self.nw_rd_export_health(gpu, failed_readbacks, refused_at_start) {
@@ -1990,6 +2295,9 @@ impl Client {
                 return;
             }
         }
+        if let Some(plan) = job.audio.as_mut() {
+            plan.keep_files();
+        }
         job.phase = ExportPhase::Done {
             path: summary.path,
             bytes: summary.bytes,
@@ -2244,7 +2552,8 @@ impl Client {
             clock: Clock::Legacy,
             phase: ExportPhase::Starting,
             started: Instant::now(),
-            render_started: None,
+            pace: None,
+            light_pace: None,
             pass: 1,
             bitrate: None,
             last_pass_bytes: None,
@@ -2256,6 +2565,9 @@ impl Client {
             sub_next: 0,
             sub_done: 0,
             settle_frames: 0,
+            light_frames: 0,
+            waited_for_rays: 0,
+            ray_traced: false,
             encoder: None,
             capture: None,
             finishing: None,
@@ -2378,6 +2690,43 @@ fn panel_text(job: &Job) -> panel::PanelText {
 mod tests {
     use super::*;
 
+    /// The time left is right as soon as it is shown, which is a few seconds after the first frame
+    /// at the latest: the first ones, which seem done before they are or take longer than the
+    /// others, are not in it.
+    #[test]
+    fn the_time_left_is_right_from_the_first_seconds_on() {
+        // When they first say how long it takes, and by how much that is ever wrong (both in
+        // milliseconds), for `total` frames with `done_at` in milliseconds.
+        fn watch(total: u64, done_at: impl Fn(u64) -> u64) -> (u64, u64) {
+            let start = Instant::now();
+            let mut pace = Pace::new(start);
+            let (mut shown, mut wrong) = (None, 0_u64);
+            assert_eq!(pace.time_for(total), None);
+            for done in 1..=total {
+                pace.frame(done, start + Duration::from_millis(done_at(done)));
+                if let Some(left) = pace.time_for(total - done) {
+                    shown.get_or_insert(done_at(done));
+                    let truly = done_at(total) - done_at(done);
+                    wrong = wrong.max((left.as_millis() as u64).abs_diff(truly));
+                }
+            }
+            (shown.expect("an estimate"), wrong)
+        }
+        // Quick frames; ten of them wait for the encoder at once.
+        assert_eq!(watch(6000, |done| done.saturating_sub(10) * 10), (1000, 0));
+        // Slow ones: the graphics card works on two at once, then each takes a second and a half.
+        assert_eq!(watch(200, |done| done.saturating_sub(2) * 1500), (6000, 0));
+        // A first frame that takes three seconds, for whatever reason, and fast ones after it.
+        assert_eq!(watch(6000, |done| 3000 + done * 5), (4020, 0));
+        // Too short to say anything before it is over.
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        for done in 1..=100 {
+            pace.frame(done, start + Duration::from_millis(done * 5));
+            assert_eq!(pace.time_for(100 - done), None);
+        }
+    }
+
     #[test]
     fn choices_map_to_sizes_and_blur() {
         assert_eq!(resolution_for_choice(2, (800, 600)), (1920, 1080));
@@ -2386,6 +2735,26 @@ mod tests {
         assert_eq!(blur_for_choice(0), 1);
         assert_eq!(blur_for_choice(3), 8);
         assert_eq!(blur_for_choice(5), 32);
+        // "Fast" traces what the game does; each choice after it more than the one before.
+        assert_eq!(ray_samples_for_choice(0), 0);
+        assert!(ray_samples_for_choice(1) > 0);
+        assert!(ray_samples_for_choice(2) > ray_samples_for_choice(1));
+        assert_eq!(
+            ray_samples_for_choice(3),
+            0,
+            "a choice there is not: as the game"
+        );
+    }
+
+    /// The first picture stands for a quarter of a second of the video while its light gathers,
+    /// however many frames that is, within limits.
+    #[test]
+    fn the_first_pictures_light_gathers_over_a_moment_of_the_video() {
+        assert_eq!(light_frames(0, 60.0), LIGHT_FRAMES, "as the game");
+        assert_eq!(light_frames(540, 24.0), 8);
+        assert_eq!(light_frames(540, 60.0), 15);
+        assert_eq!(light_frames(540, 60.0 * 8.0), 120);
+        assert_eq!(light_frames(3600, 2000.0 * 32.0), 256);
     }
 
     /// Linux exports go to the desktop's videos folder, under the name the desktop gives it.

@@ -14,7 +14,7 @@
 //! integers exactly and the `f64` position is always derived from them.
 //! java: `NetHandlerPlayClient.handleEntityMovement` (`:613`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,8 @@ use super::players::PlayerList;
 use super::watched::{DamageWobble, HorseState, Watched};
 use crate::session::AttributeStore;
 
+// The world's list of entities, and the chunk columns they are filed in.
+mod world_list;
 // Boats as obstacles to the other entities.
 mod boat_boxes;
 // 1.7.10 connections: the boat's own client rules.
@@ -334,6 +336,33 @@ pub struct DragonPartSnapshot {
     pub parent_entity: Entity,
 }
 
+/// The parts of the dragons among `entities`, in their order and Java's array order.
+fn parts_of_dragons<'a>(
+    entities: impl Iterator<Item = (i32, &'a TrackedEntity)>,
+) -> Vec<DragonPartSnapshot> {
+    let mut parts = Vec::new();
+    for (parent_network_id, tracked) in entities {
+        if tracked.kind.entity_type() != Some(EntityType::EnderDragon) {
+            continue;
+        }
+        for (part_index, part) in tracked.dragon_parts.iter().enumerate() {
+            let Some(network_id) = parent_network_id.checked_add(part_index as i32 + 1) else {
+                continue;
+            };
+            parts.push(DragonPartSnapshot {
+                network_id,
+                parent_network_id,
+                part_index,
+                position: part.position,
+                width: part.width,
+                height: part.height,
+                parent_entity: tracked.entity,
+            });
+        }
+    }
+    parts
+}
+
 /// The validated render inputs for one dragon recharge beam.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DragonBeamTarget {
@@ -396,7 +425,7 @@ struct DragonCrystalCandidate {
     position: DVec3,
 }
 
-/// Which consumers of the per-tick pre-walk snapshots are resident this tick.
+/// Which consumers of the per-tick pre-walk snapshots are in the world's list this tick.
 ///
 /// Taken in world-list order by the tick's dimension pre-pass. A flag only gates whether a
 /// snapshot is built; it never selects or reorders the entities inside one.
@@ -1136,15 +1165,20 @@ pub struct TrackedEntity {
     /// The ECS handle. The arena-index rule: this is an arena index, not a pointer, and nothing here
     /// holds a reference back into the world.
     pub entity: Entity,
-    /// Whether this generation is currently in `World.loadedEntityList`.
-    ///
-    /// `WorldClient.entityList`/`entitiesById` retain an object while its chunk is unloaded;
-    /// only the world-list membership (and therefore ticking, rendering, picking and collision)
-    /// is suspended.  Keeping this separate from the id map is what lets a later chunk reload
-    /// re-admit the same ECS generation instead of manufacturing a duplicate.
-    pub(crate) resident: bool,
-    /// The chunk whose unload parked this generation, or its spawn chunk while pending.
-    pub(crate) resident_chunk: ChunkPos,
+    /// Whether it is in the world's list (java: `World.loadedEntityList`), and so ticks: always,
+    /// but for the time from its column's unload to a world tick's end ([`world_list`]).
+    pub(crate) listed: bool,
+    /// Its column unloaded after the last world tick: whether it comes back into the list is
+    /// decided at the start of the next one ([`EntityTracker::settle`]).
+    just_unloaded: bool,
+    /// The column it is filed in: where it stood at the end of its last update.
+    column: ChunkPos,
+    /// Whether that column is loaded. What looks for entities at a place reads this, in every
+    /// frame and tick, instead of asking the world for the column.
+    pub(crate) in_column: bool,
+    /// java: `Entity.addedToChunk`; `false` only until the first update of an entity that spawned
+    /// where no column was ([`Self::file_first`]).
+    added_to_chunk: bool,
     /// The type the spawn packet resolved to.
     pub kind: TrackedKind,
     /// The account UUID, for players (`S0CPacketSpawnPlayer`). `None` for everything else.
@@ -2825,10 +2859,10 @@ pub struct EntityTracker {
     /// source; `Some` isolates a reproducible stream without changing any other tracker.
     diagnostic_random: Option<JavaRandom>,
     by_network_id: NetworkIdMap<TrackedEntity>,
-    /// Packet-created entities whose object is retained in `WorldClient.entityList` while the
-    /// entity's chunk is absent.  Values stay in packet/world-list order; a reload drains only
-    /// the requested bucket and re-admits the same ECS generation.
-    pending_by_chunk: HashMap<ChunkPos, Vec<i32>>,
+    /// The entities unloaded columns took out of the world's list, in the order they left it
+    /// ([`Self::reenter`]; java: `WorldClient.entitySpawnQueue`). Every id is in exactly one of
+    /// this and [`Self::iteration_order`].
+    reentry: VecDeque<i32>,
     /// Whether some record may hold a leash whose holder generation is unresolved
     /// (`leashed_to` set, `leash_holder_entity` empty). Only two writers create that state: the
     /// S1B leash branch of [`Self::apply_entity_attach`] before its holder has spawned, and the
@@ -2893,8 +2927,7 @@ pub struct EntityTracker {
     collision_border: Option<CollisionBorder>,
     /// The entity the local player's `ridingEntity` names, while it is here.
     local_vehicle: Option<i32>,
-    /// The boats here, loaded or waiting for their column: usually none, and then nothing looks
-    /// for one.
+    /// The boats here, wherever they are: usually none, and then nothing looks for one.
     boats: Vec<i32>,
     /// What packets removed since the last walk, for the boats and as boats ([`RemovedEntity`]).
     removed: Vec<RemovedEntity>,
@@ -3008,12 +3041,13 @@ impl EntityTracker {
             .is_some_and(|vehicle| vehicle.local_rider_occupied)
     }
 
-    /// Whether a resident vehicle's update is about to kill it: `Entity.onEntityUpdate` and
+    /// Whether a vehicle's next update is about to kill it: `Entity.onEntityUpdate` and
     /// `EntityMinecart.onUpdate` kill what starts its tick below -64 at once, and a living vehicle
     /// takes damage instead, which does nothing on a client.
     pub(crate) fn dies_in_the_void(&self, world: &World, vehicle_id: i32) -> bool {
-        self.get_loaded(vehicle_id).is_some_and(|vehicle| {
-            !vehicle.kind.is_living()
+        self.get(vehicle_id).is_some_and(|vehicle| {
+            vehicle.ticks()
+                && !vehicle.kind.is_living()
                 && simulated_v5::pos_y(vehicle, current_position(world, vehicle).y) < -64.0
         })
     }
@@ -3046,11 +3080,11 @@ impl EntityTracker {
     /// The remote entities' side of `Minecraft.setDimensionAndSpawnPlayer` when the world stays
     /// (an S07 to the same dimension; another dimension replaces the world and this tracker).
     ///
-    /// java: `WorldClient.removeAllEntities` (java18 `:331-383`, java17 `:298-354`) removes only
-    /// the entities of columns unloaded since the last world tick and the dead ones, and unlinks
-    /// riders whose vehicle is dead. This tracker holds neither kind (an unload parks its
-    /// entities at once, a removal is immediate), so every remote entity, parked or not, stays
-    /// as it is. Then `World.removeEntity` takes the old player out of the world and off its
+    /// java: `WorldClient.removeAllEntities` (java18 `:331-383`, java17 `:298-354`) takes out of
+    /// the list only the entities of columns unloaded since the last world tick and the dead ones,
+    /// and unlinks riders whose vehicle is dead. Here an unload and a removal have done that at
+    /// once, so every remote entity, in the list or out of it, stays as it is. Then
+    /// `World.removeEntity` takes the old player out of the world and off its
     /// vehicle (`Entity.mountEntity(null)`). The emitters of the old player's crits stop, as
     /// before: these would follow the new player, where java18's stay at the old one's place.
     pub(crate) fn remove_local_player(&mut self) {
@@ -3090,32 +3124,6 @@ impl EntityTracker {
         }
         tracked.player_profile = profile;
         true
-    }
-
-    /// Look up a generation only when it is in the client world's loaded-entity list.
-    ///
-    /// Packet handlers use [`Self::get`] for Java's `entitiesById` semantics (pending objects
-    /// remain addressable), while render, pick and collision consumers use this gate or
-    /// [`Self::iter`].
-    #[must_use]
-    pub(crate) fn get_loaded(&self, network_id: i32) -> Option<&TrackedEntity> {
-        self.by_network_id
-            .get(&network_id)
-            .filter(|tracked| tracked.resident)
-    }
-
-    /// Whether a generation currently participates in ticking/rendering/picking/collision.
-    #[must_use]
-    pub fn is_resident(&self, network_id: i32) -> bool {
-        self.by_network_id
-            .get(&network_id)
-            .is_some_and(|tracked| tracked.resident)
-    }
-
-    /// Number of object generations retained only for a not-yet-resident chunk.
-    #[must_use]
-    pub fn pending_spawn_count(&self) -> usize {
-        self.pending_by_chunk.values().map(Vec::len).sum()
     }
 
     /// How many unresolved leashes wait for a holder to spawn.
@@ -3270,12 +3278,12 @@ impl EntityTracker {
 
     /// Resolve a Guardian's watcher id through its generation-aware cached target. This mirrors
     /// `EntityGuardian.getTargetedEntity` for the render path: a null cache may resolve when the
-    /// target arrives late, but a cache tied to a destroyed generation or an unloaded resident
-    /// cannot make an invisible target draw a beam.
+    /// target arrives late, but a cache tied to a destroyed generation draws no beam. The target
+    /// is known by its id, so it needs no column.
     #[must_use]
     pub(crate) fn guardian_target_for(&self, guardian: &TrackedEntity) -> Option<&TrackedEntity> {
         let target_id = guardian.guardian_laser_target?;
-        let target = self.get_loaded(target_id)?;
+        let target = self.get(target_id)?;
         if !target.kind.is_living() || target.render.death_time >= MAX_DEATH_TIME {
             return None;
         }
@@ -3701,20 +3709,6 @@ impl EntityTracker {
         std::mem::take(&mut self.pig_carrot_durability_events)
     }
 
-    /// Every tracked (network id, entity) pair in vanilla world-insertion order.
-    ///
-    /// This is the order shared by client rendering, nameplates, collision candidates and
-    /// entity-owned particle emitters.  It is deliberately not numeric id order: a server can
-    /// allocate ids in any order, while `World.loadedEntityList` appends on spawn.
-    pub fn iter(&self) -> impl Iterator<Item = (i32, &TrackedEntity)> {
-        self.iteration_order.iter().filter_map(|id| {
-            self.by_network_id
-                .get(id)
-                .filter(|tracked| tracked.resident)
-                .map(|tracked| (*id, tracked))
-        })
-    }
-
     /// Turns the saddled horse `vehicle_id` the session-owned player rides to the player's `yaw`
     /// and `pitch` ([`turn_horse`]); nothing for any other vehicle. A tracked rider's horse turns
     /// in the tracker's own tick.
@@ -3770,41 +3764,22 @@ impl EntityTracker {
         Some(position)
     }
 
-    /// Every live `EntityDragonPart` in parent world-list order and Java array order.
+    /// Every live `EntityDragonPart` a query by place finds, in parent world-list order and Java
+    /// array order.
     ///
     /// Parts are not independent network entities: their ids are the parent id plus one through
     /// seven, and they disappear with the parent generation. This snapshot is the common source
-    /// for crosshair picking, relative C02 interaction points, and any future world query that
-    /// needs Java's `getParts()` expansion.
+    /// for crosshair picking and any world query that needs Java's `getParts()` expansion.
     #[must_use]
     pub fn dragon_parts(&self) -> Vec<DragonPartSnapshot> {
-        let mut parts = Vec::new();
-        for (parent_network_id, tracked) in self.iter() {
-            if tracked.kind.entity_type() != Some(EntityType::EnderDragon) {
-                continue;
-            }
-            for (part_index, part) in tracked.dragon_parts.iter().enumerate() {
-                let Some(network_id) = parent_network_id.checked_add(part_index as i32 + 1) else {
-                    continue;
-                };
-                parts.push(DragonPartSnapshot {
-                    network_id,
-                    parent_network_id,
-                    part_index,
-                    position: part.position,
-                    width: part.width,
-                    height: part.height,
-                    parent_entity: tracked.entity,
-                });
-            }
-        }
-        parts
+        parts_of_dragons(self.iter_in_columns())
     }
 
-    /// Resolve one synthetic part id without confusing it with a tracked parent entity.
+    /// Resolve one synthetic part id without confusing it with a tracked parent entity. The part is
+    /// known by its id, so its dragon needs no column.
     #[must_use]
     pub fn dragon_part(&self, network_id: i32) -> Option<DragonPartSnapshot> {
-        self.dragon_parts().into_iter().find(|part| {
+        parts_of_dragons(self.iter_all()).into_iter().find(|part| {
             part.network_id == network_id && !self.by_network_id.contains_key(&network_id)
         })
     }
@@ -3853,7 +3828,7 @@ impl EntityTracker {
     }
 
     fn dragon_crystal_candidates(&self, world: &World) -> Vec<DragonCrystalCandidate> {
-        self.iter()
+        self.iter_in_columns()
             .filter_map(|(network_id, tracked)| {
                 (tracked.kind.entity_type() == Some(EntityType::EnderCrystal)).then_some(())?;
                 Some(DragonCrystalCandidate {
@@ -3881,14 +3856,12 @@ impl EntityTracker {
         if let Some((position, false)) = local_player {
             positions.push(position);
         }
-        positions.extend(self.iter().filter_map(|(_, tracked)| {
-            if tracked.kind != TrackedKind::Player
-                || tracked.uuid.is_some_and(|uuid| {
-                    players.get(&uuid).is_some_and(|info| {
-                        info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
-                    })
+        positions.extend(self.players().filter_map(|(_, tracked)| {
+            if tracked.uuid.is_some_and(|uuid| {
+                players.get(&uuid).is_some_and(|info| {
+                    info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
                 })
-            {
+            }) {
                 return None;
             }
             // A 1.7.10 player's `posY` (`eye_v5`).
@@ -3906,8 +3879,8 @@ impl EntityTracker {
     /// java: `World.getCollidingBoundingBoxes` calls
     /// `getEntitiesWithinAABBExcludingEntity(entityIn, bb.expand(0.25D, 0.25D, 0.25D))` after
     /// the block scan.  The physics layer performs that expanded, strict-intersection query for
-    /// every sweep, so this method deliberately returns the loaded entity list in insertion
-    /// order rather than pre-filtering against one particular movement box.
+    /// every sweep, so this method deliberately returns the entities of all loaded columns in
+    /// insertion order rather than pre-filtering against one particular movement box.
     ///
     /// The local player is normally absent from this tracker, but `local_entity_id` keeps the
     /// `ExcludingEntity` rule explicit for replacement or test state.  A missing ECS position is
@@ -3931,7 +3904,7 @@ impl EntityTracker {
         // the insertion order of its ClassInheritanceMultiMap. Keep the tracker insertion index
         // as the final tie-breaker so the exact Java order survives an id hash-map lookup.
         let mut candidates: Vec<((i32, i32, i32), usize, _)> = self
-            .iter()
+            .iter_in_columns()
             .enumerate()
             .filter_map(|(insertion, (network_id, tracked))| {
                 if network_id == local_entity_id
@@ -3984,14 +3957,13 @@ impl EntityTracker {
     /// The remote players the tab list has in spectator mode, whom 1.8.9's entity queries leave
     /// out (`EntitySelectors.NOT_SPECTATING`; an absent row is not spectator).
     fn spectator_players(&self, players: &PlayerList) -> Vec<Entity> {
-        self.iter()
+        self.players()
             .filter(|(_, tracked)| {
-                tracked.kind == TrackedKind::Player
-                    && tracked.uuid.is_some_and(|uuid| {
-                        players.get(&uuid).is_some_and(|info| {
-                            info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
-                        })
+                tracked.uuid.is_some_and(|uuid| {
+                    players.get(&uuid).is_some_and(|info| {
+                        info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
                     })
+                })
             })
             .map(|(_, tracked)| tracked.entity)
             .collect()
@@ -4005,10 +3977,11 @@ impl EntityTracker {
     /// query test and changes nothing. From this tracker only [`has_local_collision_box`] kinds
     /// (boats) carry a box: the mover box is always `None` and dragon parts are box-less. So the
     /// box list of every sweep is identical, in content and order (the candidate sort key is
-    /// total and dropping entries keeps the relative order). With no such entity resident, the
-    /// usual SkyWars/BedWars case, this is one table scan instead of the full ordered snapshot,
-    /// its hecs reads, tab-list lookups, sort and dragon-part walk, and every sweep scans an
-    /// empty list. Keep [`Self::collision_candidates`] as the complete Java-order view.
+    /// total and dropping entries keeps the relative order). With no boat in a loaded column, the
+    /// usual SkyWars/BedWars case, this is a look at the empty list of boats instead of the full
+    /// ordered snapshot, its hecs reads, tab-list lookups, sort and dragon-part walk, and every
+    /// sweep scans an empty list. Keep [`Self::collision_candidates`] as the complete Java-order
+    /// view.
     pub(crate) fn local_sweep_collision_candidates(
         &self,
         world: &World,
@@ -4016,11 +3989,7 @@ impl EntityTracker {
         players: &PlayerList,
     ) -> Vec<mc_physics::collision::EntityCollisionCandidate> {
         let mut candidates = Vec::new();
-        if self
-            .by_network_id
-            .values()
-            .any(|tracked| tracked.resident && has_local_collision_box(tracked.kind))
-        {
+        if self.boats.iter().any(|&id| self.is_resident(id)) {
             candidates = self.collision_candidates(world, local_entity_id, players);
             candidates.retain(|candidate| {
                 candidate.collision_box.is_some() || candidate.mover_collision_box.is_some()
@@ -4386,9 +4355,8 @@ impl EntityTracker {
             });
         }
 
-        for (network_id, tracked) in self.iter() {
-            if tracked.kind != TrackedKind::Player
-                || tracked.render.death_time >= MAX_DEATH_TIME
+        for (network_id, tracked) in self.players() {
+            if tracked.render.death_time >= MAX_DEATH_TIME
                 || tracked.uuid.is_some_and(|uuid| {
                     players.get(&uuid).is_some_and(|info| {
                         info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
@@ -4624,8 +4592,11 @@ impl EntityTracker {
             network_id,
             TrackedEntity {
                 entity,
-                resident: true,
-                resident_chunk: BlockPos::from_vec3(position).chunk_pos(),
+                listed: true,
+                just_unloaded: false,
+                column: BlockPos::from_vec3(position).chunk_pos(),
+                in_column: true,
+                added_to_chunk: true,
                 kind,
                 uuid,
                 player_profile: None,
@@ -4809,13 +4780,10 @@ impl EntityTracker {
         entity
     }
 
-    /// Spawn one network generation through `WorldClient.spawnEntityInWorld`'s residency gate.
-    ///
-    /// The Java object and id map are created immediately even when the target chunk is not
-    /// loaded; `spawnEntityInWorld` puts that same object on `entitySpawnQueue` and retries it
-    /// later.  The older [`Self::spawn`] helper remains an explicit force-resident constructor
-    /// for packet-independent callers and physics fixtures.  Network dispatch must use this
-    /// entry point so a packet burst cannot tick/render/pick an entity before its chunk arrives.
+    /// [`Self::spawn`] for a spawn packet: the entity is in the world's list at once, and filed
+    /// where it is, which decides whether it can be seen, hit or collided with ([`world_list`]).
+    /// [`Self::spawn`] alone takes its column for a loaded one, for callers that build an entity
+    /// without a world around it.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_packet(
         &mut self,
@@ -4832,164 +4800,8 @@ impl EntityTracker {
         let entity = self.spawn(
             world, network_id, kind, uuid, server_pos, yaw, pitch, velocity, metadata,
         );
-        let chunk = self
-            .by_network_id
-            .get(&network_id)
-            .map(|tracked| BlockPos::from_vec3(current_position(world, tracked)).chunk_pos());
-        if let Some(chunk) = chunk {
-            if !world.is_chunk_loaded(chunk) {
-                self.park_entity(network_id, chunk);
-            }
-        }
+        self.file_spawn(world, network_id);
         entity
-    }
-
-    /// Append an entity to the world's list, behind every entity in it.
-    fn join_list(&mut self, network_id: i32) {
-        self.list_seq += 1;
-        if let Some(tracked) = self.by_network_id.get_mut(&network_id) {
-            tracked.list_seq = self.list_seq;
-        }
-        self.iteration_order.push(network_id);
-    }
-
-    /// Move one live object from the world-list order into the chunk-keyed spawn queue.
-    fn park_entity(&mut self, network_id: i32, chunk: ChunkPos) -> bool {
-        if !self.queue_parked(network_id, chunk) {
-            return false;
-        }
-        // An id is in the world list at most once, so the search
-        // direction does not change which entry goes. From the back, a spawn into an absent
-        // column (which parks the id it has just appended) costs nothing per entity already
-        // listed: from the front, N such spawns cost N^2.
-        if let Some(index) = self
-            .iteration_order
-            .iter()
-            .rposition(|id| *id == network_id)
-        {
-            self.iteration_order.remove(index);
-        }
-        true
-    }
-
-    /// [`Self::park_entity`] without the world-list removal: mark a resident generation parked
-    /// at `chunk` and append it to that chunk's queue. Returns whether it was resident.
-    ///
-    /// A resident generation is in no queue ([`Self::unqueue_parked`]), so it is appended
-    /// without searching the queue for it first.
-    fn queue_parked(&mut self, network_id: i32, chunk: ChunkPos) -> bool {
-        let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
-            return false;
-        };
-        if !tracked.resident {
-            return false;
-        }
-        tracked.resident = false;
-        tracked.resident_chunk = chunk;
-        self.pending_by_chunk
-            .entry(chunk)
-            .or_default()
-            .push(network_id);
-        true
-    }
-
-    /// Re-admit queued generations after `ChunkProviderClient.loadChunk` succeeds.
-    ///
-    /// A movement packet can arrive while an object is queued and move it to another column.
-    /// The requested bucket is therefore not the only source consulted: stale buckets are
-    /// re-keyed from the generation's current position before activation.  The result is still
-    /// stable packet/world-list order, and an id replacement cannot activate the old generation
-    /// because [`Self::despawn`] removes its queue entry first.
-    pub fn activate_chunk(&mut self, world: &World, chunk: ChunkPos) -> Vec<i32> {
-        mc_core::profile_scope!("tracker.activate_chunk");
-        if !world.is_chunk_loaded(chunk) {
-            return Vec::new();
-        }
-
-        let mut candidates = self.pending_by_chunk.remove(&chunk).unwrap_or_default();
-        // Re-key the stale buckets in place. `retain` visits them in the same table order the
-        // former `keys().collect()` snapshot did (it neither reorders nor reinserts), keeps each
-        // bucket's remaining ids in order, appends moved ids bucket by bucket exactly as before,
-        // and drops emptied buckets as the old "re-insert only if non-empty" did. That removes a
-        // key-list allocation plus a remove, an insert and two Vec allocations per pending bucket
-        // on every chunk load, which join and teleport bursts repeat hundreds of times.
-        let by_network_id = &self.by_network_id;
-        self.pending_by_chunk.retain(|_, ids| {
-            ids.retain(|&network_id| {
-                let current_chunk = by_network_id.get(&network_id).map(|tracked| {
-                    BlockPos::from_vec3(position_for_residency(world, tracked)).chunk_pos()
-                });
-                if current_chunk == Some(chunk) {
-                    candidates.push(network_id);
-                    false
-                } else {
-                    true
-                }
-            });
-            !ids.is_empty()
-        });
-
-        let mut activated = Vec::new();
-        for network_id in candidates {
-            let Some(current_chunk) = self.by_network_id.get(&network_id).map(|tracked| {
-                BlockPos::from_vec3(position_for_residency(world, tracked)).chunk_pos()
-            }) else {
-                continue;
-            };
-            if self
-                .by_network_id
-                .get(&network_id)
-                .is_some_and(|tracked| tracked.resident)
-            {
-                continue;
-            }
-            if current_chunk != chunk {
-                self.pending_by_chunk
-                    .entry(current_chunk)
-                    .or_default()
-                    .push(network_id);
-                if let Some(tracked) = self.by_network_id.get_mut(&network_id) {
-                    tracked.resident_chunk = current_chunk;
-                }
-                continue;
-            }
-            let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
-                continue;
-            };
-            tracked.resident = true;
-            tracked.resident_chunk = chunk;
-            self.join_list(network_id);
-            activated.push(network_id);
-        }
-        activated
-    }
-
-    /// Park every loaded-list generation currently occupying `chunk`, retaining its object and
-    /// id-map entry exactly as `World.unloadEntities`/`entitySpawnQueue` do in Java.
-    pub fn unload_in_chunk(&mut self, world: &World, chunk: ChunkPos) -> Vec<i32> {
-        mc_core::profile_scope!("tracker.unload_in_chunk");
-        let ids: Vec<i32> = self
-            .iteration_order
-            .iter()
-            .copied()
-            .filter(|network_id| {
-                self.by_network_id.get(network_id).is_some_and(|tracked| {
-                    BlockPos::from_vec3(current_position(world, tracked)).chunk_pos() == chunk
-                })
-            })
-            .collect();
-        // `park_entity` per id, with the world-list removals done in
-        // one pass: the same list (the others keep their order) without a search per id.
-        let mut parked = mc_core::FastSet::default();
-        for &network_id in &ids {
-            if self.queue_parked(network_id, chunk) {
-                parked.insert(network_id);
-            }
-        }
-        if !parked.is_empty() {
-            self.iteration_order.retain(|id| !parked.contains(id));
-        }
-        ids
     }
 
     /// Remove an entity. Returns whether anything was tracked under that id.
@@ -5004,7 +4816,6 @@ impl EntityTracker {
             .retain(|emitter| emitter.network_id != network_id);
         self.crit_animation_dispatches
             .retain(|(id, _, _)| *id != network_id);
-        self.unqueue_parked(network_id);
         match self.by_network_id.remove(&network_id) {
             Some(tracked) => {
                 self.local_vehicle = self.local_vehicle.filter(|&id| id != network_id);
@@ -5023,8 +4834,13 @@ impl EntityTracker {
                     |entity| entity == removed_entity,
                     |entity| removed_hook_angler == Some(entity),
                 );
-                if let Some(index) = self.iteration_order.iter().position(|&id| id == network_id) {
-                    self.iteration_order.remove(index);
+                if tracked.listed {
+                    let mut list = self.iteration_order.iter();
+                    if let Some(index) = list.position(|&id| id == network_id) {
+                        self.iteration_order.remove(index);
+                    }
+                } else {
+                    self.reentry.retain(|&id| id != network_id);
                 }
                 self.release_vehicle_slot(&tracked);
                 // An already-dead handle is not an error: the server can legitimately send a
@@ -5048,7 +4864,7 @@ impl EntityTracker {
     ///
     /// Exactly the state the sequential calls leave: a link clear depends only on the owner's
     /// own fields and on which ids/generations are gone, a record removed later in the list
-    /// loses its links with the record itself, and the emitter, spawn-queue, world-list and
+    /// loses its links with the record itself, and the emitter, world-list, re-entry and
     /// vehicle-slot steps are applied per id in the same order (or are order-free set
     /// removals). Pinned against the sequential calls by
     /// `despawning_a_list_at_once_matches_despawning_it_id_by_id`.
@@ -5069,19 +4885,10 @@ impl EntityTracker {
         let mut removed = Vec::new();
         // Counted once and kept as the list goes, not asked of every boat for every id.
         let mut boats_that_ask = self.boats_that_ask();
-        // `unqueue_parked` per id, gathered per queue so each queue is filtered once: a whole
-        // list parked in one absent column would otherwise filter that queue once per id.
-        let mut unqueued: HashMap<ChunkPos, mc_core::FastSet<i32>> = HashMap::new();
         for &network_id in network_ids {
             self.put_down_rider_of(world, network_id);
             self.keep_removed_until_its_turn(world, network_id, |_| boats_that_ask);
             let tracked = self.by_network_id.remove(&network_id);
-            if let Some(tracked) = tracked.as_ref().filter(|tracked| !tracked.resident) {
-                unqueued
-                    .entry(tracked.resident_chunk)
-                    .or_default()
-                    .insert(network_id);
-            }
             results.push(tracked.is_some());
             if let Some(tracked) = &tracked {
                 self.local_vehicle = self.local_vehicle.filter(|&id| id != network_id);
@@ -5089,14 +4896,6 @@ impl EntityTracker {
                 self.release_vehicle_slot(tracked);
             }
             removed.extend(tracked.map(|tracked| (network_id, tracked)));
-        }
-        for (chunk, gone) in unqueued {
-            if let Some(ids) = self.pending_by_chunk.get_mut(&chunk) {
-                ids.retain(|id| !gone.contains(id));
-                if ids.is_empty() {
-                    self.pending_by_chunk.remove(&chunk);
-                }
-            }
         }
         if removed.is_empty() {
             return results;
@@ -5128,6 +4927,7 @@ impl EntityTracker {
             |entity| removed_hook_anglers.contains(&entity),
         );
         self.iteration_order.retain(|id| !removed_ids.contains(id));
+        self.reentry.retain(|id| !removed_ids.contains(id));
         self.boats.retain(|id| !removed_ids.contains(id));
         for (_, tracked) in removed {
             let _ = world.despawn(tracked.entity);
@@ -5135,28 +4935,15 @@ impl EntityTracker {
         results
     }
 
-    /// Take a parked generation's id out of the spawn queue.
-    ///
-    /// A parked id sits in exactly one bucket, the one keyed by its `resident_chunk`:
-    /// [`Self::park_entity`] and [`Self::activate_chunk`] always move the two together, and a
-    /// resident generation is in no bucket. So this is the former scan of every bucket, without
-    /// a cost per parked entity on every despawn (and every spawn, which despawns its id first):
-    /// a server spawning N entities into an absent column cost N^2.
-    fn unqueue_parked(&mut self, network_id: i32) {
-        let Some(chunk) = self
-            .by_network_id
-            .get(&network_id)
-            .filter(|tracked| !tracked.resident)
-            .map(|tracked| tracked.resident_chunk)
-        else {
-            return;
-        };
-        if let Some(ids) = self.pending_by_chunk.get_mut(&chunk) {
-            ids.retain(|id| *id != network_id);
-            if ids.is_empty() {
-                self.pending_by_chunk.remove(&chunk);
+    /// [`Self::despawn_many`] for those that a world tick finds dead. No packet removed them, so
+    /// they put no rider down ([`Self::put_down_rider_of`]): he lets go at his own turn.
+    fn despawn_dead(&mut self, world: &mut World, dead: &[i32]) {
+        for id in dead {
+            if let Some(vehicle) = self.by_network_id.get_mut(id) {
+                vehicle.ridden_by = None;
             }
         }
+        self.despawn_many(world, dead);
     }
 
     /// `Entity.mountEntity(null)` clears the vehicle's reverse slot when a rider is removed.
@@ -5170,42 +4957,14 @@ impl EntityTracker {
         }
     }
 
-    /// Remove every tracked entity whose live position lies in `chunk`, preserving vanilla's
-    /// world-list insertion order in the returned network ids.
-    ///
-    /// java: `Chunk.onChunkUnload` hands its entity slices to `World.unloadEntities`.  The
-    /// tracker is the Rust owner of the protocol-id index, so the S21 unload path snapshots this
-    /// ordered list and delegates each removal to [`Self::despawn`], retaining its ECS and mount
-    /// cleanup.  Classification uses the current ECS [`Position`], not the spawn column or the
-    /// latest server target: an interpolating entity belongs to the column it currently occupies.
-    pub fn despawn_in_chunk(&mut self, world: &mut World, chunk: ChunkPos) -> Vec<i32> {
-        let removed: Vec<i32> = self
-            .iteration_order
-            .iter()
-            .copied()
-            .filter(|network_id| {
-                self.by_network_id.get(network_id).is_some_and(|tracked| {
-                    BlockPos::from_vec3(current_position(world, tracked)).chunk_pos() == chunk
-                })
-            })
-            .collect();
-        // One walk for the whole column, as `despawn` per id would do.
-        let did_remove = self.despawn_many(world, &removed);
-        debug_assert!(
-            did_remove.iter().all(|&gone| gone),
-            "chunk-removal snapshot must remain tracked"
-        );
-        removed
-    }
-
     /// Forget every entity (a dimension change or a respawn into a new world).
     /// java: `Minecraft.loadWorld(null)` throws the whole `WorldClient` away.
     pub fn clear(&mut self) {
         self.by_network_id.clear();
-        self.pending_by_chunk.clear();
         self.pending_leash_possible = false;
         self.leashes_waiting_for.clear();
         self.iteration_order.clear();
+        self.reentry.clear();
         self.boats.clear();
         self.removed.clear();
         self.local_vehicle = None;
@@ -5814,18 +5573,21 @@ impl EntityTracker {
     /// own `onUpdate`, so `lastTickPos` remains the rider's pre-mount snapshot while the current
     /// ECS position follows the vehicle. Resolve the small relation graph in insertion order
     /// passes so a legal nested mount does not depend on which entity id was spawned first.
-    fn update_rider_positions(&mut self, world: &mut World) {
+    ///
+    /// `not_updated` are the entities in the list that had no update in this walk: such a rider is
+    /// not seated, and such a horse does not turn.
+    fn update_rider_positions(&mut self, world: &mut World, not_updated: &mc_core::FastSet<i32>) {
         mc_core::profile_scope!("tracker.riders");
         // Every effect below (ECS position write-back and mount-yaw samples) is keyed on a
-        // resident record with `riding_entity` set; the position map and fixpoint loop are local
-        // scratch and `mounted_position` is a pure read. With no resident rider the pass is a
+        // listed record with `riding_entity` set; the position map and fixpoint loop are local
+        // scratch and `mounted_position` is a pure read. With no rider in the list the pass is a
         // no-op, so skip its id clone, n-entry hash map, n hecs reads and four ordered walks.
-        // `values()` walks the table directly (no per-id hashing); `resident` is exactly
+        // `values()` walks the table directly (no per-id hashing); `listed` is exactly
         // membership in `iteration_order`, which is the set the passes below visit.
         if !self
             .by_network_id
             .values()
-            .any(|tracked| tracked.resident && tracked.riding_entity.is_some())
+            .any(|tracked| tracked.listed && tracked.riding_entity.is_some())
         {
             return;
         }
@@ -5842,7 +5604,11 @@ impl EntityTracker {
                 continue;
             };
             let (yaw, pitch) = (rider.prev_rotation_yaw, rider.prev_rotation_pitch);
-            if let Some(horse) = self.by_network_id.get_mut(&vehicle_id) {
+            if let Some(horse) = self
+                .by_network_id
+                .get_mut(&vehicle_id)
+                .filter(|horse| horse.listed && !not_updated.contains(&vehicle_id))
+            {
                 turn_horse(world, horse, yaw, pitch);
             }
         }
@@ -5883,6 +5649,9 @@ impl EntityTracker {
             }
             for &rider_id in chain.iter().rev() {
                 placed.insert(rider_id);
+                if not_updated.contains(&rider_id) {
+                    continue;
+                }
                 let Some(rider) = self.by_network_id.get(&rider_id) else {
                     continue;
                 };
@@ -5908,7 +5677,7 @@ impl EntityTracker {
             }
         }
 
-        for rider_id in &ids {
+        for rider_id in ids.iter().filter(|id| !not_updated.contains(id)) {
             let Some(rider) = self.by_network_id.get(rider_id) else {
                 continue;
             };
@@ -5921,6 +5690,9 @@ impl EntityTracker {
             if self.by_network_id.contains_key(&vehicle_id) {
                 if let Ok(mut component) = world.ecs.get::<&mut Position>(rider.entity) {
                     component.0 = position;
+                }
+                if let Some(rider) = self.by_network_id.get_mut(rider_id) {
+                    rider.file(world, position);
                 }
             }
         }
@@ -6107,15 +5879,13 @@ impl EntityTracker {
             .can_attack_player(shooter_name, target_name)
     }
 
-    /// The loaded entities in world-list order as a swept collision consults them.
+    /// The entities of loaded columns in world-list order as a swept collision consults them.
     fn arrow_collision_candidates(&self, world: &World) -> Vec<ArrowCollisionCandidate> {
-        self.iteration_order
-            .iter()
-            .filter_map(|network_id| {
-                let tracked = self.by_network_id.get(network_id)?;
+        self.iter_in_columns()
+            .map(|(network_id, tracked)| {
                 let (width, height) = tracked.dimensions();
-                Some(ArrowCollisionCandidate {
-                    network_id: *network_id,
+                ArrowCollisionCandidate {
+                    network_id,
                     entity: tracked.entity,
                     kind: tracked.kind,
                     dead: tracked.render.death_time >= MAX_DEATH_TIME,
@@ -6128,7 +5898,7 @@ impl EntityTracker {
                     width,
                     height,
                     kept: None,
-                })
+                }
             })
             .collect()
     }
@@ -6213,6 +5983,7 @@ impl EntityTracker {
         let mut broken_blocks = std::mem::take(&mut self.broken_blocks);
         let mut local_fall = None;
         let mut item_use_math_random = self.item_use_math_random.take();
+        let mut not_updated = self.settle(world);
         // java: `EntitySkeleton.onLivingUpdate` reapplies the wither size when watcher 13 is
         // one, and `EntityArmorStand.onUpdate` applies its marker size on the client. Refresh
         // those before taking collision snapshots. Ageable scaling is deliberately not part of
@@ -6221,7 +5992,7 @@ impl EntityTracker {
         // collision/raytrace work.
         //
         // The same ordered pass also takes the tick's kind census, so the snapshots below are
-        // built only when one of their consumers is resident. This pass used to run after the
+        // built only when one of their consumers is in the list. This pass used to run after the
         // XP and spawner player snapshots; moving it first is exact because it writes only
         // skeleton/armour-stand dimensions and item-frame/painting poses, while those two
         // snapshots read only player records and player positions. Nothing here draws RNG.
@@ -6275,8 +6046,7 @@ impl EntityTracker {
                 ));
             }
             spawner_player_positions.extend(
-                self.iter()
-                    .filter(|&(_, tracked)| tracked.kind == TrackedKind::Player)
+                self.players()
                     .map(|(_, tracked)| current_position(world, tracked)),
             );
         }
@@ -6315,13 +6085,16 @@ impl EntityTracker {
         // the tick deterministic, this matters whenever two client-side entity behaviours
         // consume a shared particle RNG later in the tick.
         //
-        // The walk indexes `iteration_order` instead of cloning it: nothing in the body inserts,
-        // removes or parks an entity (the dead sweep runs after the walk), so slot `index` is the
-        // same id the old clone held.
+        // The walk indexes `iteration_order` instead of cloning it: nothing in the body adds an
+        // entity to the list or takes one out (the dead sweep and the re-entry run after the
+        // walk), so slot `index` is the same id the old clone held.
         for index in 0..self.iteration_order.len() {
             let network_id = self.iteration_order[index];
             if census.riders {
                 self.let_go_of_lost_vehicle(network_id);
+                if not_updated.contains(&network_id) {
+                    continue;
+                }
             }
             // Update the record in place. This used to `remove` the record and `insert` it back
             // after the body, which memcpy'd the whole multi-KB record twice per entity per tick.
@@ -6331,6 +6104,11 @@ impl EntityTracker {
             let Some(mut tracked) = self.by_network_id.get_mut(&network_id) else {
                 continue;
             };
+            if !tracked.added_to_chunk {
+                tracked.file_first(world);
+                not_updated.insert(network_id);
+                continue;
+            }
             // java: `World.updateEntity` writes `lastTickPos*` before calling `onUpdate`, and
             // `Entity.onUpdate` (`:421`) copies `posX` into `prevPosX` — the same sample. This
             // runs for *every* entity, interpolating or not, which is what lets a snapping
@@ -6770,12 +6548,13 @@ impl EntityTracker {
             // remote packet-only mobs still received the base water/void boundary above.
             advance_generic_entity_fire_tail(world, tracked, raining, &mut status_effect_events);
             restore_lost_coordinates(world, tracked);
+            tracked.file(world, current_position(world, tracked));
         }
 
         // java: `Entity.updateRidden` finishes each rider after its own `onUpdate`; doing this
         // after the ordered walk keeps the vehicle's final packet/interpolation position while
         // preserving each rider's pre-mount `lastTickPos` snapshot for frame interpolation.
-        self.update_rider_positions(world);
+        self.update_rider_positions(world, &not_updated);
 
         // java: `EntityLivingBase.onDeathUpdate` (`:398-426`) — `if (this.deathTime == 20) { …
         // this.setDead(); … }`. Both `setDead()` and the twenty `EXPLOSION_NORMAL` puffs sit
@@ -6883,15 +6662,9 @@ impl EntityTracker {
                 })
             })
             .collect();
-        // An entity that dies in the walk puts no rider down ([`Self::put_down_rider_of`]).
-        for id in &dead {
-            if let Some(vehicle) = self.by_network_id.get_mut(id) {
-                vehicle.ridden_by = None;
-            }
-        }
-        // `despawn` per id, walking the records once.
-        self.despawn_many(world, &dead);
+        self.despawn_dead(world, &dead);
         self.removed.clear();
+        self.reenter(world);
     }
 
     /// Apply `S04PacketEntityEquipment`.
@@ -11197,15 +10970,6 @@ fn reconcile_item_frame_position(world: &mut World, tracked: &mut TrackedEntity)
     tracked.target_pos = position;
 }
 
-/// Position used by the deferred-spawn queue when deciding which resident column should admit
-/// an object. Java's `WorldClient.tick` retries `spawnEntityInWorld(entity)`, whose chunk gate
-/// reads the object's current `posX/Y/Z`. `setPositionAndRotation2` stores interpolation targets
-/// separately for living entities, so a movement packet must not make a parked object resident in
-/// the target chunk before the object has actually moved there.
-fn position_for_residency(world: &World, tracked: &TrackedEntity) -> DVec3 {
-    current_position(world, tracked)
-}
-
 /// `BlockBed.FACING`'s low two metadata bits, in vanilla S-W-N-E order.
 fn remote_bed_facing(world: &World, bed: BlockPos) -> Facing {
     Facing::from_horizontal(i32::from(world.block_at(bed).meta() & 3))
@@ -15501,6 +15265,8 @@ pub(crate) fn metadata_for_kind(kind: TrackedKind, entries: &mc_protocol::Metada
 mod boat_probe;
 #[cfg(test)]
 mod fishing_hook_parity;
+#[cfg(test)]
+mod world_list_parity;
 
 #[cfg(test)]
 mod tests {
@@ -16059,160 +15825,6 @@ mod tests {
         // not by the packet insertion order (id 2 was inserted before id 3).
         assert_eq!(candidates[0].query_box.min.x, -16.75);
         assert_eq!(candidates[1].query_box.min.x, -16.75);
-    }
-
-    #[test]
-    fn packet_spawn_waits_for_resident_chunk_and_reload_reuses_the_same_generation() {
-        let mut world = World::new();
-        let mut tracker = EntityTracker::new();
-        let chunk = ChunkPos::new(2, -3);
-        let entity = tracker.spawn_packet(
-            &mut world,
-            70,
-            zombie(),
-            None,
-            [
-                chunk.x * 16 * 32 + 4 * 32,
-                64 * 32,
-                chunk.z * 16 * 32 + 4 * 32,
-            ],
-            0.0,
-            0.0,
-            DVec3::ZERO,
-            Metadata::new(),
-        );
-        assert!(
-            tracker.get(70).is_some(),
-            "the id map retains pending objects"
-        );
-        assert!(!tracker.is_resident(70));
-        assert!(tracker.iter().next().is_none());
-        assert_eq!(tracker.pending_spawn_count(), 1);
-
-        world.load_empty_chunk(chunk);
-        assert_eq!(tracker.activate_chunk(&world, chunk), vec![70]);
-        assert!(tracker.is_resident(70));
-        assert_eq!(
-            tracker.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-            vec![70]
-        );
-
-        // Chunk unload parks, rather than destroys, the Java entity object. Reload admits the
-        // same ECS handle; this is the negative control against a fresh-spawn-on-reload bug.
-        assert_eq!(tracker.unload_in_chunk(&world, chunk), vec![70]);
-        assert!(!tracker.is_resident(70));
-        assert_eq!(tracker.pending_spawn_count(), 1);
-        world.unload_chunk(chunk);
-        world.load_empty_chunk(chunk);
-        assert_eq!(tracker.activate_chunk(&world, chunk), vec![70]);
-        assert_eq!(tracker.get(70).expect("reloaded entity").entity, entity);
-    }
-
-    /// Several stale buckets: moved ids leave their bucket in bucket order, the rest stay in
-    /// order, and emptied buckets disappear, matching the former remove/re-insert re-keying.
-    #[test]
-    fn activate_chunk_rekeys_several_stale_buckets_in_place() {
-        let mut world = World::new();
-        let mut tracker = EntityTracker::new();
-        let mut entities = Vec::new();
-        for (id, chunk_x) in [(1, 5), (2, 5), (3, 5), (4, 6), (5, 6)] {
-            entities.push(tracker.spawn_packet(
-                &mut world,
-                id,
-                TrackedKind::Type(EntityType::Item),
-                None,
-                [chunk_x * 16 * 32 + 8 * 32, 70 * 32, 8 * 32],
-                0.0,
-                0.0,
-                DVec3::ZERO,
-                Metadata::new(),
-            ));
-        }
-        assert_eq!(tracker.pending_spawn_count(), 5);
-        let target = ChunkPos::new(0, 0);
-        let move_into_target = |world: &mut World, entity: Entity, x: f64| {
-            world.ecs.get::<&mut Position>(entity).unwrap().0 = DVec3::new(x, 70.0, 8.0);
-        };
-        move_into_target(&mut world, entities[2], 3.0);
-        move_into_target(&mut world, entities[1], 5.0);
-        world.load_empty_chunk(target);
-        assert_eq!(tracker.activate_chunk(&world, target), vec![2, 3]);
-        assert_eq!(
-            tracker.pending_by_chunk.get(&ChunkPos::new(5, 0)),
-            Some(&vec![1])
-        );
-        assert_eq!(
-            tracker.pending_by_chunk.get(&ChunkPos::new(6, 0)),
-            Some(&vec![4, 5])
-        );
-
-        move_into_target(&mut world, entities[4], 9.0);
-        move_into_target(&mut world, entities[0], 11.0);
-        let activated = tracker.activate_chunk(&world, target);
-        assert_eq!(activated.len(), 2);
-        assert!(activated.contains(&1) && activated.contains(&5));
-        assert_eq!(tracker.pending_by_chunk.get(&ChunkPos::new(5, 0)), None);
-        assert_eq!(
-            tracker.pending_by_chunk.get(&ChunkPos::new(6, 0)),
-            Some(&vec![4])
-        );
-        assert_eq!(tracker.pending_spawn_count(), 1);
-        assert_eq!(&tracker.iteration_order[..2], &[2, 3]);
-    }
-
-    #[test]
-    fn pending_movement_rekeys_to_the_latest_chunk_and_id_reuse_drops_the_tombstone() {
-        let mut world = World::new();
-        let mut tracker = EntityTracker::new();
-        let old = tracker.spawn_packet(
-            &mut world,
-            71,
-            TrackedKind::Player,
-            Some(Uuid::from_u128(71)),
-            [33 * 32, 70 * 32, 0],
-            0.0,
-            0.0,
-            DVec3::ZERO,
-            Metadata::new(),
-        );
-        assert!(!tracker.is_resident(71));
-        tracker.apply_teleport(&mut world, 71, [17 * 32, 70 * 32, 0], 0.0, 0.0);
-        let latest_chunk = ChunkPos::new(1, 0);
-        world.load_empty_chunk(latest_chunk);
-        // A pending remote player retains its current ECS position while the teleport target is
-        // interpolated. Java retries the current `posX/Y/Z`, not the target interpolation point,
-        // so loading the target chunk alone must not admit it early.
-        assert!(tracker.activate_chunk(&world, latest_chunk).is_empty());
-        assert!(!tracker.is_resident(71));
-
-        let original_chunk = ChunkPos::new(2, 0);
-        world.load_empty_chunk(original_chunk);
-        assert_eq!(tracker.activate_chunk(&world, original_chunk), vec![71]);
-        assert!(tracker.is_resident(71));
-
-        // A replacement id must remove the queued old generation and its ECS handle before the
-        // new packet is admitted. Without this tombstone cleanup, a later retry can resurrect the
-        // old player after the id has already been reused.
-        tracker.unload_in_chunk(&world, original_chunk);
-        let replacement = tracker.spawn_packet(
-            &mut world,
-            71,
-            zombie(),
-            None,
-            [17 * 32, 70 * 32, 0],
-            0.0,
-            0.0,
-            DVec3::ZERO,
-            Metadata::new(),
-        );
-        assert_ne!(replacement, old);
-        assert_eq!(tracker.pending_spawn_count(), 0);
-        assert!(world.ecs.get::<&Position>(old).is_err());
-        assert!(tracker.is_resident(71));
-        assert_eq!(
-            tracker.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-            vec![71]
-        );
     }
 
     #[test]
@@ -32639,48 +32251,6 @@ mod tests {
     }
 
     #[test]
-    fn chunk_despawn_uses_negative_floor_position_and_cleans_both_mount_directions() {
-        use mc_protocol::play::s2c::{AttachType, EntityAttach};
-
-        let mut world = World::new();
-        let mut tracker = EntityTracker::new();
-        // Fixed-point -1 is -0.03125 blocks: flooring must put it in block/chunk -1, not zero.
-        spawn_at(&mut tracker, &mut world, 1, [-1, 0, -1]); // removed vehicle
-        spawn_at(&mut tracker, &mut world, 2, [0, 0, 0]); // surviving rider
-        spawn_at(&mut tracker, &mut world, 3, [0, 0, 0]); // surviving vehicle
-        spawn_at(&mut tracker, &mut world, 4, [-1, 0, -1]); // removed rider
-        spawn_at(&mut tracker, &mut world, 5, [-513, 0, -513]); // unrelated column
-        assert!(tracker.apply_entity_attach(
-            &mut world,
-            &EntityAttach {
-                entity_id: 2,
-                vehicle_entity_id: 1,
-                attach_type: AttachType::Vehicle,
-            },
-        ));
-        assert!(tracker.apply_entity_attach(
-            &mut world,
-            &EntityAttach {
-                entity_id: 4,
-                vehicle_entity_id: 3,
-                attach_type: AttachType::Vehicle,
-            },
-        ));
-        let removed_vehicle = tracker.get(1).expect("removed vehicle").entity;
-        let removed_rider = tracker.get(4).expect("removed rider").entity;
-
-        assert_eq!(
-            tracker.despawn_in_chunk(&mut world, ChunkPos::new(-1, -1)),
-            vec![1, 4]
-        );
-        assert_eq!(tracker.get(2).expect("surviving rider").riding_entity, None);
-        assert_eq!(tracker.get(3).expect("surviving vehicle").ridden_by, None);
-        assert!(tracker.get(5).is_some(), "another negative column survives");
-        assert!(world.ecs.get::<&Position>(removed_vehicle).is_err());
-        assert!(world.ecs.get::<&Position>(removed_rider).is_err());
-    }
-
-    #[test]
     fn local_attack_applies_vehicle_impulse_and_rejects_a_reused_target_kind() {
         let mut world = World::new();
         let mut tracker = EntityTracker::new();
@@ -33500,9 +33070,10 @@ mod tests {
     }
 
     /// `despawn_many` leaves exactly the state that `despawn` per id
-    /// leaves, with the same results, for random trackers (resident and parked generations,
-    /// zombies, hooks and boats, every link field set at random, consistent or not) and random
-    /// lists (repeats, unknown ids, and ids whose records link to each other).
+    /// leaves, with the same results, for random trackers (entities in a loaded column, in a missing
+    /// one and out of the world's list, zombies, hooks and boats, every link field set at random,
+    /// consistent or not) and random lists (repeats, unknown ids, and ids whose records link to each
+    /// other).
     #[test]
     fn despawning_a_list_at_once_matches_despawning_it_id_by_id() {
         struct Stream(u64);
@@ -33518,12 +33089,14 @@ mod tests {
         fn build(seed: u64) -> (EntityTracker, World, Vec<Entity>, Vec<i32>) {
             let mut stream = Stream(seed | 1);
             let mut world = World::new();
+            let unloads = ChunkPos::new(3, 3);
             world.load_empty_chunk(ChunkPos::new(0, 0));
+            world.load_empty_chunk(unloads);
             let mut tracker = EntityTracker::new();
             let mut handles = Vec::new();
             for id in IDS {
-                // Column (3, 3) is absent: those generations wait in the spawn queue.
-                let column = if stream.below(3) == 0 { 3 } else { 0 };
+                // Column (3, 3) unloads below, column (6, 6) never comes.
+                let column = [3, 3, 6, 0, 0, 0][stream.below(6)];
                 let kind = match stream.below(6) {
                     0 => TrackedKind::FishingBobber,
                     1 => TrackedKind::Type(EntityType::Boat),
@@ -33541,6 +33114,8 @@ mod tests {
                     Metadata::new(),
                 ));
             }
+            world.unload_chunk(unloads);
+            tracker.unload_in_chunk(unloads);
             let any_id = |stream: &mut Stream| IDS.start - 2 + stream.below(28) as i32;
             for id in IDS {
                 let maybe = |stream: &mut Stream| stream.below(3) == 0;
@@ -33596,10 +33171,11 @@ mod tests {
             for id in ids {
                 let t = &tracker.by_network_id[&id];
                 out += &format!(
-                    "{id}: {} {:?} ride {:?} {:?} {} {:?} leash {:?} {:?} guard {:?} {:?} {} \
+                    "{id}: {} {} {:?} ride {:?} {:?} {} {:?} leash {:?} {:?} guard {:?} {:?} {} \
                      fish {:?} {:?} {:?} crystal {:?}\n",
-                    t.resident,
-                    t.resident_chunk,
+                    t.listed,
+                    t.in_column,
+                    t.column,
                     t.riding_entity,
                     t.ridden_by,
                     t.render.entity.riding,
@@ -33615,12 +33191,6 @@ mod tests {
                     t.dragon_healing_crystal,
                 );
             }
-            let mut pending: Vec<_> = tracker
-                .pending_by_chunk
-                .iter()
-                .map(|(chunk, ids)| ((chunk.x, chunk.z), ids.clone()))
-                .collect();
-            pending.sort();
             let alive: Vec<bool> = handles.iter().map(|&h| world.ecs.contains(h)).collect();
             // Only entries a spawn would act on: resolution re-checks the record, so an entry
             // whose record no longer waits for that holder is unobservable.
@@ -33637,9 +33207,9 @@ mod tests {
                 .collect();
             waiting.sort_unstable();
             out += &format!(
-                "order {:?}\npending {pending:?}\nalive {alive:?}\nwaiting {waiting:?}\n\
+                "order {:?}\nre-entry {:?}\nalive {alive:?}\nwaiting {waiting:?}\n\
                  boats {:?}\nremoved {:?}\n",
-                tracker.iteration_order, tracker.boats, tracker.removed
+                tracker.iteration_order, tracker.reentry, tracker.boats, tracker.removed
             );
             out
         }
@@ -33682,8 +33252,9 @@ mod tests {
     /// The one-pass mount placement puts every rider exactly where the
     /// former passes (repeated over every entity until nothing moved) put it, bit for bit, for
     /// random forests of mounts in random spawn order: riders before or after their vehicles,
-    /// several riders on one vehicle (it seats the last to get on), vehicles waiting for their chunk,
-    /// vehicles that are not tracked, and every vehicle type with its own seat rule.
+    /// several riders on one vehicle (it seats the last to get on), vehicles that an unloaded column
+    /// took out of the list, vehicles that are not tracked, and every vehicle type with its own seat
+    /// rule.
     #[test]
     fn rider_placement_matches_the_former_fixpoint_passes() {
         struct Stream(u64);
@@ -33737,7 +33308,9 @@ mod tests {
         fn build(seed: u64) -> (EntityTracker, World) {
             let mut stream = Stream(seed | 1);
             let mut world = World::new();
+            let unloads = ChunkPos::new(3, 3);
             world.load_empty_chunk(ChunkPos::new(0, 0));
+            world.load_empty_chunk(unloads);
             let mut tracker = EntityTracker::new();
             let kinds = [
                 EntityType::Zombie,
@@ -33774,6 +33347,8 @@ mod tests {
                     Metadata::new(),
                 );
             }
+            world.unload_chunk(unloads);
+            tracker.unload_in_chunk(unloads);
             // Mounts only point "up" a random rank, so they form a forest (no cycles), with
             // some riders sharing a vehicle and some naming an id nobody has.
             for id in 0..count as i32 {
@@ -33797,7 +33372,7 @@ mod tests {
         for seed in 0..300_u64 {
             let (mut tracker, mut world) = build(seed);
             let expected = fixpoint(&tracker, &world);
-            tracker.update_rider_positions(&mut world);
+            tracker.update_rider_positions(&mut world, &mc_core::FastSet::default());
             for id in tracker.iteration_order.clone() {
                 let tracked = &tracker.by_network_id[&id];
                 let Some(vehicle_id) = tracked.riding_entity else {
@@ -33887,13 +33462,11 @@ mod tests {
         // outer update loop. Keep enough tracker state to reproduce its predicate, but resolve
         // each candidate's position only when an arrow actually sweeps it below.
         let arrow_collision_candidates: Vec<_> = tracker
-            .iteration_order
-            .iter()
-            .filter_map(|network_id| {
-                let tracked = tracker.by_network_id.get(network_id)?;
+            .iter_in_columns()
+            .map(|(network_id, tracked)| {
                 let (width, height) = tracked.dimensions();
-                Some(ArrowCollisionCandidate {
-                    network_id: *network_id,
+                ArrowCollisionCandidate {
+                    network_id,
                     entity: tracked.entity,
                     kind: tracked.kind,
                     dead: tracked.render.death_time >= MAX_DEATH_TIME,
@@ -33906,7 +33479,7 @@ mod tests {
                     width,
                     height,
                     kept: None,
-                })
+                }
             })
             .collect();
         // `EntityDragon.updateDragonEnderCrystal` sees the loaded crystal list during the same
@@ -34231,6 +33804,7 @@ mod tests {
                 raining,
                 &mut status_effect_events,
             );
+            tracked.file(world, current_position(world, &tracked));
             tracker.by_network_id.insert(network_id, tracked);
         }
 
@@ -34403,6 +33977,9 @@ mod tests {
             if tracker.by_network_id.contains_key(&vehicle_id) {
                 if let Ok(mut component) = world.ecs.get::<&mut Position>(rider.entity) {
                     component.0 = position;
+                }
+                if let Some(rider) = tracker.by_network_id.get_mut(rider_id) {
+                    rider.file(world, position);
                 }
             }
         }

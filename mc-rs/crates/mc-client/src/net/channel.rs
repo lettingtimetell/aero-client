@@ -290,7 +290,13 @@ pub struct NetHandle {
     /// HitFix's server switch for this connection, set by a 1.7.10 connection task
     /// ([`crate::net::hitfix`]); clear on a new handle.
     hitfix: std::sync::Arc<crate::net::hitfix::HitFixLink>,
+    /// The address the connection went to, set by the task once the socket is open. The voice
+    /// chat's UDP goes there too.
+    server_ip: ServerIp,
 }
+
+/// The address a connection went to: set once, by its task.
+pub(crate) type ServerIp = std::sync::Arc<std::sync::OnceLock<std::net::IpAddr>>;
 
 impl NetHandle {
     /// Pair a handle with the halves the connection task keeps.
@@ -327,6 +333,7 @@ impl NetHandle {
                 closed: false,
                 raw_tap: std::sync::Arc::default(),
                 hitfix: std::sync::Arc::default(),
+                server_ip: ServerIp::default(),
             },
             to_game_tx,
             immediate_tx,
@@ -351,6 +358,7 @@ impl NetHandle {
             closed: false,
             raw_tap: std::sync::Arc::default(),
             hitfix: std::sync::Arc::default(),
+            server_ip: ServerIp::default(),
         }
     }
 
@@ -382,6 +390,17 @@ impl NetHandle {
         std::sync::Arc::clone(&self.hitfix)
     }
 
+    /// The address the connection went to; `None` before the socket is open, and for a capture or
+    /// a replay, which connect nowhere.
+    pub(crate) fn server_ip(&self) -> Option<std::net::IpAddr> {
+        self.server_ip.get().copied()
+    }
+
+    /// Where the connection task writes [`Self::server_ip`].
+    pub(crate) fn server_ip_cell(&self) -> ServerIp {
+        std::sync::Arc::clone(&self.server_ip)
+    }
+
     /// The capture driving this handle, if it is a replay rather than a live connection.
     #[must_use]
     pub fn replay_source(&self) -> Option<&crate::net::replay::ReplaySource> {
@@ -406,6 +425,7 @@ impl NetHandle {
             closed: false,
             raw_tap: std::sync::Arc::default(),
             hitfix: std::sync::Arc::default(),
+            server_ip: ServerIp::default(),
         }
     }
 

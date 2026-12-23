@@ -2,9 +2,9 @@
 // exempts `mc-render` because wgpu buffer mapping and vertex-pod casts need `unsafe`. Every
 // other crate in the workspace forbids it; keep it that way.
 //
-// The crate writes no `unsafe` by hand. The only `unsafe impl`s in the crate come from
-// `#[derive(bytemuck::Pod, bytemuck::Zeroable)]`, whose safety conditions the derive checks at
-// compile time. If hand-written `unsafe` is ever needed, comment why at the site.
+// Hand-written `unsafe` is rare and says at its site why it is sound (`// SAFETY:`). The
+// `unsafe impl`s of `#[derive(bytemuck::Pod, bytemuck::Zeroable)]` have their conditions checked
+// by the derive at compile time.
 #![warn(missing_docs)]
 
 //! The wgpu renderer.
@@ -78,11 +78,17 @@ pub mod gpu_health;
 pub mod input;
 // The animated loading screens.
 pub mod loading_scene;
+// The memory limit: the option's values, the system's figures and the cap it enforces.
+pub mod memory_limit;
 // The Aero title screen's 3D background.
 pub mod menu_scene;
 pub mod particle;
 pub mod pipeline;
 pub mod post;
+// How fast the graphics card's ray tracing is, and whether it works at all.
+mod ray_probe;
+// Hardware ray tracing on the device: asked for only by a start that wants it.
+pub mod ray_tracing;
 pub mod settings;
 // Tests: every shader compiled entry point by entry point (FXC rejects what Vulkan takes).
 #[cfg(test)]
@@ -116,6 +122,7 @@ pub use input::{
     MOUSE_EVENT_MAX_AGE_MS,
 };
 pub use pipeline::{CameraUniform, PhaseList, PhaseOrder, RenderPhase, SceneTextures};
+pub use ray_tracing::RayTracing;
 pub use settings::GameSettings;
 pub use shell::{
     DebugFlyCamera, FrameCtx, RunSummary, Shell, ShellApp, ShellConfig, TickCtx, WindowSystem,
@@ -179,6 +186,11 @@ pub enum RenderError {
     /// The adapter refused to hand out a device with the requested features or limits.
     #[error("mc-render: could not create a GPU device: {0}")]
     DeviceRequest(#[from] wgpu::RequestDeviceError),
+
+    /// A device made with ray tracing could not trace when it was tried out. The text says what
+    /// happened; the device is gone, and one without ray tracing takes its place.
+    #[error("mc-render: ray tracing does not work on this device: {0}")]
+    RayTracing(String),
 
     /// The window handle could not be turned into a drawable surface.
     #[error("mc-render: could not create a surface: {0}")]

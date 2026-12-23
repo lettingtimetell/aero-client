@@ -49,6 +49,9 @@
 //!
 //! The part to show is [`ReplayMeta::window`]; what comes before its start is fast-applied.
 //!
+//! A recording made while its player was in a voice chat also holds the voices, each on its own:
+//! client records of the kind [`voice::KIND`]. A reader that does not know them skips them.
+//!
 //! A recording written with [`Writer::create_with_states`] also holds **saved
 //! states** among its records: ordinary client records its [`StateSaver`] wrote, which a viewer
 //! can start a seek from (see `states`). A reader that does not know them skips them.
@@ -82,6 +85,7 @@ mod snapshot;
 mod states;
 // The viewer's records, packed in memory.
 mod store;
+pub mod voice;
 pub mod voice_out;
 mod writer;
 

@@ -990,9 +990,11 @@ impl Client {
     /// java: `WorldClient.spawnEntityInWorld` calls `SoundHandler.playSound(new
     /// MovingSoundMinecart((EntityMinecart)entity))`, and `SoundManager.updateAllSounds` then
     /// drives that source every client tick.  The tracker exposes the concrete ECS generation,
-    /// so a destroy/reuse packet cannot move an old channel onto a replacement cart.  The
-    /// snapshot is gathered before mutating owners because the sound engine retains its own
-    /// tickable object between this application pass and the update pass below.
+    /// so a destroy/reuse packet cannot move an old channel onto a replacement cart.  A cart
+    /// whose column unloads keeps its one channel; Java starts a second one beside it when the
+    /// cart is back in the world.  The snapshot is gathered before mutating owners because the
+    /// sound engine retains its own tickable object between this application pass and the update
+    /// pass below.
     fn tick_minecart_sounds(&mut self) {
         let snapshots = self
             .session
@@ -1001,7 +1003,7 @@ impl Client {
                 let state = session.state();
                 state
                     .entities
-                    .iter()
+                    .iter_all()
                     .filter(|(_, tracked)| tracked.kind.is_minecart())
                     .map(|(network_id, tracked)| MinecartSoundSnapshot {
                         network_id,
@@ -2756,6 +2758,50 @@ mod tests {
             sound.is_done_playing(),
             "despawn/death ends the moving source"
         );
+    }
+
+    /// `MovingSoundMinecart.update` ends the loop when its cart is dead, and a cart whose column
+    /// unloads is not: the same loop goes on.
+    #[test]
+    fn a_minecart_sound_outlives_the_column_of_its_cart() {
+        let Some((_dir, mut client)) = real_client() else {
+            return;
+        };
+        let (handle, _to_game, _to_net) = crate::net::channel::NetHandle::new_pair();
+        let mut session = Session::new(handle, crate::session::JoinSettings::default());
+        let column = mc_math::ChunkPos::new(0, 0);
+        let state = session.state_mut();
+        state.world.load_empty_chunk(column);
+        let cart = state.entities.spawn(
+            &mut state.world,
+            5,
+            TrackedKind::Type(mc_data::EntityType::MinecartRideable),
+            None,
+            [8 * 32, 64 * 32, 8 * 32],
+            0.0,
+            0.0,
+            DVec3::ZERO,
+            Metadata::new(),
+        );
+        client.session = Some(session);
+        let owner = MinecartSoundOwner::new(5, cart);
+        let channel = Arc::clone(&owner.state);
+        client.minecart_sounds.push(owner);
+        let the_same = |client: &Client| matches!(client.minecart_sounds.as_slice(), [owner] if Arc::ptr_eq(&owner.state, &channel));
+        client.tick_minecart_sounds();
+        assert!(the_same(&client));
+
+        let state = client.session.as_mut().expect("session").state_mut();
+        state.world.unload_chunk(column);
+        state.entities.unload_in_chunk(column);
+        assert_eq!(state.entities.reentry_count(), 1);
+        client.tick_minecart_sounds();
+        assert!(the_same(&client));
+
+        let state = client.session.as_mut().expect("session").state_mut();
+        assert!(state.entities.despawn(&mut state.world, 5));
+        client.tick_minecart_sounds();
+        assert!(client.minecart_sounds.is_empty());
     }
 
     #[test]

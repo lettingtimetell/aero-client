@@ -12,6 +12,7 @@ use chrono::FixedOffset;
 
 use mc_ui::font::{FontData, FontRenderer};
 use mc_ui::screens::modmenu::glass::GlassFrame;
+use mc_ui::screens::modmenu::paint::Rect;
 use mc_ui::screens::modmenu::text::MenuText;
 use mc_ui::screens::replay::browser::{Tab, ARM_MS, TOOLBAR_H};
 use mc_ui::screens::replay::export::ExportState;
@@ -627,6 +628,25 @@ fn the_controls_fade_while_playing_idle_and_h_hides_them() {
     );
 }
 
+/// "Done" in the game's options, opened over a paused replay, closes them as the mouse goes down.
+/// The release reaches the viewer: it must not start the replay.
+#[test]
+fn half_a_click_on_the_picture_does_nothing() {
+    let mut env = Env::new();
+    let mut overlay = viewer(&mut env);
+    let picture = (960.0, 300.0);
+    overlay.mouse_released(picture.0, picture.1, 0, env.at(700));
+    assert!(overlay.drain_events().next().is_none());
+    press_viewer(&mut overlay, picture, env.at(800));
+    assert_eq!(
+        overlay.drain_events().collect::<Vec<_>>(),
+        vec![ViewerEvent::Play],
+        "a whole one does"
+    );
+    overlay.mouse_released(picture.0, picture.1, 0, env.at(900));
+    assert!(overlay.drain_events().next().is_none(), "but once");
+}
+
 #[test]
 fn speed_camera_and_render_settings_buttons_send_their_events() {
     let mut env = Env::new();
@@ -887,6 +907,81 @@ fn an_export_window_says_when_exporting_cannot_work_here() {
             .and_then(|dialog| dialog.unavailable()),
         None
     );
+}
+
+/// With a ray-traced shader pack on, the export window asks how clean the light shall be ("Clean"
+/// unless the player chose otherwise), and still shows all of itself in a small game window.
+/// Without such a pack it is as it was.
+#[test]
+fn the_export_window_asks_for_the_light_only_with_a_ray_traced_pack() {
+    for size in [(854.0, 480.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+        let mut env = Env::new();
+        let mut dialog = ExportDialog::new(
+            ExportSettings::default(),
+            None,
+            10_000_000,
+            (1600, 900),
+            true,
+            false,
+            env.at(0),
+        );
+        let build = |dialog: &mut ExportDialog, env: &mut Env, ms: u64| {
+            let (mut list, mut glass) = (DrawList::new(), GlassFrame::default());
+            let mut env = env.env(ms);
+            env.screen = size;
+            dialog.build(&mut env, &mut list, &mut glass);
+            let [x, y, w, h] = glass.rects[0].rect;
+            Rect::new(x, y, w, h)
+        };
+        let before = build(&mut dialog, &mut env, 600);
+        assert_eq!(dialog.ray_tracing_button_rect(0), None, "{size:?}");
+
+        dialog.set_ray_traced(true);
+        let form = build(&mut dialog, &mut env, 650);
+        assert!(
+            form.h > before.h && form.h < before.h + 20.0,
+            "{size:?}: {form:?}"
+        );
+        assert!(
+            form.y >= 0.0 && form.bottom() <= size.1,
+            "{size:?}: {form:?}"
+        );
+        let name = dialog.name_field_rect().expect("the name box");
+        let clean = dialog.request().ray_samples;
+        let mut samples = Vec::new();
+        for choice in 0..3 {
+            let rect = dialog.ray_tracing_button_rect(choice).expect("a button");
+            assert!(
+                rect.x > form.x && rect.right() < form.right(),
+                "{size:?}: {rect:?}"
+            );
+            assert!(rect.bottom() < name.y, "{size:?}: {rect:?}");
+            let (x, y) = rect.center();
+            dialog.pointer_moved(x, y);
+            dialog.mouse_pressed(x, y, 0);
+            dialog.mouse_released(x, y, 0, env.at(700));
+            samples.push(dialog.request().ray_samples);
+        }
+        assert_eq!(dialog.ray_tracing_button_rect(3), None);
+        assert_eq!(
+            (samples[0], samples[1]),
+            (0, clean),
+            "{size:?}: as the game, clean"
+        );
+        assert!(clean > 0 && samples[2] > clean, "{size:?}: {samples:?}");
+        // The rest of the form is still there, inside it.
+        let fps = dialog.fps_field_rect().expect("the fps box");
+        assert!(fps.y > form.y && name.bottom() < form.bottom(), "{size:?}");
+    }
+
+    // The viewer tells every export window it opens.
+    let mut env = Env::new();
+    let mut overlay = viewer(&mut env);
+    overlay.set_ray_traced(true);
+    overlay.key(key::E, None, NONE, env.at(700));
+    let _ = frame(&mut overlay, &mut env, 1000);
+    let dialog = overlay.export_dialog().expect("the export window");
+    assert!(dialog.ray_tracing_button_rect(1).is_some());
 }
 
 #[test]

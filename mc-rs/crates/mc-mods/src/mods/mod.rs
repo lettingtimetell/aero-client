@@ -62,6 +62,8 @@ pub mod waypoints;
 pub mod zoom;
 // One file per mods.
 pub mod action_bar;
+// Voice chat on servers that have it.
+pub mod aero_voice;
 pub mod ambient_occlusion;
 pub mod anisotropic_filtering;
 pub mod anti_aliasing;
@@ -86,6 +88,8 @@ pub mod replay;
 pub mod shaders_classic;
 pub mod shaders_dreamy;
 pub mod shaders_underwater;
+// The Ray Traced shader pack.
+pub mod shaders_raytraced;
 // The pause menu's Disconnect asks first.
 pub mod smart_disconnect;
 // A low frame cap while the game window is in the background.

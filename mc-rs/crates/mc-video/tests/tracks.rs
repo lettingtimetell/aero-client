@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mc_video::{
-    probe, AacBitrate, AudioConfig, AudioSource, EncoderConfig, EncoderThread, FrameRate,
-    VideoCodec,
+    probe, AacBitrate, AudioConfig, AudioSource, EncodeSummary, EncoderConfig, EncoderThread,
+    FrameRate, VideoCodec, VideoError,
 };
 
 fn out_dir() -> PathBuf {
@@ -43,6 +43,7 @@ fn tools_ready() -> bool {
 
 /// A different tone on every track: the mix 440 Hz, extra track `n` 660 Hz and 990 Hz...
 struct Tones {
+    freqs: Vec<f64>,
     rate: u32,
     /// The first sample frame of the last `fill`, and its length.
     start: u64,
@@ -64,7 +65,7 @@ impl AudioSource for Tones {
     fn fill(&mut self, out: &mut [i16]) {
         self.start += self.len;
         self.len = (out.len() / 2) as u64;
-        tone(out, self.start, self.rate, FREQS[0]);
+        tone(out, self.start, self.rate, self.freqs[0]);
     }
 
     fn fill_track(&mut self, track: usize, out: &mut [i16]) {
@@ -73,7 +74,7 @@ impl AudioSource for Tones {
             self.len,
             "the same stretch as the mix"
         );
-        tone(out, self.start, self.rate, FREQS[track + 1]);
+        tone(out, self.start, self.rate, self.freqs[track + 1]);
     }
 }
 
@@ -122,35 +123,161 @@ fn decode_track(path: &Path, track: usize) -> Vec<i16> {
         .collect()
 }
 
+/// A video of `frames` frames at 30 fps with a track per name after the mixed one, each with its
+/// own tone of `freqs` (the mix's first).
+fn video_with_tracks(
+    path: &Path,
+    names: &[String],
+    freqs: &[f64],
+    frames: u64,
+) -> Result<EncodeSummary, VideoError> {
+    let _ = std::fs::remove_file(path);
+    let (w, h) = (320, 180);
+    let mut config = EncoderConfig::new(path, w, h, FrameRate::whole(30), VideoCodec::H264);
+    config.audio = Some(AudioConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        bitrate: AacBitrate::Kbps128,
+    });
+    config.audio_tracks = names.to_vec();
+    let source = Tones {
+        freqs: freqs.to_vec(),
+        rate: 48_000,
+        start: 0,
+        len: 0,
+    };
+    let mut encoder = EncoderThread::spawn(config, Some(Box::new(source)), 8)?;
+    for index in 0..frames {
+        let mut buffer = encoder.buffer();
+        let (luma, chroma) = buffer.split_at_mut((w * h) as usize);
+        luma.fill((16 + index * 3) as u8);
+        chroma.fill(128);
+        encoder.submit(buffer)?;
+    }
+    encoder.finish()
+}
+
+/// What ffprobe says about the file's streams.
+fn streams_of(path: &Path) -> Vec<serde_json::Value> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(path)
+        .output()
+        .expect("ffprobe");
+    let probe: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    probe["streams"].as_array().expect("streams").clone()
+}
+
+/// The names of `count` people, some with letters of two bytes, all longer than 12.
+fn people(count: usize) -> Vec<String> {
+    (1..=count)
+        .map(|n| match n % 3 {
+            0 => format!("J\u{f6}rg from the hills {n}"),
+            _ => format!("Player number {n}"),
+        })
+        .collect()
+}
+
+/// The mix's tone and `count` more, 100 Hz apart.
+fn tones(count: usize) -> Vec<f64> {
+    (0..=count).map(|n| 400.0 + 100.0 * n as f64).collect()
+}
+
+#[test]
+fn every_person_gets_a_track_with_their_whole_name() {
+    if !tools_ready() {
+        return;
+    }
+    for count in [1, 5, 20] {
+        let path = out_dir().join(format!("voice_tracks_{count}.mp4"));
+        let (names, freqs) = (people(count), tones(count));
+        video_with_tracks(&path, &names, &freqs, 30).expect("a video");
+        let file = std::fs::read(&path).expect("the video");
+        let streams = streams_of(&path);
+        let audio: Vec<_> = streams
+            .iter()
+            .filter(|stream| stream["codec_type"] == "audio")
+            .collect();
+        assert_eq!(audio.len(), count + 2, "the mix, everybody, the mix again");
+        let mix = "Mix".to_owned();
+        let expected = std::iter::once(&mix).chain(&names).chain(Some(&mix));
+        for (n, (stream, name)) in audio.iter().zip(expected).enumerate() {
+            let tags = &stream["tags"];
+            assert_eq!(tags["handler_name"], name.as_str(), "track {n}: {tags}");
+            // The title is looked up in the file itself: ffprobe 8 says nothing about it.
+            let size = 8 + u32::try_from(name.len()).expect("a short name");
+            let mut title = size.to_be_bytes().to_vec();
+            title.extend_from_slice(b"name");
+            title.extend_from_slice(name.as_bytes());
+            assert!(
+                file.windows(title.len()).any(|bytes| bytes == title),
+                "track {n} has no title"
+            );
+            let default = &stream["disposition"]["default"];
+            assert_eq!(default.as_i64(), Some(i64::from(n == 0)), "track {n}");
+            let samples = decode_track(&path, n);
+            let body = &samples[4_800..samples.len() - 4_800];
+            let own = share(body, 48_000.0, freqs[n % (count + 1)]);
+            for (other, freq) in freqs.iter().enumerate() {
+                if other != n % (count + 1) {
+                    let leak = share(body, 48_000.0, *freq);
+                    assert!(own > 50.0 * leak, "track {n}: {own}, {other}'s {leak}");
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(windows_default_selection(&path).len(), count + 3);
+            let (tracks, selected) = media_player_selection(&path);
+            assert_eq!(tracks as usize, count + 2);
+            assert_eq!(selected as usize, count + 1, "the mix's copy");
+        }
+    }
+}
+
+/// How many tracks this PC's writer takes, and how large and how slow they are.
+#[test]
+#[ignore = "a measurement"]
+fn how_many_tracks_there_can_be() {
+    for count in [0, 1, 5, 10, 16, 20, 24, 28, 30, 32, 48, 61, 62, 100, 200] {
+        let path = out_dir().join(format!("many_tracks_{count}.mp4"));
+        let (names, freqs) = (people(count), tones(count));
+        let began = std::time::Instant::now();
+        let made = video_with_tracks(&path, &names, &freqs, 300);
+        let took = began.elapsed().as_secs_f64();
+        match made {
+            Ok(summary) => {
+                let audio = streams_of(&path)
+                    .iter()
+                    .filter(|stream| stream["codec_type"] == "audio")
+                    .count();
+                #[cfg(windows)]
+                let windows = (
+                    windows_default_selection(&path).len(),
+                    media_player_selection(&path),
+                );
+                #[cfg(not(windows))]
+                let windows = "not asked";
+                eprintln!(
+                    "{count} names: {audio} audio tracks, {} bytes, {took:.2} s; Windows sees \
+                     {windows:?}",
+                    summary.bytes
+                );
+            }
+            Err(error) => eprintln!("{count} names: {error} after {took:.2} s"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[test]
 fn separate_tracks_follow_a_normal_mixed_track_that_players_pick() {
     if !tools_ready() {
         return;
     }
     let path = out_dir().join("re_tracks_h264.mp4");
-    let _ = std::fs::remove_file(&path);
-    let (w, h) = (320, 180);
-    let mut config = EncoderConfig::new(&path, w, h, FrameRate::whole(30), VideoCodec::H264);
-    config.audio = Some(AudioConfig {
-        sample_rate: 48_000,
-        channels: 2,
-        bitrate: AacBitrate::Kbps128,
-    });
-    config.audio_tracks = vec!["Game sound".to_owned(), "Microphone".to_owned()];
-    let source = Tones {
-        rate: 48_000,
-        start: 0,
-        len: 0,
-    };
-    let mut encoder = EncoderThread::spawn(config, Some(Box::new(source)), 8).expect("encoder");
-    for index in 0..60_u64 {
-        let mut buffer = encoder.buffer();
-        let (luma, chroma) = buffer.split_at_mut((w * h) as usize);
-        luma.fill(16 + (index * 3) as u8);
-        chroma.fill(128);
-        encoder.submit(buffer).expect("submit");
-    }
-    let summary = encoder.finish().expect("finish");
+    let names = vec!["Game sound".to_owned(), "Microphone".to_owned()];
+    let summary = video_with_tracks(&path, &names, &FREQS, 60).expect("a video");
     assert_eq!(summary.audio_frames, 96_000, "2 s of the mixed track");
 
     // ffprobe: one video and three audio streams, only the first audio one the default, named.

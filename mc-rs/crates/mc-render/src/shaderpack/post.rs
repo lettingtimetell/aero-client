@@ -26,6 +26,20 @@ pub const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The most bloom levels (half resolution down to 1/64).
 pub const MAX_BLOOM_LEVELS: usize = 6;
 
+/// The ray traced pack's bloom threshold by day. At night a low one gives every light its halo;
+/// in daylight the same one would lay a veil over each sunlit wall, so only what outshines them
+/// glows: the sun on water, lamps in the shade, snow in full sun.
+const DAY_BLOOM_THRESHOLD: f32 = 0.92;
+
+/// The bloom this frame: the ray traced pack's glows less by day (`day`: 0 night, 1 day).
+fn frame_bloom(bloom: Option<BloomSettings>, ray_traced: bool, day: f32) -> Option<BloomSettings> {
+    let day = if ray_traced { day.clamp(0.0, 1.0) } else { 0.0 };
+    bloom.map(|b| BloomSettings {
+        threshold: b.threshold + (DAY_BLOOM_THRESHOLD - b.threshold).max(0.0) * day,
+        ..b
+    })
+}
+
 /// `final.wgsl`'s `FinalParams`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -436,7 +450,9 @@ impl RenderPhase for FinalPhase {
                 composite,
             });
         }
-        let params = FinalParams::new(config.bloom, config.tonemap, levels.max(1));
+        let ray_traced = self.core.running_ray_tracing().is_some();
+        let bloom = frame_bloom(config.bloom, ray_traced, self.core.frame().day);
+        let params = FinalParams::new(bloom, config.tonemap, levels.max(1));
         if self.uploaded != Some(params) {
             gpu.write_buffer_staged(&pipelines.params, 0, bytemuck::bytes_of(&params));
             self.uploaded = Some(params);
@@ -547,6 +563,29 @@ mod tests {
         assert_eq!(bloom_levels(0.5), 5);
         assert_eq!(bloom_levels(1.0), 6);
         assert_eq!(bloom_levels(f32::NAN.max(0.0)), 3);
+    }
+
+    #[test]
+    fn only_the_ray_traced_pack_glows_less_by_day() {
+        let bloom = Some(BloomSettings {
+            threshold: 0.5,
+            ..BloomSettings::default()
+        });
+        assert_eq!(
+            frame_bloom(bloom, false, 1.0),
+            bloom,
+            "the other packs stay as they are"
+        );
+        assert_eq!(
+            frame_bloom(bloom, true, 0.0),
+            bloom,
+            "nights stay as they are"
+        );
+        let noon = frame_bloom(bloom, true, 1.0).expect("on");
+        assert!((noon.threshold - DAY_BLOOM_THRESHOLD).abs() < 1e-6);
+        let dusk = frame_bloom(bloom, true, 0.5).expect("on");
+        assert!(dusk.threshold > 0.5 && dusk.threshold < noon.threshold);
+        assert_eq!(frame_bloom(None, true, 1.0), None);
     }
 
     #[test]

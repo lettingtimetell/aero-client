@@ -101,6 +101,8 @@ pub(super) struct Area {
     pub(super) s: f32,
     /// Input is live (not closing, not in the HUD editor).
     pub(super) interactive: bool,
+    /// The window it belongs to.
+    pub(super) pane: Pane,
 }
 
 impl Area {
@@ -253,6 +255,7 @@ impl ModMenuScreen {
         self.search_found = 0;
         self.best = None;
         self.no_world = env.game.no_world;
+        self.voice_frame(env.game.voice);
         let now = env.now;
         let dt = self.last_frame.map_or(0.0, |last| {
             now.saturating_duration_since(last).as_secs_f32()
@@ -367,6 +370,7 @@ impl ModMenuScreen {
             painter.alpha = dim_progress * menu_visible;
             self.draw_taskbar(&mut painter, env, &mut glass, taskbar_y, s);
             if self.mode == Mode::Menu && closing.is_none() {
+                self.draw_voice_question(&mut painter, env, s);
                 self.draw_tooltip(&mut painter, env, s);
             }
         }
@@ -416,6 +420,7 @@ impl ModMenuScreen {
             clip,
             s,
             interactive,
+            pane,
         }
     }
 

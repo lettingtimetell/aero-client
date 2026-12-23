@@ -47,14 +47,16 @@ impl EntityTracker {
         }
     }
 
-    /// Step every fast entity one sub-tick, between world ticks.
+    /// Step every fast entity one sub-tick, between world ticks. One that the next world tick does
+    /// not update either ([`TrackedEntity::ticks`]) waits with it.
     pub(crate) fn tick_fast_entities(&mut self, world: &mut World) {
         for id in &self.fast_entities {
             let Some(tracked) = self.by_network_id.get_mut(id) else {
                 continue;
             };
-            if tracked.tps_fast {
+            if tracked.tps_fast && tracked.ticks() {
                 step(world, tracked);
+                tracked.file(world, current_position(world, tracked));
             }
         }
     }

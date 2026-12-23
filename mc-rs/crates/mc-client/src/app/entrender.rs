@@ -356,10 +356,11 @@ fn entity_list_section(position: DVec3) -> mc_math::ChunkSectionPos {
 /// Whether this frame's culling walk reached the section listing this entity.
 ///
 /// java: `RenderGlobal.renderEntities` iterates `renderInfos` and each section's entity list, so an
-/// entity in a section the walk did not reach is never considered at all. The list follows the
-/// tick position, not the interpolated one. The local vehicle stays exempt: it sits around the
-/// camera, and drawing it from a section the walk missed costs one entity. A 1.7.10 connection's
-/// entities are not listed by section at all ([`drawn_from_any_section`]).
+/// entity in a section the walk did not reach is never considered at all, nor is one in a column
+/// the server has not sent ([`can_be_drawn`]). The list follows the tick position, not the
+/// interpolated one. The local vehicle stays exempt from the walk: it sits around the camera, and
+/// drawing it from a section the walk missed costs one entity. A 1.7.10 connection's entities are
+/// not listed by section at all ([`drawn_from_any_section`]).
 #[must_use]
 pub(crate) fn entity_section_reached(
     render: &RenderStack,
@@ -367,12 +368,19 @@ pub(crate) fn entity_section_reached(
     tracked: &TrackedEntity,
     is_local_vehicle: bool,
 ) -> bool {
-    is_local_vehicle
-        || drawn_from_any_section(tracked)
-        || render
-            .terrain
-            .borrow()
-            .section_reached_by_walk(entity_list_section(tracked.render_position(world, 1.0)))
+    can_be_drawn(tracked)
+        && (is_local_vehicle
+            || drawn_from_any_section(tracked)
+            || render
+                .terrain
+                .borrow()
+                .section_reached_by_walk(entity_list_section(tracked.render_position(world, 1.0))))
+}
+
+/// Whether `tracked` can be drawn at all: 1.8.9 draws what the loaded columns' lists hold.
+#[must_use]
+pub(crate) fn can_be_drawn(tracked: &TrackedEntity) -> bool {
+    tracked.in_column || drawn_from_any_section(tracked)
 }
 
 /// Whether `tracked` is drawn whatever section it stands in. java17: `RenderGlobal.renderEntities`
@@ -628,7 +636,7 @@ pub(crate) fn should_render_tracked_with_leash(
         return frustum.contains_box(bounds.min, bounds.max)
             || guardian_beam_in_frustum(frustum, state, tracked, local_holder);
     }
-    let Some(holder) = state.entities.get_loaded(holder_id) else {
+    let Some(holder) = state.entities.get(holder_id) else {
         return guardian_beam_in_frustum(frustum, state, tracked, local_holder);
     };
     if tracked.leash_holder_entity() != Some(holder.entity) {
@@ -1126,7 +1134,7 @@ pub(crate) fn upload_objects_unfinalized(
                 if owner_id == state.local.entity_id {
                     local_fishing_angler
                 } else {
-                    let owner = state.entities.get_loaded(owner_id)?;
+                    let owner = state.entities.get(owner_id)?;
                     (tracked.fishing_owner_entity() == Some(owner.entity)
                         && owner.kind == TrackedKind::Player)
                         .then(|| fishing_line_angler_for_remote(&state.world, owner, partial_ticks))
@@ -3602,6 +3610,38 @@ mod entity_list_section_tests {
         );
         assert_eq!(entity_pass_gate(false, false, true), Skip);
         assert_eq!(entity_pass_gate(false, false, false), Skip);
+    }
+
+    /// java18 draws what the sections' entity lists hold, and a column nobody sent has none; java17
+    /// walks the world's list, so there a missing column hides nobody.
+    #[test]
+    fn a_missing_column_hides_its_entities_except_in_1_7_10() {
+        for v5 in [false, true] {
+            let mut world = World::new();
+            let mut tracker = crate::sync::EntityTracker::new();
+            tracker.spawn_packet(
+                &mut world,
+                1,
+                TrackedKind::Player,
+                None,
+                [8 * 32, 64 * 32, 8 * 32],
+                0.0,
+                0.0,
+                DVec3::ZERO,
+                mc_world::Metadata::new(),
+            );
+            if v5 {
+                assert!(tracker.init_v5(&world, 1, None));
+            }
+            let drawn = |tracker: &crate::sync::EntityTracker| {
+                can_be_drawn(tracker.get(1).expect("in the world at once"))
+            };
+            tracker.tick_interpolation(&mut world);
+            assert_eq!(drawn(&tracker), v5);
+            world.load_empty_chunk(mc_math::ChunkPos::new(0, 0));
+            tracker.tick_interpolation(&mut world);
+            assert!(drawn(&tracker), "1.7.10: {v5}");
+        }
     }
 
     #[test]

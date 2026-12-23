@@ -134,25 +134,42 @@ pub(crate) fn release_when_idle<T>(
 }
 
 /// `MC_W21_MR_GPU_BLOCKS`: how big the blocks are that the GPU memory allocator reserves and
-/// sub-allocates resources from. Unset, `perf` or `0`: wgpu's `MemoryHints::Performance`, as
-/// before (device blocks of 128-256 MiB, host-visible blocks of 64-128 MiB). `usage`:
-/// `MemoryHints::MemoryUsage` (8-64 MiB and 4-32 MiB). `<min>-<max>` (MiB, e.g. `16-64`):
-/// `MemoryHints::Manual` with those device block sizes (host blocks half as big). Read once,
-/// when the device is created.
+/// sub-allocates resources from. Unset: [`GPU_BLOCK_BYTES`]. `perf` or `0`: wgpu's
+/// `MemoryHints::Performance` (device blocks of 128-256 MiB, host-visible blocks of 64-128 MiB).
+/// `usage`: `MemoryHints::MemoryUsage` (8-64 MiB and 4-32 MiB). `<min>-<max>` (MiB, e.g.
+/// `16-64`): `MemoryHints::Manual` with those device block sizes (host blocks half as big). Read
+/// once, when the device is created.
 ///
 /// Every reserved block counts against the process's commit charge as well as the GPU's memory.
 /// `usage` starts far lower (the SkyWars bench reserved ~210 MiB instead of 448 MiB) but frees
 /// and re-makes small blocks on every server switch, and the driver kept that commit: over a
-/// few reconnects it climbed back to about the `perf` level (the reconnect harness), so
-/// `perf` stays the default. Most of the in-game difference came from the terrain arena's first
-/// page forcing a second 256 MiB block, which [`SMALL_FIRST_PAGE_ENV`] removes with big blocks.
+/// few reconnects it climbed back to about the `perf` level. Most of the in-game difference to it
+/// came from the terrain arena's first page forcing a second 256 MiB block, which
+/// [`SMALL_FIRST_PAGE_ENV`] removes.
 pub const GPU_BLOCKS_ENV: &str = "MC_W21_MR_GPU_BLOCKS";
+
+/// The block size unless [`GPU_BLOCKS_ENV`] says otherwise: 128 MiB, and half of that for memory
+/// the CPU writes.
+///
+/// What is larger than a block gets one of its own, exactly as large, and that goes back to the
+/// system with it. A page of the terrain's vertex arena is that: 128 MiB, and wgpu makes every
+/// vertex buffer a few bytes larger than asked for. In the 256 MiB blocks of wgpu's `Performance`
+/// a page left half a block that no other page fits in, so a large world took twice its
+/// terrain from the system, and one small buffer in such a half kept the whole block after the
+/// world was left. Measured at render distance 20 on a chip that shares the PC's memory: the game
+/// takes 1644 MiB instead of 2409 in the world, and about 1100 instead of 1900 after it. Of a
+/// graphics card's own memory at view distance 10: 483 MiB instead of 739 in the world, 227 instead
+/// of 483 after it. Ten worlds in a row leave no more behind than one
+/// (`what_ten_worlds_leave_behind` in `terrain/phase.rs`).
+pub const GPU_BLOCK_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The allocator hints for a new device (see [`GPU_BLOCKS_ENV`]).
 #[must_use]
 pub fn memory_hints() -> wgpu::MemoryHints {
     let value = std::env::var(GPU_BLOCKS_ENV).unwrap_or_default();
-    parse_memory_hints(value.trim()).unwrap_or(wgpu::MemoryHints::Performance)
+    parse_memory_hints(value.trim()).unwrap_or(wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: GPU_BLOCK_BYTES..GPU_BLOCK_BYTES,
+    })
 }
 
 /// [`GPU_BLOCKS_ENV`]'s value, or `None` for an empty or unreadable one (the default).
@@ -262,18 +279,50 @@ fn report(device: &wgpu::Device, elapsed: Duration) -> String {
             largest.map_or("", |allocation| allocation.name.as_str())
         );
     }
+    for (label, (bytes, count)) in by_label(&gpu) {
+        let _ = writeln!(out, "  {bytes:>12} {count:>6}  {label}");
+    }
+    out
+}
+
+/// The allocations of a report by resource label: bytes and count, largest first.
+fn by_label(report: &wgpu::AllocatorReport) -> Vec<(&str, (u64, u32))> {
     let mut by_label: HashMap<&str, (u64, u32)> = HashMap::new();
-    for allocation in &gpu.allocations {
+    for allocation in &report.allocations {
         let entry = by_label.entry(allocation.name.as_str()).or_default();
         entry.0 += allocation.size;
         entry.1 += 1;
     }
     let mut rows: Vec<(&str, (u64, u32))> = by_label.into_iter().collect();
     rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
-    for (label, (bytes, count)) in rows {
-        let _ = writeln!(out, "  {bytes:>12} {count:>6}  {label}");
-    }
-    out
+    rows
+}
+
+/// What a graphics device's allocator holds, for the log of the memory limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphicsUse {
+    /// Bytes in use by resources.
+    pub allocated: u64,
+    /// Bytes taken from the system for them.
+    pub reserved: u64,
+    /// Label, bytes and number of resources, largest first.
+    pub labels: Vec<(String, u64, u32)>,
+}
+
+/// What `device`'s allocator holds now, by resource label; `None` where wgpu cannot say it. Any
+/// thread may ask; the allocator waits while the list is copied (well under a millisecond in a
+/// healthy game), so this is for the rare moment that needs it and never for every frame.
+#[must_use]
+pub fn graphics_use(device: &wgpu::Device) -> Option<GraphicsUse> {
+    let report = device.generate_allocator_report()?;
+    Some(GraphicsUse {
+        allocated: report.total_allocated_bytes,
+        reserved: report.total_reserved_bytes,
+        labels: by_label(&report)
+            .into_iter()
+            .map(|(label, (bytes, count))| (label.to_owned(), bytes, count))
+            .collect(),
+    })
 }
 
 /// The process's working set and private commit, in bytes.

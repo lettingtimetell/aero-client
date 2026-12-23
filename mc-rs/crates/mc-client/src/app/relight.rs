@@ -162,8 +162,7 @@ impl Client {
         player_positions.extend(
             state
                 .entities
-                .iter()
-                .filter(|(_, tracked)| tracked.kind == crate::sync::entities::TrackedKind::Player)
+                .players()
                 .map(|(_, tracked)| tracked.render_position(&state.world, 1.0)),
         );
         // `activeChunkSet` is the union of the `(2r+1)²` squares around these centres; the world

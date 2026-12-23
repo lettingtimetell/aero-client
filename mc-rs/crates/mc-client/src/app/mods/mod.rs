@@ -76,6 +76,12 @@ pub(crate) mod x11_clouds;
 pub(crate) mod x13_markers;
 // ---- One file per lane --------------
 pub(crate) mod tw_shaders;
+// The Ray Traced shader pack's normal and specular maps.
+mod rt_materials;
+// The Ray Traced shader pack after a lost graphics device.
+mod rt_loss;
+// The memory limit: a watch that keeps a memory leak from filling up the PC.
+pub(crate) mod memory_limit;
 pub(crate) mod tw_dreamy;
 pub(crate) mod tw_underwater;
 pub(crate) mod tw_replay_rec;
@@ -93,6 +99,8 @@ pub(crate) mod nw_rfx;
 pub(crate) mod nw_dynamic_fov;
 // The replay viewer's sound channels (recorded voices, volumes, mutes).
 pub(crate) mod nw_replay_voice;
+// The voice chat in a replay: every voice on its own.
+pub(crate) mod replay_voices;
 // HUD/text FPS candidates.
 pub(crate) mod nw_f3;
 // Entity submission CPU candidates.
@@ -142,6 +150,8 @@ pub(crate) mod hitfix;
 pub(crate) mod saturation;
 // Toggle Chat: a key that hides or shows the chat over the game.
 pub(crate) mod toggle_chat;
+// Voice Chat on servers that have it.
+pub(crate) mod aero_voice;
 
 /// A change is written once settings have been still for this long...
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -747,6 +757,8 @@ impl Client {
         self.bw.publish(data, self.session.as_ref());
         // Pot Counter: the healing potions carried, counted again after an inventory change.
         self.pot_counter_fill();
+        // Voice Chat: the player's microphone and who talks (a `bool` while the mod is off).
+        self.voice_fill_hud();
     }
 }
 
@@ -978,6 +990,7 @@ impl Client {
         // The lanes' dynamic rows for the expanded mod: built only while it is on screen.
         self.mods.menu_expanded = expanded;
         self.fill_menu_rows();
+        self.voice_menu_frame();
         let gui_scale = self.mods.menu_gui.1;
         // Wrapped before the f32 conversion, like the title screen's clock: it
         // used to lose precision with uptime (8 ms steps after a day, whole seconds after 194).
@@ -1010,6 +1023,10 @@ impl Client {
                 game_dir: self.mods.path.parent(),
                 // Notes on the switches the window system makes pointless (Wayland).
                 window_system: self.mods.window_system,
+                // Whether the device can run the ray traced shader pack.
+                ray_tracing: self.tw_shaders.known_ray_tracing(),
+                // The Voice screen, and the question before the first voice.
+                voice: Some(self.voice.menu_view()),
             },
         };
         Some(screen.build(&mut env, list))
@@ -1022,6 +1039,7 @@ impl Client {
         if !self.mods.menu_live {
             return;
         }
+        self.tw_shaders.ray_tracing(gpu);
         let Some(phase) = self.mods.menu_phase.clone() else {
             // No world renderer (yet): nothing to draw, and nothing left to animate once closed.
             if !matches!(self.ui, Ui::ModMenu(_)) {

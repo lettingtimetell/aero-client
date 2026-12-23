@@ -241,6 +241,14 @@ pub trait ShellApp {
     /// when it opens several at once and wgpu chooses ([`Gpu::for_window_choosing`]). For a
     /// record that names the API a crash inside a graphics driver happened in.
     fn graphics_api_opening(&mut self, _backend: Option<wgpu::Backend>) {}
+    /// Whether this start asks the graphics card for hardware ray tracing, where it has it
+    /// ([`crate::ray_tracing`]). Read once, before the GPU context is made: a device cannot gain
+    /// it later.
+    ///
+    /// Defaults to no, which makes the same device as if ray tracing did not exist.
+    fn wants_ray_tracing(&self) -> bool {
+        false
+    }
     /// Called once, after the GPU context exists and before the first frame. Register phases here.
     fn init(&mut self, _gpu: &Gpu, _phases: &mut PhaseList) {}
     /// Apply main-thread work that became ready since the previous frame, before any game tick.
@@ -974,12 +982,14 @@ impl<A: ShellApp> Runner<'_, A> {
                 .wants_present()
                 .unwrap_or_else(|| PresentRequest::from_settings(&self.settings)),
         );
+        let ray_tracing = self.app.wants_ray_tracing();
         let mut gpu = Gpu::for_window_choosing(
             Arc::clone(&window),
             self.settings.gpu_options(),
             self.settings.present_mode,
             self.settings.graphics_api,
             borderless_without_vsync,
+            ray_tracing,
             &mut |backend| self.app.graphics_api_opening(backend),
         )?;
         // `frameLatency` is not a `for_window_with` argument (that signature is shared with

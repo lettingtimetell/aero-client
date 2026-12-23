@@ -484,8 +484,8 @@ mod tests {
             reduced_debug_info: false,
         }));
         client.poll();
-        // An empty loaded column (after JoinGame's fresh world), so the spawned remote player is
-        // resident: the tracker parks entities in unloaded columns, as `ChunkProviderClient` does.
+        // An empty loaded column (after JoinGame's fresh world): a remote player in a missing one is
+        // not drawn.
         client
             .session
             .as_mut()

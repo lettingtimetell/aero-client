@@ -6,7 +6,9 @@
 //! (the selection or the whole replay), **Resolution**, **Frame rate** (common rates up to 2000
 //! as buttons, and a box that takes any number), **Quality**, **Max file size** (common upload
 //! limits called out), **Format** (H.264 or H.265), **Motion blur** (frames blended into each
-//! one), **Sound** (game sound, microphone) and the **File name**. A line at the bottom adds it
+//! one), **Ray tracing** (how much light each frame gathers; only while a ray-traced shader pack
+//! is on), **Sound** (game sound, microphone, desktop audio, voice chat), **Separate sound** (each of
+//! them and each person on their own) and the **File name**. A line at the bottom adds it
 //! up ("12.7 s · 762 frames · about 18 MB"). The defaults come from the `replay` mod's export
 //! settings (or its clip settings for a one-click clip export).
 
@@ -25,6 +27,8 @@ use crate::screens::modmenu::text::{TextStyle, Weight};
 use crate::widget::keys::Modifiers;
 use crate::widget::DrawList;
 
+mod separate;
+
 const WINDOW_W: f32 = 700.0;
 const RADIUS: f32 = 25.0;
 const TITLE_H: f32 = 78.0;
@@ -32,7 +36,16 @@ const FOOTER_H: f32 = 68.0;
 const LABEL_W: f32 = 168.0;
 const PAD: f32 = 26.0;
 const ROW: f32 = 50.0;
+/// The rows' height with one more of them and its line of text: the window grows by no more than a
+/// third of a row, so it fits a small game window as before.
+const ROW_OF_NINE: f32 = 44.0;
 const HINT: f32 = 17.0;
+/// What each of [`options::EXPORT_RAY_TRACING_CHOICES`] looks like and costs.
+pub const RAY_TRACING_HINTS: [&str; 3] = [
+    "As in the game, with a little grain when things move.",
+    "Clean light. Takes several times as long as Fast.",
+    "For slow and dark scenes. Can take fifty times as long as Fast.",
+];
 const CONTROL_H: f32 = 34.0;
 const PANEL_W: f32 = 640.0;
 const PANEL_H: f32 = 176.0;
@@ -76,6 +89,8 @@ pub struct ExportSettings {
     pub h265: bool,
     /// An index into [`options::EXPORT_MOTION_BLUR_CHOICES`] (0 is off).
     pub motion_blur: usize,
+    /// An index into [`options::EXPORT_RAY_TRACING_CHOICES`] (only counts with a ray-traced pack).
+    pub ray_tracing: usize,
     /// Include the game's sound.
     pub game_audio: bool,
     /// Include the microphone.
@@ -84,6 +99,12 @@ pub struct ExportSettings {
     pub desktop: bool,
     /// One more audio track per sound after the mixed one, for video editors.
     pub separate_tracks: bool,
+    /// Include the voice chat.
+    pub voices: bool,
+    /// A sound file per sound and person beside the video.
+    pub separate_files: bool,
+    /// People have only their voice in tracks and files of their own, not as it is heard.
+    pub plain_voices: bool,
     /// The file name without `.mp4`.
     pub file_name: String,
 }
@@ -98,10 +119,14 @@ impl Default for ExportSettings {
             max_size: 0,
             h265: false,
             motion_blur: 0,
+            ray_tracing: 1,
             game_audio: true,
             mic: true,
             desktop: true,
             separate_tracks: false,
+            voices: true,
+            separate_files: false,
+            plain_voices: false,
             file_name: "Replay".to_owned(),
         }
     }
@@ -136,6 +161,15 @@ impl ExportSettings {
         BLEND_FRAMES.get(self.motion_blur).copied().unwrap_or(1)
     }
 
+    /// Samples of the ray-traced light for a second of the video (0 = as in the game).
+    #[must_use]
+    pub fn ray_samples(&self) -> u32 {
+        options::EXPORT_RAY_TRACING_SAMPLES
+            .get(self.ray_tracing)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// A rough size for `duration_us` of video, in bytes.
     #[must_use]
     pub fn estimate_bytes(&self, duration_us: u64, window: (u32, u32)) -> u64 {
@@ -144,7 +178,7 @@ impl ExportSettings {
         let rate = (self.fps as f32 / 60.0).sqrt();
         let codec = if self.h265 { 0.6 } else { 1.0 };
         let mbps = QUALITY_MBPS.get(self.quality).copied().unwrap_or(16.0) * pixels * rate * codec;
-        let channels = [self.game_audio, self.mic, self.desktop];
+        let channels = [self.game_audio, self.mic, self.desktop, self.voices];
         let audio_kbps = if channels.contains(&true) {
             // Each separate track is another AAC stream at about the mix's rate, and
             // the mix's copy at the end (for Windows' players) is one more.
@@ -187,6 +221,9 @@ pub struct ExportRequest {
     pub h265: bool,
     /// Frames rendered and blended per exported frame (1 = no motion blur).
     pub blend_frames: u32,
+    /// Samples of the ray-traced light for a second of the video (0 = as in the game; only counts
+    /// with a ray-traced pack).
+    pub ray_samples: u32,
     /// Include the game's sound.
     pub game_audio: bool,
     /// Include the microphone.
@@ -195,6 +232,12 @@ pub struct ExportRequest {
     pub desktop: bool,
     /// One more audio track per included sound after the mixed one.
     pub separate_tracks: bool,
+    /// Include the voice chat.
+    pub voices: bool,
+    /// A sound file per included sound and person beside the video.
+    pub separate_files: bool,
+    /// People have only their voice in tracks and files of their own, not as it is heard.
+    pub plain_voices: bool,
     /// The file name, `.mp4` included.
     pub file_name: String,
 }
@@ -256,10 +299,15 @@ enum Target {
     MaxSize(usize),
     Codec(bool),
     Blur(usize),
+    Rays(usize),
     GameAudio,
     Mic,
     Desktop,
+    Voices,
     Tracks,
+    Files,
+    /// How the voices sound on their own: plain, or as heard.
+    Plain(bool),
     NameField,
     Export,
     Cancel,
@@ -289,9 +337,15 @@ pub struct ExportDialog {
     has_mic: bool,
     /// The replay holds desktop audio ([`ExportDialog::set_has_desktop`]).
     has_desktop: bool,
+    /// How many people speak in the replay's voice chat ([`ExportDialog::set_people`]).
+    people: usize,
+    /// What became of the sound files ([`ExportDialog::set_sound_files`]).
+    sound_files: Option<Result<String, String>>,
     clip: bool,
     /// This PC can encode H.265.
     h265_available: bool,
+    /// A ray-traced shader pack is on ([`ExportDialog::set_ray_traced`]).
+    ray_traced: bool,
     /// Why exporting cannot work on this PC (a missing system piece), shown above the buttons.
     unavailable: Option<String>,
     /// The fps box's text while it is being typed in.
@@ -341,8 +395,11 @@ impl ExportDialog {
             window,
             has_mic,
             has_desktop: false,
+            people: 0,
+            sound_files: None,
             clip,
             h265_available: true,
+            ray_traced: false,
             unavailable: None,
             name_before: None,
             focus: Focus::None,
@@ -369,6 +426,18 @@ impl ExportDialog {
         if !available {
             self.settings.h265 = false;
         }
+    }
+
+    /// Whether a ray-traced shader pack is on: the form then asks how much light each frame
+    /// gathers.
+    pub fn set_ray_traced(&mut self, on: bool) {
+        self.ray_traced = on;
+    }
+
+    /// The button for choice `index` of the ray tracing row in the last frame, if it was there.
+    #[must_use]
+    pub fn ray_tracing_button_rect(&self, index: usize) -> Option<Rect> {
+        self.hits.rect_of(Target::Rays(index))
     }
 
     /// Why exporting cannot work on this PC (on Linux: no ffmpeg, and how to install it), or
@@ -451,10 +520,14 @@ impl ExportDialog {
             max_bytes: self.settings.max_bytes(),
             h265: self.settings.h265,
             blend_frames: self.settings.blend_frames(),
+            ray_samples: self.settings.ray_samples(),
             game_audio: self.settings.game_audio,
             mic: self.settings.mic && self.has_mic,
             desktop: self.settings.desktop && self.has_desktop,
             separate_tracks: self.settings.separate_tracks,
+            voices: self.settings.voices && self.has_voices(),
+            separate_files: self.settings.separate_files,
+            plain_voices: self.settings.plain_voices,
             file_name: format!("{stem}.mp4"),
         }
     }
@@ -670,6 +743,7 @@ impl ExportDialog {
                 }
             }
             Target::Blur(i) => s.motion_blur = i,
+            Target::Rays(i) => s.ray_tracing = i,
             Target::GameAudio => s.game_audio = !s.game_audio,
             Target::Mic => {
                 if self.has_mic {
@@ -681,7 +755,14 @@ impl ExportDialog {
                     s.desktop = !s.desktop;
                 }
             }
+            Target::Voices => {
+                if self.people > 0 {
+                    s.voices = !s.voices;
+                }
+            }
             Target::Tracks => s.separate_tracks = !s.separate_tracks,
+            Target::Files => s.separate_files = !s.separate_files,
+            Target::Plain(plain) => s.plain_voices = plain,
             Target::NameField => {
                 if self.focus != Focus::Name {
                     self.name_before = Some(self.settings.file_name.clone());
@@ -743,6 +824,16 @@ impl ExportDialog {
         }
     }
 
+    /// The height of the form's rows, and of all of them with the lines of text between them, in
+    /// design pixels.
+    fn rows(&self) -> (f32, f32) {
+        if self.ray_traced {
+            (ROW_OF_NINE, ROW_OF_NINE * 9.0 + HINT * 4.0)
+        } else {
+            (ROW, ROW * 8.0 + HINT * 3.0)
+        }
+    }
+
     /// The form's height in design pixels.
     fn form_h(&self) -> f32 {
         let notice = if self.unavailable.is_some() {
@@ -750,7 +841,7 @@ impl ExportDialog {
         } else {
             0.0
         };
-        TITLE_H + 14.0 + ROW * 8.0 + HINT * 3.0 + 64.0 + 34.0 + FOOTER_H + notice
+        TITLE_H + 14.0 + self.rows().1 + 64.0 + 34.0 + FOOTER_H + notice
     }
 
     #[allow(clippy::too_many_lines)]
@@ -767,9 +858,11 @@ impl ExportDialog {
         if open <= 0.0 {
             return;
         }
-        let dip = (screen.0 / s, screen.1 / s);
-        let w = WINDOW_W.min(dip.0 - 40.0) * s;
-        let h = self.form_h().min(dip.1 - 24.0) * s;
+        // In a window too small for all of it, it is drawn smaller, not cut off.
+        let form_h = self.form_h() + separate::ROW_H;
+        let s = s.min(screen.1 / (form_h + 24.0));
+        let w = WINDOW_W.min(screen.0 / s - 40.0) * s;
+        let h = form_h * s;
         let slide = ((1.0 - open) * anim::SLIDE_DIP * s).round();
         let rect = Rect::new(
             ((screen.0 - w) * 0.5).round(),
@@ -830,6 +923,7 @@ impl ExportDialog {
         let cx = rect.x + pad + LABEL_W * s;
         let cw = rect.right() - pad - cx;
         let mut y = rect.y + TITLE_H * s + 14.0 * s;
+        let (row, _) = self.rows();
         let label = |fonts: &mut Fonts<'_>, painter: &mut Painter<'_>, text: &str, cy: f32| {
             fonts.shadowed_mid(painter, text, label_x, cy, styles::body(s), white(0.86), s);
         };
@@ -846,7 +940,7 @@ impl ExportDialog {
         };
 
         // Range.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Range", row_cy);
         let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
         let sel_label = match self.selection {
@@ -876,10 +970,10 @@ impl ExportDialog {
             ],
             s,
         );
-        y += ROW * s;
+        y += row * s;
 
         // Resolution.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Resolution", row_cy);
         let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
         let labels: Vec<(Option<icons::Icon>, &str)> =
@@ -896,7 +990,7 @@ impl ExportDialog {
             &[],
             s,
         );
-        y += ROW * s;
+        y += row * s;
         let (ow, oh) = self.settings.size(self.window);
         hint(
             fonts,
@@ -907,7 +1001,7 @@ impl ExportDialog {
         y += HINT * s;
 
         // Frame rate: preset buttons and a box for any number.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Frame rate", row_cy);
         let field_w = 104.0 * s;
         let presets = Rect::new(
@@ -963,10 +1057,10 @@ impl ExportDialog {
             Target::FpsField,
             Some(Tip::new("Type any frame rate", None)),
         );
-        y += ROW * s;
+        y += row * s;
 
         // Quality.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Quality", row_cy);
         let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
         let labels: Vec<(Option<icons::Icon>, &str)> =
@@ -988,10 +1082,10 @@ impl ExportDialog {
             ],
             s,
         );
-        y += ROW * s;
+        y += row * s;
 
         // Max file size.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Max file size", row_cy);
         let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
         let labels: Vec<(Option<icons::Icon>, &str)> =
@@ -1008,7 +1102,7 @@ impl ExportDialog {
             &[],
             s,
         );
-        y += ROW * s;
+        y += row * s;
         // With a limit, the encoder aims at the size: the quality adapts to fit it.
         let size_hint = match self.settings.max_size {
             0 => "The quality decides the size",
@@ -1021,7 +1115,7 @@ impl ExportDialog {
         y += HINT * s;
 
         // Format.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Format", row_cy);
         let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
         let h265_label = if self.h265_available {
@@ -1043,7 +1137,7 @@ impl ExportDialog {
             ],
             s,
         );
-        y += ROW * s;
+        y += row * s;
         hint(
             fonts,
             painter,
@@ -1057,7 +1151,7 @@ impl ExportDialog {
         y += HINT * s;
 
         // Motion blur.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Motion blur", row_cy);
         let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
         let labels: Vec<(Option<icons::Icon>, &str)> = options::EXPORT_MOTION_BLUR_CHOICES
@@ -1076,14 +1170,40 @@ impl ExportDialog {
             &[],
             s,
         );
-        y += ROW * s;
+        y += row * s;
+
+        // Ray tracing: only while a ray-traced pack is on.
+        if self.ray_traced {
+            let row_cy = y + row * s * 0.5;
+            label(fonts, painter, "Ray tracing", row_cy);
+            let control = Rect::new(cx, row_cy - CONTROL_H * s * 0.5, cw, CONTROL_H * s);
+            let labels: Vec<(Option<icons::Icon>, &str)> = options::EXPORT_RAY_TRACING_CHOICES
+                .iter()
+                .map(|l| (None, *l))
+                .collect();
+            let targets: Vec<Target> = (0..labels.len()).map(Target::Rays).collect();
+            self.segmented_row(
+                painter,
+                fonts,
+                control,
+                &labels,
+                self.settings.ray_tracing,
+                &[],
+                &targets,
+                &[],
+                s,
+            );
+            y += row * s;
+            let says = RAY_TRACING_HINTS.get(self.settings.ray_tracing);
+            hint(fonts, painter, says.copied().unwrap_or(""), y - 6.0 * s);
+            y += HINT * s;
+        }
 
         // Sound.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "Sound", row_cy);
         let mut x = cx;
-        // Four switches share the row (the window has no room for another row): the
-        // three sound channels, then separate tracks. Short labels; the tips say the rest.
+        // The sound channels share the row. Short labels; the tips say the rest.
         for (name, on, target, enabled, tip) in [
             (
                 "Game",
@@ -1115,38 +1235,34 @@ impl ExportDialog {
                 },
             ),
             (
-                "Tracks",
-                self.settings.separate_tracks,
-                Target::Tracks,
-                true,
-                "Separate tracks: one more audio track per sound after the mixed one, for \
-                 video editors",
+                "Voices",
+                self.settings.voices && self.has_voices(),
+                Target::Voices,
+                self.has_voices(),
+                if self.has_voices() {
+                    "The voice chat, as you hear it in the replay"
+                } else {
+                    "No voices are heard in this replay"
+                },
             ),
         ] {
-            let sw = Rect::new(x, row_cy - 10.0 * s, 38.0 * s, 20.0 * s);
-            let hit = Rect::new(x - 4.0 * s, row_cy - 16.0 * s, 116.0 * s, 32.0 * s);
-            let hover = hit.contains(self.cursor.0, self.cursor.1) && enabled;
-            style::switch(painter, sw, if on { 1.0 } else { 0.0 }, hover, !enabled);
-            let tw = fonts.shadowed_mid(
-                painter,
+            let switch = separate::Switch {
                 name,
-                sw.right() + 8.0 * s,
-                row_cy,
-                styles::body(s),
-                white(if enabled { 0.92 } else { 0.4 }),
-                s,
-            );
-            self.hits.push(
-                Rect::new(hit.x, hit.y, 38.0 * s + 16.0 * s + tw, hit.h),
+                on,
+                enabled,
                 target,
-                Some(Tip::new(tip, None)),
-            );
+                tip,
+            };
+            self.switch(painter, fonts, (x, row_cy), &switch, s);
             x += 120.0 * s;
         }
-        y += ROW * s;
+        y += row * s;
+
+        // Each of them, and each person, on their own.
+        y += self.separate_row(painter, fonts, rect, y, s);
 
         // File name.
-        let row_cy = y + ROW * s * 0.5;
+        let row_cy = y + row * s * 0.5;
         label(fonts, painter, "File name", row_cy);
         let field = Rect::new(
             cx,
@@ -1167,7 +1283,7 @@ impl ExportDialog {
             white(0.6),
             s,
         );
-        y += ROW * s;
+        y += row * s;
         hint(
             fonts,
             painter,
@@ -1195,6 +1311,7 @@ impl ExportDialog {
         let length = end.saturating_sub(start);
         let frames = length * u64::from(self.settings.fps) / 1_000_000;
         let bytes = self.settings.estimate_bytes(length, self.window);
+        let bytes = self.with_people(bytes, length);
         let blend = self.settings.blend_frames();
         let mut sum = format!(
             "{}  \u{b7}  {} frames  \u{b7}  about {}",
@@ -1414,8 +1531,10 @@ impl ExportDialog {
             ExportState::Failed(reason) => reason.clone(),
             ExportState::Cancelled => "Nothing was saved.".to_owned(),
         };
+        let (line, bad) = self.with_sound_files(line);
+        let color = if bad { style::DANGER } else { white(0.78) };
         let line = fonts.ellipsize(&line, small, rect.w - 2.0 * pad);
-        fonts.shadowed_mid(painter, &line, rect.x + pad, line_y, small, white(0.78), s);
+        fonts.shadowed_mid(painter, &line, rect.x + pad, line_y, small, color, s);
 
         // Buttons.
         let bh = 36.0 * s;

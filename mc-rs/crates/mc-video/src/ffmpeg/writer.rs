@@ -6,9 +6,9 @@
 //! track, in the order the encoder thread hands them over. ffmpeg encodes them (the graphics
 //! card's encoder through NVENC or VA-API when it has one, x264 or x265 on the processor
 //! otherwise) into `<name>.partial`. Finishing closes the stream, waits for ffmpeg, and then does
-//! what the Media Foundation writer does after `Finalize`: the index to the front with the
-//! recording's time (`crate::faststart`), the rename, and the audio tracks' names and flags
-//! (`crate::tracks`). Dropping the writer unfinished ends ffmpeg and deletes the partial file.
+//! what the Media Foundation writer does after `Finalize`: the audio tracks' names and flags
+//! (`crate::tracks`), the index to the front with the recording's time (`crate::faststart`), and
+//! the rename. Dropping the writer unfinished ends ffmpeg and deletes the partial file.
 //!
 //! # Choosing the encoder
 //!
@@ -516,8 +516,8 @@ impl Mp4Writer {
         }
     }
 
-    /// Finish the file: close ffmpeg's input, wait for it to write the file, then move the index
-    /// to the front, rename `.partial` to the real name and label the audio tracks.
+    /// Finish the file: close ffmpeg's input, wait for it to write the file, then label the audio
+    /// tracks, move the index to the front and rename `.partial` to the real name.
     ///
     /// # Errors
     /// [`VideoError::Ffmpeg`] or [`VideoError::Io`]; the partial file is deleted.
@@ -546,6 +546,18 @@ impl Mp4Writer {
                     context: "finishing the file",
                     message,
                 });
+            }
+        }
+        if !self.extra_audio.is_empty() {
+            // Name the audio tracks and keep the mixed one the only one players pick, exactly
+            // as on Windows.
+            let mut names = vec!["Mix"];
+            names.extend(self.config.audio_tracks.iter().map(String::as_str));
+            names.push("Mix");
+            match crate::tracks::label_audio_tracks(&self.partial, &names) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!("audio tracks could not be labelled"),
+                Err(error) => tracing::warn!(%error, "audio tracks could not be labelled"),
             }
         }
         let mut placed = false;
@@ -579,18 +591,6 @@ impl Mp4Writer {
             std::fs::rename(&self.partial, &self.config.path)?;
         }
         self.owns_partial = false;
-        if !self.extra_audio.is_empty() {
-            // Name the audio tracks and keep the mixed one the only one players pick, exactly
-            // as on Windows.
-            let mut names = vec!["Mix"];
-            names.extend(self.config.audio_tracks.iter().map(String::as_str));
-            names.push("Mix");
-            match crate::tracks::label_audio_tracks(&self.config.path, &names) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!("audio tracks could not be labelled"),
-                Err(error) => tracing::warn!(%error, "audio tracks could not be labelled"),
-            }
-        }
         let bytes = std::fs::metadata(&self.config.path)?.len();
         Ok(EncodeSummary {
             path: self.config.path.clone(),

@@ -553,7 +553,7 @@ mod tests {
             .player_container
             .set_slot_contents(36, Some(rod.clone()));
         let rod_object = client.held_item_identity().expect("a held rod");
-        client.first_person_latch.latch(Some((rod_object, &rod)));
+        client.first_person_latch.latch(Some((rod_object, &rod)), 0);
         let latched = client
             .m5_first_person(Some(rod_object), None)
             .expect("mod on");
@@ -573,7 +573,7 @@ mod tests {
         let sword_object = client.held_item_identity().expect("a held sword");
         client
             .first_person_latch
-            .latch(Some((sword_object, &diamond_sword())));
+            .latch(Some((sword_object, &diamond_sword())), 0);
         assert!(
             !client
                 .m5_first_person(Some(sword_object), Some(latched))

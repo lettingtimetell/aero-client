@@ -17,7 +17,8 @@ use std::fmt::Write as _;
 use wgpu::naga;
 
 /// A device of `backends` alone (`wgpu::Backends::DX12` for FXC), with the features and limits
-/// the client's own device asks for; `None` when this PC has no such adapter.
+/// the client's own device asks for (ray tracing included, where the adapter has it); `None`
+/// when this PC has no such adapter.
 ///
 /// The instance has no debugging flags, as in a shipped build, whatever this build is: with
 /// `wgpu::InstanceFlags::DEBUG` (a debug build's default) DirectX 12 compiles with FXC's
@@ -36,7 +37,7 @@ pub fn device_for(backends: wgpu::Backends) -> Option<(wgpu::Device, wgpu::Adapt
     }))
     .ok()?;
     let info = adapter.get_info();
-    let (device, _queue) = crate::Gpu::request_device(&adapter).ok()?;
+    let (device, _queue) = crate::Gpu::request_device(&adapter, true).ok()?;
     Some((device, info))
 }
 
@@ -473,7 +474,7 @@ mod tests {
     /// Every file that creates shader modules from WGSL, with how many `ShaderSource::Wgsl(`
     /// it holds (tests included). A file that gains one fails `the_list_knows_every_shader`
     /// until the new shader is added to [`corpus`] and its count here is updated.
-    const SITES: [(&str, usize); 47] = [
+    const SITES: [(&str, usize); 50] = [
         ("entity/hitbox.rs", 1),
         ("entity/nameplate.rs", 3),
         ("entity/render.rs", 3),
@@ -499,12 +500,17 @@ mod tests {
         ("post/velocity.rs", 1),
         ("post/velocity_blur.rs", 1),
         ("post/view_geometry.rs", 1),
+        ("ray_probe.rs", 1),
         ("shaderpack/dreamy.rs", 3),
         ("shaderpack/godrays.rs", 1),
         ("shaderpack/grade.rs", 1),
         ("shaderpack/ground_fog.rs", 1),
+        // Its own tests run the shader's functions; the ray traced pack's module holds them too.
+        ("shaderpack/materials.rs", 1),
         ("shaderpack/post.rs", 1),
         ("shaderpack/rays.rs", 1),
+        // The second counts pixels in its own tests.
+        ("shaderpack/raytrace.rs", 2),
         ("shaderpack/shadow.rs", 1),
         ("shaderpack/sky.rs", 1),
         // The third is the test scene of its own tests.
@@ -817,6 +823,11 @@ mod tests {
                 crate::shaderpack::ground_fog::GroundFog::WGSL.to_owned(),
             ),
             (
+                "shaderpack/materials.rs",
+                "material maps",
+                include_str!("shaderpack/materials.wgsl").to_owned(),
+            ),
+            (
                 "shaderpack/post.rs",
                 "shader pack final",
                 format!(
@@ -829,6 +840,16 @@ mod tests {
                 "shaderpack/rays.rs",
                 "rays composite",
                 inline_wgsl(rays, "COMPOSITE_WGSL").to_owned(),
+            ),
+            (
+                "ray_probe.rs",
+                "ray tracing start check",
+                crate::ray_probe::WGSL.to_owned(),
+            ),
+            (
+                "shaderpack/raytrace.rs",
+                "ray traced packs",
+                crate::shaderpack::raytrace::shader_source(),
             ),
             (
                 "shaderpack/shadow.rs",
@@ -999,6 +1020,15 @@ mod tests {
             checked += 1;
             let mut entry_points = 0;
             for source in &corpus {
+                // The Ray Traced pack's shader needs ray queries, which only some devices have (the
+                // game never creates it on the others).
+                if source.wgsl.starts_with("enable wgpu_ray_query;")
+                    && !device
+                        .features()
+                        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+                {
+                    continue;
+                }
                 if let Ok(module) = naga::front::wgsl::parse_str(&source.wgsl) {
                     entry_points += module.entry_points.len();
                 }

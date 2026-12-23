@@ -24,10 +24,11 @@
 //!   exits without a crash, `<gameDir>/graphics-api-start.txt` says where the start is
 //!   ([`StartRecord`]): before the GPU context, opening it on an API (the context names each API
 //!   before it opens it), or running on an API; and whether a crash in that time was the GPU's
-//!   (the panic hook asks [`is_gpu_panic`]; a lost device is). The next start blames the API
-//!   named there only for a GPU failure ([`StartRecord::failed_api`]): a crash while that API was
-//!   being opened (a graphics driver that crashes or hangs leaves nothing else behind), or a GPU
-//!   crash while it ran. Any other crash, a killed process or a power cut changes nothing.
+//!   (the panic hook asks [`is_gpu_panic`]; a lost device is, unless the Ray Traced shader pack
+//!   was on, which then answers for it: `rt_loss.rs`). The next start blames the API named there
+//!   only for a GPU failure ([`StartRecord::failed_api`]): a crash while that API was being opened
+//!   (a graphics driver that crashes or hangs leaves nothing else behind), or a GPU crash while it
+//!   ran. Any other crash, a killed process or a power cut changes nothing.
 //! - **What a GPU failure changes** ([`plan_start`]): the API is remembered in
 //!   `<gameDir>/graphics-api-failed.txt` ([`FailedApis`]). An explicit choice switches to the
 //!   other API for good; Auto keeps the player's choice and uses the other API from then on
@@ -104,6 +105,11 @@ impl GraphicsApiState {
     /// The card to show on the title screen, if any.
     pub(crate) fn notice(&self) -> Option<&NoticeView> {
         self.notice.as_ref()
+    }
+
+    /// This start's check, for what learns of a lost device on another thread.
+    pub(super) fn start_check(&self) -> StartCheck {
+        self.check.clone()
     }
 
     /// The player closed the card.
@@ -344,7 +350,8 @@ impl StartPhase {
 pub(crate) enum StartFault {
     /// The GPU's ([`is_gpu_panic`], or a lost device).
     Gpu,
-    /// Any other crash.
+    /// Any other crash, and a lost device that something else answers for
+    /// ([`StartCheck::excuse_api`]).
     Other,
 }
 
@@ -445,7 +452,7 @@ type CheckSlot = Mutex<Option<ActiveCheck>>;
 /// This start's check, shared with the panic hook ([`note_crash`]), which runs on whichever
 /// thread panicked. Empty before the check is armed and once it is removed.
 #[derive(Debug, Default, Clone)]
-struct StartCheck(Arc<CheckSlot>);
+pub(super) struct StartCheck(Arc<CheckSlot>);
 
 impl StartCheck {
     fn lock(&self) -> MutexGuard<'_, Option<ActiveCheck>> {
@@ -499,6 +506,12 @@ impl StartCheck {
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
             }
         }
+    }
+
+    /// The device was lost, and something else than the graphics API answers for it: this start's
+    /// API is not blamed, whatever crashes after this. On any thread, as [`Self::note_fault`].
+    pub(super) fn excuse_api(&self) {
+        self.note_fault(StartFault::Other);
     }
 
     /// Remove the file; the check ends.
@@ -1717,6 +1730,42 @@ mod tests {
         game.start();
         assert_eq!(game.saved_setting(), BackendOverride::Vulkan);
         assert_eq!(game.card_title(), None);
+    }
+
+    /// A device lost with the Ray Traced shader pack on is put down to the pack: the thread that
+    /// meets the loss tells the start check first, and what follows (the frame loop's stop, panics
+    /// over buffers that came back broken) no longer blames the API. Without the pack it does.
+    #[test]
+    fn a_loss_the_ray_traced_pack_answers_for_does_not_blame_the_api() {
+        for pack_traces in [true, false] {
+            let Some(mut game) = Game::new(BackendOverride::Vulkan) else {
+                return;
+            };
+            game.start();
+            game.context(wgpu::Backend::Vulkan, AMD_VENDOR_ID);
+            let mut pack = super::super::rt_loss::RtLoss::default();
+            let device = mc_render::gpu_health::DeviceHealth::default();
+            pack.context_ready(pack_traces, &device, game.state.start_check());
+            device.mark_lost(wgpu::DeviceLostReason::Unknown, "Device is lost");
+            game.crash(WGPU_FILE, "wgpu error: Validation Error");
+            let lost = RenderError::DeviceLost("Device is lost".to_owned());
+            game.state.run_failed(&lost);
+            game.start();
+            let (setting, card) = if pack_traces {
+                (BackendOverride::Vulkan, None)
+            } else {
+                (
+                    BackendOverride::Dx12,
+                    Some("Vulkan didn't start last time".to_owned()),
+                )
+            };
+            assert_eq!(
+                game.saved_setting(),
+                setting,
+                "the pack traces: {pack_traces}"
+            );
+            assert_eq!(game.card_title(), card);
+        }
     }
 
     /// The first crash decides: a game crash followed by a GPU panic (a consequence) is the

@@ -52,6 +52,18 @@ impl Client {
             session.state_mut().env.set_replay_clock(Some(millis));
         }
     }
+
+    /// The recording's clock where the replay is: at the record being applied, or in the frame
+    /// being drawn. An unlocked achievement's panel is stamped and drawn with it, so it shows for
+    /// three seconds of the replay after a seek and in a video too. `None` outside a replay.
+    pub(crate) fn nw_rq_recorded_ms(&self) -> Option<i64> {
+        let playback = self.tw_play.playback.as_deref()?;
+        let clock = self
+            .session
+            .as_ref()
+            .and_then(|session| session.state().env.replay_clock());
+        Some(clock.unwrap_or_else(|| replay_clock_millis(&playback.meta, playback.time)))
+    }
 }
 
 #[cfg(test)]

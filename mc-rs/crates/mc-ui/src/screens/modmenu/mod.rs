@@ -54,6 +54,7 @@
 //! | `keybinds` | key names and the Keybinds view | MC |
 //! | `profiles` | the Profiles view (whole-setup profiles) | MC |
 //! | `editor` | the HUD editor, "Move on screen" | MC |
+//! | [`voice`] | the Voice screen: people, groups, sound, the microphone | |
 //! | `anim`, `glass`, `paint`, `text` | animation clock, glass pass, painter, Segoe UI text | |
 
 pub mod anim;
@@ -75,6 +76,7 @@ mod state;
 #[cfg_attr(windows, allow(dead_code))]
 mod system_font;
 pub mod text;
+pub mod voice;
 mod widgets;
 // Declare new modmenu modules here.
 #[cfg(test)]
@@ -144,6 +146,11 @@ pub struct MenuGame<'a> {
     /// nothing there (Raw Mouse Input and Borderless Fullscreen on Wayland). `None`: no such
     /// notes.
     pub window_system: Option<mc_render::WindowSystem>,
+    /// Whether the graphics device ray traces, and if not, why, for the Ray Traced shader pack's
+    /// note. `None`: no such note.
+    pub ray_tracing: Option<mc_render::RayTracing>,
+    /// The voice chat, for the Voice screen and its question. `None`: there is none.
+    pub voice: Option<&'a voice::VoiceView>,
 }
 
 /// What the input methods may change.

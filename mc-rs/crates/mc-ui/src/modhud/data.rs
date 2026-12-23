@@ -182,6 +182,10 @@ pub struct HudData {
     /// The healing potions carried, as Pot Counter's "Count" option counts them (filled only
     /// while `pot_counter` is on).
     pub pot_count: u32,
+    // Voice Chat
+    /// The player's microphone and who is talking (filled only while `aero_voice` is on; empty
+    /// where there is no voice chat).
+    pub voice: crate::modhud::elements::voice::VoiceHud,
 }
 
 impl HudData {

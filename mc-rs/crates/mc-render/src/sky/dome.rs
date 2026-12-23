@@ -677,6 +677,11 @@ pub struct SkyPhase {
     /// The Sky mod's "Stars" option: `false` hides only the vanilla star field. `true`, the
     /// default, is vanilla.
     pub vanilla_stars: bool,
+    /// How far the path the sun and moon quads are drawn on leans south, degrees
+    /// (`shaderpack::frame::sun_path_tilt`): the Ray Traced pack's own tilt while it runs, so
+    /// they stand where its light comes from. `0.0`, the default and every other pack's, is
+    /// vanilla's path straight overhead.
+    pub sun_path_tilt: f32,
 
     pipeline: wgpu::RenderPipeline,
     /// The sky, void and horizon planes and the void box: unblended, untextured (`fs_plane`).
@@ -1034,6 +1039,7 @@ impl SkyPhase {
             vanilla_sky: true,
             vanilla_sun_and_moon: true,
             vanilla_stars: true,
+            sun_path_tilt: 0.0,
             pipeline,
             additive_pipeline,
             plane_pipeline,
@@ -1332,7 +1338,13 @@ impl RenderPhase for SkyPhase {
         pass.set_pipeline(&self.pipeline);
 
         let angle = env.celestial_angle(pt);
-        let rot = celestial_rotation(angle);
+        // A tilted sun path turns the sun and moon toward the south about the east-west axis
+        // (sunrise and sunset stay due east and west).
+        let rot = if self.sun_path_tilt != 0.0 && dim == Dimension::Overworld {
+            Mat3::from_rotation_x(self.sun_path_tilt.to_radians()) * celestial_rotation(angle)
+        } else {
+            celestial_rotation(angle)
+        };
 
         // Sunrise/sunset glow. Still ordinary alpha blending
         // (`RenderGlobal.java:1251` — `tryBlendFuncSeparate(770, 771, 1, 0)`).

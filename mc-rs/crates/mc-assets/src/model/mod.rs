@@ -27,6 +27,8 @@ pub use bake::{distinct_generations, install_keyed, reinstall_keyed};
 pub use bake::{published_bake, reinstall_published};
 // A private bake, read per thread.
 pub use bake::{bake_all_unpublished, thread_registry_overridden, with_thread_registry};
+// The Ray Traced pack's material atlases line up with this.
+pub use bake::installed_atlas_layout;
 pub use blockmodel::ModelResolveError;
 pub use item::{
     item_model_for, item_model_for_damage, item_model_for_variant, item_model_override_for,

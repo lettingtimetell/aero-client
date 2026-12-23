@@ -672,6 +672,14 @@ fn end_portal_system_time_millis_with(read: impl FnOnce() -> u128) -> u64 {
     read().min(u128::from(u64::MAX)) as u64
 }
 
+/// The clock this world's end portals scroll by: the recording's while a replay plays, so that they
+/// stand still in a paused one and look the same each time a part of it is exported; `live`
+/// otherwise.
+fn end_portal_millis(env: &crate::sync::env::Environment, live: fn() -> u64) -> u64 {
+    env.replay_clock()
+        .map_or_else(live, |millis| millis.max(0) as u64)
+}
+
 /// `(month, day)` for a count of days since 1970-01-01. Proleptic Gregorian, valid for any
 /// `i64` a system clock can produce.
 fn civil_from_days(days: i64) -> (u32, u32) {
@@ -2108,7 +2116,7 @@ impl Client {
         // while the client and server clocks agree, smoothed across `S03` resync corrections so
         // the beam never turns backwards. `world_time` above stays vanilla's for the fade state.
         let beam_clock;
-        let system_time_millis = end_portal_clock();
+        let system_time_millis;
         let piston_mesh_settings = mc_render::terrain::MeshSettings {
             fancy_graphics: self.settings.fancy_graphics,
             ambient_occlusion: self.settings.ambient_occlusion > 0,
@@ -2125,6 +2133,7 @@ impl Client {
             let state = session.state_mut();
             world_time = state.env.total_world_time;
             beam_clock = state.env.render_world_time(partial_ticks);
+            system_time_millis = end_portal_millis(&state.env, end_portal_clock);
             let world = &mut state.world;
             for (header_pos, pos, kind, spawner_appearance) in indexed_tiles {
                 // java: `RenderGlobal.renderEntities` reads tile entities from the compiled chunks
@@ -7067,6 +7076,19 @@ mod tests {
             u64::MAX,
             "a platform clock wider than u64 must saturate instead of wrapping"
         );
+    }
+
+    #[test]
+    fn a_replays_end_portals_follow_the_recordings_clock() {
+        let live: fn() -> u64 = || 5_000;
+        let mut env = crate::sync::env::Environment::default();
+        assert_eq!(end_portal_millis(&env, live), 5_000, "live play");
+        env.set_replay_clock(Some(1_000_123));
+        assert_eq!(end_portal_millis(&env, live), 1_000_123);
+        env.set_replay_clock(Some(-1));
+        assert_eq!(end_portal_millis(&env, live), 0, "no clock before 1970");
+        env.set_replay_clock(None);
+        assert_eq!(end_portal_millis(&env, live), 5_000, "live play again");
     }
 
     #[test]

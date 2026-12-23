@@ -505,6 +505,9 @@ impl Screen for ConnectingScreen {
     }
 }
 
+/// The id of the disconnect screen's "Restart the Game".
+const RESTART_BUTTON: i32 = 1;
+
 /// The disconnect screen: a reason line and a wrapped server message.
 // java: GuiDisconnected.java:8
 #[derive(Debug)]
@@ -515,6 +518,10 @@ pub struct DisconnectedScreen {
     pub message: ChatComponent,
     /// The screen restored by the "Back to title screen" button.
     parent: ConnectionParent,
+    /// "Restart the Game" below that button (not vanilla's: after the memory limit left the world).
+    restart: bool,
+    /// The first button's label where the server list is not what it goes back to.
+    back_label: Option<&'static str>,
     formatted_message: String,
     lines: Vec<String>,
     text_height: i32,
@@ -539,6 +546,8 @@ impl DisconnectedScreen {
             reason: reason.into(),
             message,
             parent,
+            restart: false,
+            back_label: None,
             formatted_message: String::new(),
             lines: Vec::new(),
             text_height: 0,
@@ -552,11 +561,46 @@ impl DisconnectedScreen {
         self.parent
     }
 
+    /// The screen with a second button that restarts the game ([`Action::RestartGame`]).
+    #[must_use]
+    pub fn with_restart(mut self) -> Self {
+        self.restart = true;
+        self
+    }
+
+    /// Whether this is such a screen.
+    #[must_use]
+    pub fn offers_restart(&self) -> bool {
+        self.restart
+    }
+
+    /// The screen with `label` on its first button, for a parent that is not the server list.
+    #[must_use]
+    pub fn with_back_label(mut self, label: &'static str) -> Self {
+        self.back_label = Some(label);
+        self
+    }
+
+    /// Replace the message, for one that is only known once the screen is up. The next draw lays
+    /// it out.
+    pub fn set_message(&mut self, message: ChatComponent, lang: &Language) {
+        self.formatted_message = message.formatted_text(lang);
+        self.message = message;
+    }
+
     /// Lay out: wrap the message to `width - 50` and put the button below it.
     // java: GuiDisconnected.java:35
     pub fn init(&mut self, ctx: &ScreenCtx, font: &FontRenderer, lang: &Language) {
         self.formatted_message = self.message.formatted_text(lang);
-        self.buttons = vec![Button::new(0, 0, 0, lang.tr("gui.toMenu").to_owned())];
+        let back = match self.back_label {
+            Some(label) => label,
+            None => lang.tr("gui.toMenu"),
+        };
+        self.buttons = vec![Button::new(0, 0, 0, back.to_owned())];
+        if self.restart {
+            self.buttons
+                .push(Button::new(RESTART_BUTTON, 0, 0, "Restart the Game"));
+        }
         self.relayout(ctx, font);
     }
 
@@ -568,9 +612,11 @@ impl DisconnectedScreen {
     fn relayout(&mut self, ctx: &ScreenCtx, font: &FontRenderer) {
         self.lines = font.wrap_to_lines(&self.formatted_message, ctx.width - 50);
         self.text_height = self.lines.len() as i32 * font.font_height();
-        if let Some(button) = self.buttons.first_mut() {
+        let mut y = ctx.height / 2 + self.text_height / 2 + font.font_height();
+        for button in &mut self.buttons {
             button.rect.x = ctx.width / 2 - 100;
-            button.rect.y = ctx.height / 2 + self.text_height / 2 + font.font_height();
+            button.rect.y = y;
+            y += 24;
         }
     }
 
@@ -582,10 +628,13 @@ impl DisconnectedScreen {
 
     /// Handle a click.
     pub fn mouse_clicked(&mut self, x: i32, y: i32, button: i32) -> Action {
-        if button == 0 && self.buttons.iter().any(|b| b.mouse_pressed(x, y)) {
-            Action::Back
-        } else {
-            Action::None
+        if button != 0 {
+            return Action::None;
+        }
+        match self.buttons.iter().find(|b| b.mouse_pressed(x, y)) {
+            Some(pressed) if pressed.id == RESTART_BUTTON => Action::RestartGame,
+            Some(_) => Action::Back,
+            None => Action::None,
         }
     }
 
@@ -922,6 +971,42 @@ mod tests {
             Action::Back,
             "the live hitbox must move with the rendered button"
         );
+    }
+
+    /// The memory limit's version of the screen: "Restart the Game" below vanilla's button, and a
+    /// message that changes while the screen is up. Vanilla's own screen has the one button.
+    #[test]
+    fn a_disconnect_screen_can_offer_a_restart_and_change_its_message() {
+        let mut font = uniform_font();
+        let mut s =
+            DisconnectedScreen::new("Memory limit reached", ChatComponent::text("One line"))
+                .with_restart();
+        s.init(&ctx(), &font, &lang());
+        let (back, restart) = (s.buttons[0].rect, s.buttons[1].rect);
+        assert_eq!((restart.x, restart.y), (back.x, back.y + 24));
+        assert_eq!(s.mouse_clicked(back.x + 1, back.y + 1, 0), Action::Back);
+        assert_eq!(
+            s.mouse_clicked(restart.x + 1, restart.y + 1, 0),
+            Action::RestartGame
+        );
+        assert_eq!(
+            s.mouse_clicked(restart.x + 1, restart.y + 1, 1),
+            Action::None,
+            "only the left button presses"
+        );
+
+        s.set_message(ChatComponent::text("One line\nand another"), &lang());
+        s.draw(&mut DrawList::new(), &mut font, &ctx(), (0, 0));
+        assert_eq!(s.lines().len(), 2);
+        assert_eq!(s.buttons[1].rect.y, s.buttons[0].rect.y + 24);
+
+        let mut plain = DisconnectedScreen::new("Connection Lost", ChatComponent::text("Bye"));
+        plain.init(&ctx(), &font, &lang());
+        assert_eq!(plain.buttons.len(), 1);
+        assert!(s.offers_restart() && !plain.offers_restart());
+        let mut s = s.with_back_label("Back to Title Screen");
+        s.init(&ctx(), &font, &lang());
+        assert_eq!(s.buttons[0].text, "Back to Title Screen");
     }
 
     #[test]

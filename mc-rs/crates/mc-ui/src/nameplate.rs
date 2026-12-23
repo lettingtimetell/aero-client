@@ -101,6 +101,7 @@ use mc_render::entity::{
 use mc_render::Gpu;
 
 use crate::font::{FontData, FontRenderer, FontTexture, GlyphQuad, SolidRect, TextSink};
+use crate::modhud::elements::voice::{speaker_runs, SPEAKER_W};
 use crate::UiError;
 
 /// A run of glyph triangles sharing one depth pass and one font sheet.
@@ -980,6 +981,81 @@ fn emit_cached<T: NameplateTarget + ?Sized>(
     }
 }
 
+// ---------------------------------------------------------------------- the talking speaker
+
+/// How much wider a label is on its right side with the speaker, in label pixels.
+pub const SPEAKER_BESIDE_PX: i32 = SPEAKER_W as i32 + 2;
+
+/// The small speaker beside the name of somebody who talks (Voice Chat): `level` is how loud they
+/// are, 0 to 1, `argb` its color. It stands on a piece of backdrop of its own to the right of the
+/// name, which keeps its place.
+///
+/// It is drawn by the label's own rules, in the label's passes: not at all out of its range, dim
+/// for a sneaking player, and behind a wall as faint as the name there. So it never shows where
+/// the name does not. Returns whether it was drawn.
+pub fn push_speaker<T: NameplateTarget + ?Sized>(
+    font: &FontRenderer,
+    req: &NameplateRequest<'_>,
+    style: NameplateStyle,
+    (level, argb): (f32, u32),
+    target: &mut T,
+) -> bool {
+    let plate = req.plate;
+    if !plate.in_range(req.distance_sq) {
+        return false;
+    }
+    let mut rel = plate.rel;
+    // The name stands above its score line; see `submit_cached`.
+    if req.score.is_some() && !plate.sneaking && req.distance_sq < NAMEPLATE_SCORE_RANGE_SQ {
+        rel.y += NAMEPLATE_SCORE_GAP * style.scale;
+    }
+    let placed = Nameplate {
+        text: String::new(),
+        rel,
+        ..*plate
+    };
+    let label = plate.layout(font.string_width(&plate.text)).backdrop;
+    let matrix = placed.matrix_scaled(req.view_yaw, req.view_pitch, style.scale);
+    let mut triangles = Vec::with_capacity(6 * 32);
+    let mut push = |target: &mut T,
+                    pass: NameplatePass,
+                    rects: &mut dyn Iterator<Item = [f32; 4]>,
+                    color: [f32; 4]| {
+        triangles.clear();
+        for [x0, y0, x1, y1] in rects {
+            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                .map(|[x, y]| matrix.transform_point3(glam::Vec3::new(x, y, 0.0)).into());
+            triangles.extend([0, 1, 2, 0, 2, 3].map(|i: usize| NameplateVertex {
+                pos: corners[i],
+                color,
+            }));
+        }
+        target.push_solid(pass, &triangles);
+    };
+    if style.background_alpha > 0.0 {
+        let right = label.x1 + SPEAKER_BESIDE_PX as f32;
+        let backdrop = [label.x1, label.y0, right, label.y1];
+        let black = [0.0, 0.0, 0.0, style.background_alpha];
+        push(
+            target,
+            placed.backdrop_pass(),
+            &mut std::iter::once(backdrop),
+            black,
+        );
+    }
+    let (left, top) = (label.x1 + 1.0, label.y0);
+    for &pass in placed.passes() {
+        let alpha = effective_alpha(placed.argb_for(pass));
+        let color = argb_to_rgba(alpha | argb & 0x00FF_FFFF);
+        let mut pixels = speaker_runs(level).map(|(x, y, length)| {
+            let (x, y) = (left + f32::from(x), top + f32::from(y));
+            [x, y, x + f32::from(length), y + 1.0]
+        });
+        push(target, pass, &mut pixels, color);
+    }
+    true
+}
+
 // ---------------------------------------------------------------------- font atlas plumbing
 
 /// The opaque key a font sheet is uploaded to `mc-render` under, and drawn with.
@@ -1710,6 +1786,83 @@ mod tests {
                 _ => self.batches[i].push((texture, start, end)),
             }
         }
+    }
+
+    /// The speaker stands right of the name, which stays where it was, and shows by the name's
+    /// rules alone: its range, its single dim pass while sneaking, and the faint one behind walls.
+    #[test]
+    fn the_speaker_beside_a_name_follows_the_names_rules() {
+        let font = font();
+        let green = 0xFF55_FF55;
+        let drawn = |plate: &Nameplate, distance_sq: f32, style: NameplateStyle| {
+            let mut target = PhaseRecorder::default();
+            let shown = push_speaker(
+                &font,
+                &req(plate, distance_sq),
+                style,
+                (1.0, green),
+                &mut target,
+            );
+            (shown, target)
+        };
+        let standing = plate("Alex");
+        let vanilla = NameplateStyle::VANILLA;
+        let (shown, target) = drawn(&standing, 36.0, vanilla);
+        assert!(shown);
+        assert!(target.glyphs.iter().all(Vec::is_empty));
+        let [behind, front, _] = &target.solid;
+        // Behind walls its own backdrop comes first, then the picture, as faint as the name.
+        assert_eq!(behind[0].color, [0.0, 0.0, 0.0, 0.25]);
+        assert_eq!(behind.len(), front.len() + 6);
+        assert!((behind[6].color[3] - 32.0 / 255.0).abs() < 1e-6);
+        assert!(front
+            .iter()
+            .all(|vertex| vertex.color == argb_to_rgba(green)));
+        // Seen from yaw 0, a label's right is the world's left.
+        let width = font.string_width("Alex");
+        let edge = standing.local_to_world(0.0, 0.0, (width / 2 + 1) as f32, 0.0)[0];
+        assert!(front.iter().all(|vertex| vertex.pos[0] < edge));
+
+        assert!(!drawn(&standing, 64.0 * 64.0, vanilla).0);
+        let sneaking = Nameplate {
+            sneaking: true,
+            ..plate("Alex")
+        };
+        assert!(!drawn(&sneaking, 32.0 * 32.0, vanilla).0);
+        let (shown, target) = drawn(&sneaking, 36.0, vanilla);
+        assert!(shown);
+        assert!(target.solid[0].is_empty(), "never through walls");
+        assert!((target.solid[1][6].color[3] - 32.0 / 255.0).abs() < 1e-6);
+
+        let bare = NameplateStyle {
+            background_alpha: 0.0,
+            ..vanilla
+        };
+        let (_, target) = drawn(&standing, 36.0, bare);
+        assert_eq!(target.solid[0].len(), target.solid[1].len(), "no backdrop");
+    }
+
+    /// Within 10 blocks the score line lifts the name, and the speaker with it.
+    #[test]
+    fn the_speaker_stays_beside_a_name_above_its_score() {
+        let font = font();
+        let name = plate("Alex");
+        let top = |request: &NameplateRequest<'_>| {
+            let mut target = PhaseRecorder::default();
+            push_speaker(
+                &font,
+                request,
+                NameplateStyle::VANILLA,
+                (0.0, 0xFFFF_FFFF),
+                &mut target,
+            );
+            let heights = target.solid[1].iter().map(|vertex| vertex.pos[1]);
+            heights.fold(f32::NEG_INFINITY, f32::max)
+        };
+        let plain = top(&req(&name, 36.0));
+        let lifted = top(&scored(&name, 36.0, "20 HP"));
+        assert!((lifted - plain - NAMEPLATE_SCORE_GAP).abs() < 1e-5);
+        assert!((top(&scored(&name, 400.0, "20 HP")) - plain).abs() < 1e-6);
     }
 
     /// Bit-level equality: `f32 ==` would call `-0.0` and `0.0` equal.

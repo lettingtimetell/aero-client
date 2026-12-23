@@ -16,6 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use mc_replay::voice::{self, Group, Person, Reason, Roster, Rules, Speaker, VoiceRecord};
 use mc_replay::{
     markers_in, read_info, Marker, Reader, RecordStore, ReplayMeta, StreamId, Writer, WriterOptions,
 };
@@ -288,6 +289,74 @@ fn seed_replays(dir: &std::path::Path) -> Vec<Vec<u8>> {
     files
 }
 
+/// A replay in which three people talk, one of them the player.
+fn seed_with_voices(dir: &std::path::Path) -> Vec<u8> {
+    let path = dir.join("voices.aeroreplay");
+    let mut meta = ReplayMeta::default();
+    let options = WriterOptions {
+        block_bytes: 2048,
+        sync_interval: None,
+        ..WriterOptions::default()
+    };
+    let mut writer = Writer::create(&path, &meta, options).expect("create");
+    writer.keyframe();
+    let mut there = Roster {
+        rules: Some(Rules {
+            linear: false,
+            range: 48,
+            whisper_range: 8,
+        }),
+        ..Roster::default()
+    };
+    let speakers = [
+        Speaker::Own,
+        Speaker::Account(u128::MAX / 3),
+        Speaker::Number(9),
+    ];
+    for (n, speaker) in speakers.into_iter().enumerate() {
+        let person = Person {
+            name: format!("Speaker {n}"),
+            state: Person::IN_VOICE,
+            entity: Some(100 + n as i32),
+        };
+        there.people.insert(speaker, person);
+    }
+    let group = Group {
+        name: "A group".to_owned(),
+        flags: 9,
+        members: vec![u128::MAX / 3, 5],
+    };
+    there.groups.insert(3, group);
+    Roster::default().follow(&there, |payload| {
+        writer.push(0, StreamId::Client(voice::KIND), payload);
+    });
+    let mut payload = Vec::new();
+    for n in 0..240u16 {
+        let packet: Vec<u8> = (0..60).map(|i| (n as u8).wrapping_mul(31) ^ i).collect();
+        let frame = voice::VoiceFrame {
+            speaker: speakers[usize::from(n) % 3],
+            offset: i64::from(n) * 100 - 5_000,
+            sequence: n / 3,
+            reason: [Reason::Nearby, Reason::Group, Reason::Announcement][usize::from(n) % 3],
+            whisper: n % 5 == 0,
+            last: n % 50 == 49,
+            group: if n % 3 == 1 { 3 } else { 0 },
+            range: 48,
+            position: (n % 4 == 0).then_some([f32::from(n), 64.0, -8.5]),
+            packet: &packet,
+        };
+        assert!(frame.encode_into(&mut payload));
+        let time = u64::from(n / 3) * 20_000;
+        writer.push(time, StreamId::Client(voice::KIND), &payload);
+    }
+    meta.duration = 1_600_000;
+    writer
+        .finish(meta)
+        .wait(Duration::from_secs(30))
+        .expect("finish");
+    std::fs::read(&path).expect("read the seed")
+}
+
 fn read_everything(bytes: Vec<u8>) {
     let Ok(reader) = Reader::from_bytes(bytes) else {
         return;
@@ -300,8 +369,18 @@ fn read_everything(bytes: Vec<u8>) {
     }
     let mut cursor = reader.cursor();
     let mut records = 0usize;
+    let mut there = Roster::default();
     while let Ok(Some(record)) = cursor.next() {
         let _ = (record.time, record.stream, record.payload.len());
+        if record.stream == StreamId::Client(voice::KIND) {
+            let _ = voice::state_key(record.payload);
+            if let Some(said) = VoiceRecord::decode(record.payload) {
+                if let VoiceRecord::Frame(frame) = &said {
+                    assert!(frame.packet.len() <= voice::MAX_PACKET);
+                }
+                there.apply(&said);
+            }
+        }
         records += 1;
         if records > 2_000_000 {
             break;
@@ -327,7 +406,8 @@ fn env_number(name: &str, default: u64) -> u64 {
 #[test]
 fn damaged_replay_files_never_panic_hang_or_balloon() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let seeds = seed_replays(dir.path());
+    let mut seeds = seed_replays(dir.path());
+    seeds.push(seed_with_voices(dir.path()));
     let parsed: Vec<Parsed> = seeds.iter().map(|file| parse(file)).collect();
     let counts: Vec<usize> = parsed.iter().map(|p| p.blocks.len()).collect();
     assert!(

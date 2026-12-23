@@ -46,13 +46,31 @@ pub struct PendingFrame {
     /// The frame's staged uploads, already closed: they belong in the same submission, before
     /// the frame's own commands.
     staged: Option<wgpu::CommandBuffer>,
+    /// The parts of a frame that was split ([`crate::Gpu::split_frame`]): submissions of their
+    /// own, ahead of `encoder` (the staged uploads then go with the first of them).
+    parts: Vec<wgpu::CommandEncoder>,
     encoder: wgpu::CommandEncoder,
+}
+
+impl PendingFrame {
+    pub(crate) fn new(
+        staged: Option<wgpu::CommandBuffer>,
+        parts: Vec<wgpu::CommandEncoder>,
+        encoder: wgpu::CommandEncoder,
+    ) -> Self {
+        Self {
+            staged,
+            parts,
+            encoder,
+        }
+    }
 }
 
 impl std::fmt::Debug for PendingFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingFrame")
             .field("staged", &self.staged.is_some())
+            .field("parts", &self.parts.len())
             .finish_non_exhaustive()
     }
 }
@@ -103,18 +121,12 @@ impl FramePipe {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Leave `encoder` (and the staged uploads closed with it) pending instead of submitting.
-    /// Anything older — handed-off frames, and a frame still pending, which the shell never
-    /// leaves but another caller of `render_deferred` might — is settled first, so frames never
-    /// reorder.
-    pub(crate) fn defer(
-        &self,
-        queue: &wgpu::Queue,
-        staged: Option<wgpu::CommandBuffer>,
-        encoder: wgpu::CommandEncoder,
-    ) {
+    /// Leave `frame` pending instead of submitting it. Anything older — handed-off frames, and a
+    /// frame still pending, which the shell never leaves but another caller of `render_deferred`
+    /// might — is settled first, so frames never reorder.
+    pub(crate) fn defer(&self, queue: &wgpu::Queue, frame: PendingFrame) {
         self.settle(queue);
-        *self.lock_pending() = Some(PendingFrame { staged, encoder });
+        *self.lock_pending() = Some(frame);
         self.has_pending.store(true, Ordering::Release);
     }
 
@@ -123,16 +135,11 @@ impl FramePipe {
     /// submits in hand-off order, so this frame is ordered after them without waiting here for
     /// their submits; only a frame still pending on this thread (which the shell never leaves) is
     /// settled first, exactly as `defer` would.
-    pub(crate) fn defer_behind_handed(
-        &self,
-        queue: &wgpu::Queue,
-        staged: Option<wgpu::CommandBuffer>,
-        encoder: wgpu::CommandEncoder,
-    ) {
+    pub(crate) fn defer_behind_handed(&self, queue: &wgpu::Queue, frame: PendingFrame) {
         if self.has_pending.load(Ordering::Acquire) {
             self.settle(queue);
         }
-        *self.lock_pending() = Some(PendingFrame { staged, encoder });
+        *self.lock_pending() = Some(frame);
         self.has_pending.store(true, Ordering::Release);
     }
 
@@ -150,15 +157,11 @@ impl FramePipe {
     pub(crate) fn submit_handed_with(
         &self,
         queue: &wgpu::Queue,
-        frame: PendingFrame,
+        mut frame: PendingFrame,
         append: impl FnOnce(&mut wgpu::CommandEncoder),
     ) {
-        let PendingFrame {
-            staged,
-            mut encoder,
-        } = frame;
-        append(&mut encoder);
-        Self::submit_frame(queue, PendingFrame { staged, encoder });
+        append(&mut frame.encoder);
+        Self::submit_frame(queue, frame);
         self.mark_submitted();
     }
 
@@ -190,10 +193,19 @@ impl FramePipe {
         frame
     }
 
-    /// `finish()` and submit `frame`: its staged uploads, then its commands, in one submission —
-    /// exactly what [`crate::Gpu::submit_frame`] does on the serial path.
+    /// `finish()` and submit `frame`: its staged uploads, then its commands, in one submission (or,
+    /// for a frame that was split, one for each part) — exactly what
+    /// [`crate::Gpu::submit_frame`] does on the serial path.
     fn submit_frame(queue: &wgpu::Queue, frame: PendingFrame) {
-        let PendingFrame { staged, encoder } = frame;
+        let PendingFrame {
+            mut staged,
+            parts,
+            encoder,
+        } = frame;
+        for part in parts {
+            let part = part.finish();
+            queue.submit(staged.take().into_iter().chain(Some(part)));
+        }
         let commands = {
             mc_core::profile_scope!("gpu.encoder_finish");
             encoder.finish()
@@ -550,6 +562,54 @@ mod tests {
         let serial = run(false);
         assert_eq!(serial, vec![7; 16], "the staged upload reached the image");
         assert_eq!(run(true), serial);
+    }
+
+    /// A frame that was split reaches the GPU part by part, in order: behind its own staged uploads
+    /// and ahead of what comes after it, on every way a frame can take. Parts of a frame that was
+    /// given up go with the next [`Gpu::take_frame_parts`].
+    #[test]
+    fn the_parts_of_a_split_frame_arrive_in_order_on_every_path() {
+        let gpu = gpu();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|label| buffer(&gpu, label));
+        let image = buffer(&gpu, "image");
+        // Each part copies on what the one before wrote: `value` gets to `d` only in this order.
+        let split_frame = |value: u8| {
+            gpu.write_buffer_staged(&a, 0, &[value; 16]);
+            let mut enc = copying_frame(&gpu, &a, &b);
+            gpu.split_frame(&mut enc);
+            enc.copy_buffer_to_buffer(&b, 0, &c, 0, 16);
+            gpu.split_frame(&mut enc);
+            enc.copy_buffer_to_buffer(&c, 0, &d, 0, 16);
+            enc
+        };
+
+        let _ = gpu.submit_frame(split_frame(1).finish());
+        assert_eq!(read(&gpu, &d), vec![1; 16], "submitted at once");
+
+        gpu.defer_frame(split_frame(2));
+        gpu.queue.write_buffer(&a, 0, &[9; 16]);
+        assert_eq!(read(&gpu, &d), vec![2; 16], "left pending, then settled");
+        assert_eq!(read(&gpu, &a), vec![9; 16], "ahead of the write after it");
+
+        gpu.defer_frame_for_handoff(split_frame(3));
+        let pending = gpu.take_pending_frame().expect("the deferred frame");
+        let pipe = gpu.frame_pipe();
+        let queue = gpu.queue.ungated().clone();
+        let (from, to) = (d.clone(), image.clone());
+        std::thread::spawn(move || {
+            pipe.submit_handed_with(&queue, pending, |enc| {
+                enc.copy_buffer_to_buffer(&from, 0, &to, 0, 16);
+            });
+        })
+        .join()
+        .expect("present thread stand-in");
+        assert_eq!(read(&gpu, &image), vec![3; 16], "handed off, and copied on");
+
+        drop(split_frame(4));
+        assert_eq!(gpu.take_frame_parts().len(), 2, "two parts, given up");
+        let _ = gpu.submit_frame(copying_frame(&gpu, &d, &image).finish());
+        assert_eq!(read(&gpu, &d), vec![3; 16], "they never ran");
+        assert_eq!(read(&gpu, &a), vec![4; 16], "only the upload did");
     }
 
     /// `defer_frame_for_handoff` does not wait for a handed-off frame's submit

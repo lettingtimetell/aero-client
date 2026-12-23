@@ -841,7 +841,7 @@ impl Session {
                 && self
                     .state
                     .entities
-                    .get_loaded(network_id)
+                    .get(network_id)
                     .is_some_and(|tracked| tracked.entity == entity) =>
             {
                 self.view_target
@@ -900,7 +900,7 @@ impl Session {
             RenderViewTarget::Entity { network_id, .. } => self
                 .state
                 .entities
-                .get_loaded(network_id)
+                .get(network_id)
                 .map(|tracked| tracked.render_position(&self.state.world, partial_ticks)),
         }
     }
@@ -924,11 +924,8 @@ impl Session {
                     feet + DVec3::new(0.0, f64::from(eye), 0.0)
                 }
             }),
-            RenderViewTarget::Entity { network_id, .. } => self
-                .state
-                .entities
-                .get_loaded(network_id)
-                .and_then(|tracked| {
+            RenderViewTarget::Entity { network_id, .. } => {
+                self.state.entities.get(network_id).and_then(|tracked| {
                     self.render_view_position(partial_ticks).map(|position| {
                         let eye_height = if tracked.kind == TrackedKind::Player && tracked.sleeping
                         {
@@ -938,7 +935,8 @@ impl Session {
                         };
                         position + DVec3::new(0.0, eye_height, 0.0)
                     })
-                }),
+                })
+            }
         }
     }
 
@@ -958,7 +956,7 @@ impl Session {
                 .as_ref()
                 .map(|predictor| (predictor.state.yaw, predictor.state.pitch)),
             RenderViewTarget::Entity { network_id, .. } => {
-                self.state.entities.get_loaded(network_id).map(|tracked| {
+                self.state.entities.get(network_id).map(|tracked| {
                     // A fast entity (the 60 TPS mode) turns every sub-tick.
                     let partial_ticks = tracked.step_partial(partial_ticks);
                     let current = self
@@ -1000,7 +998,7 @@ impl Session {
                 .as_ref()
                 .map(|predictor| (predictor.state.yaw, predictor.state.pitch)),
             RenderViewTarget::Entity { network_id, .. } => {
-                self.state.entities.get_loaded(network_id).map(|tracked| {
+                self.state.entities.get(network_id).map(|tracked| {
                     self.state
                         .world
                         .ecs
@@ -1057,7 +1055,7 @@ impl Session {
                 )
             }),
             RenderViewTarget::Entity { network_id, .. } => {
-                let tracked = self.state.entities.get_loaded(network_id)?;
+                let tracked = self.state.entities.get(network_id)?;
                 let world = &self.state.world;
                 let eye_height = if tracked.kind == TrackedKind::Player && tracked.sleeping {
                     0.2_f32
@@ -1286,6 +1284,18 @@ impl Session {
         self.handle.driven_dropped()
     }
 
+    /// Whether this session plays on a real server, not a capture or an Aero replay.
+    #[must_use]
+    pub(crate) fn is_on_a_server(&self) -> bool {
+        self.replay_source().is_none() && !self.is_driven()
+    }
+
+    /// The address the game is connected to, `None` for a session on no server.
+    #[must_use]
+    pub(crate) fn server_ip(&self) -> Option<std::net::IpAddr> {
+        self.handle.server_ip()
+    }
+
     /// Queue a packet. Silently dropped once disconnected, which is what every vanilla
     /// `addToSendQueue` call site assumes.
     pub fn send(&mut self, packet: C2SPlay) {
@@ -1326,6 +1336,18 @@ impl Session {
         };
         if self.phase.is_live() {
             let _ = self.handle.send_v5(packet);
+        }
+    }
+
+    /// Queue a plugin message on a channel whose payload is the same in both protocols (vanilla's
+    /// own `MC|` channels are not such). At most 32,767 bytes, what a server reads.
+    pub(crate) fn send_plugin_message(&mut self, channel: &str, data: Vec<u8>) {
+        let channel = channel.to_owned();
+        if self.version.is_1_7_10() {
+            let message = mc_protocol::v5::c2s::PluginMessage { channel, data };
+            self.send_v5(mc_protocol::v5::C2SPlay5::PluginMessage(message));
+        } else {
+            self.send(C2SPlay::PluginMessage(c2s::PluginMessage { channel, data }));
         }
     }
 
@@ -2587,8 +2609,11 @@ impl Session {
         // respawn into another dimension) runs no player tick: those sub-ticks' packets would go
         // to a server that may count 20 a second (`TpsLink::dropping`).
         let player_tick = world || !self.tps.dropping();
-        let simulated =
-            player_tick && self.player_is_simulated() && !self.let_go_of_dying_vehicle();
+        let sits_out = self.sits_out();
+        let simulated = player_tick
+            && self.player_is_simulated()
+            && !sits_out
+            && !self.let_go_of_dying_vehicle();
         let movement_packet = if simulated {
             if world {
                 // java: `EntityLivingBase.updatePotionEffects`, reached from `onEntityUpdate`
@@ -2787,7 +2812,7 @@ impl Session {
         {
             self.clear_riding();
         }
-        if let Some(vehicle_id) = self.riding.vehicle {
+        if let Some(vehicle_id) = self.riding.vehicle.filter(|_| !sits_out) {
             // A saddled horse turns to the player who rides it (before the seat, which a rearing
             // horse places by its body yaw).
             self.state.entities.turn_horse_to_local_rider(
@@ -2806,7 +2831,9 @@ impl Session {
                 }
             }
         }
-        self.sync_rider_eye_v5();
+        if !sits_out {
+            self.sync_rider_eye_v5();
+        }
         self.sync_local_entity_packet_shadow();
         self.sync_local_living_render_state();
         movement_packet
@@ -3390,17 +3417,30 @@ impl Session {
             .map(|_| tracked.entity)
     }
 
-    /// `World.updateEntities` at the player's turn: no ride goes on with a vehicle that is gone or
-    /// whose `riddenByEntity` is not he.
+    /// The vehicle the player's ride goes on with (`World.updateEntities` at his turn): one that is
+    /// still here and whose `riddenByEntity` is he.
+    fn seat(&self) -> Option<i32> {
+        self.riding.vehicle.filter(|&vehicle_id| {
+            self.resolve_vehicle(vehicle_id) == self.riding.vehicle_entity
+                && self.state.entities.carries_local_rider(vehicle_id)
+        })
+    }
+
+    /// `World.updateEntities` at the player's turn: any other ride ends.
     fn let_go_of_lost_vehicle(&mut self) {
-        let Some(vehicle_id) = self.riding.vehicle else {
-            return;
-        };
-        if self.resolve_vehicle(vehicle_id) != self.riding.vehicle_entity
-            || !self.state.entities.carries_local_rider(vehicle_id)
-        {
+        if self.riding.vehicle.is_some() && self.seat().is_none() {
             self.clear_riding();
         }
+    }
+
+    /// Whether the player has no update this tick because his vehicle has none: its column unloaded,
+    /// which took it out of the world's list ([`crate::sync::EntityTracker::unload_in_chunk`]). His
+    /// update runs inside his vehicle's (java18 `World.java:1683-1692`, `:1934-1938`; java17
+    /// `:1703-1712`, `:1930-1934`), so there is no physics, no countdown, no packet and no seat; he
+    /// goes on riding.
+    fn sits_out(&self) -> bool {
+        self.seat()
+            .is_some_and(|vehicle_id| self.state.entities.sits_out(vehicle_id))
     }
 
     /// `Entity.updateRidden` (java18 `Entity.java:1880-1885`, java17 `:1465-1470`): a rider whose
@@ -3409,17 +3449,12 @@ impl Session {
     /// his vehicle's, so a boat or minecart that starts its own below -64, which kills it, takes
     /// that tick of his. Whether it did.
     fn let_go_of_dying_vehicle(&mut self) -> bool {
-        let Some(vehicle_id) = self.riding.vehicle else {
-            return false;
-        };
-        let rides_on = self.resolve_vehicle(vehicle_id) == self.riding.vehicle_entity
-            && self.state.entities.carries_local_rider(vehicle_id);
-        if !rides_on
-            || !self
-                .state
+        let dies = self.seat().is_some_and(|vehicle_id| {
+            self.state
                 .entities
                 .dies_in_the_void(&self.state.world, vehicle_id)
-        {
+        });
+        if !dies {
             return false;
         }
         self.clear_riding();
@@ -10301,6 +10336,93 @@ mod tests {
         let walking = drain_outbound(&mut to_net);
         assert!(steers(&walking).is_empty());
         assert!(!walking.is_empty(), "it walks again: {walking:?}");
+    }
+
+    /// A column that unloads takes the vehicle in it out of the world's list for a tick
+    /// (`WorldClient.onEntityRemoved`, `tick`), and with it the update of the player who sits on it:
+    /// he sends nothing and stays where he is. The ride goes on, whether the column comes back or
+    /// not. A vehicle he has left takes nobody's tick.
+    #[test]
+    fn a_ride_goes_on_when_the_vehicles_column_unloads() {
+        let emptied = |chunk_x| {
+            ToGame::Packet(S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
+                chunk_x,
+                chunk_z: 0,
+                ground_up_continuous: true,
+                primary_bit_mask: 0,
+                data: Vec::new(),
+            }))
+        };
+        let forward = MoveInput {
+            forward: true,
+            ..MoveInput::default()
+        };
+        for (boat, sent_again) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("boat {boat}, column sent again {sent_again}");
+            let (mut session, to_game, mut to_net) = mountable_session();
+            let vehicle = if boat {
+                spawn_test_boat(&mut session, 42)
+            } else {
+                spawn_test_pig(&mut session, 42)
+            };
+            spawn_test_pig(&mut session, 43);
+            let left = [24 * 32, 65 * 32, 8 * 32];
+            let state = session.state_mut();
+            assert!(state
+                .entities
+                .apply_teleport(&mut state.world, 43, left, 0.0, 0.0));
+            for id in [43, 42] {
+                let ride = attach(3, id, s2c::AttachType::Vehicle);
+                to_game.try_send(ToGame::Packet(ride)).unwrap();
+            }
+            session.poll(16);
+            for _ in 0..4 {
+                session.tick(&forward);
+                assert_eq!(steers(&drain_outbound(&mut to_net)).len(), 1, "{what}");
+            }
+            assert!(session.state().entities.is_resident(43), "{what}");
+
+            to_game.try_send(emptied(1)).unwrap();
+            session.poll(16);
+            assert!(!session.state().entities.is_resident(43), "{what}");
+            session.tick(&forward);
+            assert_eq!(
+                steers(&drain_outbound(&mut to_net)).len(),
+                1,
+                "{what}: 43 is the one he left"
+            );
+
+            let age = |session: &Session| {
+                let ridden = session.state().entities.get(42).expect("still here");
+                assert_eq!(ridden.entity, vehicle, "{what}");
+                ridden.render.ticks_existed
+            };
+            let before = (session.predictor().unwrap().state, age(&session));
+            to_game.try_send(emptied(0)).unwrap();
+            if sent_again {
+                let column = chunk_with_a_stone_floor(0, 0, 64);
+                to_game.try_send(ToGame::Packet(column)).unwrap();
+            }
+            session.poll(16);
+            session.tick(&forward);
+            let sent = drain_outbound(&mut to_net);
+            assert!(sent.is_empty(), "{what}: no update, no packet: {sent:?}");
+            assert_eq!(session.riding(), Some(42), "{what}");
+            let after = (session.predictor().unwrap().state, age(&session));
+            assert_eq!(
+                (after.0.pos, after.0.vel),
+                (before.0.pos, before.0.vel),
+                "{what}"
+            );
+            assert_eq!(after.1, before.1, "{what}: nor has the vehicle one");
+
+            for tick in 1..4 {
+                session.tick(&forward);
+                assert_eq!(steers(&drain_outbound(&mut to_net)).len(), 1, "{what}");
+                assert_eq!(session.riding(), Some(42), "{what}");
+                assert_eq!(age(&session), before.1 + tick, "{what}");
+            }
+        }
     }
 
     /// java: `World.updateEntityWithOptionalForce` (`:1934-1945`): once the rider is dead and

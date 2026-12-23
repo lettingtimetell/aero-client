@@ -29,8 +29,8 @@ use mc_mods::mods::replay::{self as replay_mod, ids};
 use mc_video::{FrameRate, VideoCodec};
 
 use super::{
-    default_export_folder, resolution_for_choice, safe_file_name, ExportPhase, ExportRequest,
-    ExportTarget,
+    default_export_folder, ray_samples_for_choice, resolution_for_choice, safe_file_name,
+    ExportPhase, ExportRequest, ExportTarget,
 };
 use crate::app::driver::{Client, Ui};
 
@@ -163,8 +163,9 @@ pub(crate) fn clip_video_path(game_dir: &Path, clip: &Path) -> PathBuf {
 }
 
 impl Client {
-    /// The export request for the open clip with the `replay` mod's clip settings.
-    fn clip_request(&self, clip: &Path) -> ExportRequest {
+    /// The export request for the open clip with the `replay` mod's clip settings. An `automatic`
+    /// one traces no more rays than the game does: any key stops it, so it has to be quick.
+    fn clip_request(&self, clip: &Path, automatic: bool) -> ExportRequest {
         let settings = &self.mods.settings;
         let (start, end) = self.replay_view_range();
         let fps = replay_mod::CLIP_FPS_CHOICES
@@ -188,6 +189,11 @@ impl Client {
             codec: VideoCodec::H264,
             target,
             motion_blur: 1,
+            ray_samples: if automatic {
+                0
+            } else {
+                ray_samples_for_choice(settings.choice("replay", ids::EXPORT_RAY_TRACING))
+            },
             game_audio: settings.bool("replay", ids::EXPORT_AUDIO),
             mic: settings.bool("replay", ids::EXPORT_MIC),
             mic_volume: settings.f32("replay", ids::MIC_VOLUME) / 100.0,
@@ -197,6 +203,10 @@ impl Client {
             desktop: settings.bool("replay", ids::EXPORT_DESKTOP),
             desktop_volume: settings.f32("replay", ids::DESKTOP_VOLUME) / 100.0,
             separate_tracks: false,
+            voices: settings.bool("replay", ids::EXPORT_VOICES),
+            voice_volume: settings.f32("replay", ids::VOICE_VOLUME) / 100.0,
+            separate_files: false,
+            plain_voices: false,
             path: clip_video_path(&self.config.game_dir, clip),
         }
     }
@@ -228,7 +238,7 @@ impl Client {
         if !self.replay_is_active() {
             self.replay_open(clip)?;
         }
-        let request = self.clip_request(clip);
+        let request = self.clip_request(clip, automatic);
         self.tw_export.clips.open = Some(OpenClip {
             path: clip.to_path_buf(),
             automatic,
@@ -382,7 +392,7 @@ mod tests {
 #[cfg(test)]
 mod client_tests {
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use mc_render::ShellApp as _;
     use mc_replay::{ReplayKind, ReplayMeta, StreamId, Writer, WriterOptions};
@@ -466,6 +476,58 @@ mod client_tests {
             .clips
             .idle_for_test(super::IDLE_BEFORE_EXPORT + Duration::from_secs(1));
         title_frame(client);
+    }
+
+    /// The choice for ray traced light counts where the player asks for the video. The title
+    /// screen's own exports, which any key stops for good, take no longer than they have to.
+    #[test]
+    fn only_a_video_somebody_asked_for_gathers_more_light() {
+        let Some((mut client, dir, _videos)) = title_screen_client() else {
+            return;
+        };
+        let clip = write_clip(dir.path(), "2026-12-01 12.00.00 mc.example.net");
+        client.replay_open(&clip).expect("the clip opens");
+        for (choice, samples) in super::replay_mod::EXPORT_RAY_TRACING_SAMPLES
+            .into_iter()
+            .enumerate()
+        {
+            let settings = &mut client.mods.settings;
+            settings.set_choice("replay", super::ids::EXPORT_RAY_TRACING, choice);
+            assert_eq!(client.clip_request(&clip, false).ray_samples, samples);
+            assert_eq!(client.clip_request(&clip, true).ray_samples, 0);
+        }
+    }
+
+    /// Where light takes long, the frames it gathers over before the video begins already say how
+    /// long that will take; the video's own frames say it from then on.
+    #[test]
+    fn slow_light_tells_the_time_left_before_the_video_begins() {
+        let Some((mut client, _dir, _videos)) = title_screen_client() else {
+            return;
+        };
+        client.tw_export_start_for_test();
+        let job = client.tw_export.job.as_deref_mut().expect("an export");
+        job.request.ray_samples = super::replay_mod::EXPORT_RAY_TRACING_SAMPLES[2];
+        job.request.fps = mc_video::FrameRate::whole(60);
+        job.sub_total = 600;
+        let light = u64::from(job.light_frames_wanted());
+        let start = Instant::now();
+        // The light's frames take a second each, the video's two.
+        job.phase = ExportPhase::Settling;
+        for done in 1..=light {
+            job.light_frames = done as u32;
+            job.frame_done(start + Duration::from_secs(done));
+            let left = Duration::from_secs(light - done + 600);
+            assert_eq!(job.time_left(), (done >= 6).then_some(left), "{done}");
+        }
+        job.phase = ExportPhase::Rendering;
+        for done in 1..=600 {
+            job.sub_done = done;
+            job.frame_done(start + Duration::from_secs(light + 2 * done));
+            let each = if done >= 6 { 2 } else { 1 };
+            let left = Duration::from_secs((600 - done) * each);
+            assert_eq!(job.time_left(), Some(left), "{done}");
+        }
     }
 
     /// A clip from an earlier run has no video for many reasons that ask for nothing (the game

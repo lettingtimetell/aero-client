@@ -118,7 +118,7 @@ impl Client {
         let state = session.state();
         let remote = state
             .entities
-            .get_loaded(collector_id)
+            .get(collector_id)
             .filter(|tracked| collector_id != state.local.entity_id && tracked.kind.is_living());
         let pos_y_above_feet = match remote {
             Some(tracked) => crate::sync::entities::tracker_v5::current_y_offset_v5(tracked),

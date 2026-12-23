@@ -331,8 +331,7 @@ impl Client {
         }
     }
 
-    /// Whether the volumetric clouds draw this frame (tests, F3).
-    #[cfg(test)]
+    /// Whether the volumetric clouds draw this frame (before their own frame call: the last one).
     pub(crate) fn volumetric_clouds_drawing(&self) -> bool {
         self.x11
             .phase

@@ -122,6 +122,15 @@ pub enum OptionKind {
         /// Maximum length in `char`s.
         max_len: usize,
     },
+    /// A sound device of this computer by name, stored like [`OptionKind::Text`]; empty is the
+    /// usual one. Drawn as a badge with the name that opens the list of the devices there are,
+    /// which the client fills in.
+    Device {
+        /// What the usual one is called in the list, e.g. `"System default"`.
+        usual: &'static str,
+        /// Maximum length of a name in `char`s.
+        max_len: usize,
+    },
     /// Exactly [`OptionKind::Slider`] (value `Float`, clamped and snapped the same way), but the
     /// badge text comes from `label`, e.g. `"Full"` at the top stop or `"12:00"` for a time.
     SliderLabeled {
@@ -168,8 +177,8 @@ pub enum OptionValue {
     Color(u32),
     /// [`OptionKind::Keybind`]: LWJGL code (see [`OptionKind::Keybind`]).
     Key(i32),
-    /// [`OptionKind::Text`] and [`OptionKind::HiddenText`]. `Cow::Borrowed` makes a `const`
-    /// default possible.
+    /// [`OptionKind::Text`], [`OptionKind::HiddenText`] and [`OptionKind::Device`].
+    /// `Cow::Borrowed` makes a `const` default possible.
     Text(Cow<'static, str>),
     /// [`OptionKind::Button`]: no value.
     Action,
@@ -192,6 +201,7 @@ impl OptionKind {
                 | (OptionKind::Keybind, OptionValue::Key(_))
                 | (OptionKind::Text { .. }, OptionValue::Text(_))
                 | (OptionKind::HiddenText { .. }, OptionValue::Text(_))
+                | (OptionKind::Device { .. }, OptionValue::Text(_))
                 | (OptionKind::Button { .. }, OptionValue::Action)
         )
     }
@@ -250,7 +260,9 @@ impl OptionKind {
                 })
             }
             (
-                OptionKind::Text { max_len } | OptionKind::HiddenText { max_len },
+                OptionKind::Text { max_len }
+                | OptionKind::HiddenText { max_len }
+                | OptionKind::Device { max_len, .. },
                 OptionValue::Text(text),
             ) => {
                 let clean = text.chars().any(char::is_control) || text.chars().count() > *max_len;
@@ -269,7 +281,7 @@ impl OptionKind {
         }
     }
 
-    /// The text the menu shows in a slider or choice badge. Other kinds return an empty string
+    /// The text the menu shows in a slider, choice or device badge. Other kinds return an empty string
     /// (their widgets have no text value).
     #[must_use]
     pub fn format_value(&self, value: &OptionValue) -> String {
@@ -285,6 +297,12 @@ impl OptionKind {
             (OptionKind::Choice { choices }, OptionValue::Choice(index)) => {
                 choices.get(*index).copied().unwrap_or("?").to_owned()
             }
+            (OptionKind::Device { usual, .. }, OptionValue::Text(name)) => if name.is_empty() {
+                *usual
+            } else {
+                name.as_ref()
+            }
+            .to_owned(),
             _ => String::new(),
         }
     }

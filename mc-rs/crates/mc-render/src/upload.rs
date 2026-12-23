@@ -14,6 +14,9 @@
 //!   `write_buffer` has. A phase may therefore stage from `record`, before or after it opens its
 //!   pass, exactly where it called `write_buffer` (the dome's write-after-pass is fine).
 //! * Staged copies run in call order, so several staged writes to one buffer resolve to the last.
+//! * An offscreen frame that is split ([`Gpu::split_frame`](crate::Gpu::split_frame)) goes to the
+//!   GPU part by part while it is recorded, each part with the copies staged until then. So a phase
+//!   must have staged what it draws with when the next one is recorded.
 //! * A buffer must not be written by both paths in one frame: a `write_buffer` always lands
 //!   before every staged copy, whatever the call order.
 //! * A staged buffer must only be read by the frame encoder. A path that submits its own

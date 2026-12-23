@@ -8,6 +8,7 @@ use super::layout::{draw_title, Area};
 use super::paint::{black, css, white, Fill, Painter, Rect};
 use super::state::{NavRow, Pane, Target, View};
 use super::text::{TextStyle, Weight};
+use super::voice::VoicePage;
 use super::widgets::{draw_focus_ring, ms_since, shadowed};
 use super::{MenuEnv, ModMenuScreen};
 
@@ -29,7 +30,7 @@ pub(super) struct NavBadge {
 }
 
 /// A thin line between groups of entries.
-fn draw_divider(painter: &mut Painter<'_>, area: &Area, y: f32) -> f32 {
+pub(super) fn draw_divider(painter: &mut Painter<'_>, area: &Area, y: f32) -> f32 {
     let s = area.s;
     let mid = (y + DIVIDER_H * s * 0.5).round();
     painter.rect(
@@ -48,6 +49,10 @@ impl ModMenuScreen {
         rect: Rect,
         s: f32,
     ) {
+        if self.shows_voice() {
+            self.draw_voice_sidebar(painter, env, rect, s);
+            return;
+        }
         draw_title(painter, env, rect, "Aero", "Mods and settings", 0.0, s);
         let area = self.begin_body(painter, rect, Pane::Sidebar, s);
         let field = Rect::new(area.x, area.y, area.w, SEARCH_H * s);
@@ -109,6 +114,15 @@ impl ModMenuScreen {
             y,
             active,
         );
+        // Only for who uses it: the Voice screen, with a mark while an invitation waits.
+        if let Some(voice) = env.game.voice.filter(|voice| voice.on) {
+            let badge = NavBadge {
+                count: None,
+                warn: !voice.invitations.is_empty(),
+            };
+            let view = View::Voice(VoicePage::People);
+            y = self.draw_entry(painter, env, view, "Voice", badge, &area, y, active);
+        }
         y = draw_divider(painter, &area, y);
         for (c, category) in CATEGORIES.iter().enumerate() {
             let Ok(c) = u8::try_from(c) else {
@@ -147,7 +161,7 @@ impl ModMenuScreen {
     /// One window-1 entry at `y`: the outline pill when it is `active`, its label, its badge.
     /// Returns the y of the next entry.
     #[allow(clippy::too_many_arguments)]
-    fn draw_entry(
+    pub(super) fn draw_entry(
         &mut self,
         painter: &mut Painter<'_>,
         env: &mut MenuEnv<'_>,
@@ -158,12 +172,28 @@ impl ModMenuScreen {
         y: f32,
         active: View,
     ) -> f32 {
+        let (target, selected) = (Target::Nav(view), view == active);
+        self.draw_entry_for(painter, env, target, label, badge, area, y, selected)
+    }
+
+    /// [`ModMenuScreen::draw_entry`] for any target.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_entry_for(
+        &mut self,
+        painter: &mut Painter<'_>,
+        env: &mut MenuEnv<'_>,
+        target: Target,
+        label: &str,
+        badge: NavBadge,
+        area: &Area,
+        y: f32,
+        selected: bool,
+    ) -> f32 {
         let s = area.s;
         let row = Rect::new(area.x, y, area.w, ENTRY_H * s);
         let hit = area.hit(painter, row);
         let hover =
             self.drag.is_none() && hit.is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
-        let selected = view == active;
         let sidebar = Pane::Sidebar.index();
         let index = self.nav[sidebar].len();
         let focused =
@@ -246,10 +276,10 @@ impl ModMenuScreen {
             );
         }
         if let Some(r) = hit {
-            self.hits.push((r, Target::Nav(view)));
+            self.hits.push((r, target));
         }
         self.nav[sidebar].push(NavRow {
-            enter: Target::Nav(view),
+            enter: target,
             space: None,
             span: area.span(row.y, row.bottom()),
         });

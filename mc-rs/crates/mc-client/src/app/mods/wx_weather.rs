@@ -1,5 +1,5 @@
-//! The Weather Changer (`weather_changer`) and the Classic and Dreamy packs' realistic rain and
-//! snow: the client half.
+//! The Weather Changer (`weather_changer`) and the realistic rain and snow of the Classic, Dreamy
+//! and Ray Traced packs: the client half.
 //!
 //! # Weather Changer
 //!
@@ -16,9 +16,10 @@
 //!
 //! # Realistic rain and snow
 //!
-//! While Classic or Dreamy runs, `mc_render::shaderpack::weather` draws the rain and snow, and
-//! vanilla's curtain is skipped (lightning bolts and the world border still draw). With no pack on
-//! the curtain is vanilla's, untouched.
+//! While Classic, Dreamy or Ray Traced runs, `mc_render::shaderpack::weather` draws the rain and
+//! snow, and vanilla's curtain is skipped (lightning bolts and the world border still draw). Ray
+//! Traced also leaves out vanilla's splash particles ([`Client::wx_own_splashes`]): its own are
+//! lit like the world around them. With no pack on the curtain is vanilla's, untouched.
 //!
 //! Cost with the mod off and no pack on: one `u64` compare and one `Option` read per hook, and
 //! one `Option` test per frame.
@@ -264,11 +265,11 @@ impl Client {
         let Some(weather) = self.wx.pack.clone() else {
             return;
         };
-        // No Classic or Dreamy running, and nothing left on from the last frame: nothing to do.
-        let wanted = matches!(
-            self.tw_shaders.core().running(),
-            Some(PackId::Classic | PackId::Dreamy)
-        );
+        // No pack with its own rain running, and nothing left on from the last frame: nothing to
+        // do.
+        let core = self.tw_shaders.core();
+        let wanted = matches!(core.running(), Some(PackId::Classic | PackId::Dreamy))
+            || core.running_ray_tracing().is_some_and(|rt| rt.real_rain);
         if !wanted && !self.wx.pack_on {
             return;
         }
@@ -287,6 +288,12 @@ impl Client {
         };
         self.wx_hide_curtain(replaces);
         self.wx.pack_on = replaces || weather.allocated();
+    }
+
+    /// Whether vanilla's splash particles are left out: the ray traced pack draws its own.
+    pub(crate) fn wx_own_splashes(&self) -> bool {
+        let rt = self.tw_shaders.core().running_ray_tracing();
+        self.wx.pack_on && rt.is_some_and(|rt| rt.real_rain)
     }
 
     /// Vanilla's curtain steps aside while a pack draws the rain and snow. Set every frame, so a
@@ -632,6 +639,7 @@ mod tests {
             "self.mod_display_raining(session.state().env.is_raining())",
             "self.wx_frame(gpu);",
             "self.wx_tick();",
+            "self.wx_own_splashes();",
             "wx: Default::default(),",
         ] {
             assert_eq!(driver.matches(hook).count(), 1, "{hook}");
@@ -650,6 +658,11 @@ mod tests {
                 .matches("self.install_wx_weather(phases, &self.tw_shaders.core().clone());")
                 .count(),
             1
+        );
+        assert_eq!(
+            shaders.matches("self.sync_ray_traced_weather();").count(),
+            1,
+            "the biomes, the bolt and the clouds reach the ray traced pack"
         );
         // The game's own weather rules stay on the server's weather.
         assert!(

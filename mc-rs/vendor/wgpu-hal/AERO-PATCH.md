@@ -2,13 +2,15 @@
 
 This folder is wgpu-hal 30.0.0 exactly as published on crates.io: package SHA-256
 `cf765132d8d5f50e192e7880464890c13f4e7457aafe8e5466e8174586e9f101`, the checksum in `Cargo.lock`
-before this patch, built from upstream commit `8bf3e5ff4ab45e2c150e0d6c70d01d25f5b126c1`, with three
-DirectX 12 patches. The first (the frame-latency slots, just below) changes one file,
-`src/dx12/mod.rs`. The second (compiled shaders kept on disk, after it) adds
+before this patch, built from upstream commit `8bf3e5ff4ab45e2c150e0d6c70d01d25f5b126c1`, with four
+patches: three for DirectX 12 and one for Vulkan. The first (the frame-latency slots, just below)
+changes one file, `src/dx12/mod.rs`. The second (compiled shaders kept on disk, after it) adds
 `src/dx12/shader_disk_cache.rs` and changes a few lines of `src/dx12/mod.rs`, `src/dx12/device.rs`
-and `src/dx12/shader_compilation.rs`. The third (intermediate copy buffers freed, at the end)
-changes a few lines of `src/dx12/command.rs`, `src/dx12/mod.rs` and `src/dx12/adapter.rs`. Every
-changed line is marked `Aero Client patch`. This note is new.
+and `src/dx12/shader_compilation.rs`. The third (intermediate copy buffers freed) changes a few
+lines of `src/dx12/command.rs`, `src/dx12/mod.rs` and `src/dx12/adapter.rs`. The fourth (the memory
+of idle encoders given back, at the end) changes a few lines of `src/vulkan/command.rs`,
+`src/vulkan/mod.rs`, `src/vulkan/device.rs` and `src/vulkan/adapter.rs`. Every changed line is
+marked `Aero Client patch`. This note is new.
 The workspace uses the folder through `[patch.crates-io]` in `mc-rs/Cargo.toml`, and lists it under
 `exclude` so that it stays outside the workspace. Its own license files (`LICENSE.MIT`,
 `LICENSE.APACHE`) stay in the folder, and the third-party notices pick them up as for any other crate.
@@ -232,3 +234,75 @@ wgpu pull request #11069 ("[dx12] Free intermediate copy buffers through the all
 2026-11-30) makes the same change, in `reset_all` and in `Drop`. It is in wgpu 31.0.0
 (2026-12-04), not in a 30.x release. When the client moves to wgpu 31 or later, drop this patch.
 Its switch for tests goes with it, so the test then needs another way to force the path.
+
+# Fourth patch: the memory of idle encoders given back
+
+Files: a few lines of `src/vulkan/command.rs` (the fix), and of `src/vulkan/mod.rs`,
+`src/vulkan/device.rs` and `src/vulkan/adapter.rs`, each marked `Aero Client patch`.
+
+## The problem
+
+On Vulkan an encoder is a command pool with its command buffers. `reset_all` resets the pool
+without `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT`, so the pool keeps the memory of its largest
+recording, and no other pool can use it. wgpu-core keeps every encoder it ever made: once the GPU
+is done with one, it waits on a stack for its next recording. So a moment with many submissions in
+flight makes many encoders, large recordings then visit one of them after the other, and each keeps
+their memory for the rest of the session.
+
+The client has such moments. The first frame of a ray traced video traces eight times the samples
+of the others, and its passes are cut into submissions of a limited length (`shaderpack/pace.rs` in
+`mc-render`), all handed in one after the other: a path traced export went from 19 encoders to 174.
+There the client also builds the structures of the whole scene again, up to 1536 in one recording,
+which takes many times the memory of a frame.
+
+Seen on Vulkan with a dedicated graphics card: every ray traced export left 70 to 180 MB of main
+memory behind until the game was closed. The sizes of wgpu's own allocators did not change from one
+export to the next, because it is the driver's memory. A test that talks to the driver directly
+showed the rule: one big recording after the other in 16 pools took 818 MB with the plain reset, and
+66 MB with the flag. Another buffer of the same pool did use the memory again.
+
+## The fix
+
+- Only the 16 encoders used last (`IDLE_POOLS_KEPT`) keep the memory of their recordings while they
+  wait. When one more joins them, the one that has waited longest is reset again, with the flag.
+  They are listed in `DeviceShared::idle_pools`; an encoder takes itself out, under the list's
+  lock, before it records, is reset or is dropped, so nobody else touches its pool then.
+- A recording with more than 64 builds of acceleration structures (`BUILDS_KEPT`) gives its memory
+  back at once. A column of the world has at most 64 (16 sections of 4 layers).
+
+In ordinary frames fewer than 16 encoders wait at a time, and a recording builds a few sections or
+a column, so for them everything is as in 30.0.0. What is recorded does not change. A pool is still
+reset only when nothing of it is pending: wgpu-core calls `reset_all` once the GPU is done with a
+recording (see the third patch), and an idle pool has recorded nothing since.
+
+## Tests
+
+`crates/mc-render/tests/vulkan_idle_encoders.rs`, on Vulkan: forty encoders in flight at once,
+round after round. Afterwards at most 16 hold memory (`Device::idle_encoders_with_memory`, there
+for this test), and the ones that gave theirs back record the right thing again.
+
+## Measured
+
+The game's main memory (private bytes, in MB) after the first and after the last of a row of ray
+traced exports in one session: one second of video each, 1080p at 60 frames a second, nine samples
+a frame, on the same card.
+
+| | first | last |
+|---|---|---|
+| 21 exports, Balanced, 30.0.0 | 2,072 | 3,485 |
+| 21 exports, Balanced, this patch | 1,961 | 2,534 |
+| 7 exports, Path traced, only big recordings give back | 2,004 | 3,102 |
+| 7 exports, Path traced, this patch | 1,823 | 1,976 |
+
+The driver's allocator keeps the most it ever had until the game ends. In the second row, measured
+while another program used the card too, that still grew, with more submissions in flight at once.
+
+While playing (a street and a fight, four presets, no frame limit), 14 to 17 encoders took turns
+and none gave its memory back. In fast flight over new land about five recordings a second were big
+enough to. Giving back takes this driver 1 to 4 microseconds.
+
+## Upstream
+
+wgpu's development branch still resets its pools without the flag (checked when this patch was
+written). When wgpu is next updated, export twenty ray traced clips in one session without this
+patch. If the memory stays level, drop it.

@@ -13,7 +13,7 @@ use mc_render::GameSettings;
 use super::extras::ExtrasTarget;
 use super::input::{KEY_BACK, KEY_ESCAPE, KEY_RETURN};
 use super::keybinds::KeysTarget;
-use super::paint::Rect;
+use super::paint::{css, Rect};
 use super::profiles::ProfilesTarget;
 use super::state::{Target, View};
 use super::*;
@@ -37,6 +37,7 @@ struct Harness {
     game_dir: Option<PathBuf>,
     no_world: bool,
     window_system: Option<mc_render::WindowSystem>,
+    ray_tracing: Option<mc_render::RayTracing>,
 }
 
 impl Harness {
@@ -57,6 +58,7 @@ impl Harness {
             game_dir: None,
             no_world: false,
             window_system: None,
+            ray_tracing: None,
         }
     }
 
@@ -81,6 +83,8 @@ impl Harness {
                 options: Some(&self.options),
                 game_dir: self.game_dir.as_deref(),
                 window_system: self.window_system,
+                ray_tracing: self.ray_tracing,
+                voice: None,
             },
         };
         self.screen.build(&mut env, &mut list);
@@ -587,6 +591,39 @@ fn window_system_notes_draw_on_wayland_only() {
             "{id} on Wayland: {none} -> {wayland} vertices"
         );
     }
+}
+
+/// The Ray Traced pack's note is drawn under its header while the device can't ray trace, and
+/// the MSAA one comes first: with MSAA on no pack runs, whatever the device can do.
+#[test]
+fn the_ray_traced_packs_note_draws_while_it_cannot_trace() {
+    use mc_render::RayTracing;
+    const ID: &str = "shaders_raytraced";
+    let mut h = Harness::new();
+    h.options.msaa_samples = 1;
+    h.select(ID, 1000);
+    // What is drawn in the note's own color: the note moves the settings under it down, the last
+    // ones out of the window.
+    let note = css(255, 196, 82, 1.0);
+    let drawn = |h: &mut Harness, state: Option<RayTracing>, on: bool| {
+        h.ray_tracing = state;
+        h.settings.set_enabled(ID, on);
+        h.build(1200);
+        let list = h.build(1200);
+        let vertices = list.vertices().iter();
+        vertices.filter(|v| v.color[..3] == note[..3]).count()
+    };
+    for on in [false, true] {
+        let none = drawn(&mut h, None, on);
+        assert_eq!(drawn(&mut h, Some(RayTracing::On), on), none, "on: {on}");
+        assert!(drawn(&mut h, Some(RayTracing::NeedsVulkan), on) > none);
+        assert!(drawn(&mut h, Some(RayTracing::Unsupported), on) > none);
+        let restart = drawn(&mut h, Some(RayTracing::AfterRestart), on);
+        assert_eq!(restart > none, on, "a restart only helps with the pack on");
+    }
+    h.options.msaa_samples = 4;
+    let msaa = drawn(&mut h, Some(RayTracing::On), true);
+    assert_eq!(drawn(&mut h, Some(RayTracing::NeedsVulkan), true), msaa);
 }
 
 // ---- Move on screen and the tray ------------------------------------------------------------

@@ -1053,9 +1053,27 @@ pub struct AchievementToast {
     icon: Option<ItemStack>,
     notification_time_ms: Option<i64>,
     permanent: bool,
+    /// How much longer than vanilla's three seconds the panel stays down ([`Self::display_for`]).
+    longer_ms: i64,
+    /// An unlock in a replay: its time is the recording's, not the PC's.
+    recorded: bool,
 }
 
 impl AchievementToast {
+    /// Queue a notification like [`Self::display`] that stays down `longer_ms` longer, for a text
+    /// that takes more than a glance (not vanilla's). It slides in and out as vanilla's does.
+    pub fn display_for(
+        &mut self,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        icon: Option<ItemStack>,
+        now_ms: i64,
+        longer_ms: i64,
+    ) {
+        self.display(title, description, icon, now_ms);
+        self.longer_ms = longer_ms;
+    }
+
     /// Queue a normal three-second "Achievement Get!" notification.
     pub fn display(
         &mut self,
@@ -1069,6 +1087,29 @@ impl AchievementToast {
         self.icon = icon;
         self.notification_time_ms = Some(now_ms);
         self.permanent = false;
+        self.longer_ms = 0;
+        self.recorded = false;
+    }
+
+    /// [`Self::display`] for an unlock in a replay that is being watched, at `recorded_ms` on
+    /// the recording's clock. While [`Self::is_recorded`] says so, [`Self::draw`] has to be
+    /// given that clock too: the panel then stands in a paused replay and stays for three
+    /// seconds of a video, however long the video takes.
+    pub fn display_recorded(
+        &mut self,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        icon: Option<ItemStack>,
+        recorded_ms: i64,
+    ) {
+        self.display(title, description, icon, recorded_ms);
+        self.recorded = true;
+    }
+
+    /// Whether the notification runs on a recording's clock ([`Self::display_recorded`]).
+    #[must_use]
+    pub fn is_recorded(&self) -> bool {
+        self.recorded
     }
 
     /// Queue the permanent inventory hint, whose animation begins 2.5 seconds in the future.
@@ -1084,6 +1125,8 @@ impl AchievementToast {
         self.icon = icon;
         self.notification_time_ms = Some(now_ms.saturating_add(2_500));
         self.permanent = true;
+        self.longer_ms = 0;
+        self.recorded = false;
     }
 
     /// Remove any active notification. java: `clearAchievements()`
@@ -1103,6 +1146,13 @@ impl AchievementToast {
     /// at y=0 once their animation reaches the midpoint.
     pub fn panel_y(&mut self, now_ms: i64) -> Option<i32> {
         let start = self.notification_time_ms?;
+        // A replay's frame can need a tick that stands behind a packet a few milliseconds later,
+        // and with it the packet before its time: the panel waits for that.
+        let now_ms = if self.recorded {
+            now_ms.max(start)
+        } else {
+            now_ms
+        };
         // Java deliberately keeps the negative pre-start interval for permanent hints:
         // `Minecraft.getSystemTime() - notificationTime` is signed, so a hint scheduled at
         // now+2500 remains off-screen until that future timestamp. Keep the saturating path for
@@ -1111,7 +1161,12 @@ impl AchievementToast {
         let elapsed_ms = if self.permanent {
             i128::from(now_ms) - i128::from(start)
         } else {
-            i128::from(now_ms.saturating_sub(start))
+            // The extra time is spent at the midpoint, where the panel is down.
+            let elapsed = now_ms.saturating_sub(start);
+            i128::from(match elapsed.saturating_sub(self.longer_ms) {
+                _ if elapsed <= 1_500 => elapsed,
+                rest => rest.max(1_500),
+            })
         };
         let mut progress = elapsed_ms as f64 / 3_000.0;
         if !self.permanent && !(0.0..=1.0).contains(&progress) {
@@ -1137,7 +1192,8 @@ impl AchievementToast {
     }
 
     /// Draw over the active screen. The caller supplies wall-clock milliseconds so the animation
-    /// continues while the game is paused, just like `Minecraft.getSystemTime()`.
+    /// continues while the game is paused, just like `Minecraft.getSystemTime()`; for an unlock
+    /// in a replay ([`Self::is_recorded`]) the recording's.
     pub fn draw(
         &mut self,
         d: &mut DrawList,
@@ -4002,6 +4058,38 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_unlock_waits_for_its_time_and_only_it_runs_on_the_recordings_clock() {
+        let mut toast = AchievementToast::default();
+        toast.display_recorded("Achievement Get!", "Taking Inventory", None, 10_000);
+        assert!(toast.is_recorded());
+
+        // Reached a little early: out of sight, but not gone. Then as any other.
+        for (now, y) in [
+            (9_990, Some(-36)),
+            (10_000, Some(-36)),
+            (10_375, Some(0)),
+            (12_625, Some(0)),
+            (13_000, Some(-36)),
+            (13_001, None),
+        ] {
+            assert_eq!(toast.panel_y(now), y, "at {now}");
+        }
+        assert!(!toast.is_active());
+
+        // Whatever comes next is on the PC's clock again.
+        toast.display_recorded("Achievement Get!", "Taking Inventory", None, 10_000);
+        toast.display("Clip saved", "", None, 20_000);
+        assert!(!toast.is_recorded());
+        assert_eq!(toast.panel_y(19_999), None);
+        toast.display_recorded("Achievement Get!", "Taking Inventory", None, 10_000);
+        toast.display_permanent("Taking Inventory", "Press E", None, 10_000);
+        assert!(!toast.is_recorded());
+        toast.display_recorded("Achievement Get!", "Taking Inventory", None, 10_000);
+        toast.display_for("Memory", "", None, 10_000, 5_000);
+        assert!(!toast.is_recorded());
+    }
+
+    #[test]
     fn permanent_achievement_hint_starts_late_and_never_slides_back_out() {
         let mut toast = AchievementToast::default();
         toast.display_permanent("Taking Inventory", "Press E", None, 10_000);
@@ -4016,6 +4104,23 @@ mod tests {
         assert!(toast.is_active());
         toast.clear();
         assert_eq!(toast.panel_y(i64::MAX), None);
+    }
+
+    /// A longer notification slides like vanilla's and only stays down longer; the next ordinary
+    /// one is vanilla's again.
+    #[test]
+    fn a_longer_toast_slides_the_same_and_stays_down_longer() {
+        let mut toast = AchievementToast::default();
+        toast.display_for("Title", "Text", None, 10_000, 5_000);
+        assert_eq!(toast.panel_y(10_001), Some(-35));
+        assert_eq!(toast.panel_y(10_375), Some(0));
+        for now in [11_500, 13_000, 16_500, 17_625] {
+            assert_eq!(toast.panel_y(now), Some(0), "at {now}");
+        }
+        assert_eq!(toast.panel_y(18_000), Some(-36));
+        assert_eq!(toast.panel_y(18_001), None);
+        toast.display("Title", "Text", None, 20_000);
+        assert_eq!(toast.panel_y(23_001), None);
     }
 
     #[test]

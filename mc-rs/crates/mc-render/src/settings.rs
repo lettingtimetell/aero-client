@@ -23,6 +23,7 @@ use std::path::Path;
 
 use crate::context::{BackendOverride, PresentPreference};
 use crate::input::KeyBindings;
+use crate::memory_limit::MemoryLimit;
 use crate::RenderError;
 
 /// Vanilla's sound categories, in ordinal order. java: `client/audio/SoundCategory.java`
@@ -249,6 +250,9 @@ pub struct GameSettings {
     /// at the next start; `MC_GPU_BACKEND` wins over it, and it is ignored off Windows. See
     /// [`BackendOverride`].
     pub graphics_api: BackendOverride,
+    /// `memoryLimit` — **not a vanilla key**: the Video Settings option Memory Limit, `auto`,
+    /// `off` or a number of gigabytes. A change applies at once. See [`MemoryLimit`].
+    pub memory_limit: MemoryLimit,
     /// `realmsNotifications`. Realms is permanently out of scope (§2); kept for compatibility.
     pub realms_notifications: bool,
     /// `soundCategory_*`, 0..1 per category. See [`SOUND_CATEGORIES`].
@@ -359,6 +363,7 @@ impl Default for GameSettings {
             entity_shadows: true,
             frame_latency: crate::context::DEFAULT_FRAME_LATENCY,
             graphics_api: BackendOverride::Auto,
+            memory_limit: MemoryLimit::Auto,
             realms_notifications: true,
             sound_levels: SOUND_CATEGORIES
                 .iter()
@@ -665,6 +670,12 @@ impl GameSettings {
                     self.graphics_api = api;
                 }
             }
+            // An unrecognised value keeps Auto.
+            "memoryLimit" => {
+                if let Some(limit) = MemoryLimit::parse(value) {
+                    self.memory_limit = limit;
+                }
+            }
             "realmsNotifications" => self.realms_notifications = value == "true",
             "msaaSamples" => {
                 if let Ok(v) = value.trim().parse::<u32>() {
@@ -802,6 +813,7 @@ impl GameSettings {
         // Non-vanilla keys this port added after the original set; kept out of the vanilla run.
         put("frameLatency", &self.frame_latency.to_string());
         put("graphicsApi", self.graphics_api.as_str());
+        put("memoryLimit", &self.memory_limit.as_text());
         // Written as the state it stands for, so the file never pairs `bobView:true` with it.
         put(
             "bobViewHandOnly",
@@ -1805,6 +1817,43 @@ resourcePacks:[broken
                 "graphicsApi:{}{OPTIONS_LINE_ENDING}",
                 api.as_str()
             )));
+        }
+    }
+
+    /// `memoryLimit`: absent or unrecognised keeps Auto; every kind of value round-trips; it is
+    /// modelled, not an unknown key, and is written among the non-vanilla keys.
+    #[test]
+    fn memory_limit_defaults_to_auto_and_round_trips() {
+        assert_eq!(GameSettings::default().memory_limit, MemoryLimit::Auto);
+        assert_eq!(
+            GameSettings::parse(VANILLA_SAMPLE).memory_limit,
+            MemoryLimit::Auto
+        );
+        assert!(GameSettings::default()
+            .to_options_txt()
+            .contains(&format!("memoryLimit:auto{OPTIONS_LINE_ENDING}")));
+        for bad in ["", "none", "0", "8 GB", "8.5"] {
+            assert_eq!(
+                GameSettings::parse(&format!("memoryLimit:{bad}\n")).memory_limit,
+                MemoryLimit::Auto,
+                "{bad:?}"
+            );
+        }
+        for (text, limit) in [
+            ("auto", MemoryLimit::Auto),
+            ("2", MemoryLimit::Gigabytes(2)),
+            ("24", MemoryLimit::Gigabytes(24)),
+            ("off", MemoryLimit::Off),
+        ] {
+            let parsed = GameSettings::parse(&format!("memoryLimit:{text}\n"));
+            assert_eq!(parsed.memory_limit, limit);
+            assert!(!parsed
+                .unknown_keys()
+                .iter()
+                .any(|(key, _)| key == "memoryLimit"));
+            assert!(parsed
+                .to_options_txt()
+                .contains(&format!("memoryLimit:{text}{OPTIONS_LINE_ENDING}")));
         }
     }
 

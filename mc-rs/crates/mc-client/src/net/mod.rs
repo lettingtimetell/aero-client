@@ -114,9 +114,13 @@ impl NetRuntime {
     /// Returns immediately: the TCP connect, the handshake and the login all happen on the
     /// runtime, and their outcome arrives as the first [`ToGame`] message.
     #[must_use]
-    pub fn connect(&self, options: ConnectOptions) -> NetHandle {
+    pub fn connect(&self, mut options: ConnectOptions) -> NetHandle {
         let (handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
-        // The replay recorder's tap flag, shared with the task.
+        // The address the task connects to, for whoever sends something else there.
+        options.server_ip = handle.server_ip_cell();
+        // The replay recorder's tap flag, shared with the task, and set as asked
+        // before the task starts: a server nearby can answer within the caller's next few lines.
+        handle.set_raw_tap(options.raw_tap);
         let raw_tap = handle.raw_tap_flag();
         // HitFix: the server's switch, set by a 1.7.10 task and read by the game.
         let hitfix = handle.hitfix_link();

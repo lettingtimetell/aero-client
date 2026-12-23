@@ -48,12 +48,95 @@ use crate::Gpu;
 /// The material codes the mesher writes into a vertex's `light.z` while [`PackMesh::flags`] is
 /// on. Zero (every other vertex) is no material.
 pub mod material {
+    /// The bits of `light.z` that hold the code. In the others the ray-traced packs' meshes mark
+    /// quads that lie on each other (`terrain/rt_covers.rs`).
+    pub const CODE: u8 = 7;
     /// Grass, flowers, crops, saplings: sway, anchored at the root (`light.w` = height 0..255).
     pub const PLANT: u8 = 1;
     /// Leaves and vines: the whole block sways gently.
     pub const LEAVES: u8 = 2;
     /// Water: shader water.
     pub const WATER: u8 = 3;
+    /// A light block (ray-traced packs only, [`super::PackMesh::rt`]): `light.w` is its
+    /// [`light_kind`].
+    pub const EMISSIVE: u8 = 4;
+    /// A glossy block (ray-traced packs only): `light.w` is its [`gloss_kind`].
+    pub const GLOSSY: u8 = 5;
+
+    /// What light a light block gives (`light.w` of [`EMISSIVE`] vertices). The ray-traced
+    /// packs' shaders and light list map each to a colour, a brightness and a reach.
+    pub mod light_kind {
+        /// Torch.
+        pub const TORCH: u8 = 1;
+        /// Redstone torch, lit redstone ore.
+        pub const REDSTONE: u8 = 2;
+        /// Glowstone.
+        pub const GLOWSTONE: u8 = 3;
+        /// Lava.
+        pub const LAVA: u8 = 4;
+        /// Fire.
+        pub const FIRE: u8 = 5;
+        /// Jack o'lantern.
+        pub const PUMPKIN: u8 = 6;
+        /// Lit redstone lamp.
+        pub const LAMP: u8 = 7;
+        /// Sea lantern.
+        pub const SEA_LANTERN: u8 = 8;
+        /// Beacon.
+        pub const BEACON: u8 = 9;
+        /// Nether portal.
+        pub const PORTAL: u8 = 10;
+        /// Lit furnace.
+        pub const FURNACE: u8 = 11;
+        /// The highest kind.
+        pub const MAX: u8 = 11;
+    }
+
+    /// How a glossy block reflects (`light.w` of [`GLOSSY`] vertices).
+    pub mod gloss_kind {
+        /// Iron and gold blocks: metal, tinted reflections.
+        pub const METAL: u8 = 1;
+        /// Diamond, emerald, lapis, quartz, obsidian, prismarine: polished.
+        pub const POLISHED: u8 = 2;
+        /// Packed ice: a near mirror.
+        pub const ICE: u8 = 3;
+        /// Glass and glass panes, plain and stained: clear, and reflective even where the texture
+        /// is see-through (the ray-traced reflection pass stops at any glass triangle).
+        pub const GLASS: u8 = 4;
+    }
+
+    /// The light kind of a block, or 0. `id` is the block id, `meta` its metadata.
+    #[must_use]
+    pub fn light_kind_of(id: u16, meta: u8) -> u8 {
+        let _ = meta;
+        match id {
+            50 => light_kind::TORCH,
+            76 | 74 => light_kind::REDSTONE,
+            89 => light_kind::GLOWSTONE,
+            10 | 11 => light_kind::LAVA,
+            51 => light_kind::FIRE,
+            91 => light_kind::PUMPKIN,
+            124 => light_kind::LAMP,
+            169 => light_kind::SEA_LANTERN,
+            138 => light_kind::BEACON,
+            90 => light_kind::PORTAL,
+            62 => light_kind::FURNACE,
+            _ => 0,
+        }
+    }
+
+    /// The gloss kind of a block, or 0.
+    #[must_use]
+    pub fn gloss_kind_of(id: u16) -> u8 {
+        match id {
+            41 | 42 => gloss_kind::METAL,
+            57 | 133 | 22 | 155 | 49 | 168 => gloss_kind::POLISHED,
+            174 => gloss_kind::ICE,
+            // glass, stained glass, glass pane, stained glass pane
+            20 | 95 | 102 | 160 => gloss_kind::GLASS,
+            _ => 0,
+        }
+    }
 }
 
 /// Frames between caster re-lists while only the resident geometry changes (chunks loading).
@@ -89,7 +172,8 @@ pub struct PackQuad {
     /// The material code for `light.z` (0 = none).
     pub material: u8,
     /// 0 = a one-block plant, 1 = the lower and 2 = the upper half of a double plant (the sway
-    /// weight runs 0..1 over the whole plant).
+    /// weight runs 0..1 over the whole plant). For [`material::EMISSIVE`] and
+    /// [`material::GLOSSY`] blocks: the light or gloss kind, written as `light.w`.
     pub half: u8,
 }
 
@@ -117,6 +201,18 @@ impl PackQuad {
                 6 | 31 | 32 | 37 | 38 | 59 | 104 | 105 | 141 | 142 => (material::PLANT, 0),
                 // double plant: meta bit 8 is the upper half
                 175 => (material::PLANT, if state.meta() & 8 != 0 { 2 } else { 1 }),
+                // The ray-traced packs: light blocks and glossy blocks.
+                id if mesh.rt => {
+                    let light = material::light_kind_of(id, state.meta());
+                    let gloss = material::gloss_kind_of(id);
+                    if light != 0 {
+                        (material::EMISSIVE, light)
+                    } else if gloss != 0 {
+                        (material::GLOSSY, gloss)
+                    } else {
+                        (0, 0)
+                    }
+                }
                 _ => (0, 0),
             }
         } else {
@@ -156,6 +252,7 @@ impl PackQuad {
                 };
                 [material::PLANT, (weight * 255.0).round() as u8]
             }
+            material::EMISSIVE | material::GLOSSY => [self.material, self.half],
             code => [code, 255],
         }
     }
@@ -299,8 +396,8 @@ struct Drawn {
     done: bool,
 }
 
-/// The GPU half, built on first use.
-struct PackGpu {
+/// The GPU half, built on first use, or ahead of it on another thread ([`build`]).
+pub(crate) struct PackGpu {
     sample_count: u32,
     format: wgpu::TextureFormat,
     layout2: wgpu::BindGroupLayout,
@@ -329,7 +426,8 @@ struct PackGpu {
 /// The pack state a [`TerrainRenderer`] carries.
 #[derive(Default)]
 pub(super) struct PackState {
-    core: Option<ShaderCore>,
+    /// Read by the ray-traced scene (`rt.rs`) too.
+    pub(super) core: Option<ShaderCore>,
     gpu: Option<PackGpu>,
     casters: Casters,
     /// [`TerrainRenderer::set_shadow_slice_quads`]: `None` = the default.
@@ -393,7 +491,11 @@ impl TerrainRenderer {
     /// feature).
     #[must_use]
     pub fn shader_pack_mesh(&self) -> PackMesh {
-        self.pack_config().map_or(PackMesh::VANILLA, |c| c.mesh())
+        match (self.pack_config(), self.pack.core.as_ref()) {
+            (Some(_), Some(core)) => core.mesh(),
+            (Some(config), None) => config.mesh(),
+            _ => PackMesh::VANILLA,
+        }
     }
 
     /// `(sections, quads)` the last shadow render drew, and how many renders there were.
@@ -443,6 +545,28 @@ impl TerrainRenderer {
         self.pack.scene = Some(scene.clone());
     }
 
+    /// What [`build`] makes this renderer's pack pipelines from.
+    pub(crate) fn pack_parts(&self, gpu: &Gpu) -> PackParts {
+        PackParts {
+            device: gpu.device.clone(),
+            camera_layout: gpu.camera_layout().clone(),
+            group1_layout: self.group1_layout.clone(),
+            options: self.options,
+            sample_count: gpu.sample_count(),
+            format: gpu.config.format,
+        }
+    }
+
+    /// Whether the pack pipelines are built.
+    pub(crate) fn has_pack(&self) -> bool {
+        self.pack.gpu.is_some()
+    }
+
+    /// Takes over pack pipelines that were built ahead, unless there are some by now.
+    pub(crate) fn take_pack(&mut self, built: PackGpu) {
+        self.pack.gpu.get_or_insert(built);
+    }
+
     /// Build what a pack frame needs and upload the uniform. Returns whether this layer draw
     /// uses the pack pipelines. No core: one `Option` test.
     pub(super) fn prepare_pack(&mut self, gpu: &Gpu) -> bool {
@@ -466,7 +590,7 @@ impl TerrainRenderer {
             .as_ref()
             .is_none_or(|g| g.sample_count != gpu.sample_count() || g.format != gpu.config.format)
         {
-            self.pack.gpu = Some(build(gpu, &self.group1_layout, self.options));
+            self.pack.gpu = Some(build(&self.pack_parts(gpu)));
         }
         let shadow = core.shadow();
         let origin = shadow.as_ref().map_or([0.0; 3], |s| {
@@ -479,7 +603,11 @@ impl TerrainRenderer {
         });
         let shadow_generation = core.with_shadow(|map| map.generation);
         let built = self.pack.gpu.as_mut().expect("built above");
-        let uniform = TerrainPackUniform::new(&config, origin);
+        let mut uniform = TerrainPackUniform::new(&config, origin);
+        if core.rt_water() {
+            // The ray-traced water pass draws the water (`rt_draws_water` in pack.wgsl).
+            uniform.water[0] = -1.0;
+        }
         if built.uploaded != Some(uniform) {
             gpu.write_buffer_staged(&built.uniform, 0, bytemuck::bytes_of(&uniform));
             built.uploaded = Some(uniform);
@@ -975,14 +1103,27 @@ impl TerrainRenderer {
     }
 }
 
+/// What the pack pipelines are built from; it can go to another thread.
+pub(crate) struct PackParts {
+    pub(crate) device: wgpu::Device,
+    camera_layout: wgpu::BindGroupLayout,
+    group1_layout: wgpu::BindGroupLayout,
+    options: super::TerrainOptions,
+    sample_count: u32,
+    format: wgpu::TextureFormat,
+}
+
 /// The pack module, its layouts, samplers and uniform, and every pipeline, each with the
 /// original layer pipeline's state except the shader entry points and the extra groups.
-fn build(
-    gpu: &Gpu,
-    group1_layout: &wgpu::BindGroupLayout,
-    options: super::TerrainOptions,
-) -> PackGpu {
-    let device = &gpu.device;
+pub(crate) fn build(parts: &PackParts) -> PackGpu {
+    let PackParts {
+        device,
+        camera_layout,
+        group1_layout,
+        options,
+        sample_count,
+        format,
+    } = parts;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("terrain pack"),
         source: wgpu::ShaderSource::Wgsl(shader_source().into()),
@@ -1049,17 +1190,13 @@ fn build(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("terrain pack layout"),
-        bind_group_layouts: &[
-            Some(gpu.camera_layout()),
-            Some(group1_layout),
-            Some(&layout2),
-        ],
+        bind_group_layouts: &[Some(camera_layout), Some(group1_layout), Some(&layout2)],
         immediate_size: 0,
     });
     let layout_scene = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("terrain pack scene layout"),
         bind_group_layouts: &[
-            Some(gpu.camera_layout()),
+            Some(camera_layout),
             Some(group1_layout),
             Some(&layout2),
             Some(&layout3),
@@ -1096,7 +1233,7 @@ fn build(
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState {
-                count: gpu.sample_count(),
+                count: *sample_count,
                 ..Default::default()
             },
             fragment: Some(wgpu::FragmentState {
@@ -1104,7 +1241,7 @@ fn build(
                 entry_point: Some(fragment),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: gpu.config.format,
+                    format: *format,
                     blend: translucent.then_some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1194,8 +1331,8 @@ fn build(
         mapped_at_creation: false,
     });
     PackGpu {
-        sample_count: gpu.sample_count(),
-        format: gpu.config.format,
+        sample_count: *sample_count,
+        format: *format,
         layout2,
         layout3,
         pipelines,
@@ -1244,9 +1381,16 @@ mod tests {
 
     #[test]
     fn material_codes_are_distinct_and_never_zero() {
-        let codes = [material::PLANT, material::LEAVES, material::WATER];
+        let codes = [
+            material::PLANT,
+            material::LEAVES,
+            material::WATER,
+            material::EMISSIVE,
+            material::GLOSSY,
+        ];
         for (index, code) in codes.iter().enumerate() {
             assert_ne!(*code, 0, "zero is no material");
+            assert_eq!(*code & material::CODE, *code, "{code} needs more bits");
             assert!(!codes[index + 1..].contains(code), "{code} twice");
         }
         // No material (stone under a pack, or no pack): both spare bytes stay zero, whatever the
@@ -1260,5 +1404,42 @@ mod tests {
             assert_eq!(none.light_meta(y), [0, 0]);
             assert_eq!(PackQuad::VANILLA.light_meta(y), [0, 0]);
         }
+    }
+
+    #[test]
+    fn light_blocks_are_tagged_only_for_the_ray_traced_packs() {
+        let torch = mc_data::BlockState::new(mc_data::BlockId(50), 5);
+        let classic = PackMesh {
+            flat_shade: true,
+            flags: true,
+            rt: false,
+        };
+        assert_eq!(PackQuad::for_block(torch, classic).material, 0);
+        let rt = PackMesh {
+            rt: true,
+            ..classic
+        };
+        let quad = PackQuad::for_block(torch, rt);
+        assert_eq!(
+            quad.light_meta(0.3),
+            [material::EMISSIVE, material::light_kind::TORCH]
+        );
+        let iron = mc_data::BlockState::new(mc_data::BlockId(42), 0);
+        assert_eq!(
+            PackQuad::for_block(iron, rt).light_meta(1.0),
+            [material::GLOSSY, material::gloss_kind::METAL]
+        );
+        // Glass and panes, plain and stained: the reflection pass finds them by this code.
+        for (id, meta) in [(20, 0), (95, 3), (102, 0), (160, 14)] {
+            let glass = mc_data::BlockState::new(mc_data::BlockId(id), meta);
+            assert_eq!(
+                PackQuad::for_block(glass, rt).light_meta(0.5),
+                [material::GLOSSY, material::gloss_kind::GLASS],
+                "block {id}"
+            );
+        }
+        // Leaves keep their waving code under the ray-traced packs.
+        let leaves = mc_data::BlockState::new(mc_data::BlockId(18), 0);
+        assert_eq!(PackQuad::for_block(leaves, rt).material, material::LEAVES);
     }
 }

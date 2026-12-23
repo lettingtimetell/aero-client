@@ -226,7 +226,9 @@ async fn open_connection(opts: &ConnectOptions) -> Result<tokio::net::TcpStream,
     };
     let socket = tokio::net::TcpSocket::new_v4().map_err(connect_error)?;
     configure_socket(&socket);
-    socket.connect(resolved).await.map_err(connect_error)
+    let stream = socket.connect(resolved).await.map_err(connect_error)?;
+    let _ = opts.server_ip.set(resolved.ip());
+    Ok(stream)
 }
 
 /// The 1.7.10 connection's socket options, in 1.7.10's order, each refusal ignored: `IP_TOS` 24,

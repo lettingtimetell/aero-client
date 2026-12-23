@@ -9,19 +9,20 @@ use std::sync::OnceLock;
 
 use mc_physics::TickRate;
 use mc_protocol::play::{s2c, S2CPlay};
-use mc_protocol::{Angle, PacketBuffer};
+use mc_protocol::{Angle, ItemStack, PacketBuffer};
 use mc_render::frame::Timer;
 use mc_render::input::keys as bind;
 use mc_render::settings::GameSettings;
 use mc_render::{Camera, InputState, ShellApp, TickCtx};
 use mc_replay::{Record, RecordRef, RecordSource, ReplayMeta, SnapshotBuilder, StreamId};
 
-use super::super::super::{Client, Ui};
+use super::super::super::{Client, Ui, HOTBAR_SLOT_OFFSET};
 use super::clip_state::{ClipStateBuilder, StateOp, KIND_STATE};
 use super::codec::{
     PlayerStateRecord, SubStepRecord, SubTickRecord, KIND_FRAME, KIND_SUB_TICK, KIND_TICK,
 };
 use crate::app::config::{ClientConfig, LoginMode};
+use crate::app::interact::ItemUseAction;
 use crate::net::channel::NetHandle;
 use crate::net::{ToGame, ToNet};
 use crate::session::Session;
@@ -956,6 +957,77 @@ fn seeks_into_sixty_hertz_play_land_on_the_recorded_frame() {
     client.replay_close();
 }
 
+/// The server answers a blocking player with the sword's new durability, at 20 and at 60 Hz: the
+/// recording client draws the block on (`app/held_item_fix.rs`), also in the ticks between the end
+/// of that use and its new start, and so does the replay, frame for frame.
+#[test]
+fn a_replay_draws_the_block_through_a_new_durability() {
+    /// Whether the player uses the sword, and what the hand is drawn doing.
+    fn hand(client: &Client) -> (bool, Option<ItemUseAction>) {
+        let drawn = client.drawn_item_use().map(|use_state| use_state.action);
+        (client.controller.is_using_item(), drawn)
+    }
+    let sword = |damage| {
+        S2CPlay::SetSlot(s2c::SetSlot {
+            window_id: 0,
+            slot: HOTBAR_SLOT_OFFSET as i16,
+            item: Some(ItemStack {
+                item_id: 276,
+                count: 1,
+                damage,
+                nbt: None,
+            }),
+        })
+    };
+    let block = Some(ItemUseAction::Block);
+    for fast in [false, true] {
+        let Some(mut rig) = Rig::joined(true) else {
+            return;
+        };
+        if fast {
+            rig.enter_fast();
+            rig.frame(50_000);
+        }
+        rig.feed(sword(0));
+        rig.frame(50_000);
+        assert_eq!(rig.client.tps_rate().is_fast(), fast);
+        rig.hold(bind::USE_ITEM, true);
+        rig.click(bind::USE_ITEM);
+        let mut shown = Vec::new();
+        for frame in 0..60 {
+            // 120 ms after the click: the held button starts the use again after 200 ms.
+            if frame == 12 {
+                rig.feed(sword(1));
+            }
+            rig.frame(10_000);
+            shown.push((rig.now_micros, hand(&rig.client)));
+        }
+        let start = shown
+            .iter()
+            .position(|(_, hand)| *hand == (true, block))
+            .expect("the block starts");
+        let blocking = &shown[start..];
+        assert!(
+            blocking.iter().any(|(_, (using, _))| !using),
+            "the use ends in between: {shown:?}"
+        );
+        assert!(
+            blocking.iter().all(|(_, (_, drawn))| *drawn == block),
+            "the block stays drawn: {shown:?}"
+        );
+        let records = rig.client.replay_debug_finish_capture();
+        let (mut client, _dir) = new_client().expect("the jar was there");
+        client
+            .replay_open_records(meta_of(&records), records)
+            .expect("opens");
+        for (time, recorded) in shown {
+            replay_shows(&mut client, time);
+            assert_eq!(hand(&client), recorded, "at {time}, 60 Hz: {fast}");
+        }
+        client.replay_close();
+    }
+}
+
 /// The records as a clip builder reads them.
 struct Records<'a>(&'a [Record]);
 
@@ -1367,5 +1439,58 @@ fn a_real_recording_measures_and_plays_back() {
     );
     assert!(stats.player_ticks > 0);
     assert_eq!(stats.packet_errors, 0);
+    client.replay_close();
+}
+
+/// At 60 Hz as at 20, a voice comes from the body that is drawn, and the own one from the eye the
+/// frame is seen from. The records of the voices change nothing in what the replay shows.
+#[test]
+fn voices_come_from_where_everybody_is_drawn() {
+    use mc_math::DVec3;
+    use mc_replay::voice::{Roster, Speaker};
+
+    use super::super::replay_voices::scene::{Ears, Scenes};
+    use super::super::replay_voices::tests::{frame, person, record, roster_records, ROBIN};
+
+    let Some((records, shown)) = switching_fight() else {
+        return;
+    };
+    let mut records = records.clone();
+    let end = records.last().expect("records").time;
+    let mut there = Roster::default();
+    there.people.insert(Speaker::Own, person("Alex", PLAYER_ID));
+    there.people.insert(ROBIN, person("Robin", MEMBER_ID));
+    records.extend(roster_records(0, &there));
+    for (n, time) in (0u16..).zip((0..end).step_by(20_000)) {
+        records.extend([Speaker::Own, ROBIN].map(|speaker| record(time, &frame(speaker, n))));
+    }
+    records.sort_by_key(|record| record.time);
+    let (mut client, _dir) = new_client().expect("the jar was there");
+    client
+        .replay_open_records(meta_of(&records), records)
+        .expect("opens");
+    let mut scenes = Scenes::default();
+    // How often it was looked at, at 20 Hz and at 60.
+    let mut looks = [0; 2];
+    for drawn in shown.iter().step_by(5) {
+        assert_eq!(&replay_shows(&mut client, drawn.time), drawn);
+        let (Some(member), Some(eye)) = (drawn.member, drawn.eye()) else {
+            continue;
+        };
+        assert!(client.replay_voice_scene(&mut scenes, Ears::Recorder));
+        let scene = scenes.scene();
+        assert_eq!(scene.listener.position, eye.to_array());
+        let place = |id| {
+            let mut speakers = scene.speakers.iter();
+            let speaker = speakers.find(|speaker| speaker.id == id);
+            DVec3::from_array(speaker.expect("talks all the time").position)
+        };
+        assert_eq!(place(0), eye);
+        let feet = DVec3::from_array(member.map(f64::from_bits));
+        let away = (place(1) - feet - DVec3::new(0.0, 1.62, 0.0)).length();
+        assert!(away < 1e-6, "{away} blocks off at {}", drawn.time);
+        looks[usize::from(drawn.rate.is_fast())] += 1;
+    }
+    assert!(looks.iter().all(|looks| *looks > 50), "{looks:?}");
     client.replay_close();
 }

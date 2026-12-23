@@ -1935,6 +1935,10 @@ impl ShellApp for Bench {
         ShellApp::wants_fullscreen(&self.client)
     }
 
+    fn wants_ray_tracing(&self) -> bool {
+        ShellApp::wants_ray_tracing(&self.client)
+    }
+
     fn resized(&mut self, gpu: &Gpu, width: u32, height: u32) {
         ShellApp::resized(&mut self.client, gpu, width, height);
     }

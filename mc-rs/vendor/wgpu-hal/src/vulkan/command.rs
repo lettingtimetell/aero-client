@@ -5,6 +5,15 @@ use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
 const ALLOCATION_GRANULARITY: u32 = 16;
+/// Aero Client patch (memory of idle encoders; see AERO-PATCH.md beside Cargo.toml): so many
+/// encoders keep the memory of their recordings while they wait for the next one, the ones used
+/// last. Frames take turns with fewer.
+const IDLE_POOLS_KEPT: usize = 16;
+/// Aero Client patch (memory of idle encoders): a recording that builds more acceleration
+/// structures than this gives its memory back at once. A column of the world has at most 64 (16
+/// sections of 4 layers), so ordinary frames, which build a few sections or load a column, keep
+/// theirs.
+const BUILDS_KEPT: usize = 64;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -120,6 +129,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+        self.leave_idle_pools(); // Aero Client patch (memory of idle encoders)
         if self.free.is_empty() {
             let vk_info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.raw)
@@ -185,11 +195,26 @@ impl crate::CommandEncoder for super::CommandEncoder {
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
         }
-        let _ = unsafe {
-            self.device
-                .raw
-                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
+        // Aero Client patch (memory of idle encoders): after a plain reset the pool keeps the
+        // memory of its largest recording, and no other pool can use it.
+        self.leave_idle_pools();
+        let reset = |pool, flags| {
+            let _ = unsafe { self.device.raw.reset_command_pool(pool, flags) };
         };
+        if mem::take(&mut self.acceleration_structure_builds) > BUILDS_KEPT {
+            reset(self.raw, vk::CommandPoolResetFlags::RELEASE_RESOURCES);
+        } else {
+            reset(self.raw, vk::CommandPoolResetFlags::default());
+            let mut idle = self.device.idle_pools.lock();
+            idle.push(self.raw);
+            self.idle = true;
+            if idle.len() > IDLE_POOLS_KEPT {
+                // Nothing of an idle pool is pending (its encoder reset it before this one), and
+                // its encoder takes it out of the list, under the same lock, before it records.
+                let longest = idle.remove(0);
+                reset(longest, vk::CommandPoolResetFlags::RELEASE_RESOURCES);
+            }
+        }
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -537,6 +562,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         const CAPACITY_OUTER: usize = 8;
         const CAPACITY_INNER: usize = 1;
         let descriptor_count = descriptor_count as usize;
+        // Aero Client patch (memory of idle encoders): counted for `reset_all`.
+        self.acceleration_structure_builds += descriptor_count;
 
         let ray_tracing_functions = self
             .device

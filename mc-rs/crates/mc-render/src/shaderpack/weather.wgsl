@@ -1,4 +1,4 @@
-// Realistic rain and snow for the Classic and Dreamy shader packs.
+// Realistic rain and snow for the Classic, Dreamy and Ray Traced shader packs.
 //
 // Prepended at build time: `post/view_geometry_common.wgsl` (the camera uniform at @group(0), the
 // full-screen `vs`, `vg_linear_depth`, `vg_view_position`) and `shaderpack/common.wgsl`
@@ -38,8 +38,9 @@ struct WeatherParams {
     drift: vec4<f32>,
     // The snow's flutter phase per speed band (radians).
     flutter: vec4<f32>,
-    // x: splash clock (cycles, modulo 1024), y: seconds modulo 1024, z: unused, w: 1 = snow
-    // everywhere (the Weather Changer's Snow).
+    // x: splash clock (cycles, modulo 1024), y: seconds modulo 1024, z: 1 = no rings on water
+    // (the pack's water has its own) and only faint ones on the ground, w: 1 = snow everywhere
+    // (the Weather Changer's Snow).
     clock: vec4<f32>,
     // rgb: rain tint, a: rain opacity.
     rain_color: vec4<f32>,
@@ -349,8 +350,10 @@ fn vs_snow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let px_per_block = camera.proj[1][1] * camera.screen.y * 0.5 / center.w;
     let radius = wx.shape.z * (0.5 + 1.0 * s.y * s.y);
     let r_true = radius * px_per_block;
-    // A flake smaller than a pixel is drawn a pixel wide but fainter, so it never shimmers.
-    let r_px = max(r_true, 0.85);
+    // A flake smaller than a pixel is drawn a pixel wide but fainter, so it never shimmers. The
+    // ray traced pack's stay small right before the eye too.
+    let largest = select(1e6, 0.0085 * camera.screen.y, wx.clock.z > 0.5);
+    let r_px = clamp(r_true, 0.85, max(largest, 0.85));
     let coverage = min(r_true / 0.85, 1.0);
     let reach = 1.0 + 1.5 * wx.look.x;
     let corner = wx_corner(vi);
@@ -418,6 +421,9 @@ fn vs_splash(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
         return wx_no_splash();
     }
     let water = (word & WX_WATER_TOP) != 0u;
+    if (water && wx.clock.z > 0.5) {
+        return wx_no_splash();
+    }
     // A water surface sits a ninth of a block below its column's top.
     let y = wx_top(word) - select(0.0, 0.111, water) + 0.02;
     let rel = vec3<f32>(xz.x, y - pack.eye.w, xz.y);
@@ -449,7 +455,7 @@ fn fs_splash(in: SplashOut) -> @location(0) vec4<f32> {
     let age = in.shape.z;
     let ring_width = mix(0.16, 0.1, in.shape.w);
     let off = (r - 0.82) / ring_width;
-    let ring = exp(-off * off);
+    let ring = exp(-off * off) * (1.0 - 0.8 * wx.clock.z);
     // On the ground the drop bursts first (a bright dot), then spreads; on water it only rings.
     let burst = (1.0 - in.shape.w) * max(1.0 - age * 3.0, 0.0) * exp(-r * r * 9.0);
     let life = (1.0 - age) * (1.0 - age);

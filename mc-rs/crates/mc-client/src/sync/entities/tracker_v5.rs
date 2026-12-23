@@ -30,7 +30,7 @@ use mc_world::entity::{EntityKind, Metadata, Position, Rotation, Velocity};
 use mc_world::World;
 
 use super::{
-    current_position, current_rotation, item_frame_hanging_position, merge_registered_metadata,
+    current_rotation, item_frame_hanging_position, merge_registered_metadata,
     painting_target_position, remote_bed_feet_offset, remote_bed_render_offset, set_target,
     EntityTracker, TrackedEntity, TrackedKind, Watched, FIXED_POINT_SCALE,
 };
@@ -559,7 +559,7 @@ impl EntityTracker {
     /// Put a 1.7.10 hanging entity where `EntityHanging.setDirection` puts it
     /// ([`hanging_position_v5`]); the tracker then keeps it there instead of deriving the 1.8.9
     /// position from its block. The frame's column is where it now is (0.5625 out of the wall, so
-    /// possibly the next column), as for any other spawn ([`Self::rehome_v5`]).
+    /// possibly the next column), as for any other spawn ([`Self::file_spawn`]).
     pub(crate) fn place_hanging_v5(
         &mut self,
         world: &mut World,
@@ -578,40 +578,8 @@ impl EntityTracker {
         }
         tracked.target_pos = position;
         tracked.last_tick_pos = position;
-        self.rehome_v5(world, network_id, position);
+        self.file_spawn(world, network_id);
         true
-    }
-
-    /// File a generation under the column of `position`, its new place: resident if that column
-    /// is loaded, else queued for it, the rule the tracker's spawn queue applies to every spawn
-    /// (see [`Self::readmit_if_loaded_v5`] for how 1.7.10 itself differs).
-    fn rehome_v5(&mut self, world: &World, network_id: i32, position: DVec3) {
-        let chunk = BlockPos::from_vec3(position).chunk_pos();
-        let Some(tracked) = self.by_network_id.get_mut(&network_id) else {
-            return;
-        };
-        if tracked.resident {
-            tracked.resident_chunk = chunk;
-            if !world.is_chunk_loaded(chunk) {
-                self.park_entity(network_id, chunk);
-            }
-        } else if world.is_chunk_loaded(chunk) {
-            self.unqueue_parked(network_id);
-            if let Some(tracked) = self.by_network_id.get_mut(&network_id) {
-                tracked.resident = true;
-                tracked.resident_chunk = chunk;
-            }
-            self.join_list(network_id);
-        } else {
-            self.unqueue_parked(network_id);
-            if let Some(tracked) = self.by_network_id.get_mut(&network_id) {
-                tracked.resident_chunk = chunk;
-            }
-            self.pending_by_chunk
-                .entry(chunk)
-                .or_default()
-                .push(network_id);
-        }
     }
 
     /// java17 `NHPC.handleEntityMetadata` on a tracked entity: [`Self::apply_metadata`] entry by
@@ -691,7 +659,6 @@ impl EntityTracker {
                 boat.target_pos_y_v5 = server.y;
             }
         }
-        self.readmit_if_loaded_v5(world, network_id);
         true
     }
 
@@ -728,13 +695,13 @@ impl EntityTracker {
                 boat.target_pos_y_v5 = pos_y;
             }
         }
-        self.readmit_if_loaded_v5(world, network_id);
         true
     }
 
     /// Put a freshly spawned generation where its 1.7.10 constructor put it (`position` is the
-    /// box bottom), keeping its wire `serverPos`. The spawn queue follows the new position
-    /// ([`Self::rehome_v5`]).
+    /// box bottom), keeping its wire `serverPos`, and file it there ([`Self::file_spawn`]). The
+    /// server may have sent no column there, as for an XP orb at its raw coordinates: it ticks out
+    /// there like any other entity until a move brings it back.
     pub(crate) fn place_spawn_v5(
         &mut self,
         world: &mut World,
@@ -758,7 +725,7 @@ impl EntityTracker {
         if let Some(minecart) = tracked.minecart.as_mut() {
             minecart.target_pos = position;
         }
-        self.rehome_v5(world, network_id, position);
+        self.file_spawn(world, network_id);
         true
     }
 
@@ -776,28 +743,6 @@ impl EntityTracker {
         tracked.render.prev_body_yaw = 0.0;
         tracked.body.prev_render_yaw_head = head_yaw;
         true
-    }
-
-    /// A queued generation that a move put into a loaded column joins the world.
-    ///
-    /// 1.7.10 queues nothing: its client chunk provider reports every column present (java17
-    /// `ChunkProviderClient.chunkExists`, `client/multiplayer/ChunkProviderClient.java:33-36`), so
-    /// an entity spawned where the server sent no column, such as an XP orb at its raw
-    /// coordinates, ticks out there until a move brings it back. This tracker keeps such a
-    /// generation in its spawn queue, unticked, and lets it in here, once a move puts it in a
-    /// column the player has: what the player sees is the same; the motion it would have gathered
-    /// out there is not modelled.
-    fn readmit_if_loaded_v5(&mut self, world: &World, network_id: i32) {
-        let Some(tracked) = self.by_network_id.get(&network_id) else {
-            return;
-        };
-        if tracked.resident {
-            return;
-        }
-        let chunk = BlockPos::from_vec3(current_position(world, tracked)).chunk_pos();
-        if world.is_chunk_loaded(chunk) {
-            let _ = self.activate_chunk(world, chunk);
-        }
     }
 }
 

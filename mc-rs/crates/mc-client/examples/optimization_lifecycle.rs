@@ -17,7 +17,7 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use mc_client::{Client, ClientConfig, Phase};
 use mc_math::BlockPos;
 use mc_render::frame::telemetry::FrameWorkStats;
@@ -26,7 +26,7 @@ use mc_render::{
     AcquiredFrame, Camera, FrameCtx, GameSettings, Gpu, PhaseList, Shell, ShellApp, ShellConfig,
     TickCtx,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const WIDTH: u32 = 854;
 const HEIGHT: u32 = 480;
@@ -705,6 +705,10 @@ impl ShellApp for LifecycleDiagnostic {
 
     fn wants_fullscreen(&self) -> Option<bool> {
         self.client.wants_fullscreen()
+    }
+
+    fn wants_ray_tracing(&self) -> bool {
+        self.client.wants_ray_tracing()
     }
 
     fn resized(&mut self, gpu: &Gpu, width: u32, height: u32) {

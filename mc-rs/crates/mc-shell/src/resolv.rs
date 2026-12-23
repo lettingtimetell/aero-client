@@ -555,6 +555,8 @@ mod tests {
         address: SocketAddr,
         queries: Arc<Mutex<Vec<Vec<u8>>>>,
         stop: Arc<AtomicBool>,
+        /// The server's own socket: at the end it wakes the thread, which waits for a datagram.
+        waker: UdpSocket,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -567,9 +569,10 @@ mod tests {
             socket: UdpSocket,
             mut respond: impl FnMut(usize, &[u8]) -> Vec<Vec<u8>> + Send + 'static,
         ) -> Self {
-            socket
-                .set_read_timeout(Some(Duration::from_millis(20)))
-                .unwrap();
+            // No read timeout: Windows loses a datagram that arrives while a timed receive is
+            // given up, and the query would then look as if it had never been asked.
+            socket.set_read_timeout(None).unwrap();
+            let waker = socket.try_clone().unwrap();
             let address = socket.local_addr().unwrap();
             let queries = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
@@ -577,8 +580,12 @@ mod tests {
                 let (queries, stop) = (queries.clone(), stop.clone());
                 std::thread::spawn(move || {
                     let mut buffer = [0; 512];
-                    while !stop.load(Ordering::SeqCst) {
-                        let Ok((length, from)) = socket.recv_from(&mut buffer) else {
+                    loop {
+                        let received = socket.recv_from(&mut buffer);
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Ok((length, from)) = received else {
                             continue;
                         };
                         let query = buffer[..length].to_vec();
@@ -597,6 +604,7 @@ mod tests {
                 address,
                 queries,
                 stop,
+                waker,
                 thread: Some(thread),
             }
         }
@@ -609,9 +617,15 @@ mod tests {
     impl Drop for FakeServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
+            let Some(thread) = self.thread.take() else {
+                return;
+            };
+            // Until it has noticed: a datagram can be lost on a busy system.
+            while !thread.is_finished() {
+                let _ = self.waker.send_to(&[], self.address);
+                std::thread::sleep(Duration::from_millis(1));
             }
+            let _ = thread.join();
         }
     }
 
@@ -1008,12 +1022,18 @@ nameserver 203.0.113.8
     }
 
     /// A UDP socket and a TCP listener on the same loopback port.
+    ///
+    /// The system picks the TCP port: Windows can hold whole ranges of TCP ports back (Hyper-V
+    /// and others reserve them), where binding a port that UDP was given is refused (WSAEACCES).
+    /// Ports that UDP can't have stay taken until the end, so every try gets another one.
     fn udp_and_tcp() -> (UdpSocket, TcpListener) {
+        let mut taken = Vec::new();
         for _ in 0..20 {
-            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-            if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()) {
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
                 return (udp, tcp);
             }
+            taken.push(tcp);
         }
         panic!("no loopback port free for both UDP and TCP");
     }

@@ -64,6 +64,8 @@ mod manager;
 pub mod model;
 mod pack;
 pub mod pack_json;
+// Normal and specular atlases for the Ray Traced shader pack.
+pub mod pbr;
 pub mod sprite;
 pub mod stitcher;
 // Pack PNGs larger than the graphics device allows, refused at decode.
@@ -88,8 +90,8 @@ pub use model::{
     ItemModelProperty, ModelBakeFailure, Vertex,
 };
 pub use pack::{
-    FolderResourcePack, ObjectStorePack, PackMetadata, ResourcePack, ZipLimits, ZipResourcePack,
-    MAX_MCMETA_BYTES, PACK_FORMAT_1_8_9,
+    FolderResourcePack, ObjectStorePack, PackMetadata, PackSource, ResourcePack, ZipLimits,
+    ZipResourcePack, MAX_MCMETA_BYTES, PACK_FORMAT_1_8_9,
 };
 pub use sprite::{parse_texture_metadata, Sprite, TextureMetadata};
 pub use texture_size::{decode_texture_png, limit_texture_side, texture_side_limit};

@@ -28,6 +28,7 @@
 //! records it for the run loop to notice, exactly as `Minecraft.crashed` sets `hasCrashed`.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Context;
 use mc_client::app::crash::{self, CrashExit, CrashReport};
@@ -62,6 +63,16 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static GLOBAL: dhat::Alloc = dhat::Alloc;
+
+/// How long the message of a game that closed itself because of its memory stays up.
+const CLOSED_MESSAGE_MOST: Duration = Duration::from_secs(60);
+
+/// End this process when nobody has answered that message for so long: what the game leaked goes
+/// back to the PC only with it. The next start says what happened.
+fn end_with_the_message_unread() {
+    std::thread::sleep(CLOSED_MESSAGE_MOST);
+    mc_render::memory_limit::cap::end_process(0)
+}
 
 /// A game-loop failure whose report was enriched while the client was still alive.
 ///
@@ -225,8 +236,12 @@ fn main() -> ExitCode {
     }
     let game_dir = config.game_dir.clone();
 
-    let code: u8 = match run(config) {
-        Ok(()) => 0,
+    let mut closed_itself = None;
+    let code: u8 = match run(config, packaged_start.is_some()) {
+        Ok(why) => {
+            closed_itself = why;
+            0
+        }
         Err(error) => {
             let RunFailure { mut report } = *error;
             // Log lines are written by a background thread (`mc_core::logwriter`); let the
@@ -250,6 +265,12 @@ fn main() -> ExitCode {
     // `game\logs` (complete by now: just flushed).
     if let Some(start) = &packaged_start {
         packaged::report_exit(start, code, &ShellUi);
+    }
+    if let Some(why) = closed_itself {
+        // Without a thread to spare the message waits for its reader.
+        let _ = std::thread::Builder::new().spawn(end_with_the_message_unread);
+        packaged::report_closed(&why, &ShellUi);
+        Client::memory_limit_told(&game_dir);
     }
     // Video Settings' Restart now: the game quit cleanly and saved everything; start it again
     // exactly as this process was started.
@@ -282,8 +303,12 @@ fn with_default_assets(config: ClientConfig) -> ClientConfig {
     config.with_assets_from_env()
 }
 
-/// Build the client and run it. java: `Minecraft.run`.
-fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
+/// Build the client and run it. java: `Minecraft.run`. With `shows_messages`, a game that closed
+/// itself because of its memory returns what to tell the player.
+fn run(
+    config: ClientConfig,
+    shows_messages: bool,
+) -> std::result::Result<Option<String>, Box<RunFailure>> {
     mc_core::profile_scope!("run");
 
     // java: `startGame` creates the display (`:488`) *before* `refreshResources` (`:497`). Only
@@ -320,6 +345,12 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
     // it, and the check is armed for this one, before the shell builds the GPU context from
     // `settings` with the API this start asks for. The shell never saves its copy.
     client.graphics_api_before_start();
+    // A graphics device lost with the Ray Traced shader pack on last time, or a game that ended
+    // while the driver was building the pack's passes, leaves the pack off, before the shell asks
+    // whether to start with ray tracing.
+    client.ray_tracing_before_start();
+    // The game itself, and nothing else that builds a client, watches its memory.
+    client.memory_limit_before_start();
     let mut settings = client.settings.clone();
     settings.graphics_api = client.graphics_api_request();
 
@@ -409,8 +440,11 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
             return Err(Box::new(RunFailure::new(report)));
         }
     };
-    // A clean exit, even one before the title screen: this start's graphics API is not to blame.
+    // A clean exit, even one before the title screen: this start's graphics API is not to blame,
+    // and no ray tracing ended the game.
     client.graphics_api_start_confirmed();
+    client.ray_tracing_ended_normally();
+    let closed_itself = client.memory_limit_ended(shows_messages);
     // java: `Minecraft.run`'s `finally { shutdownMinecraftApplet(); }`. The error branches above
     // do this after enriching their report; the successful path has no report to preserve.
     shutdown_client(&mut client);
@@ -449,7 +483,7 @@ fn run(config: ClientConfig) -> std::result::Result<(), Box<RunFailure>> {
     if !summary.gpu.is_empty() {
         eprint!("{}", summary.gpu.format_table());
     }
-    Ok(())
+    Ok(closed_itself)
 }
 
 #[cfg(test)]

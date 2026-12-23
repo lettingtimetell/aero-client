@@ -41,10 +41,11 @@ run from the repository root unless a step says `cd mc-rs`.
   replays nothing is sent. And in 1.7.10 mode a server's HitFix check (a plugin message on
   `HitFixcheck`) is answered at once on `HitFixYes` with the same bytes, with HitFix on or off; a
   server that doesn't send it gets nothing, and in 1.8.9 mode and in replays nothing is sent.
-  Four differences in what it shows are deliberate too: the Aero title
+  Five differences in what it shows are deliberate too: the Aero title
   screen, an F5 camera
-  that passes through cobwebs, a GUI scale that follows the monitor's height, and an Options
-  screen without Snooper Settings (the client sends no usage data). In 1.7.10 mode
+  that passes through cobwebs, a GUI scale that follows the monitor's height, an Options
+  screen without Snooper Settings (the client sends no usage data), and a held item that stays
+  up while only its durability changes. In 1.7.10 mode
   the same rule goes for vanilla 1.7.10's packets and game logic (cited as `java17:`), and code
   for 1.7.10 must not change what the client does in 1.8.9.
 - **No regressions in ms/frame.** Performance is measured in milliseconds per frame, not FPS. A
@@ -256,7 +257,12 @@ cargo test -p <crate>
   tests of `mc-nbt` fail, and most of `mc-client`'s tests need them too; every other crate's
   tests pass without them (CI runs exactly those, section 13).
 - Tests that render need a GPU adapter. Without one (for example on a CI runner) they print a
-  `skip:` line and pass.
+  `skip:` line and pass. The tests of the Ray Traced Shaders need a graphics card with ray tracing
+  on Vulkan (`MC_GPU_BACKEND=vulkan`) and skip in the same way without it.
+- Voice chat's tests make their own voices and never open a real microphone or speaker, apart from
+  one that opens the speakers and is ignored unless you ask for it.
+- `mc-rs/tools/texgen` is a workspace of its own that the commands above don't reach: add
+  `--manifest-path tools/texgen/Cargo.toml`.
 - No test talks to a real server or to an online service: network tests run against small local
   stand-ins (a fake game server, a fake session or release server on loopback).
 - `cargo test -p mc-parity --test wire_c2s` checks every serverbound packet against bytes the real
@@ -555,6 +561,13 @@ Add `push` and `pull_request` to its `on:` block once a run is green.
 | `MC_BACKGROUND_INPUT` | with `MC_BACKGROUND_WINDOW=1`: `1` lets the background window take the keyboard, mouse button, wheel and pointer events posted to it (automated end-to-end runs); it still never takes focus or moves the cursor, and ignores raw mouse motion |
 | `MC_FRAME_TRACE` | path of a per-frame timing CSV to write |
 | `MC_DX12_SHADER_CACHE` | `0` keeps no compiled DirectX 12 shaders on disk; by default they go to `<game folder>\cache\dx12-shaders` (at most 64 MiB), so only the first start on DirectX 12 compiles them (`mc-rs/vendor/wgpu-hal/AERO-PATCH.md`) |
+| `MC_RAY_TRACING` | `0`, `false`, `off` or `no` never asks the graphics card for ray tracing; otherwise the client asks only when it starts with the Ray Traced Shaders on |
+| `MC_RT_TRIANGLE_NS` | nanoseconds a ray traced triangle takes, used instead of the speed measured at the start (for testing: with `30` the passes are split the way a slow card gets them); anything but a number above 0 changes nothing |
+| `MC_VOICE_TEST_MIC` | a made-up microphone for Voice Chat instead of a real one: `silence`, `voice`, `voice:NUMBER` (another number is another voice) or the path of a WAV file; the player still chooses how to talk and agrees first |
+| `MC_VOICE_TEST_OUT` | path of a WAV file that gets what the player would hear in Voice Chat; no speaker is opened for it |
+| `MC_MEMORY_LEAK_TEST` | a memory leak on purpose, to test the Memory Limit (set a small one first): `kind=world;rate=100;after=10;most=4000` takes 100 MB a second from the tenth second in a world on, 4000 MB at most. Kinds: `world`, `heap`, `outside`, `graphics`, `graphics-world` (`mc-rs/crates/mc-client/src/app/mods/memory_limit/leak.rs`) |
+| `MC_MEMORY_REACTIONS` | `off` switches the Memory Limit's own steps off and leaves the cap that the system enforces, to test that by itself |
+| `MC_MEMORY_ROOM` | as if all programs together could take only this many more megabytes, to test a PC that runs out of memory without filling one up |
 | `AERO_MSA_CLIENT_ID` | at build time: the Azure application ID compiled in for the client's own Microsoft sign-in (section 10) |
 | `MC_RS_MSA_CLIENT_ID` | at run time: overrides that ID (development) |
 | `MC_RS_CONFIG_DIR` | the per-user config folder (default `%APPDATA%\mc-rs\config`), where saved sign-ins live |

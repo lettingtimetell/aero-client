@@ -1,14 +1,15 @@
-//! Classic's light rays: The screen-space light rays
-//! ([`super::godrays`]) composited additively over the world.
+//! Classic's and Ray Traced's light rays: the screen-space light rays ([`super::godrays`])
+//! composited over the world.
 //!
 //! One [`RaysPhase`] at [`super::order::WORLD`] (after the screen-space fog, before TAA, so TAA
-//! smooths the rays' dither): it records SB's mask and blurs at quarter resolution and adds
-//! `rays x sun colour x strength x on-screen visibility` onto the frame with an additive blend,
-//! so it needs no scene copy. It records nothing while the sun is behind the camera, off screen,
-//! below the horizon or hidden by rain. Its pipelines and targets are still built on its first
-//! enabled frame, so the frame the sun first comes into view never builds them mid-game.
+//! smooths the rays' dither): it records the rays' mask and blurs at quarter resolution and puts
+//! `rays x sun colour x strength x on-screen visibility` onto the frame with a plain blend
+//! ([`room_for_rays`]), so it needs no scene copy. It records nothing while the sun is behind the
+//! camera, off screen, below the horizon or hidden by rain. Its pipelines and targets are still
+//! built on its first enabled frame, so the frame the sun first comes into view never builds them
+//! mid-game.
 //!
-//! Off (the default, and whenever Classic does not run) it allocates nothing.
+//! Off (the default, and whenever its pack does not run) it allocates nothing.
 
 use glam::Vec3;
 
@@ -62,6 +63,7 @@ struct Composite {
 
 struct Gpu2 {
     format: wgpu::TextureFormat,
+    blend: wgpu::BlendFactor,
     rays: LightRays,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -94,6 +96,11 @@ impl RaysPhase {
             gpu: None,
             records: 0,
         }
+    }
+
+    /// The pack the rays belong to (one runs at a time, so one phase serves them all).
+    pub fn set_pack(&mut self, pack: PackId) {
+        self.pack = pack;
     }
 
     /// The rays' strength, 0..=1 (0 = off: frees everything).
@@ -137,7 +144,7 @@ impl RaysPhase {
         }
     }
 
-    fn build(gpu: &Gpu) -> Gpu2 {
+    fn build(gpu: &Gpu, blend: wgpu::BlendFactor) -> Gpu2 {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shaderpack/rays composite"),
@@ -199,7 +206,7 @@ impl RaysPhase {
                     format: gpu.config.format,
                     blend: Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
+                            src_factor: blend,
                             dst_factor: wgpu::BlendFactor::One,
                             operation: wgpu::BlendOperation::Add,
                         },
@@ -223,6 +230,7 @@ impl RaysPhase {
         });
         Gpu2 {
             format: gpu.config.format,
+            blend,
             rays: LightRays::new(gpu),
             layout,
             pipeline,
@@ -237,17 +245,40 @@ impl RaysPhase {
     /// frame, so the frame the sun first comes into view (a flick toward it) only records: the
     /// build there cost a 2-3 ms frame mid-fight with a warm driver cache, tens of ms cold.
     fn prepare(&mut self, gpu: &Gpu) {
+        let blend = room_for_rays(self.pack);
         if self
             .gpu
             .as_ref()
-            .is_none_or(|g| g.format != gpu.config.format)
+            .is_none_or(|g| g.format != gpu.config.format || g.blend != blend)
         {
-            self.gpu = Some(Self::build(gpu));
+            self.gpu = Some(Self::build(gpu, blend));
         }
         let built = self.gpu.as_mut().expect("built above");
         let full = (gpu.config.width.max(1), gpu.config.height.max(1));
         built.rays.prepare(gpu, full);
         built.sync_group(gpu);
+    }
+}
+
+/// How much of their strength the rays have with the sun at this height (`golden`: 1 low, 0 high):
+/// Classic's all of it all day; Ray Traced's belong to the morning and the evening and step back in
+/// between, where they would only bleach the blue sky.
+fn by_height(pack: PackId, golden: f32) -> f32 {
+    if pack.ray_traced() {
+        0.45 + 0.55 * golden.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// How much of the rays the frame takes, by its own colour: Classic's are added whole. Ray Traced's
+/// fill up what is missing to white, so a blue sky behind them pales evenly instead of turning cyan
+/// where its blue and green are already full.
+fn room_for_rays(pack: PackId) -> wgpu::BlendFactor {
+    if pack.ray_traced() {
+        wgpu::BlendFactor::OneMinusDst
+    } else {
+        wgpu::BlendFactor::One
     }
 }
 
@@ -339,7 +370,11 @@ impl RenderPhase for RaysPhase {
             .core
             .light_colors()
             .map_or(Vec3::ONE, |c| c.direct / frame.light_strength.max(1e-3));
-        let amount = self.strength * on_screen.visibility * frame.light_strength * 0.55;
+        let amount = self.strength
+            * on_screen.visibility
+            * frame.light_strength
+            * 0.55
+            * by_height(self.pack, frame.golden);
         let tint = (colour * amount).min(Vec3::splat(2.0));
         let uniform = Composite {
             tint: [tint.x, tint.y, tint.z, 0.0],
@@ -388,6 +423,24 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(COMPOSITE_WGSL)));
+    }
+
+    #[test]
+    fn only_the_ray_traced_rays_step_back_at_midday() {
+        for golden in [0.0, 0.5, 1.0] {
+            assert_eq!(by_height(PackId::Classic, golden), 1.0);
+        }
+        assert_eq!(by_height(PackId::RayTraced, 1.0), 1.0);
+        assert!(by_height(PackId::RayTraced, 0.0) < 0.5);
+    }
+
+    #[test]
+    fn only_the_ray_traced_rays_leave_a_bright_sky_its_colour() {
+        assert_eq!(room_for_rays(PackId::Classic), wgpu::BlendFactor::One);
+        assert_eq!(
+            room_for_rays(PackId::RayTraced),
+            wgpu::BlendFactor::OneMinusDst
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use crate::ray_tracing::RayTracing;
 use crate::RenderError;
 
 /// Depth-stencil format shared by every phase.
@@ -726,6 +727,22 @@ pub const GPU_ADAPTER_ENV: &str = "MC_GPU_ADAPTER";
 /// the swap chain's default frame latency ([`DEFAULT_FRAME_LATENCY`]). See [`Gpu::pace_offscreen`].
 const OFFSCREEN_FRAMES_IN_FLIGHT: usize = 2;
 
+/// How many parts of offscreen frames ([`Gpu::split_frame`]) may be on the GPU at once. In a video of
+/// many samples a frame has hundreds of them on a slow graphics card and thousands on a very slow
+/// one, and up to a megabyte is held for each until the card is done with it. A part keeps such a
+/// card busy for longer than the next takes to record, so it never runs dry.
+const OFFSCREEN_PARTS_IN_FLIGHT: usize = 32;
+
+/// The parts of offscreen frames that are on the GPU ([`Gpu::send_part`]).
+#[derive(Default)]
+struct SentParts {
+    /// Oldest first, [`OFFSCREEN_PARTS_IN_FLIGHT`] of them at most.
+    queued: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    /// Waiting for one took too long in this frame: a card that hangs is waited for once a frame, not
+    /// once for every part.
+    hangs: bool,
+}
+
 /// The longest [`Gpu::pace_offscreen`] waits for one frame before carrying on
 /// (a hung GPU must not freeze the window for good).
 const OFFSCREEN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -737,6 +754,13 @@ fn offscreen_pacing_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         std::env::var_os("MC_NW_F8_OFFSCREEN_PACING").is_none_or(|value| value != "0")
     })
+}
+
+/// Adds `newest` to `queued`, and takes the oldest out once there are more than `most`: the one to
+/// wait for, so that no more than `most` are ever on the GPU.
+fn pushed_out<T>(queued: &mut std::collections::VecDeque<T>, newest: T, most: usize) -> Option<T> {
+    queued.push_back(newest);
+    (queued.len() > most).then(|| queued.pop_front()).flatten()
 }
 
 /// The adapter [`GPU_ADAPTER_ENV`] names, from a new instance of `backend`'s
@@ -1174,6 +1198,11 @@ pub struct Gpu {
     uploads: std::sync::Mutex<crate::upload::UploadRing>,
     /// Whether [`Gpu::write_buffer_staged`] uses the ring (`MC_UPLOAD_RING`, default on).
     upload_ring: bool,
+    /// The parts of the frame being recorded that [`Gpu::split_frame`] has closed, oldest first:
+    /// submissions of their own ahead of the rest of the frame. Empty unless a pass asked for it.
+    frame_parts: std::sync::Mutex<Vec<wgpu::CommandEncoder>>,
+    /// The parts of offscreen frames, which go to the GPU while the rest is recorded.
+    sent_parts: std::sync::Mutex<SentParts>,
     sample_count: u32,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
@@ -1215,6 +1244,9 @@ pub struct Gpu {
     /// How the graphics API was chosen ([`Gpu::graphics_api`]); the defaults for a headless
     /// context.
     graphics_api: GraphicsApiReport,
+    /// The context was asked for with ray tracing, whether it got it or not
+    /// ([`Gpu::ray_tracing`]).
+    ray_tracing_asked: bool,
 }
 
 /// Counts an out-of-date or lost swap chain and remembers when.
@@ -1280,6 +1312,7 @@ impl Gpu {
             present,
             BackendOverride::Auto,
             false,
+            false,
             &mut |_| {},
         )
     }
@@ -1300,6 +1333,9 @@ impl Gpu {
     /// `borderless_without_vsync`: the game starts in borderless fullscreen without vsync, which
     /// Auto goes by ([`ApiRecommendation::for_start`]).
     ///
+    /// `ray_tracing`: make the device with hardware ray tracing if the graphics card has it on the
+    /// API that starts ([`crate::ray_tracing`]). It does not steer the choice of API or card.
+    ///
     /// # Errors
     /// The same as [`Gpu::for_window`], once nothing at all could start.
     pub fn for_window_choosing(
@@ -1308,6 +1344,7 @@ impl Gpu {
         present: PresentPreference,
         setting: BackendOverride,
         borderless_without_vsync: bool,
+        ray_tracing: bool,
         opening: &mut dyn FnMut(Option<wgpu::Backend>),
     ) -> Result<Self, RenderError> {
         let size = window.inner_size();
@@ -1343,7 +1380,14 @@ impl Gpu {
                 break None;
             };
             (candidates.opening)(Some(adapter.get_info().backend));
-            match open_window_device(&surface, &adapter, (width, height), opts, present) {
+            match open_window_device(
+                &surface,
+                &adapter,
+                (width, height),
+                opts,
+                present,
+                ray_tracing,
+            ) {
                 Ok((device, queue, config)) => {
                     break Some((instance, surface, adapter, device, queue, config))
                 }
@@ -1390,6 +1434,7 @@ impl Gpu {
             present,
         );
         gpu.graphics_api = report;
+        gpu.ray_tracing_asked = ray_tracing;
         Ok(gpu)
     }
 
@@ -1412,11 +1457,12 @@ fn open_window_device(
     (width, height): (u32, u32),
     opts: GpuOptions,
     present: PresentPreference,
+    ray_tracing: bool,
 ) -> Result<(wgpu::Device, wgpu::Queue, wgpu::SurfaceConfiguration), RenderError> {
     {
         let adapter_facts = crate::AdapterFacts::from_info(&adapter.get_info());
 
-        let (device, queue) = Gpu::request_device(adapter)
+        let (device, queue) = Gpu::request_device(adapter, ray_tracing)
             .map_err(|error| error.with_adapter(adapter_facts.clone()))?;
 
         let mut config = surface
@@ -1496,6 +1542,29 @@ impl Gpu {
     /// [`RenderError::NoAdapter`] when the machine exposes no usable adapter at all — callers in
     /// tests should treat that as "skip", not "fail".
     pub fn headless(width: u32, height: u32, opts: GpuOptions) -> Result<Self, RenderError> {
+        Self::open_headless(width, height, opts, false)
+    }
+
+    /// [`Gpu::headless`] with hardware ray tracing, for the Ray Traced shader pack's tests. Where
+    /// the graphics card has none (or [`crate::ray_tracing::RAY_TRACING_ENV`] turned it off) this
+    /// is the same context as `headless`: check [`Gpu::supports_ray_tracing`].
+    ///
+    /// # Errors
+    /// The same as [`Gpu::headless`].
+    pub fn headless_ray_tracing(
+        width: u32,
+        height: u32,
+        opts: GpuOptions,
+    ) -> Result<Self, RenderError> {
+        Self::open_headless(width, height, opts, true)
+    }
+
+    fn open_headless(
+        width: u32,
+        height: u32,
+        opts: GpuOptions,
+        ray_tracing: bool,
+    ) -> Result<Self, RenderError> {
         let (width, height) = (width.max(1), height.max(1));
         // `MC_GPU_ADAPTER` (testing) picks the GPU, with `MC_GPU_BACKEND`'s
         // backend; `MC_GPU_BACKEND` alone picks the backend (to run the GPU tests on DirectX
@@ -1534,7 +1603,7 @@ impl Gpu {
             },
         };
 
-        let (device, queue) = Self::request_device(&adapter)?;
+        let (device, queue) = Self::request_device(&adapter, ray_tracing)?;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
@@ -1563,7 +1632,7 @@ impl Gpu {
             view_formats: &[],
         });
 
-        Ok(Self::assemble(
+        let mut gpu = Self::assemble(
             adapter,
             device,
             queue,
@@ -1572,7 +1641,9 @@ impl Gpu {
             Some(offscreen),
             opts.sample_count,
             PresentPreference::Auto,
-        ))
+        );
+        gpu.ray_tracing_asked = ray_tracing;
+        Ok(gpu)
     }
 
     /// The two features [`crate::pipeline::PhaseList`]'s GPU timer needs.
@@ -1597,8 +1668,11 @@ impl Gpu {
         wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::INDIRECT_FIRST_INSTANCE
     }
 
+    /// The device on `adapter`; with `ray_tracing`, one that has hardware ray tracing where the
+    /// adapter does and the driver lets it start ([`crate::ray_tracing`]).
     pub(crate) fn request_device(
         adapter: &wgpu::Adapter,
+        ray_tracing: bool,
     ) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
         // Requested only when [`GPU_TIMING_ENV`] asks, and only when the adapter has them.
         // Timestamp queries remain opt-in, while native multi-draw is requested whenever the
@@ -1634,17 +1708,41 @@ impl Gpu {
                 "{LIMIT_BUFFER_MB_ENV}: lowered GPU buffer limit (testing)"
             );
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("mc-render device"),
-            required_features,
-            required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            // `MemoryHints::Performance` as before, unless
-            // `MC_W21_MR_GPU_BLOCKS` asks for other block sizes (see `w21_mr::GPU_BLOCKS_ENV`).
-            memory_hints: crate::w21_mr::memory_hints(),
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(RenderError::DeviceRequest)?;
+        let ask_for_ray_tracing = ray_tracing
+            && crate::ray_tracing::allowed()
+            && adapter.features().contains(Self::ray_tracing_features());
+        let (device, queue) =
+            crate::ray_tracing::open_with_or_without(ask_for_ray_tracing, |with| {
+                let (features, experimental_features) = if with {
+                    // SAFETY: the only experimental feature ever requested is
+                    // `EXPERIMENTAL_RAY_QUERY`, used by `shaderpack::raytrace` and the terrain's
+                    // acceleration structures within wgpu's documented rules (built before use,
+                    // inputs flagged `BLAS_INPUT`).
+                    let enabled = unsafe { wgpu::ExperimentalFeatures::enabled() };
+                    (required_features | Self::ray_tracing_features(), enabled)
+                } else {
+                    (required_features, wgpu::ExperimentalFeatures::disabled())
+                };
+                let (device, queue) =
+                    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                        label: Some("mc-render device"),
+                        required_features: features,
+                        required_limits: required_limits.clone(),
+                        experimental_features,
+                        // Blocks of 128 MiB, unless
+                        // `MC_W21_MR_GPU_BLOCKS` asks for other block sizes (see
+                        // `w21_mr::GPU_BLOCKS_ENV`).
+                        memory_hints: crate::w21_mr::memory_hints(),
+                        trace: wgpu::Trace::Off,
+                    }))
+                    .map_err(RenderError::DeviceRequest)?;
+                if with {
+                    // Before anything else is made with it: one that hangs is thrown away here.
+                    crate::ray_probe::check(device, queue)
+                } else {
+                    Ok((device, queue))
+                }
+            })?;
         // Pack PNGs that become textures of their own are refused at
         // decode when a side is over this device's limit (a validation error ends the process).
         mc_assets::limit_texture_side(device.limits().max_texture_dimension_2d);
@@ -1728,6 +1826,8 @@ impl Gpu {
             timestamp_period_ns,
             uploads: std::sync::Mutex::new(crate::upload::UploadRing::new()),
             upload_ring: crate::upload::upload_ring_enabled_from_env(),
+            frame_parts: std::sync::Mutex::new(Vec::new()),
+            sent_parts: std::sync::Mutex::default(),
             sample_count,
             depth_texture,
             depth_view,
@@ -1743,6 +1843,7 @@ impl Gpu {
             frame_clear: std::sync::Mutex::new(FrameClear::default()),
             frame_clear_armed: std::sync::atomic::AtomicBool::new(false),
             graphics_api: GraphicsApiReport::default(),
+            ray_tracing_asked: false,
         }
     }
 
@@ -1819,6 +1920,42 @@ impl Gpu {
     #[must_use]
     pub fn supports_multi_draw_indirect(&self) -> bool {
         self.multi_draw_indirect
+    }
+
+    /// Whether the device was made with hardware ray queries, which the Ray Traced shader pack
+    /// needs. Only a context asked for with them has them; [`Gpu::ray_tracing`] says why one has
+    /// none.
+    #[must_use]
+    pub fn supports_ray_tracing(&self) -> bool {
+        self.device
+            .features()
+            .contains(Self::ray_tracing_features())
+    }
+
+    /// Whether this device can ray trace, and if not, why: for the Ray Traced pack's menu entry
+    /// and the log. On DirectX 12 this asks the graphics driver.
+    #[must_use]
+    pub fn ray_tracing(&self) -> RayTracing {
+        let vulkan_failed = self.graphics_api.fell_back_from == Some(BackendOverride::Vulkan);
+        RayTracing::from_facts(crate::ray_tracing::Facts {
+            device: self.supports_ray_tracing(),
+            adapter: self
+                .adapter
+                .features()
+                .contains(Self::ray_tracing_features()),
+            asked: self.ray_tracing_asked,
+            allowed: crate::ray_tracing::allowed(),
+            on_vulkan: self.adapter.get_info().backend == wgpu::Backend::Dx12
+                && !vulkan_failed
+                && crate::ray_tracing::dx12_card_ray_traces(&self.device),
+        })
+    }
+
+    /// The features the Ray Traced shader pack needs: ray queries, and immediates to tell a pass
+    /// that is dispatched in parts which part it is (every Vulkan driver has those).
+    #[must_use]
+    pub fn ray_tracing_features() -> wgpu::Features {
+        wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::IMMEDIATES
     }
 
     /// Nanoseconds per timestamp-query tick, from `Queue::get_timestamp_period`. Zero when
@@ -1939,20 +2076,91 @@ impl Gpu {
         }
     }
 
+    fn lock_frame_parts(&self) -> std::sync::MutexGuard<'_, Vec<wgpu::CommandEncoder>> {
+        self.frame_parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_sent_parts(&self) -> std::sync::MutexGuard<'_, SentParts> {
+        self.sent_parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ends the submission the frame is being recorded for: what `enc` holds reaches the GPU as
+    /// one, and `enc` comes back empty for the next. Everything still runs in the order it was
+    /// recorded, so the frame's picture is the same; the graphics card only gets the work in
+    /// pieces.
+    ///
+    /// For work that can take very long on a slow graphics card: the system resets one that spends
+    /// seconds on a single submission (`shaderpack::pace` says more). Each submission costs the
+    /// driver some tens of microseconds, so nothing else should ask for one.
+    pub(crate) fn split_frame(&self, enc: &mut wgpu::CommandEncoder) {
+        let rest = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mc-render frame (next part)"),
+            });
+        let part = std::mem::replace(enc, rest);
+        if self.render_override.is_some() && offscreen_pacing_enabled() {
+            self.send_part(part);
+        } else {
+            self.lock_frame_parts().push(part);
+        }
+    }
+
+    /// Sends a part of an offscreen frame to the GPU while the rest is still being recorded, so that
+    /// only a few exist at a time ([`OFFSCREEN_PARTS_IN_FLIGHT`]), however many the frame has.
+    ///
+    /// The uploads staged so far go with it. They are all it reads: a phase has staged what it draws
+    /// with when the next one is recorded (see [`crate::upload`]).
+    fn send_part(&self, part: wgpu::CommandEncoder) {
+        // No lock is held across `submit` or the wait: map callbacks may run inside them.
+        let staged = self.lock_upload_ring().finish();
+        let part = part.finish();
+        let index = self.queue.submit(staged.into_iter().chain(Some(part)));
+        let oldest = {
+            let mut sent = self.lock_sent_parts();
+            if sent.hangs {
+                return;
+            }
+            pushed_out(&mut sent.queued, index, OFFSCREEN_PARTS_IN_FLIGHT)
+        };
+        if let Some(oldest) = oldest {
+            let done = self.wait_for_offscreen(oldest);
+            self.lock_sent_parts().hangs = !done;
+        }
+    }
+
+    /// Takes the parts [`Self::split_frame`] closed (none: no allocation). The frame's recording
+    /// starts with this too: parts of a frame that was given up go with it.
+    pub(crate) fn take_frame_parts(&self) -> Vec<wgpu::CommandEncoder> {
+        std::mem::take(&mut *self.lock_frame_parts())
+    }
+
     /// Submit the frame encoder's commands, preceded in the same submission by every staged
     /// upload of the frame. [`PhaseList::render`](crate::pipeline::PhaseList::render) ends here.
+    /// The parts of a frame that was split go first, each in its own submission (the staged
+    /// uploads then belong to the first).
     pub fn submit_frame(&self, frame: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
         // The lock is not held across `submit`: map callbacks may run inside it.
-        let staged = {
+        let mut staged = {
             mc_core::profile_scope!("gpu.upload_ring_finish");
             self.lock_upload_ring().finish()
         };
+        for part in self.take_frame_parts() {
+            let part = part.finish();
+            self.queue
+                .submit(staged.take().into_iter().chain(Some(part)));
+        }
         let index = {
             mc_core::profile_scope!("gpu.submit_call");
             self.queue.submit(staged.into_iter().chain(Some(frame)))
         };
         // No swap chain holds an offscreen frame back: bound it like one would.
         if self.render_override.is_some() {
+            self.lock_sent_parts().hangs = false;
             self.pace_offscreen(&index);
         }
         index
@@ -1966,7 +2174,8 @@ impl Gpu {
             mc_core::profile_scope!("gpu.upload_ring_finish");
             self.lock_upload_ring().finish()
         };
-        self.queue.pipe().defer(self.queue.ungated(), staged, frame);
+        let frame = crate::frame_pipe::PendingFrame::new(staged, self.take_frame_parts(), frame);
+        self.queue.pipe().defer(self.queue.ungated(), frame);
     }
 
     /// [`Self::defer_frame`] for a frame the shell hands to the present thread
@@ -1977,9 +2186,10 @@ impl Gpu {
             mc_core::profile_scope!("gpu.upload_ring_finish");
             self.lock_upload_ring().finish()
         };
+        let frame = crate::frame_pipe::PendingFrame::new(staged, self.take_frame_parts(), frame);
         self.queue
             .pipe()
-            .defer_behind_handed(self.queue.ungated(), staged, frame);
+            .defer_behind_handed(self.queue.ungated(), frame);
     }
 
     /// The frame left by [`Self::defer_frame`], counted as handed off: the caller must give it to
@@ -2385,21 +2595,23 @@ impl Gpu {
                 .offscreen_marks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            marks.push_back(frame.clone());
-            if marks.len() > OFFSCREEN_FRAMES_IN_FLIGHT {
-                marks.pop_front()
-            } else {
-                None
-            }
+            pushed_out(&mut marks, frame.clone(), OFFSCREEN_FRAMES_IN_FLIGHT)
         };
         if let Some(oldest) = oldest {
-            mc_core::profile_scope!("gpu.offscreen_pacing");
-            // A timeout or a lost device: carry on; the device-lost record reports a loss.
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(oldest),
-                timeout: Some(OFFSCREEN_WAIT_TIMEOUT),
-            });
+            self.wait_for_offscreen(oldest);
         }
+    }
+
+    /// Waits until the GPU is done with `submission`, an offscreen frame's or a part's. Map
+    /// callbacks may run in here. `false` after a timeout or on a lost device: carry on; the
+    /// device-lost record reports a loss.
+    fn wait_for_offscreen(&self, submission: wgpu::SubmissionIndex) -> bool {
+        mc_core::profile_scope!("gpu.offscreen_pacing");
+        let waited = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(OFFSCREEN_WAIT_TIMEOUT),
+        });
+        waited.is_ok()
     }
 
     /// The window's own image, even while [`Self::set_render_override`] sends
@@ -3767,6 +3979,101 @@ mod tests {
         }
         assert!(gpu.set_render_override(None));
         assert_eq!((gpu.config.width, gpu.config.height), (64, 64));
+    }
+
+    /// The oldest leaves when one more than allowed is there, and not before.
+    #[test]
+    fn the_oldest_submission_is_pushed_out_by_the_first_one_too_many() {
+        let mut queued = std::collections::VecDeque::new();
+        for n in 0..100usize {
+            assert_eq!(pushed_out(&mut queued, n, 32), n.checked_sub(32), "{n}");
+            assert!(queued.len() <= 32);
+        }
+    }
+
+    /// Only an offscreen frame sends its parts ahead. A frame of the running game keeps them until it
+    /// is submitted, before and after an export too.
+    #[test]
+    fn a_frame_of_the_running_game_keeps_its_parts_until_it_is_submitted() {
+        let Ok(mut gpu) = Gpu::headless(64, 64, GpuOptions::default()) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let kept = |gpu: &Gpu| {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            gpu.split_frame(&mut enc);
+            gpu.split_frame(&mut enc);
+            let kept = gpu.lock_frame_parts().len();
+            let _ = gpu.submit_frame(enc.finish());
+            assert!(gpu.lock_frame_parts().is_empty());
+            kept
+        };
+        assert_eq!(kept(&gpu), 2, "the game");
+        assert!(gpu.set_render_override(Some((48, 32))));
+        assert_eq!(kept(&gpu), 0, "an export");
+        assert!(gpu.set_render_override(None));
+        assert_eq!(kept(&gpu), 2, "the game again");
+    }
+
+    /// An offscreen frame of many more parts than may be on the GPU at once: each goes there as soon
+    /// as it is closed, with what was staged until then, and all arrive in order.
+    #[test]
+    fn an_offscreen_frame_of_many_parts_arrives_whole_and_in_order() {
+        let Ok(mut gpu) = Gpu::headless(64, 64, GpuOptions::default()) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        assert!(gpu.set_render_override(Some((48, 32))));
+        let parts = 3 * OFFSCREEN_PARTS_IN_FLIGHT as u64;
+        let buffer = |usage| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("many parts"),
+                size: (parts + 1) * 4,
+                usage: usage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let (even, odd, late) = (
+            buffer(wgpu::BufferUsages::STORAGE),
+            buffer(wgpu::BufferUsages::STORAGE),
+            buffer(wgpu::BufferUsages::STORAGE),
+        );
+        let result = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("many parts read back"),
+            size: 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for value in [7u32, 8, 9] {
+            gpu.write_buffer_staged(&even, 0, &value.to_le_bytes());
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            // Each part copies on what the one before it wrote.
+            for part in 0..parts {
+                let (from, to) = if part % 2 == 0 {
+                    (&even, &odd)
+                } else {
+                    (&odd, &even)
+                };
+                enc.copy_buffer_to_buffer(from, part * 4, to, (part + 1) * 4, 4);
+                gpu.split_frame(&mut enc);
+                assert!(gpu.lock_frame_parts().is_empty(), "none is kept");
+                assert!(gpu.lock_sent_parts().queued.len() <= OFFSCREEN_PARTS_IN_FLIGHT);
+            }
+            // What a later phase stages reaches what is recorded from there on.
+            gpu.write_buffer_staged(&late, 0, &(value + 100).to_le_bytes());
+            enc.copy_buffer_to_buffer(&even, parts * 4, &result, 0, 4);
+            enc.copy_buffer_to_buffer(&late, 0, &result, 4, 4);
+            let _ = gpu.submit_frame(enc.finish());
+            result.map_async(wgpu::MapMode::Read, .., |mapped| mapped.expect("mapped"));
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("the GPU answers");
+            assert_eq!(
+                result.get_mapped_range(..).expect("mapped")[..],
+                *bytemuck::bytes_of(&[value, value + 100])
+            );
+            result.unmap();
+        }
     }
 
     /// `msaaSamples` 2 and 8 are not counts WebGPU guarantees, and the device has

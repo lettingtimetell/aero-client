@@ -21,6 +21,7 @@ use crate::ogg::{decode_all, frames_from_last_page, VorbisDecoder};
 use crate::output_device::{DeviceLister, OutputDeviceState, OutputDevices};
 use crate::output_recovery::{Look, OutputHeartbeat, OutputWatch};
 use crate::sounds::{ResolvedVariant, SoundRegistry};
+use crate::world_effect::{WorldEffects, WorldSounds};
 use crate::AudioError;
 
 /// One request to play a sound event — the Rust analogue of vanilla's `ISound`/
@@ -1118,6 +1119,11 @@ pub struct AudioEngine<B: Backend = DefaultBackend> {
     /// The Sounds mod's per-event gains ([`Self::set_event_gains`]). Empty = vanilla. Survives
     /// sound-system reloads: it is keyed by event name, not by anything the reload replaces.
     event_gains: EventGains,
+    /// How loud everything plays beside the master fader ([`Self::set_ducking`]); 1 is vanilla.
+    ducking: f32,
+    /// What the world does to the sounds with a place ([`Self::set_world_effects`]); nothing is
+    /// vanilla.
+    world_sounds: WorldSounds,
     /// Every sound started while this is `Some` is
     /// copied here, with its resolved variant, for the replay recorder. `None` (the default)
     /// costs one `Option` test per play request. See [`Self::set_capture`].
@@ -1323,6 +1329,8 @@ where
             next_channel_id: 0,
             decoded_sounds: DecodedSoundCache::default(),
             event_gains: EventGains::new(),
+            ducking: 1.0,
+            world_sounds: WorldSounds::default(),
             capture: None,
             suppressed: false,
             streams: Vec::new(),
@@ -2161,6 +2169,7 @@ where
         if let Some(name) = self.chosen_device.clone() {
             if let Some(manager) = self.open_named_output(&name) {
                 self.manager = Some(manager);
+                self.world_sounds.open(self.manager.as_mut());
                 self.device_state = OutputDeviceState::Chosen;
                 return;
             }
@@ -2168,6 +2177,7 @@ where
             self.device_lister.request();
         }
         self.manager = self.open_default_output(failure);
+        self.world_sounds.open(self.manager.as_mut());
         self.device_state = self.state_without_chosen_device();
     }
 
@@ -2238,9 +2248,8 @@ where
     /// Settings for a new output whose main track starts at the master volume: a sound moved to
     /// it is never louder than the master fader allows, not even for its first period.
     fn output_settings(&self, backend_settings: B::Settings) -> AudioManagerSettings<B> {
-        let master = self.categories.get(SoundCategory::Master);
         AudioManagerSettings {
-            main_track_builder: MainTrackBuilder::new().volume(amplitude_to_decibels(master)),
+            main_track_builder: MainTrackBuilder::new().volume(self.output_volume()),
             backend_settings,
             ..AudioManagerSettings::default()
         }
@@ -2273,6 +2282,7 @@ where
         }
         self.finish_streams();
         drop(self.manager.replace(manager));
+        self.world_sounds.open(self.manager.as_mut());
         let master = self.categories.get(SoundCategory::Master);
         self.set_master_volume(master);
         for (channel_id, goes_on, position) in moving {
@@ -2298,6 +2308,7 @@ where
             return false;
         };
         let computed = &active.computed;
+        let place = active.request.position;
         let db = amplitude_to_decibels(computed.linear_gain);
         match (&active.sound, &active.source) {
             (PlayingSound::Static(handle), SoundSource::Frames(sample_rate, frames)) => {
@@ -2307,7 +2318,7 @@ where
                     settings: static_settings(computed, db).start_position(position),
                     slice: None,
                 };
-                let Ok(mut restarted) = manager.play(data) else {
+                let Ok(mut restarted) = self.world_sounds.play(manager, data, place) else {
                     return false;
                 };
                 if goes_on == GoesOn::Paused {
@@ -2320,7 +2331,8 @@ where
                 let Ok(data) = stream_data(Arc::clone(bytes), computed, db) else {
                     return false;
                 };
-                let Ok(mut restarted) = manager.play(data.start_position(position)) else {
+                let data = data.start_position(position);
+                let Ok(mut restarted) = self.world_sounds.play(manager, data, place) else {
                     return false;
                 };
                 if goes_on == GoesOn::Paused {
@@ -2343,10 +2355,9 @@ where
     pub fn set_master_volume(&mut self, volume: f32) {
         let volume = volume.clamp(0.0, 1.0);
         self.categories.set(SoundCategory::Master, volume);
+        let output = self.output_volume();
         if let Some(manager) = &mut self.manager {
-            manager
-                .main_track()
-                .set_volume(amplitude_to_decibels(volume), Tween::default());
+            manager.main_track().set_volume(output, Tween::default());
         }
         // java: SoundHandler.setSoundLevel -> SoundManager.stopSounds when the master bus is
         // muted. Clear the registry too, otherwise a muted channel would remain a phantom
@@ -2354,6 +2365,42 @@ where
         if volume <= 0.0 {
             self.stop_all_sounds();
         }
+    }
+
+    /// The volume of the main track: the master fader, turned down by the ducking.
+    fn output_volume(&self) -> Decibels {
+        amplitude_to_decibels(self.categories.get(SoundCategory::Master) * self.ducking)
+    }
+
+    /// Turns everything the game plays down to `gain` (0 to 1) of what the master fader says,
+    /// gliding there within `over`; 1 is as loud as ever. For as long as something else has to
+    /// be understood: no sound stops for it, and no setting changes.
+    pub fn set_ducking(&mut self, gain: f32, over: std::time::Duration) {
+        let gain = if gain.is_nan() {
+            1.0
+        } else {
+            gain.clamp(0.0, 1.0)
+        };
+        if gain.to_bits() == self.ducking.to_bits() {
+            return;
+        }
+        self.ducking = gain;
+        let output = self.output_volume();
+        if let Some(manager) = &mut self.manager {
+            let glide = Tween {
+                duration: over,
+                ..Tween::default()
+            };
+            manager.main_track().set_volume(output, glide);
+        }
+    }
+
+    /// What the world does from now on to the sounds that have a place in it: the echo of the
+    /// room around the listener, and the walls in between. No effects are vanilla. A sound that
+    /// plays already keeps what it started with, and sounds without a place (music, the
+    /// interface) never get any of it.
+    pub fn set_world_effects(&mut self, effects: WorldEffects) {
+        self.world_sounds.set(effects, self.manager.as_mut());
     }
 
     /// Updates one category slider and immediately refreshes every retained channel in that
@@ -2627,7 +2674,7 @@ where
             return Ok(None);
         }
 
-        match self.play_resolved(&computed, resources) {
+        match self.play_resolved(&computed, request.position, resources) {
             Ok((sound, source)) => {
                 self.record(&request, Some(computed.clone()), PlayOutcome::Played);
                 let channel_id = self.next_channel_id;
@@ -2715,6 +2762,7 @@ where
     fn play_resolved(
         &mut self,
         computed: &ComputedPlayback,
+        place: Option<DVec3>,
         resources: &ResourceManager,
     ) -> Result<(PlayingSound, SoundSource), AudioError> {
         let db = amplitude_to_decibels(computed.linear_gain);
@@ -2727,7 +2775,7 @@ where
                     source,
                 })?
                 .into();
-            let sound = self.play_stream(Arc::clone(&bytes), computed, db)?;
+            let sound = self.play_stream(Arc::clone(&bytes), computed, place, db)?;
             return Ok((sound, SoundSource::Encoded(bytes)));
         }
         match self.decoded_sounds.prepare(&computed.file, resources)? {
@@ -2742,8 +2790,9 @@ where
                     settings: static_settings(computed, db),
                     slice: None,
                 };
-                let handle = manager
-                    .play(data)
+                let handle = self
+                    .world_sounds
+                    .play(manager, data, place)
                     .map_err(|e| AudioError::Playback(e.to_string()))?;
                 Ok((
                     PlayingSound::Static(Arc::new(Mutex::new(handle))),
@@ -2757,7 +2806,7 @@ where
             // so the sound starts as it did, usually in the same mixer block; vanilla's paulscode
             // starts it only after the whole clip is decoded.
             Prepared::Stream(bytes) => {
-                let sound = self.play_stream(Arc::clone(&bytes), computed, db)?;
+                let sound = self.play_stream(Arc::clone(&bytes), computed, place, db)?;
                 Ok((sound, SoundSource::Encoded(bytes)))
             }
         }
@@ -2768,6 +2817,7 @@ where
         &mut self,
         bytes: Arc<[u8]>,
         computed: &ComputedPlayback,
+        place: Option<DVec3>,
         db: Decibels,
     ) -> Result<PlayingSound, AudioError> {
         let data = stream_data(bytes, computed, db)?;
@@ -2775,8 +2825,9 @@ where
             .manager
             .as_mut()
             .expect("play() returns NoBackend before reaching here");
-        let handle = manager
-            .play(data)
+        let handle = self
+            .world_sounds
+            .play(manager, data, place)
             .map_err(|e| AudioError::Playback(e.to_string()))?;
         let handle: StreamHandle = Arc::new(Mutex::new(handle));
         // Remember it until the mixer marks it stopped (see `finish_streams`). The list holds
@@ -3657,10 +3708,12 @@ mod tests {
             slice: None,
         };
         let handle = engine
-            .manager
-            .as_mut()
-            .expect("MockBackend starts")
-            .play(data)
+            .world_sounds
+            .play(
+                engine.manager.as_mut().expect("MockBackend starts"),
+                data,
+                request.position,
+            )
             .expect("Kira accepts synthetic PCM");
         let sound = PlayingSound::Static(Arc::new(Mutex::new(handle)));
         let channel_id = engine.next_channel_id;
@@ -4974,6 +5027,209 @@ mod tests {
         silent.reload_registry(registry_with(json));
         assert!(silent.is_silent());
         assert_eq!(silent.outputs_opened, 0);
+    }
+
+    /// Ducking turns the output down beside the master fader: the fader and the sounds stay as
+    /// they are, a new output starts with it, and back at 1 the output is exactly vanilla's.
+    #[test]
+    fn ducking_is_beside_the_master_fader() {
+        let json = r#"{"random.click": {"category": "player", "sounds": ["random/click"]}}"#;
+        let mut engine = AudioEngine::<MockBackend>::new(registry_with(json), 0);
+        engine.set_master_volume(0.4);
+        let vanilla = amplitude_to_decibels(0.4);
+        assert_eq!(engine.output_volume(), vanilla);
+        let request = PlayRequest::ambient(ResourceLocation::minecraft("random.click"));
+        let sound = insert_mock_channel(&mut engine, request, None);
+        let over = std::time::Duration::from_millis(80);
+        engine.set_ducking(0.5, over);
+        assert_eq!(engine.output_volume(), amplitude_to_decibels(0.2));
+        assert_eq!(engine.categories.get(SoundCategory::Master), 0.4);
+        assert!(engine.is_sound_playing(&sound));
+        engine.set_master_volume(0.8);
+        assert_eq!(engine.output_volume(), amplitude_to_decibels(0.4));
+        engine.set_ducking(0.0, over);
+        assert!(engine.is_sound_playing(&sound), "silent, not stopped");
+        for (gain, stands_for) in [(7.0, 1.0), (-1.0, 0.0), (f32::NAN, 1.0)] {
+            engine.set_ducking(gain, over);
+            assert_eq!(
+                engine.output_volume(),
+                amplitude_to_decibels(0.8 * stands_for)
+            );
+        }
+    }
+
+    /// How many blocks with a sound in them each effect got, one entry per effect made.
+    type Listened = Arc<Mutex<Vec<u32>>>;
+
+    /// A new effect that only listens.
+    fn listening(listened: &Listened) -> Box<dyn crate::SoundEffect> {
+        struct Listening {
+            number: usize,
+            listened: Listened,
+        }
+        impl crate::SoundEffect for Listening {
+            fn start(&mut self, _rate: u32) {}
+            fn process(&mut self, sound: &mut [[f32; 2]]) {
+                if sound.iter().any(|sample| *sample != [0.0; 2]) {
+                    self.listened.lock().unwrap()[self.number] += 1;
+                }
+            }
+        }
+        let mut all = listened.lock().unwrap();
+        all.push(0);
+        Box::new(Listening {
+            number: all.len() - 1,
+            listened: Arc::clone(listened),
+        })
+    }
+
+    fn room(listened: &Listened) -> WorldEffects {
+        let listened = Arc::clone(listened);
+        WorldEffects {
+            room: Some(Box::new(move || listening(&listened))),
+            way: None,
+        }
+    }
+
+    /// The room gets the sounds with a place and no others; they go on in the room of the next
+    /// output when the output changes, and without effects they are where they always were.
+    #[test]
+    fn only_sounds_with_a_place_are_in_the_worlds_room() {
+        let (mut engine, _) = engine_with_devices(None, &[SPEAKERS, HEADPHONES], &[]);
+        let click = || ResourceLocation::minecraft("random.click");
+        let near = DVec3::new(1.0, 0.0, 0.0);
+        let listened = Listened::default();
+        let heard = || listened.lock().unwrap().clone();
+
+        engine.set_world_effects(room(&listened));
+        assert_eq!(heard(), [0]);
+        insert_mock_channel_of(&mut engine, PlayRequest::ambient(click()), None, 88_200);
+        mix(&mut engine, 5);
+        assert_eq!(heard(), [0], "the interface stays outside");
+        let request = PlayRequest::positional(click(), near);
+        let door = insert_mock_channel_of(&mut engine, request.clone(), None, 88_200);
+        mix(&mut engine, 5);
+        assert!(heard()[0] >= 4, "{:?}", heard());
+
+        engine.set_output_device(Some(HEADPHONES));
+        let before = heard();
+        assert_eq!(before.len(), 2, "another output, another room");
+        assert!(engine.is_sound_playing(&door));
+        mix(&mut engine, 5);
+        assert_eq!(heard()[0], before[0]);
+        assert!(heard()[1] >= 4, "{:?}", heard());
+
+        engine.stop_all_sounds();
+        mix(&mut engine, 2);
+        engine.set_world_effects(WorldEffects::default());
+        // The mixer lets go of the old, empty room in its next turn.
+        mix(&mut engine, 1);
+        let before = heard();
+        let door = insert_mock_channel_of(&mut engine, request, None, 88_200);
+        mix(&mut engine, 5);
+        assert!(engine.is_sound_playing(&door));
+        assert_eq!(heard(), before, "vanilla again");
+    }
+
+    /// Each sound with a place is asked about once when it starts, also on another output, and
+    /// goes through what it gets, with a room and without one.
+    #[test]
+    fn each_sound_with_a_place_goes_its_own_way() {
+        let (mut engine, _) = engine_with_devices(None, &[SPEAKERS, HEADPHONES], &[]);
+        let click = || ResourceLocation::minecraft("random.click");
+        let (behind, open) = (DVec3::new(1.0, 0.0, 0.0), DVec3::new(-1.0, 0.0, 0.0));
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        for with_a_room in [false, true] {
+            let (rooms, ways) = (Listened::default(), Listened::default());
+            let way = {
+                let (asked, ways) = (std::rc::Rc::clone(&asked), Arc::clone(&ways));
+                Box::new(move |place: DVec3| {
+                    asked.borrow_mut().push(place);
+                    (place == behind).then(|| listening(&ways))
+                })
+            };
+            engine.set_world_effects(WorldEffects {
+                way: Some(way),
+                ..if with_a_room {
+                    room(&rooms)
+                } else {
+                    WorldEffects::default()
+                }
+            });
+            insert_mock_channel_of(&mut engine, PlayRequest::ambient(click()), None, 88_200);
+            let request = PlayRequest::positional(click(), open);
+            insert_mock_channel_of(&mut engine, request, None, 88_200);
+            mix(&mut engine, 3);
+            assert_eq!(*asked.borrow(), [open]);
+            assert!(ways.lock().unwrap().is_empty(), "nothing in the way");
+            let request = PlayRequest::positional(click(), behind);
+            let door = insert_mock_channel_of(&mut engine, request, None, 88_200);
+            mix(&mut engine, 5);
+            assert_eq!(*asked.borrow(), [open, behind]);
+            assert!(ways.lock().unwrap()[0] >= 4);
+            assert!(engine.is_sound_playing(&door));
+
+            engine.set_output_device((!with_a_room).then_some(HEADPHONES));
+            assert_eq!(asked.borrow().len(), 4, "asked again for the new output");
+            mix(&mut engine, 5);
+            assert!(ways.lock().unwrap()[1] >= 4);
+            assert_eq!(rooms.lock().unwrap().len(), if with_a_room { 2 } else { 0 });
+            engine.stop_all_sounds();
+            mix(&mut engine, 2);
+            asked.borrow_mut().clear();
+        }
+    }
+
+    /// The effects go away while a sound with a place still plays in them: the sound plays on.
+    #[test]
+    fn a_sound_outlives_the_room_it_started_in() {
+        let (mut engine, _) = engine_with_devices(None, &[SPEAKERS], &[]);
+        let request = PlayRequest::positional(
+            ResourceLocation::minecraft("random.click"),
+            DVec3::new(1.0, 0.0, 0.0),
+        );
+        let listened = Listened::default();
+        engine.set_world_effects(room(&listened));
+        let door = insert_mock_channel_of(&mut engine, request, None, 88_200);
+        mix(&mut engine, 2);
+        engine.set_world_effects(WorldEffects::default());
+        let before = listened.lock().unwrap()[0];
+        let at = door.position();
+        mix(&mut engine, 5);
+        assert!(door.position() > at, "it plays on");
+        assert!(listened.lock().unwrap()[0] > before);
+        assert_eq!(door.state(), PlaybackState::Playing);
+    }
+
+    /// The real way of a play request: a stream with a place is in the room, the same stream
+    /// without one is not. Needs the vanilla assets (`MC_JARS_DIR`); skipped without them.
+    #[test]
+    fn a_played_stream_with_a_place_is_in_the_worlds_room() {
+        let Some((mut engine, rm, _registry, _dir)) = song_engine() else {
+            return;
+        };
+        engine.backend_pump = Some(pump_mock);
+        let listened = Listened::default();
+        engine.set_world_effects(room(&listened));
+        let song = || ResourceLocation::minecraft("test.song");
+        for (request, goes_through) in [
+            (PlayRequest::ambient(song()), false),
+            (PlayRequest::at(song(), 1.0, 1.0, DVec3::ZERO), true),
+        ] {
+            engine
+                .play(&request, &Listener::origin(), &rm)
+                .unwrap()
+                .expect("audible");
+            let before = listened.lock().unwrap()[0];
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                mix(&mut engine, 10);
+            }
+            let after = listened.lock().unwrap()[0];
+            assert_eq!(after > before, goes_through, "{before} -> {after}");
+            engine.stop_all_sounds();
+            engine.finish_streams();
+        }
     }
 
     // ---- The output device the player chose (`soundDevice`) --------------------------------

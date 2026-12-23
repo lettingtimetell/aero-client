@@ -9,7 +9,7 @@ use crate::descriptor::ModDescriptor;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 80] = [
+pub static ALL: [&ModDescriptor; 82] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -58,6 +58,7 @@ pub static ALL: [&ModDescriptor; 80] = [
     &mods::shaders_classic::DESCRIPTOR,
     &mods::shaders_dreamy::DESCRIPTOR,
     &mods::shaders_underwater::DESCRIPTOR,
+    &mods::shaders_raytraced::DESCRIPTOR,
     &mods::menu_blur::DESCRIPTOR,
     &mods::super_secret_settings::DESCRIPTOR,
     &mods::toggle_sprint::DESCRIPTOR,
@@ -80,6 +81,8 @@ pub static ALL: [&ModDescriptor; 80] = [
     &mods::safe_chat_links::DESCRIPTOR,
     // A key that hides or shows the chat.
     &mods::toggle_chat::DESCRIPTOR,
+    // Voice chat on servers that have it.
+    &mods::aero_voice::DESCRIPTOR,
     &mods::auto_gg::DESCRIPTOR,
     &mods::discord_presence::DESCRIPTOR,
     &mods::tab_list::DESCRIPTOR,

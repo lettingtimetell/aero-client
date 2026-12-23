@@ -1,0 +1,34 @@
+[package]
+name        = "mc-voice"
+description = "Voice chat for servers with the AeroVoice plugin: protocol, encrypted UDP, Opus, microphone, mixing, room echo and muffling through walls."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The voice thread and the device threads run inside `mc_core::panic_scope`: a bug there ends the
+# voice chat, never the game. A workspace crate with no new dependencies of its own.
+mc-core.workspace   = true
+tracing.workspace   = true
+thiserror.workspace = true
+uuid.workspace      = true
+# AES-128-GCM of every datagram. Already in the graph (the token cache).
+aes-gcm.workspace   = true
+# Opus in pure Rust, a port of the reference library (BSD-3-Clause, no dependencies): no C
+# toolchain and no CMake. Only this crate needs a voice codec.
+opus-rs = "0.1.42"
+# Noise suppression: a small trained network and its transforms in pure Rust (BSD-3-Clause; the
+# packages it brings are MIT or Apache-2.0). Without its default features, a program of its own.
+nnnoiseless = { version = "0.5.2", default-features = false }
+# Microphone and speakers. The version kira already brings, without its default features, so
+# nothing changes for the game's own sound output.
+cpal = { version = "0.18.1", default-features = false }
+# Wait-free single-producer single-consumer rings between the device callbacks and the voice
+# thread. Already in the graph through kira.
+rtrb = "0.3.4"
+
+[dev-dependencies]
+# The protocol's test vectors (`tests/vectors.json`).
+serde_json.workspace = true

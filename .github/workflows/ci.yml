@@ -78,7 +78,7 @@ jobs:
           cargo test --locked
           -p mc-core -p mc-math -p mc-data -p mc-protocol -p mc-auth -p mc-physics -p mc-world
           -p mc-replay -p mc-mods -p mc-media -p mc-video -p mc-audio -p mc-ui -p mc-render
-          -p mc-update
+          -p mc-update -p mc-voice
 
       # The three golden-file tests compare the two reference NBT files that
       # setup-vanilla-files.ps1 writes; everything else in mc-nbt needs no files.

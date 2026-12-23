@@ -315,6 +315,18 @@ pub(crate) const CARRIED_KINDS: &[Carry] = &[
         key: hud_sprint,
         keep: Keep::Latest,
     },
+    // The voice chat's (`mc_replay::voice`): the last word on everybody in it and on the groups,
+    // and a tenth of a second of the talks going on, as the codec's run-up.
+    Carry {
+        kind: mc_replay::voice::KIND,
+        key: mc_replay::voice::state_key,
+        keep: Keep::Latest,
+    },
+    Carry {
+        kind: mc_replay::voice::KIND,
+        key: voice_frame,
+        keep: Keep::Within(100_000),
+    },
 ];
 
 /// A replay HUD record's key in [`CARRIED_KINDS`]: `tag` (1 a press, 2 the FPS, 3 Toggle
@@ -339,6 +351,10 @@ fn hud_fps(payload: &[u8]) -> Option<u32> {
 
 fn hud_sprint(payload: &[u8]) -> Option<u32> {
     hud_key(payload, 3)
+}
+
+fn voice_frame(payload: &[u8]) -> Option<u32> {
+    mc_replay::voice::is_frame(payload).then_some(0)
 }
 
 /// Builds a clip's state from the records before it ([`mc_replay::SnapshotBuilder`]).
@@ -1232,8 +1248,12 @@ impl Fold {
                 self.sprint.amount = None;
                 self.sprint.left = 0;
                 if self.dimension == Some(respawn.dimension) {
-                    // A new local player in the same world: every remote entity goes.
-                    self.remove_all_entities();
+                    // A new local player in the same world. Everybody else stays as they are (a
+                    // server that only refreshes a skin spawns none of them again); the old
+                    // player's ride ends.
+                    if let Some((ride, _)) = self.local.attach[0].take() {
+                        forget(&mut self.kept, ride);
+                    }
                     self.keep_keyed(Key::SameRespawn, payload);
                 } else {
                     self.world_reset(false);
@@ -3048,6 +3068,150 @@ mod tests {
         assert!(matches!(ops.last(), Some(StateOp::End { popup_ticks: 0 })));
     }
 
+    fn respawn(dimension: i32) -> S2CPlay {
+        S2CPlay::Respawn(s2c::Respawn {
+            dimension,
+            difficulty: 1,
+            game_mode: 0,
+            level_type: "default".into(),
+        })
+    }
+
+    fn mount(rider: i32, vehicle: i32) -> S2CPlay {
+        S2CPlay::EntityAttach(s2c::EntityAttach {
+            attach_type: s2c::AttachType::Vehicle,
+            entity_id: rider,
+            vehicle_entity_id: vehicle,
+        })
+    }
+
+    /// One block along x.
+    fn step(id: i32) -> S2CPlay {
+        S2CPlay::EntityRelMove(s2c::EntityRelMove {
+            entity_id: id,
+            delta_x: 32,
+            delta_y: 0,
+            delta_z: 0,
+            on_ground: true,
+        })
+    }
+
+    /// The mobs of the state at the end of `packets` (id and x), and who rides whom.
+    fn mobs_and_rides(packets: &[S2CPlay]) -> [Vec<(i32, i32)>; 2] {
+        let mut records = vec![packet(0, &join()), tick(0, 100)];
+        records.extend(packets.iter().map(|it| packet(50_000, it)));
+        records.push(tick(50_000, 101));
+        records.push(tick(150_000, 103));
+        let state = decoded(&build(records, 100_000).state);
+        let mobs = state.iter().filter_map(|packet| match packet {
+            S2CPlay::SpawnMob(mob) => Some((mob.entity_id, mob.x)),
+            _ => None,
+        });
+        let rides = state.iter().filter_map(|packet| match packet {
+            S2CPlay::EntityAttach(attach) => Some((attach.entity_id, attach.vehicle_entity_id)),
+            _ => None,
+        });
+        [mobs.collect(), rides.collect()]
+    }
+
+    /// A respawn in the same world replaces the player alone. A server that refreshes a skin
+    /// with one spawns nobody again, so everybody stays, goes on moving and keeps their own
+    /// ride; only the old player's ends. A stock server spawns everybody in sight again: they
+    /// are there once, where the last spawn put them. Another world starts empty.
+    #[test]
+    fn a_respawn_in_the_same_world_leaves_everybody_else_in_the_state() {
+        // The player rides the zombie 21; 22 rides 20.
+        let before = [
+            zombie(20, 0),
+            zombie(21, 64),
+            mount(7, 21),
+            zombie(22, 96),
+            mount(22, 20),
+        ];
+        let refreshed = [&before[..], &[respawn(0), step(20)]].concat();
+        assert_eq!(
+            mobs_and_rides(&refreshed),
+            [vec![(20, 32), (21, 64), (22, 96)], vec![(22, 20)]],
+        );
+        // The next ride is the new player's own.
+        let again = [&refreshed[..], &[mount(7, 21)]].concat();
+        assert_eq!(mobs_and_rides(&again)[1], vec![(22, 20), (7, 21)]);
+
+        let stock = [&before[..], &[respawn(0), zombie(20, 160), step(20)]].concat();
+        assert_eq!(
+            mobs_and_rides(&stock),
+            [vec![(21, 64), (22, 96), (20, 192)], vec![]],
+        );
+
+        let elsewhere = [&before[..], &[respawn(-1), step(20)]].concat();
+        assert_eq!(mobs_and_rides(&elsewhere), [vec![], vec![]]);
+    }
+
+    /// Who is there at `time` of a replay, where, on whose back, and what the player rides.
+    fn entities_at(
+        client: &mut Client,
+        meta: mc_replay::ReplayMeta,
+        records: Vec<Record>,
+        time: ReplayTime,
+    ) -> (Vec<String>, Option<i32>) {
+        client.replay_open_records(meta, records).expect("opens");
+        client.replay_render_at(time);
+        let session = client.session.as_ref().expect("a session");
+        let state = session.state();
+        let mut seen: Vec<(i32, String)> = state
+            .entities
+            .iter()
+            .map(|(id, entity)| {
+                let place = entity.position(&state.world);
+                (
+                    id,
+                    format!("{id} at {place} on {:?}", entity.riding_entity()),
+                )
+            })
+            .collect();
+        seen.sort_unstable_by_key(|(id, _)| *id);
+        let own = session.riding();
+        client.replay_close();
+        (seen.into_iter().map(|(_, seen)| seen).collect(), own)
+    }
+
+    /// Played back: a clip that starts after a respawn in the same world shows everybody the
+    /// recording shows, in the same places, whether or not the server spawned them again.
+    #[test]
+    fn a_clip_after_a_respawn_in_the_same_world_shows_everybody() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let refreshed = vec![
+            (20, zombie(20, 16)),
+            (20, zombie(21, 64)),
+            (20, zombie(22, 96)),
+            (30, mount(7, 21)),
+            (30, mount(22, 20)),
+            (50, respawn(0)),
+            (60, step(20)),
+        ];
+        let mut stock = refreshed.clone();
+        stock.extend([
+            (61, zombie(20, 160)),
+            (61, zombie(21, 64)),
+            (61, zombie(22, 192)),
+            (61, mount(22, 20)),
+            (62, step(20)),
+        ]);
+        for (label, packets) in [("nobody again", refreshed), ("everybody again", stock)] {
+            let (records, meta, end) = ticked(100, &packets);
+            // Read five ticks into the clip: a rider takes its seat with the first one.
+            let (start, later) = (80 * 50_000 + 10_000, 5 * 50_000);
+            let full = entities_at(&mut client, meta.clone(), records.clone(), start + later);
+            let (clip_meta, clip, clip_start) = cut_clip(&records, &meta, start, end);
+            let in_clip = entities_at(&mut client, clip_meta, clip, clip_start + later);
+            assert_eq!(full, in_clip, "{label}");
+            assert_eq!((full.0.len(), full.1), (3, None), "{label}: {full:?}");
+            assert!(full.0[2].ends_with("on Some(20)"), "{label}: {full:?}");
+        }
+    }
+
     /// Metadata, equipment and attributes keep only the packets that still set something; an
     /// effect removed is gone with its packets; a chat history keeps its messages.
     #[test]
@@ -3843,16 +4007,10 @@ mod tests {
             Some(0.25)
         );
         // A new player has none.
-        let respawn = S2CPlay::Respawn(s2c::Respawn {
-            dimension: 0,
-            difficulty: 1,
-            game_mode: 0,
-            level_type: "default".into(),
-        });
         assert_eq!(
             entry(&[
                 sprint_tick(1, 600, true),
-                packet(0, &respawn),
+                packet(0, &respawn(0)),
                 sprint_tick(2, 0, true)
             ]),
             None
@@ -4214,6 +4372,107 @@ mod tests {
         assert_eq!(cut.base, 3_950_000, "the clip starts early enough");
     }
 
+    /// The real table carries the voice chat (`mc_replay::voice`): everybody in it, the groups and
+    /// the rules as they are at the start, and the last tenth of a second of a talk that goes on,
+    /// which the codec needs to sound as it did. What was said before that stays behind.
+    #[test]
+    fn a_state_carries_the_voice_chat() {
+        use mc_replay::voice::{
+            Group, Person, Reason, Roster, Rules, Speaker, VoiceFrame, VoiceRecord, KIND,
+        };
+        let voice = |time, payload: &[u8]| Record {
+            time,
+            stream: StreamId::Client(KIND),
+            payload: payload.to_vec(),
+        };
+        let (robin, kim) = (Speaker::Account(0xA1), Speaker::Account(0xA2));
+        let person = |name: &str, state| Person {
+            name: name.to_owned(),
+            state,
+            entity: Some(11),
+        };
+        let mut told = Roster::default();
+        let mut there = Roster {
+            rules: Some(Rules {
+                linear: true,
+                range: 40,
+                whisper_range: 6,
+            }),
+            ..Roster::default()
+        };
+        there
+            .people
+            .insert(robin, person("Robin", Person::IN_VOICE));
+        there.people.insert(kim, person("Kim", Person::IN_VOICE));
+        for (id, name) in [(3, "Blue"), (4, "Red")] {
+            let name = name.to_owned();
+            there.groups.insert(
+                id,
+                Group {
+                    name,
+                    ..Group::default()
+                },
+            );
+        }
+        let mut records = vec![packet(0, &join())];
+        told.follow(&there, |payload| records.push(voice(100_000, payload)));
+        records.push(tick(1_000_000, 1));
+        // Kim left the voice chat since, and one of the groups is no more.
+        there.people.insert(kim, person("Kim", 0));
+        there.groups.remove(&4);
+        told.follow(&there, |payload| records.push(voice(2_000_000, payload)));
+        // Robin talks from half a second before the start until after it.
+        for sequence in 0..40u16 {
+            let frame = VoiceFrame {
+                speaker: robin,
+                offset: 30_000,
+                sequence,
+                reason: Reason::Nearby,
+                whisper: false,
+                last: false,
+                group: 0,
+                range: 40,
+                position: None,
+                packet: &[7; 40],
+            };
+            let mut payload = Vec::new();
+            assert!(frame.encode_into(&mut payload));
+            records.push(voice(2_510_000 + u64::from(sequence) * 20_000, &payload));
+        }
+        records.push(tick(2_990_000, 2));
+        records.push(tick(3_200_000, 3));
+        records.sort_by_key(|record| record.time);
+        let start = 3_000_000;
+        let cut = ClipStateBuilder::default()
+            .build(&mut Records(records), (start, start + 1_000_000), start)
+            .expect("a start");
+        let of_voices = |record: &&Record| record.stream == StreamId::Client(KIND);
+        let mut known = Roster::default();
+        for record in cut.state.iter().filter(of_voices) {
+            let record = VoiceRecord::decode(&record.payload).expect("a voice record");
+            assert!(!matches!(record, VoiceRecord::Frame(_)));
+            known.apply(&record);
+        }
+        assert_eq!(known, there, "what the clip says of everybody at its start");
+        let run_up: Vec<(ReplayTime, u16)> = cut
+            .lead
+            .iter()
+            .filter(of_voices)
+            .map(|record| match VoiceRecord::decode(&record.payload) {
+                Some(VoiceRecord::Frame(frame)) => (record.time, frame.sequence),
+                other => panic!("no frame: {other:?}"),
+            })
+            .collect();
+        let expected: Vec<(ReplayTime, u16)> = (0..5)
+            .map(|n| (2_910_000 + u64::from(n) * 20_000, 20 + n))
+            .collect();
+        assert_eq!(
+            run_up, expected,
+            "the frames just before it, at their times"
+        );
+        assert_eq!(cut.base, 2_910_000, "the clip starts early enough");
+    }
+
     #[test]
     fn state_records_round_trip() {
         for op in [
@@ -4356,8 +4615,8 @@ mod tests {
 
     /// A full recording's records, of every kind the fold keeps:
     /// chunks, bulks split and whole, block changes, an explosion, entities that move, change
-    /// and leave, chat, health, the held slot, the scoreboard, a title, the recorded inventory and
-    /// screen, F1, and ticks between them.
+    /// and leave, a respawn in the same world, chat, health, the held slot, the scoreboard, a
+    /// title, the recorded inventory and screen, F1, and ticks between them.
     fn recording_for_saved_states() -> Vec<Record> {
         let change = |x: i32, id: i32| {
             S2CPlay::BlockChange(s2c::BlockChange {
@@ -4511,6 +4770,9 @@ mod tests {
             client(150_000, KIND_SCREEN, screen),
             tick(150_000, 103),
             packet(200_000, &chat("three")),
+            packet(200_000, &mount(7, 20)),
+            packet(200_000, &respawn(0)),
+            packet(200_000, &step(20)),
             client(200_000, KIND_EVENT, hud_hidden(true)),
             packet(200_000, &health(15.0)),
             tick(200_000, 104),

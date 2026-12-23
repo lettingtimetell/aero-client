@@ -77,6 +77,7 @@ pub const READOUTS: &[&str] = &[
     "toggle_sprint",
     "bedwars_resources",
     "build_height",
+    "aero_voice",
 ];
 
 /// Mods with a text color that are not text readouts, so they keep their own look: Keystrokes'

@@ -44,8 +44,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use glam::{DVec3, Vec2, Vec3};
+use glam::{DVec2, DVec3, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::pipeline::{FrameClearHandoff, PassTarget, PhaseList, PhaseOrder};
@@ -988,6 +989,58 @@ fn bind_group(
     })
 }
 
+/// Where a frame's clouds are over the world ([`CloudsPhase::field`]): for a shader pack that lets
+/// them throw shadows and shows them in reflections.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloudField {
+    /// World height of their underside.
+    pub height: f32,
+    /// Blocks a texel of `clouds.png` covers (a 256th of the picture, whatever its resolution).
+    pub texel: f32,
+    /// What to add to a world column `(x, z)`, in blocks, to find its place on the picture.
+    pub offset: DVec2,
+    /// Their underside's colour, display values.
+    pub color: Vec3,
+    /// Which picture ([`CloudsPhase::mask`]) this is about: another number, another picture.
+    pub picture: u64,
+}
+
+/// How `mode` lays the cloud picture over the world at `tick`: the blocks a texel covers, and what
+/// to add to a world column `(x, z)`, in blocks, to find its place on the picture.
+fn picture_layout(mode: CloudMode, tick: f32) -> (f32, DVec2) {
+    let (texel, shift) = match mode {
+        CloudMode::Fancy => (FANCY_CELL_SCALE, 0.330_000_013_113_021_85),
+        CloudMode::Off | CloudMode::Fast => (1.0 / (FAST_TEXEL * 256.0), 0.0),
+    };
+    let scroll = f64::from(tick) * CLOUD_SCROLL_PER_TICK;
+    (texel, DVec2::new(scroll, shift * f64::from(texel)))
+}
+
+/// `u32` words of [`CloudsPhase::mask`]: a bit per texel, 256 rows of 256.
+pub const CLOUD_MASK_WORDS: usize = 256 * 256 / 32;
+
+/// The texels of a cloud picture a cloud fills, as [`CloudsPhase::mask`] gives them. A picture of
+/// another size (a high-resolution pack's) is read at 256 x 256 points.
+fn mask_words(width: u32, height: u32, rgba: &[u8]) -> Vec<u32> {
+    /// Vanilla's alpha test keeps what is above a tenth of the clouds' 0.8: half-clear wisps of a
+    /// smooth picture count, faint ones do not.
+    const SOLID: u8 = 64;
+    let (w, h) = (width as usize, height as usize);
+    let mut words = vec![0_u32; CLOUD_MASK_WORDS];
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return words;
+    }
+    for row in 0..256 {
+        for column in 0..256 {
+            let (x, y) = ((column * 2 + 1) * w / 512, (row * 2 + 1) * h / 512);
+            if rgba[(y * w + x) * 4 + 3] >= SOLID {
+                words[row * 8 + column / 32] |= 1 << (column % 32);
+            }
+        }
+    }
+    words
+}
+
 /// Clouds. [`CloudsPhase::install`] registers them where vanilla draws them (see the
 /// [module docs](self)): at [`crate::PhaseOrder::SKY`], after [`crate::sky::dome::SkyPhase`] so
 /// insertion order draws them on top of (in front of) the sky plane, and at
@@ -1043,6 +1096,8 @@ pub struct CloudsPhase {
     texture: Option<(SkyTexture, wgpu::BindGroup)>,
     /// `Some` while culling is on and `clouds.png` is 256x256.
     fancy_cull: Option<FancyCull>,
+    /// The number of the loaded picture ([`CloudField::picture`]).
+    picture: u64,
 }
 
 impl CloudsPhase {
@@ -1260,6 +1315,7 @@ impl CloudsPhase {
             fog_state: None,
             texture: None,
             fancy_cull: None,
+            picture: 0,
         }
     }
 
@@ -1328,7 +1384,41 @@ impl CloudsPhase {
                 None
             };
             self.texture = Some((tex, group));
+            // Never the number of another phase's picture: a pack load builds a new phase.
+            static PICTURES: AtomicU64 = AtomicU64::new(1);
+            self.picture = PICTURES.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Where this frame's clouds are over the world; `None` while none are drawn.
+    #[must_use]
+    pub fn field(&self) -> Option<CloudField> {
+        if !self.enabled() || self.texture.is_none() {
+            return None;
+        }
+        let tick = cloud_tick_at(self.cloud_tick_counter, self.partial_ticks);
+        let (texel, offset) = picture_layout(self.mode, tick);
+        // Fancy clouds shade their faces: the underside is the darkest.
+        let shade = match self.mode {
+            CloudMode::Fancy => 0.7,
+            CloudMode::Off | CloudMode::Fast => 1.0,
+        };
+        Some(CloudField {
+            height: self.cloud_height + 0.33,
+            texel,
+            offset,
+            color: self.environment.cloud_color(self.partial_ticks) * shade,
+            picture: self.picture,
+        })
+    }
+
+    /// Which texels of the picture a cloud fills, [`CLOUD_MASK_WORDS`] words: bit `c % 32` of word
+    /// `r * 8 + c / 32` is row `r`, column `c`. Empty without a picture. Read afresh on each call.
+    #[must_use]
+    pub fn mask(&self) -> Vec<u32> {
+        self.texture.as_ref().map_or_else(Vec::new, |(tex, _)| {
+            mask_words(tex.width, tex.height, tex.source_rgba())
+        })
     }
 
     /// Whether Java's upload-time integer anaglyph conversion is selected for `clouds.png`.
@@ -1958,6 +2048,63 @@ mod tests {
                 "fancy partial={partial_ticks}: got {fancy_delta}, expected {expected_fancy_delta}"
             );
         }
+    }
+
+    /// The layout finds each point of the drawn clouds at the texel it is drawn with.
+    #[test]
+    fn the_picture_layout_agrees_with_the_drawn_clouds() {
+        let tick = 123_456.75;
+        for eye in [
+            DVec3::new(0.0, 64.0, 0.0),
+            DVec3::new(-1234.5, 70.0, 98765.25),
+        ] {
+            let agrees = |mode: CloudMode, v: &CloudVertex| {
+                let (texel, offset) = picture_layout(mode, tick);
+                let world = DVec2::new(eye.x + f64::from(v.pos[0]), eye.z + f64::from(v.pos[2]));
+                let drawn = DVec2::new(f64::from(v.uv[0]), f64::from(v.uv[1])) * 256.0;
+                let off = (world + offset) / f64::from(texel) - drawn;
+                let off = off - (off / 256.0).round() * 256.0;
+                assert!(
+                    off.length() < 0.01,
+                    "{mode:?} {:?} {:?}: {off}",
+                    v.pos,
+                    v.uv
+                );
+            };
+            for v in &fast_cloud_vertices(eye, 128.0, tick, Vec3::ONE) {
+                agrees(CloudMode::Fast, v);
+            }
+            // The undersides (the darkest faces): walls and tops are pulled in by a sliver.
+            let fancy = fancy_cloud_vertices(eye, 128.0, tick, Vec3::ONE);
+            let undersides: Vec<_> = fancy.iter().filter(|v| v.color[0] < 0.75).collect();
+            assert!(!undersides.is_empty());
+            for v in undersides {
+                agrees(CloudMode::Fancy, v);
+            }
+        }
+    }
+
+    #[test]
+    fn the_mask_has_a_bit_per_texel_at_any_resolution() {
+        let picture = |side: usize| {
+            let mut rgba = vec![0_u8; side * side * 4];
+            for y in 0..side {
+                for x in 0..side {
+                    // Texel (33, 2) of 256.
+                    if (x * 256 / side, y * 256 / side) == (33, 2) {
+                        rgba[(y * side + x) * 4 + 3] = 255;
+                    }
+                }
+            }
+            rgba
+        };
+        for side in [256, 1024] {
+            let words = mask_words(side as u32, side as u32, &picture(side));
+            assert_eq!(words.len(), CLOUD_MASK_WORDS);
+            assert_eq!(words[2 * 8 + 1], 1 << 1, "{side}");
+            assert_eq!(words.iter().map(|w| w.count_ones()).sum::<u32>(), 1);
+        }
+        assert_eq!(mask_words(0, 0, &[]), vec![0; CLOUD_MASK_WORDS]);
     }
 
     #[test]

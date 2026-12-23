@@ -173,8 +173,8 @@ impl Client {
         }
     }
 
-    /// Every tracked entity's 1.7.10 box at the tick ([`interact::v5::entity_bounding_box`]) with
-    /// what `canBeCollidedWith` needs, and the local player's box.
+    /// The 1.7.10 box at the tick ([`interact::v5::entity_bounding_box`]) of every entity in a loaded
+    /// column, with what `canBeCollidedWith` needs, and the local player's box.
     fn entity_boxes_with_kinds_v5(
         &self,
     ) -> Vec<(mc_math::Aabb, Option<mc_data::EntityType>, bool)> {
@@ -186,7 +186,7 @@ impl Client {
         let mut boxes: Vec<_> = session
             .state()
             .entities
-            .iter()
+            .iter_in_columns()
             .filter(|(network_id, _)| *network_id != local)
             .filter_map(|(_, tracked)| {
                 let kind = tracked.kind.entity_type();

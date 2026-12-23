@@ -139,7 +139,12 @@ pub static CATEGORIES: &[MenuCategory] = &[
         sections: &[
             MenuSection {
                 title: "Shader packs",
-                mods: &["shaders_classic", "shaders_dreamy", "shaders_underwater"],
+                mods: &[
+                    "shaders_classic",
+                    "shaders_dreamy",
+                    "shaders_underwater",
+                    "shaders_raytraced",
+                ],
             },
             MenuSection {
                 title: "Quality",
@@ -164,7 +169,7 @@ pub static CATEGORIES: &[MenuCategory] = &[
     MenuCategory {
         id: "chat_menus",
         title: "Chat & Menus",
-        description: "Chat, the tab list, tooltips, inventories and menus.",
+        description: "Chat, voice chat, the tab list, tooltips, inventories and menus.",
         sections: &[
             MenuSection {
                 title: "Chat",
@@ -177,6 +182,10 @@ pub static CATEGORIES: &[MenuCategory] = &[
                     "auto_gg",
                     "discord_presence",
                 ],
+            },
+            MenuSection {
+                title: "Voice",
+                mods: &["aero_voice"],
             },
             MenuSection {
                 title: "Lists & tooltips",
@@ -790,6 +799,34 @@ pub static MOD_META: &[ModMeta] = &[
         ],
     ),
     meta_row(
+        "shaders_raytraced",
+        "Neon nights, colored lights, wet streets",
+        &[
+            "shader",
+            "shaders",
+            "shaderpack",
+            "shader pack",
+            "ray tracing",
+            "raytracing",
+            "rt",
+            "neon",
+            "night",
+            "colored lights",
+            "puddles",
+            "wet",
+            "reflections",
+            "path tracing",
+            "pathtracing",
+            "global illumination",
+            "gi",
+            "bounce light",
+            "labpbr",
+            "pbr",
+            "normal maps",
+            "preset",
+        ],
+    ),
+    meta_row(
         "anti_aliasing",
         "Smooths jagged edges",
         &[
@@ -921,6 +958,29 @@ pub static MOD_META: &[ModMeta] = &[
             "clean screen",
             "streamer",
             "screenshot",
+        ],
+    ),
+    meta_row(
+        "aero_voice",
+        "Talk to players near you and in groups",
+        &[
+            "voicechat",
+            "vc",
+            "proximity chat",
+            "proximity",
+            "microphone",
+            "mic",
+            "push to talk",
+            "ptt",
+            "speak",
+            "call",
+            "party",
+            "whisper",
+            "deafen",
+            "mute",
+            "echo",
+            "reverb",
+            "muffle",
         ],
     ),
     meta_row(
@@ -1279,6 +1339,78 @@ pub fn default_on_note(descriptor: &crate::ModDescriptor) -> Option<&'static str
 /// Extra search words for single settings, where people's word is not in the label or the
 /// description: `(mod id, option id, keywords)`. Lower case; search ignores spaces and spelling.
 pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
+    (
+        "aero_voice",
+        crate::mods::aero_voice::ACTIVATION,
+        &[
+            "voice activity",
+            "open mic",
+            "hold to talk",
+            "push to talk",
+            "ptt",
+            "listen only",
+        ],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::KEY_TALK,
+        &["push to talk", "ptt", "toggle microphone", "toggle mic"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::INPUT_DEVICE,
+        &["microphone source", "input device", "mic", "headset"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::OUTPUT_DEVICE,
+        &["output device", "speakers", "headphones", "headset"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::THRESHOLD,
+        &["sensitivity", "threshold", "input level"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::AUTO_VOLUME,
+        &["gain control", "agc", "level", "balance"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::NOISE_SUPPRESSION,
+        &["noise gate", "background noise", "keyboard sounds"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::EVEN_OUT,
+        &["balance", "normalize", "same loudness"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::DUCKING,
+        &["ducking", "quieter game", "lower game volume"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::ECHO,
+        &["reverb", "caves", "rooms"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::MUFFLING,
+        &["occlusion", "through walls", "dampen"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::DIRECTION,
+        &["3d sound", "surround", "stereo", "positional"],
+    ),
+    (
+        "aero_voice",
+        crate::mods::aero_voice::KEY_DEAFEN,
+        &["deafen", "silence"],
+    ),
     (
         "item_renderer",
         "sealed_edges",

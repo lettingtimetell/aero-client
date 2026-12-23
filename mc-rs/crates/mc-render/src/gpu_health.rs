@@ -41,6 +41,17 @@ pub struct DeviceHealth {
     lost: AtomicBool,
     reason: Mutex<Option<String>>,
     notice: Mutex<Option<LossNotice>>,
+    observer: Mutex<LossObserver>,
+}
+
+/// What [`DeviceHealth::on_loss`] was given, until a loss takes it.
+#[derive(Default)]
+struct LossObserver(Option<Box<dyn FnOnce() + Send>>);
+
+impl fmt::Debug for LossObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LossObserver(set: {})", self.0.is_some())
+    }
 }
 
 /// Where and when a loss was first recorded.
@@ -92,6 +103,23 @@ impl DeviceHealth {
         }
         if let Ok(mut slot) = self.reason.lock() {
             slot.get_or_insert(text);
+        }
+        // Taken out first: the observer runs without this lock held.
+        let observer = self.observer.lock().ok().and_then(|mut slot| slot.0.take());
+        if let Some(observer) = observer {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                observer();
+            }
+        }
+    }
+
+    /// Run `observer` when the device is lost: once, on the thread that meets the loss, which may
+    /// be any, while the frame loop may be stuck in the driver. It must not use the GPU, and must
+    /// not wait for a thread that does. A device the game destroys itself is not a loss. There is
+    /// one observer; one set after the loss never runs ([`Self::is_lost`] says so then).
+    pub fn on_loss(&self, observer: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.observer.lock() {
+            slot.0 = Some(Box::new(observer));
         }
     }
 
@@ -439,6 +467,45 @@ mod tests {
         health.mark_lost(wgpu::DeviceLostReason::Destroyed, "");
         assert_eq!(health.notice(), Some(notice), "the first loss is kept");
         assert_eq!(health.reason().as_deref(), Some("Device is lost"));
+    }
+
+    /// The observer runs once, on the thread that met the loss, with the loss already recorded;
+    /// never for a device the game destroyed itself.
+    #[test]
+    fn the_loss_observer_runs_once_where_the_loss_is_met() {
+        let health = Arc::new(DeviceHealth::default());
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let (seen, observed) = (Arc::clone(&runs), Arc::downgrade(&health));
+        health.on_loss(move || {
+            let reason = observed.upgrade().and_then(|health| health.reason());
+            let thread = std::thread::current().name().map(str::to_owned);
+            seen.lock().unwrap().push((reason, thread));
+        });
+        assert!(runs.lock().unwrap().is_empty());
+        let recorder = Arc::clone(&health);
+        std::thread::Builder::new()
+            .name("loss recorder".to_owned())
+            .spawn(move || {
+                recorder.mark_lost(wgpu::DeviceLostReason::Unknown, "Device is lost");
+                recorder.mark_lost(wgpu::DeviceLostReason::Unknown, "Device is still lost");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            *runs.lock().unwrap(),
+            [(
+                Some("Device is lost".to_owned()),
+                Some("loss recorder".to_owned())
+            )]
+        );
+
+        let destroyed = DeviceHealth::default();
+        let seen = Arc::clone(&runs);
+        destroyed.on_loss(move || seen.lock().unwrap().push((None, None)));
+        destroyed.mark_lost(wgpu::DeviceLostReason::Destroyed, "");
+        assert!(destroyed.is_lost());
+        assert_eq!(runs.lock().unwrap().len(), 1, "no loss, no run");
     }
 
     #[test]

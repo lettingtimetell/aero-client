@@ -20,6 +20,8 @@
 //!   or one device by its name, listed off the game thread.
 //! - `gains` — [`EventGains`], the Sounds mod's per-event volume table, applied by
 //!   [`AudioEngine`] on top of vanilla's maths; empty = vanilla.
+//! - `world_effect` — [`WorldEffects`], what the world does to the sounds that have a place in it
+//!   (the echo of a room, walls); none = vanilla.
 //! - [`packet`] — the documented, decoded shape of `S29PacketSoundEffect` and
 //!   `S48PacketResourcePackSend`; see that module's doc comment for the S06 dependency note.
 //!
@@ -54,6 +56,7 @@ mod output_device;
 mod output_recovery;
 pub mod packet;
 mod sounds;
+mod world_effect;
 
 pub use attenuation::{attenuate, fade_distance, pan, AttenuationType, Listener};
 pub use category::{CategoryVolumes, SoundCategory};
@@ -69,6 +72,7 @@ pub use music::{MusicPlayback, MusicTicker, MusicType};
 pub use output_device::{OutputDeviceState, OutputDevices};
 pub use output_recovery::{is_output_backend_panic, OutputHeartbeat};
 pub use sounds::{ResolvedVariant, SoundRegistry};
+pub use world_effect::{MakeRoom, MakeWay, SoundEffect, WorldEffects};
 
 // Re-exported so callers don't need a direct `kira` dependency just to name the default backend
 // type or drive the mock one in tests.

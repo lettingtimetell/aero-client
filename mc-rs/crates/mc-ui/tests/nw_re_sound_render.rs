@@ -1,6 +1,7 @@
 //! Pictures of the replay viewer's Sound menu (each channel's
-//! mute and volume) and of the export window's Sound row (game, microphone, desktop audio and
-//! separate tracks), rendered for real (wgpu, the Aero glass phase, the vanilla font from the jar)
+//! mute and volume, and the people of the voice chat) and of the export window's Sound row (game,
+//! microphone, desktop audio and separate tracks), rendered for real (wgpu, the Aero glass phase,
+//! the vanilla font from the jar)
 //! over the SkyWars backdrop the render test uses. The harness is the (`nw_ra_replay_render.rs`).
 //!
 //! Each frame runs under a wgpu validation scope and must put near-white text where the window's
@@ -17,8 +18,10 @@ use mc_ui::font::FontRenderer;
 use mc_ui::screens::modmenu::glass::{GlassFrame, ModMenuPhase};
 use mc_ui::screens::modmenu::paint::{white, Painter, Rect};
 use mc_ui::screens::modmenu::text::{MenuText, ATLAS_SIZE};
+use mc_ui::screens::replay::export::ExportState;
 use mc_ui::screens::replay::{
-    key, PlaybackStatus, ReplayEnv, ReplayInfo, ReplayViewerOverlay, ViewerEvent,
+    key, ExportProgress, PlaybackStatus, ReplayEnv, ReplayInfo, ReplayPerson, ReplayViewerOverlay,
+    ReplayVoiceChat, ViewerEvent,
 };
 use mc_ui::widget::keys::Modifiers;
 use mc_ui::widget::{DrawList, UiPhase, UiTexture};
@@ -199,6 +202,90 @@ fn info(size: (u32, u32)) -> ReplayInfo {
     }
 }
 
+/// Alex recorded it, with a microphone; Robin and Kim talk, Kim's name is long and Noa is muted.
+fn people() -> ReplayVoiceChat {
+    let person = |id, name: &str| ReplayPerson {
+        id,
+        name: name.to_owned(),
+        volume: 1.0,
+        ..ReplayPerson::default()
+    };
+    ReplayVoiceChat {
+        people: vec![
+            ReplayPerson {
+                muted: true,
+                in_microphone: true,
+                ..person(0, "Alex")
+            },
+            ReplayPerson {
+                talking: Some(0.9),
+                ..person(1, "Robin")
+            },
+            ReplayPerson {
+                talking: Some(0.3),
+                volume: 1.4,
+                ..person(2, "Kim_the_Builder_01")
+            },
+            ReplayPerson {
+                muted: true,
+                volume: 0.6,
+                ..person(3, "Noa")
+            },
+        ],
+        from_player: false,
+        shows_talking: true,
+    }
+}
+
+/// Fourteen people, of whom only one is heard.
+fn crowd() -> ReplayVoiceChat {
+    let mut voices = people();
+    let names = [
+        "Ben", "Cleo", "Dana", "Eli", "Finn", "Gus", "Hana", "Ivo", "June", "Lio",
+    ];
+    for (id, name) in (4..).zip(names) {
+        voices.people.push(ReplayPerson {
+            id,
+            name: name.to_owned(),
+            volume: 1.0,
+            ..ReplayPerson::default()
+        });
+    }
+    for person in &mut voices.people {
+        person.only = person.id == 1;
+        person.muted = !person.only;
+        person.in_microphone = false;
+    }
+    voices.from_player = true;
+    voices
+}
+
+/// The Sound menu of a replay with these voices, opened a moment ago.
+fn sound_menu(
+    h: &mut Harness,
+    size: (u32, u32),
+    status: PlaybackStatus,
+    voices: &ReplayVoiceChat,
+) -> (DrawList, GlassFrame) {
+    let sz = (size.0 as f32, size.1 as f32);
+    let s = mc_ui::screens::replay::style::scale(sz);
+    let bar = ReplayViewerOverlay::bar_rect(sz);
+    let mut viewer = ReplayViewerOverlay::new(info(size), h.t0);
+    viewer.set_sound_channels([(false, 1.0), (false, 0.8), (false, 1.0), (false, 1.0)]);
+    viewer.set_voices(voices.clone());
+    let (mut list, mut glass) = (DrawList::new(), GlassFrame::default());
+    for ms in (50..=900).step_by(50) {
+        if ms == 100 {
+            viewer.open_sound_menu();
+            viewer.pointer_moved(bar.x + bar.w * 0.5, bar.y + 10.0 * s, h.at(ms));
+        }
+        list = DrawList::new();
+        viewer.set_status(status);
+        glass = viewer.build(&mut h.env(size, ms), &mut list);
+    }
+    (list, glass)
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn the_sound_menu_and_the_export_sound_row_render() {
@@ -230,7 +317,7 @@ fn the_sound_menu_and_the_export_sound_row_render() {
         // ---- the Sound menu: the game at 100%, the microphone at 80%, desktop audio muted ----
         let mut viewer = ReplayViewerOverlay::new(info(size), h.t0);
         viewer.set_has_desktop(true);
-        viewer.set_sound_channels([(false, 1.0), (false, 0.8), (true, 1.0)]);
+        viewer.set_sound_channels([(false, 1.0), (false, 0.8), (true, 1.0), (false, 1.0)]);
         viewer.set_status(status);
         let (mut list, mut glass) = (DrawList::new(), GlassFrame::default());
         let _ = viewer.build(&mut h.env(size, 50), &mut list);
@@ -255,6 +342,16 @@ fn the_sound_menu_and_the_export_sound_row_render() {
             "viewer-sound-menu",
             Rect::new(20.0 * s, 18.0 * s, 260.0 * s, 40.0 * s),
         );
+        // ---- the same with people in the voice chat, and with a crowd of them ----
+        for (state, voices) in [
+            ("viewer-sound-people", people()),
+            ("viewer-sound-crowd", crowd()),
+        ] {
+            let (list, glass) = sound_menu(&mut h, size, status, &voices);
+            let title = Rect::new(20.0 * s, 18.0 * s, 260.0 * s, 40.0 * s);
+            let backdrop = skywars.as_ref();
+            render(&mut gpu, &mut h, size, backdrop, list, glass, state, title);
+        }
         // The buttons still fit without overlapping (the Sound button joined the right group).
         let rects = viewer.control_rects();
         for (i, a) in rects.iter().enumerate() {
@@ -278,6 +375,49 @@ fn the_sound_menu_and_the_export_sound_row_render() {
                 .any(|e| matches!(e, ViewerEvent::Exit)),
             "Esc closed the Sound menu, not the replay"
         );
+
+        // ---- the export window with voices, before and after ----
+        for (state, done) in [("export-voices", false), ("export-voices-done", true)] {
+            let mut viewer = ReplayViewerOverlay::new(info(size), h.t0);
+            viewer.set_has_desktop(true);
+            viewer.set_voices(people());
+            viewer.set_status(status);
+            let _ = viewer.build(&mut h.env(size, 50), &mut DrawList::new());
+            viewer.key(key::E, None, Modifiers::NONE, h.at(60));
+            let form = viewer.export_dialog().expect("open");
+            form.settings.separate_tracks = true;
+            form.settings.separate_files = true;
+            form.settings.plain_voices = true;
+            if done {
+                viewer.key(key::ENTER, None, Modifiers::NONE, h.at(70));
+                let form = viewer.export_dialog().expect("open");
+                form.set_progress(ExportProgress {
+                    frames_done: 600,
+                    frames_total: 600,
+                    elapsed_s: 21.0,
+                    state: ExportState::Done {
+                        path: "C:/Videos/SkyWars.mp4".to_owned(),
+                        bytes: 24_600_000,
+                    },
+                });
+                form.set_sound_files(Some(Ok("SkyWars audio".to_owned())));
+            }
+            let (mut list, mut glass) = (DrawList::new(), GlassFrame::default());
+            for ms in (100..=900).step_by(50) {
+                list = DrawList::new();
+                viewer.set_status(status);
+                glass = viewer.build(&mut h.env(size, ms), &mut list);
+            }
+            // The form is in the middle, the progress at the bottom.
+            let top = if done {
+                sz.1 - 210.0 * s
+            } else {
+                sz.1 * 0.5 - 372.0 * s
+            };
+            let title = Rect::new(sz.0 * 0.5 - 300.0 * s, top, 300.0 * s, 80.0 * s);
+            let backdrop = skywars.as_ref();
+            render(&mut gpu, &mut h, size, backdrop, list, glass, state, title);
+        }
 
         // ---- the export window's Sound row: Game, Mic, Desktop and Tracks ----
         let mut viewer = ReplayViewerOverlay::new(info(size), h.t0);

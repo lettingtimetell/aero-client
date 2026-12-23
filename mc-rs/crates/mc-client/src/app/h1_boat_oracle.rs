@@ -173,7 +173,7 @@ fn load_boats_from(path: &str) -> Option<BoatFixture> {
 /// The Rust client's copy of a watched entity.
 fn rust_watched(client: &Client, id: i32) -> Option<Watched> {
     let state = client.session.as_ref()?.state();
-    let tracked = state.entities.get_loaded(id)?;
+    let tracked = state.entities.get(id)?;
     let world = &state.world;
     let pos = world
         .ecs

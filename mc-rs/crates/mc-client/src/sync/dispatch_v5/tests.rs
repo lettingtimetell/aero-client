@@ -45,8 +45,8 @@ fn joined() -> ClientState {
     state
 }
 
-/// Load an all-air column through the shared chunk path, so blocks can be set and entities in
-/// it are resident.
+/// Load an all-air column through the shared chunk path, so blocks can be set and what asks by
+/// place finds the entities in it.
 fn load_column(state: &mut ClientState, x: i32, z: i32) {
     let data = vec![0u8; mc_world::expected_chunk_data_len(0b1, true, true)];
     dispatch::apply(
@@ -456,8 +456,9 @@ fn spawn_object_decodes_1_7_10_falling_block_data() {
 }
 
 /// java17 `NHPC.handleSpawnExperienceOrb` (`:387-397`) builds the orb at the raw fixed-point
-/// values, its `serverPos` right; its first move puts it back. Here it waits in the spawn queue
-/// of the unloaded column out there until that move, then joins the world where it lands.
+/// values, its `serverPos` right; its first move puts it back. No column ever comes out there, and
+/// the orb ticks all the same from its second update on, and what motion it gathers in its fall it
+/// keeps.
 #[test]
 fn xp_orb_spawns_at_raw_coordinates_until_it_moves() {
     let mut state = joined();
@@ -478,10 +479,17 @@ fn xp_orb_spawns_at_raw_coordinates_until_it_moves() {
         DVec3::new(3200.0, 2048.0 - f64::from(0.25_f32), 3200.0)
     );
     assert_eq!(state.entities.get(80).expect("orb").server_pos, [x, y, z]);
-    assert!(
-        !state.entities.is_resident(80),
-        "queued in its unloaded column"
-    );
+    assert!(state.entities.get(80).expect("orb").listed, "in the world");
+    let height = |state: &ClientState| position(state, 80).y;
+    let spawned = height(&state);
+    state.entities.tick_interpolation(&mut state.world);
+    assert_eq!(height(&state), spawned, "the first update only files it");
+    for _ in 0..40 {
+        state.entities.tick_interpolation(&mut state.world);
+        assert!(!state.entities.is_resident(80), "no column out there");
+    }
+    let fallen = spawned - height(&state);
+    assert!(fallen > 5.0, "whatever its first motion was: {fallen}");
 
     apply(
         &mut state,
@@ -496,10 +504,109 @@ fn xp_orb_spawns_at_raw_coordinates_until_it_moves() {
         position(&state, 80),
         DVec3::new(100.0, 64.0 - f64::from(0.25_f32), 100.0)
     );
-    assert!(
-        state.entities.is_resident(80),
-        "re-admitted in the loaded column"
-    );
+    let before = height(&state);
+    state.entities.tick_interpolation(&mut state.world);
+    assert!(state.entities.is_resident(80), "in the column it landed in");
+    let fallen = before - height(&state);
+    assert!(fallen > 0.5, "still at the speed of its fall: {fallen}");
+}
+
+/// Those raw coordinates reach both ends of the `int` range, as do the blocks a painting hangs on:
+/// both kinds tick there.
+#[test]
+fn orbs_and_paintings_tick_at_the_ends_of_the_int_range() {
+    let ends = [i32::MIN, i32::MIN + 1, -1, i32::MAX - 1, i32::MAX];
+    let mut state = joined();
+    let mut ids = 100..;
+    for x in ends {
+        for z in ends {
+            for y in ends.into_iter().chain([64]) {
+                apply(
+                    &mut state,
+                    S2CPlay5::SpawnExperienceOrb(s2c5::SpawnExperienceOrb {
+                        entity_id: ids.next().expect("an id"),
+                        x,
+                        y,
+                        z,
+                        xp_value: 1,
+                    }),
+                );
+                apply(
+                    &mut state,
+                    S2CPlay5::SpawnPainting(s2c5::SpawnPainting {
+                        entity_id: ids.next().expect("an id"),
+                        title: "Kebab".to_owned(),
+                        x,
+                        y,
+                        z,
+                        direction: 1,
+                    }),
+                );
+            }
+        }
+    }
+    for _ in 0..30 {
+        state.entities.tick_interpolation(&mut state.world);
+    }
+    let orbs = state.entities.iter().filter(|(id, _)| id % 2 == 0).count();
+    assert_eq!(orbs, 25 * 4, "those below the world fell into the void");
+    let paintings = state.entities.iter().filter(|(id, _)| id % 2 == 1).count();
+    assert_eq!(paintings, 25 * 6);
+}
+
+/// Two players are teleported to the same far place in one tick and never leave each other's
+/// tracking range: the old column goes, the teleport comes, and the new column whenever it likes.
+/// The other one walks there meanwhile (java17 `WorldClient.onEntityRemoved`, `:181-203`, and
+/// `tick`, `:65-76`) and stands in the new column as soon as it is there.
+#[test]
+fn a_player_who_is_teleported_along_is_there_with_the_new_column() {
+    for wait in [0, 1, 2, 3, 4, 5, 200] {
+        let mut state = joined();
+        load_column(&mut state, 0, 0);
+        apply(&mut state, spawn_player_at(9, 8, 8));
+        let entity = state.entities.get(9).expect("spawned").entity;
+        state.entities.tick_interpolation(&mut state.world);
+        assert!(state.entities.is_resident(9));
+
+        let mut events = Vec::new();
+        let emptied = S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
+            chunk_x: 0,
+            chunk_z: 0,
+            ground_up_continuous: true,
+            primary_bit_mask: 0,
+            data: Vec::new(),
+        });
+        dispatch::apply(&mut state, emptied, &mut events).expect("the column unloads");
+        assert!(
+            matches!(events.as_slice(), [ClientEvent::ChunkUnloaded(_)]),
+            "nobody left: {events:?}"
+        );
+        apply(
+            &mut state,
+            S2CPlay5::EntityTeleport(s2c5::EntityTeleport {
+                entity_id: 9,
+                x: 1608 * 32,
+                y: 64 * 32,
+                z: 1608 * 32,
+                yaw: Angle(0),
+                pitch: Angle(0),
+            }),
+        );
+        for _ in 0..wait {
+            state.entities.tick_interpolation(&mut state.world);
+            assert!(!state.entities.is_resident(9), "{wait}: no column yet");
+        }
+        load_column(&mut state, 100, 100);
+        // One update is missed, and three walk to the teleport's place.
+        for _ in 0..usize::max(4_usize.saturating_sub(wait), 1) {
+            assert!(!state.entities.is_resident(9), "{wait}");
+            state.entities.tick_interpolation(&mut state.world);
+        }
+        assert!(state.entities.is_resident(9), "{wait}");
+        assert_eq!(state.entities.get(9).expect("tracked").entity, entity);
+        let off = position(&state, 9) - DVec3::new(1608.0, 64.0 + 1.0 / 64.0, 1608.0);
+        assert!(off.length() < 1e-9, "{wait}: {off}");
+    }
 }
 
 fn dimensions(state: &ClientState, id: i32) -> (f32, f32) {
@@ -905,7 +1012,7 @@ fn item_frame(id: i32, wall: BlockPos, direction: i32) -> S2CPlay5 {
 }
 
 /// A frame on a wall at the east edge of its column, facing east, sits 0.5625 out of the wall,
-/// in the next column, and is filed there: shown as soon as that column is loaded, whether or
+/// in the next column, and is filed there: it can be aimed at when that column is loaded, whether or
 /// not the wall's column is (java17 places it by its `setDirection` position).
 #[test]
 fn an_item_frame_facing_into_the_next_column_lives_in_that_column() {
@@ -929,9 +1036,10 @@ fn an_item_frame_facing_into_the_next_column_lives_in_that_column() {
         "its own column is not loaded yet"
     );
     load_column(&mut state, 1, 1);
+    state.entities.tick_interpolation(&mut state.world);
     assert!(
         state.entities.is_resident(91),
-        "shown once its column arrives"
+        "there, the tick after its column arrived"
     );
 }
 

@@ -11,6 +11,7 @@ use mc_mods::{ModEvent, ModSettings, OptionKind, OptionValue};
 
 use super::details::nav_option;
 use super::state::{Drag, Mode, NavRow, Pane, Target, View};
+use super::voice::VoiceTarget;
 use super::widgets::{argb_to_hsva, display_step, set_slider_from_x, still_armed};
 use super::{KeyOutcome, MenuInput, ModMenuScreen};
 use crate::widget::keys::{self, Clipboard, Modifiers};
@@ -74,6 +75,7 @@ impl ModMenuScreen {
         self.name_focus = None;
         // The Profiles view's fields too (a click on one refocuses it).
         self.profiles_blur();
+        self.voice_blur();
         self.search_selected = false;
         let Some(target) = self.hit(x, y) else {
             return;
@@ -89,6 +91,10 @@ impl ModMenuScreen {
                 self.drag = Some(Drag::ColorSlider(m, o, channel, track));
                 self.set_color_channel(input.settings, m, o, channel, track, x);
             }
+            (Target::Voice(VoiceTarget::Slider(slider, track)), 0) => {
+                self.drag = Some(Drag::Voice(slider, track));
+                self.voice_drag(slider, track, x, input.settings);
+            }
             _ => self.pressed = Some((target, button)),
         }
     }
@@ -100,7 +106,11 @@ impl ModMenuScreen {
             self.editor_released(button, input);
             return;
         }
-        if matches!(self.drag, Some(Drag::Slider(..) | Drag::ColorSlider(..))) && button == 0 {
+        let slides = matches!(
+            self.drag,
+            Some(Drag::Slider(..) | Drag::ColorSlider(..) | Drag::Voice(..))
+        );
+        if slides && button == 0 {
             self.drag = None;
             return;
         }
@@ -124,6 +134,9 @@ impl ModMenuScreen {
             Some(Drag::Slider(m, o, track)) => set_slider_from_x(input.settings, m, o, track, x),
             Some(Drag::ColorSlider(m, o, channel, track)) => {
                 self.set_color_channel(input.settings, m, o, channel, track, x);
+            }
+            Some(Drag::Voice(slider, track)) => {
+                self.voice_drag(slider, track, x, input.settings);
             }
             Some(Drag::Hud { .. }) => self.editor_dragged(x, y, input),
             None => {
@@ -294,9 +307,16 @@ impl ModMenuScreen {
         if let Some(outcome) = self.profiles_key(lwjgl, typed, input) {
             return outcome;
         }
+        if let Some(outcome) = self.voice_key(lwjgl, printable, input) {
+            return outcome;
+        }
         match lwjgl {
             KEY_ESCAPE if self.color_editor.is_some() => {
                 self.color_editor = None;
+                KeyOutcome::Handled
+            }
+            KEY_ESCAPE if self.wants_devices() => {
+                self.device_list = None;
                 KeyOutcome::Handled
             }
             KEY_ESCAPE if !self.search.is_empty() => {
@@ -477,6 +497,9 @@ impl ModMenuScreen {
         if self.profiles_paste(&clean) {
             return true;
         }
+        if self.shows_voice() {
+            return self.voice_type(&clean);
+        }
         if self.name_focus.is_none() {
             self.insert_search(&clean);
             return true;
@@ -501,6 +524,7 @@ impl ModMenuScreen {
             && self.text_focus.is_none()
             && self.name_focus.is_none()
             && !self.profiles_typing()
+            && !self.shows_voice()
             && self.capture.is_none()
             && !self.menu_key_capture
     }
@@ -563,6 +587,9 @@ impl ModMenuScreen {
             (Pane::Sidebar, Target::Nav(view)) => self.open_view(view, input.settings),
             (Pane::List, Target::ModRow(m)) => self.select(m),
             (Pane::List, Target::Found(m)) => self.open_found(m, input),
+            (Pane::List, Target::Voice(row @ (VoiceTarget::Person(_) | VoiceTarget::Group(_)))) => {
+                self.activate_voice(row, 0, input);
+            }
             _ => {}
         }
         // Keep the keyboard where it was: opening a view or a mod must not move it.
@@ -597,10 +624,20 @@ impl ModMenuScreen {
         }
         match self.pane {
             Pane::Sidebar => {
-                if let Some(row) = self.cursor_row(Pane::Sidebar) {
+                let row = self.cursor_row(Pane::Sidebar);
+                if let Some(row) = row {
                     self.activate(row.enter, 0, input);
                 }
-                self.focus_pane(Pane::List);
+                // A switch in window 1 (the Voice screen's) keeps the keyboard.
+                if !matches!(
+                    row,
+                    Some(NavRow {
+                        enter: Target::Voice(_),
+                        ..
+                    })
+                ) {
+                    self.focus_pane(Pane::List);
+                }
             }
             Pane::List => {
                 let row = self
@@ -635,8 +672,11 @@ impl ModMenuScreen {
             .cursor_row(self.pane)
             .and_then(|row| row.space)
             .or_else(|| match self.pane {
-                Pane::List | Pane::Sidebar => self.selected.map(Target::Switch),
-                Pane::Details => None,
+                // The Voice screen shows no mod that Space could switch.
+                Pane::List | Pane::Sidebar if !self.shows_voice() => {
+                    self.selected.map(Target::Switch)
+                }
+                _ => None,
             });
         if let Some(target) = target {
             let pane = self.pane;
@@ -648,12 +688,15 @@ impl ModMenuScreen {
     /// ←/→ on window 3's focused row: a slider moves `steps` steps, a choice to its next or
     /// previous value, a switch off or on. Returns whether a row took it.
     fn step_focused(&mut self, steps: i32, input: &mut MenuInput<'_>) -> bool {
-        if self.pane != Pane::Details || !self.keyboard {
+        if self.pane == Pane::Sidebar || !self.keyboard {
             return false;
         }
-        let Some(row) = self.cursor_row(Pane::Details) else {
+        let Some(row) = self.cursor_row(self.pane) else {
             return false;
         };
+        if let Target::Voice(target) = row.enter {
+            return self.voice_step(target, steps);
+        }
         let settings = &mut *input.settings;
         match row.enter {
             Target::Switch(m) => {
@@ -693,14 +736,19 @@ impl ModMenuScreen {
         self.cursors[p].and_then(|c| self.nav[p].get(c)).copied()
     }
 
-    /// Put window 3's keyboard row on setting `o` of mod `m` (a click there).
+    /// Put the keyboard row on setting `o` of mod `m` (a click there): in window 3, or in
+    /// window 2 where the Voice screen shows some.
     fn focus_option(&mut self, m: usize, o: usize) {
-        let details = Pane::Details.index();
-        if let Some(index) = self.nav[details]
-            .iter()
-            .position(|row| nav_option(row.enter) == Some((m, o)))
-        {
-            self.cursors[details] = Some(index);
+        for pane in [Pane::Details, Pane::List] {
+            let rows = &self.nav[pane.index()];
+            let at = rows
+                .iter()
+                .position(|row| nav_option(row.enter) == Some((m, o)));
+            if at.is_some() {
+                self.cursors[pane.index()] = at;
+                self.pane = pane;
+                return;
+            }
         }
         self.pane = Pane::Details;
     }
@@ -763,7 +811,8 @@ impl ModMenuScreen {
     /// while the new list has it, else it shows the list's first mod.
     pub(super) fn open_view(&mut self, view: View, settings: &ModSettings) {
         let list = Pane::List.index();
-        if self.searching() && !matches!(view, View::Keybinds | View::Profiles) {
+        let own_window = matches!(view, View::Keybinds | View::Profiles | View::Voice(_));
+        if self.searching() && !own_window {
             self.narrow = (view != View::AllMods).then_some(view);
             self.scroll_target[list] = 0.0;
             self.cursors[list] = None;
@@ -772,8 +821,11 @@ impl ModMenuScreen {
         if self.searching() {
             self.clear_search();
         }
+        if let View::Voice(page) = view {
+            self.open_voice(page);
+            return;
+        }
         self.set_view(view);
-        let own_window = matches!(view, View::Keybinds | View::Profiles);
         let keep = self
             .selected
             .is_some_and(|m| own_window || self.view_lists(settings, view, m));
@@ -928,6 +980,13 @@ impl ModMenuScreen {
                 mod_id: catalog[m].id,
                 option_id: catalog[m].options[o].id,
             }),
+            Target::Device(m, o) => {
+                if left {
+                    let open = self.device_list == Some((m, o));
+                    self.device_list = (!open).then_some((m, o));
+                }
+                self.focus_option(m, o);
+            }
             Target::Swatch(m, o) => {
                 if self.color_editor == Some((m, o)) {
                     self.color_editor = None;
@@ -1049,6 +1108,7 @@ impl ModMenuScreen {
             Target::Keys(target) => self.activate_keys(target, button, input),
             Target::Profiles(target) => self.activate_profiles(target, button, input),
             Target::Extras(target) => self.activate_extras(target, button, input),
+            Target::Voice(target) => self.activate_voice(target, button, input),
             Target::Window(_) | Target::Slider(..) | Target::ColorSlider(..) => {}
         }
     }

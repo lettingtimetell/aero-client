@@ -35,6 +35,16 @@ tokio = { workspace = true, features = ["sync"] }
 # enabled through mc-client's `mimalloc` feature. Not a new crate in Cargo.lock.
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["v2"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# Asks a DirectX 12 device whether its graphics card ray traces (`src/ray_tracing.rs`), and DXGI how
+# much graphics memory the game uses (`src/memory_limit/look.rs`). 0.62.2 is already in the graph,
+# and wgpu-hal already compiles these features: nothing new to build.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+] }
+
 [features]
 # Set by mc-client's `mimalloc` feature: the binary's global allocator is mimalloc.
 mimalloc = ["dep:libmimalloc-sys"]

@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::pack::{read_capped, PackMetadata, ResourcePack};
+use crate::pack::{read_capped, PackMetadata, PackSource, ResourcePack};
 use crate::{parse_language_sections, AssetError, LanguageInfo, ResourceLocation};
 
 /// A resource pack read straight out of a directory (`<root>/assets/<namespace>/...`).
@@ -165,6 +165,13 @@ impl ResourcePack for FolderResourcePack {
 
     fn file_path(&self, l: &ResourceLocation) -> Option<PathBuf> {
         self.resolve(l)
+    }
+
+    fn source(&self) -> Option<PackSource> {
+        Some(PackSource::Folder {
+            root: self.root.clone(),
+            max_resource_size: self.max_resource_size,
+        })
     }
 
     fn name(&self) -> &str {

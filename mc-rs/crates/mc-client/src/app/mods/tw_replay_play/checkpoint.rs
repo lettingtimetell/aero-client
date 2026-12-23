@@ -188,6 +188,7 @@ client_sim! {
     bow_break_entity_rng: mc_math::JavaRandom,
     local_status_sound_rng: mc_math::JavaRandom,
     first_person_latch: crate::app::first_person_equip::EquipLatch,
+    held_item_fix: super::super::super::held_item_fix::HeldItemFixState,
     furnace_minecart_predictions: HashMap<i32, FurnaceMinecartClientState>,
     command_minecart_track_output: HashMap<i32, bool>,
     spawner_rng: mc_math::JavaRandom,

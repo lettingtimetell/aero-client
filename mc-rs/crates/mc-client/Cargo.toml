@@ -51,6 +51,8 @@ mc-discord.workspace  = true
 ab_glyph.workspace    = true
 # The version a connection plays (1.8.9 or 1.7.10), picked on the title screen.
 mc-version.workspace  = true
+# Voice chat on servers with the AeroVoice plugin (`app/mods/aero_voice`).
+mc-voice.workspace    = true
 
 # The root table gives tokio ["rt","time","macros"]. The connection task additionally needs a
 # real multi-threaded runtime it can own, the socket, the AsyncRead/AsyncWrite extension
@@ -141,6 +143,8 @@ flate2.workspace = true
 # The leak harness names allocation sites from the test binary's
 # symbols, which are v0-mangled. Test-only, and already in Cargo.lock (no new crate).
 rustc-demangle = "0.1"
+# Opus packets for the tests of voices in replays. Already in Cargo.lock (mc-voice's codec).
+opus-rs = "0.1.42"
 
 # The packaged start's log file when something in the process replaces standard output. Its own
 # `main` (no test harness): standard output is process-wide, so the scenario runs in a child.

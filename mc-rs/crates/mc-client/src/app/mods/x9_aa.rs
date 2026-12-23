@@ -12,7 +12,8 @@
 //! * re-reads both mods when the settings generation moved;
 //! * puts TAA's sub-pixel jitter on the camera (`Camera::jitter`), or zero;
 //! * tells the phases whether a world is on screen, and resets TAA's history and the motion
-//!   target's previous frame on a teleport (a new `Predictor::corrections`);
+//!   target's previous frame on a teleport (a new `Predictor::corrections`), and with a ray traced
+//!   pack where a replay jumps or a video begins ([`Client::picture_cut`]);
 //! * hands the motion target the moving entities' boxes (TAA, and Camera + objects), plus one
 //!   box per drawn label, measured by the nameplate pass ([`X9State::note_label`]): the label's text width, score line and the Nametags scale, your own F5 label too.
 //!
@@ -158,6 +159,8 @@ pub(crate) struct X9State {
     in_world: bool,
     /// `Predictor::corrections` last frame: a change is a teleport.
     corrections: u64,
+    /// [`Client::picture_cut`] of the last frame that a ray traced pack drew.
+    cut: u32,
     /// The camera carries a non-zero jitter that must be cleared once TAA stops.
     jittering: bool,
     /// Moving entities, reused every frame.
@@ -185,13 +188,16 @@ impl X9State {
 
     /// The nameplate pass drew (or skipped as out of range) `req` for the entity `key`: a network
     /// id, or [`LOCAL_PLAYER_KEY`] for your own F5 label. Measures it (two allocation-free
-    /// string-width walks) and keeps its box for this frame's object pass.
+    /// string-width walks) and keeps its box for this frame's object pass. `beside` is how many
+    /// label pixels something beside the name takes (the talking speaker); the box grows by it on
+    /// both sides, because a label is centred.
     pub(crate) fn note_label(
         &mut self,
         key: i32,
         font: &FontRenderer,
         req: &NameplateRequest<'_>,
         scale: f32,
+        beside: i32,
     ) {
         let plate = req.plate;
         if !plate.in_range(req.distance_sq) {
@@ -202,7 +208,8 @@ impl X9State {
             .score
             .filter(|_| !plate.sneaking && req.distance_sq < NAMEPLATE_SCORE_RANGE_SQ)
             .map(|score| font.string_width(score));
-        let label = label_box(plate, font.string_width(&plate.text), score_px, scale);
+        let name_px = font.string_width(&plate.text) + 2 * beside;
+        let label = label_box(plate, name_px, score_px, scale);
         self.labels.insert(key, label);
     }
 }
@@ -264,6 +271,17 @@ impl Client {
             self.x9.positions.clear();
             phases.velocity.with(VelocityPhase::reset_history);
             phases.aa.with(AntiAliasPhase::reset_history);
+        }
+        if self.tw_shaders.core().running_ray_tracing().is_some() {
+            // The light starts over at a cut, and the anti-aliasing with it: nothing of the
+            // picture before shows, and a video's frames are the same every time.
+            let cut = self.picture_cut();
+            if cut != self.x9.cut {
+                self.x9.cut = cut;
+                self.x9.positions.clear();
+                phases.velocity.with(VelocityPhase::reset_history);
+                phases.aa.with(AntiAliasPhase::start_over);
+            }
         }
         let (width, height) = (gpu.config.width, gpu.config.height);
         camera.jitter = phases.aa.with(|p| p.next_jitter(width, height));
@@ -429,7 +447,7 @@ impl Client {
         // move, and the player's own samples are one sub-tick apart, three per tick.
         let sub_ticks_per_second = ticks_per_second * f64::from(mc_render::frame::FAST_SUB_TICKS);
         for (id, tracked) in state.entities.iter() {
-            if hidden == Some(id) {
+            if hidden == Some(id) || !crate::app::entrender::can_be_drawn(tracked) {
                 continue;
             }
             let now = tracked.render_position(world, partial_ticks);
@@ -815,7 +833,18 @@ pub(crate) mod tests {
                 score: None,
             }
         }
-        client.x9.note_label(42, &client.font, &request(&name), 1.0);
+        client
+            .x9
+            .note_label(42, &client.font, &request(&name), 1.0, 10);
+        let beside = client.x9.labels[&42].half;
+        client
+            .x9
+            .note_label(42, &client.font, &request(&name), 1.0, 0);
+        let grown = beside - client.x9.labels[&42].half;
+        assert!(
+            (grown - 10.0 * NAMEPLATE_SCALE).abs() < 1e-5,
+            "room for something beside the name: {grown}"
+        );
         let own = Nameplate {
             text: "Dev".to_owned(),
             height: 1.8,
@@ -823,7 +852,7 @@ pub(crate) mod tests {
         };
         client
             .x9
-            .note_label(LOCAL_PLAYER_KEY, &client.font, &request(&own), 2.0);
+            .note_label(LOCAL_PLAYER_KEY, &client.font, &request(&own), 2.0, 0);
         let zombie_label = client.x9.labels[&42];
         let own_label = client.x9.labels[&LOCAL_PLAYER_KEY];
         assert!(zombie_label.half > 1.0, "{zombie_label:?}");

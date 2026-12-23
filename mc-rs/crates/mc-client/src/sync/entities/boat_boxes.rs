@@ -44,9 +44,9 @@ impl RemovedEntity {
     }
 }
 
-/// The loaded boats' boxes at this point of the entity walk: a boat listed before a mover is met
-/// where it now is, one listed after it where it was. Empty without a boat, and then it costs
-/// nothing.
+/// The boxes of the boats in loaded columns at this point of the entity walk: a boat listed before a
+/// mover is met where it now is, one listed after it where it was. Empty without a boat, and then it
+/// costs nothing.
 #[derive(Debug, Default)]
 pub(super) struct BoatBoxes {
     /// The boats' network ids, one per box.
@@ -64,7 +64,7 @@ impl BoatBoxes {
     /// The boats' boxes before the walk.
     pub(super) fn gather(tracker: &EntityTracker, world: &World, players: &PlayerList) -> Self {
         let mut boats = Self::default();
-        for (network_id, tracked) in tracker.iter() {
+        for (network_id, tracked) in tracker.iter_in_columns() {
             if has_local_collision_box(tracked.kind) {
                 let bb = entity_bounding_box(world, tracked);
                 boats.ids.push(network_id);
@@ -156,7 +156,7 @@ impl EntityTracker {
         push: &PistonPush,
     ) -> Option<f32> {
         let in_its_way = |id: &i32| {
-            self.get_loaded(*id)
+            self.get_in_column(*id)
                 .is_some_and(|boat| entity_bounding_box(world, boat).intersects_with(&push.area))
         };
         let mut hit: Vec<i32> = self
@@ -249,7 +249,7 @@ impl EntityTracker {
         if self.boats.is_empty() {
             return;
         }
-        let Some(tracked) = self.get_loaded(network_id) else {
+        let Some(tracked) = self.get_in_column(network_id) else {
             return;
         };
         let boat = has_local_collision_box(tracked.kind);
@@ -306,7 +306,7 @@ impl EntityTracker {
         let gone = self.removed.iter().filter(|gone| gone.boat);
         self.boats
             .iter()
-            .filter_map(|id| self.get_loaded(*id))
+            .filter_map(|id| self.get_in_column(*id))
             .map(|boat| entity_bounding_box(world, boat))
             .chain(gone.map(|gone| gone.bb))
             .collect()
@@ -316,7 +316,7 @@ impl EntityTracker {
 #[cfg(test)]
 mod tests {
     use mc_data::EntityType;
-    use mc_math::{BlockPos, DVec3};
+    use mc_math::{BlockPos, ChunkPos, DVec3};
     use mc_world::entity::{Metadata, Position, Velocity};
     use mc_world::World;
 
@@ -453,13 +453,14 @@ mod tests {
 
     /// A packet that puts an entity into a boat lifts it onto the boat (java18 `Entity.java:
     /// 2013-2034`, java17 `:1589-1612`): a throwable or a fireball, which do not collide on their
-    /// own flight. Arrows override the setter without the lift, and a boat that left or whose
-    /// column did is in no list.
+    /// own flight. Arrows override the setter without the lift, and no query finds a boat that left
+    /// or whose column did.
     #[test]
     fn a_packet_lifts_a_snapped_entity_onto_a_boat() {
         for v5 in [false, true] {
             let mut world = World::new();
-            world.load_empty_chunk(BlockPos::new(0, 0, 0).chunk_pos());
+            let column = BlockPos::new(0, 0, 0).chunk_pos();
+            world.load_empty_chunk(column);
             let mut tracker = EntityTracker::new();
             let boat = TrackedKind::Type(EntityType::Boat);
             // The boat's box spans 5..5.6 and 7.25..8.75.
@@ -517,13 +518,16 @@ mod tests {
             let snowball = tracker.get(2).unwrap().entity;
             assert_eq!(world.ecs.get::<&Position>(snowball).unwrap().0.y, top);
 
-            tracker.unload_in_chunk(&world, BlockPos::new(0, 0, 0).chunk_pos());
+            world.unload_chunk(column);
+            tracker.unload_in_chunk(column);
             assert_eq!(
                 teleport(&mut tracker, &mut world, 2, 8 * 32),
                 sent,
                 "v5 {v5}"
             );
-            tracker.activate_chunk(&world, BlockPos::new(0, 0, 0).chunk_pos());
+            // All of them miss the update that puts them back into the list.
+            world.load_empty_chunk(column);
+            tracker.tick_interpolation(&mut world);
             assert_eq!(
                 teleport(&mut tracker, &mut world, 2, 8 * 32),
                 top,
@@ -851,6 +855,9 @@ mod tests {
             let mut differed = false;
             for step in 1..60 {
                 let mut world = World::new();
+                for x in 0..2 {
+                    world.load_empty_chunk(ChunkPos::new(x, 0));
+                }
                 let mut tracker = EntityTracker::new();
                 let moving = DVec3::new(0.1 + f64::from(step) * 0.37, 5.0, 0.0);
                 let other = spawn(&mut tracker, &mut world, 2, boat, v5, moving);

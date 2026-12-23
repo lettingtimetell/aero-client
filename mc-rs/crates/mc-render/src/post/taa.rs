@@ -58,6 +58,22 @@ pub const JITTER_PHASES: u64 = 8;
 /// The current frame's weight in the blend when nothing moves.
 pub const STILL_CURRENT_WEIGHT: f32 = 0.06;
 
+/// The current frame's weight when nothing moves. After [`AntiAliasPhase::start_over`] `gathered`
+/// counts the frames in the history, and each weighs as much as every other, until the history is
+/// as long as it gets anyway. `valid`: there is a history to go on from.
+fn still_weight(gathered: &mut Option<u32>, valid: bool) -> f32 {
+    let Some(frames) = gathered.as_mut() else {
+        return STILL_CURRENT_WEIGHT;
+    };
+    *frames = if valid { *frames + 1 } else { 1 };
+    let weight = 1.0 / *frames as f32;
+    if weight < STILL_CURRENT_WEIGHT {
+        *gathered = None;
+        return STILL_CURRENT_WEIGHT;
+    }
+    weight.min(0.5)
+}
+
 /// Which anti-aliasing runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AaMode {
@@ -428,6 +444,8 @@ pub struct AntiAliasPhase {
     velocity_frame: u64,
     history_valid: bool,
     jitter_frame: u64,
+    /// Frames in the history since [`AntiAliasPhase::start_over`] ([`still_weight`]).
+    gathered: Option<u32>,
     pipelines: Option<Pipelines>,
     bindings: Option<Bindings>,
     history: Option<History>,
@@ -468,6 +486,7 @@ impl AntiAliasPhase {
             velocity_frame: 0,
             history_valid: false,
             jitter_frame: 0,
+            gathered: None,
             pipelines: None,
             bindings: None,
             history: None,
@@ -523,6 +542,15 @@ impl AntiAliasPhase {
     /// teleport, respawn).
     pub fn reset_history(&mut self) {
         self.history_valid = false;
+    }
+
+    /// Drop the history and begin the jitter's cycle again, so that the frames from here on are the
+    /// same every time. They all count the same until the history has its usual length: after one
+    /// cycle a still picture has every jitter position in equal parts.
+    pub fn start_over(&mut self) {
+        self.reset_history();
+        self.jitter_frame = 0;
+        self.gathered = Some(0);
     }
 
     /// Whether the phase runs this frame.
@@ -736,7 +764,7 @@ impl AntiAliasPhase {
         let valid = self.history_valid && fresh && continuous;
         let params = Params {
             params: [
-                STILL_CURRENT_WEIGHT,
+                still_weight(&mut self.gathered, valid),
                 self.sharpness,
                 f32::from(u8::from(valid)),
                 0.0,
@@ -915,6 +943,39 @@ mod tests {
         let mean = offsets.iter().copied().sum::<Vec2>() / JITTER_PHASES as f32;
         assert!(mean.length() < 0.07, "mean offset {mean}");
         assert_eq!(jitter_pixels(3), jitter_pixels(3 + JITTER_PHASES));
+    }
+
+    /// Usually the weight is always the same. After a start over the history is the plain average
+    /// of its frames, until it is as long as usual.
+    #[test]
+    fn a_history_that_starts_over_counts_its_frames_the_same() {
+        let mut usual = None;
+        assert_eq!(still_weight(&mut usual, false), STILL_CURRENT_WEIGHT);
+        assert_eq!(still_weight(&mut usual, true), STILL_CURRENT_WEIGHT);
+
+        for lost_at in [None, Some(5)] {
+            let mut gathered = Some(0);
+            let mut shares: Vec<f32> = Vec::new();
+            let mut frame = 0;
+            while gathered.is_some() {
+                let valid = !shares.is_empty() && lost_at != Some(frame);
+                let weight = still_weight(&mut gathered, valid);
+                assert!((STILL_CURRENT_WEIGHT..=0.5).contains(&weight));
+                if !valid {
+                    shares = vec![1.0];
+                } else {
+                    shares.iter_mut().for_each(|share| *share *= 1.0 - weight);
+                    shares.push(weight);
+                }
+                if gathered.is_some() {
+                    let even = 1.0 / shares.len() as f32;
+                    assert!(shares.iter().all(|share| (share - even).abs() < 1e-5));
+                }
+                frame += 1;
+            }
+            assert!(shares.len() as u64 > 2 * JITTER_PHASES);
+            assert_eq!(still_weight(&mut gathered, true), STILL_CURRENT_WEIGHT);
+        }
     }
 
     #[test]

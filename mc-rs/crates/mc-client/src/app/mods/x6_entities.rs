@@ -42,7 +42,7 @@ pub(crate) fn first_person_view_entity(session: &Session, third_person_view: u8)
     let RenderViewTarget::Entity { network_id, .. } = session.render_view_target() else {
         return None;
     };
-    let tracked = session.state().entities.get_loaded(network_id)?;
+    let tracked = session.state().entities.get(network_id)?;
     if tracked.kind == TrackedKind::Player && tracked.sleeping {
         return None;
     }
@@ -515,7 +515,10 @@ impl Client {
         phase.with(|phase| {
             phase.begin();
             for (network_id, tracked) in session.state().entities.iter() {
-                if network_id == local_id || hidden == Some(network_id) {
+                if network_id == local_id
+                    || hidden == Some(network_id)
+                    || !crate::app::entrender::can_be_drawn(tracked)
+                {
                     continue;
                 }
                 let group = HitboxGroup::of(tracked);

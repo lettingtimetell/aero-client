@@ -761,6 +761,17 @@ impl Mp4Writer {
             let _ = std::fs::remove_file(&self.partial);
             return Err(VideoError::mf("finishing the file", &error));
         }
+        if !self.extra_audio.is_empty() {
+            // Name the audio tracks and keep the mixed one the only one players pick.
+            let mut names = vec!["Mix"];
+            names.extend(self.config.audio_tracks.iter().map(String::as_str));
+            names.push("Mix");
+            match crate::tracks::label_audio_tracks(&self.partial, &names) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!("audio tracks could not be labelled"),
+                Err(error) => tracing::warn!(%error, "audio tracks could not be labelled"),
+            }
+        }
         let mut placed = false;
         if self.config.faststart {
             let mut staged = self.partial.clone().into_os_string();
@@ -792,17 +803,6 @@ impl Mp4Writer {
             if let Err(error) = std::fs::rename(&self.partial, &self.config.path) {
                 let _ = std::fs::remove_file(&self.partial);
                 return Err(error.into());
-            }
-        }
-        if !self.extra_audio.is_empty() {
-            // Name the audio tracks and keep the mixed one the only one players pick.
-            let mut names = vec!["Mix"];
-            names.extend(self.config.audio_tracks.iter().map(String::as_str));
-            names.push("Mix");
-            match crate::tracks::label_audio_tracks(&self.config.path, &names) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!("audio tracks could not be labelled"),
-                Err(error) => tracing::warn!(%error, "audio tracks could not be labelled"),
             }
         }
         let bytes = std::fs::metadata(&self.config.path)?.len();

@@ -1,0 +1,19 @@
+# The generator of the "Aero Realistic RT" resource pack (README.md). Its own small workspace: the
+# client's build, tests and lock file know nothing of it.
+[package]
+name = "texgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
+# Reads the player's own game file, as the client does (deflate only).
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16

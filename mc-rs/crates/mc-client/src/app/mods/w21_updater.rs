@@ -288,8 +288,13 @@ fn row_badge(check: CheckState, status: Option<&Status>, badge: &mut String) -> 
 }
 
 /// The card's generation while it shows a card of the client's own (`sync_notice`'s `other`):
-/// the updater's generations, counted from 1, never reach it.
+/// the updater's generations, counted from 1, never reach these. The Graphics API's card...
 pub(crate) const OTHER_CARD: u64 = u64::MAX;
+/// ...and the memory limit's.
+pub(crate) const MEMORY_CARD: u64 = u64::MAX - 1;
+
+/// A card of the client's own, with its generation.
+type OtherCard<'a> = Option<(u64, &'a NoticeView)>;
 
 /// Give the card the updater's `view` as of `generation`, or `other` while the updater has
 /// nothing to say. Cloned only when the card changes.
@@ -297,10 +302,10 @@ fn show(
     notice: &mut UpdateNotice,
     generation: u64,
     view: Option<&NoticeView>,
-    other: Option<&NoticeView>,
+    other: OtherCard<'_>,
 ) {
     let (generation, view) = match (view, other) {
-        (None, Some(other)) => (OTHER_CARD, Some(other)),
+        (None, Some((other, card))) => (other, Some(card)),
         (view, _) => (generation, view),
     };
     if notice.generation() != generation {
@@ -310,12 +315,13 @@ fn show(
 
 /// Bring the title screen's update card up to date (title-screen
 /// frames only; see the module docs for the cost). `other` is a card of the client's own (the
-/// Graphics API's, `graphics_api.rs`), shown while the updater has nothing to say.
+/// Graphics API's, `graphics_api.rs`, or the memory limit's), shown while the updater has nothing
+/// to say.
 pub(crate) fn sync_notice(
     ui: &mut UpdateUi,
     notice: &mut UpdateNotice,
     settings: &mc_mods::ModSettings,
-    other: Option<&NoticeView>,
+    other: OtherCard<'_>,
 ) {
     ui.follow_setting(settings);
     if ui.take_automatic_check() {
@@ -430,14 +436,14 @@ impl Client {
         if !screen.notice.has_press() {
             return None;
         }
-        let other = screen.notice.generation() == OTHER_CARD;
+        let card = screen.notice.generation();
         if let Some(clicked) = screen.notice.mouse_released(x, y, button) {
             self.play_button_press();
-            if other {
-                // The client's own card has one button, OK.
-                self.graphics_api.dismiss_notice();
-            } else {
-                self.upd_clicked(clicked);
+            match card {
+                // The client's own cards have one button, OK.
+                OTHER_CARD => self.graphics_api.dismiss_notice(),
+                MEMORY_CARD => self.memory_limit.dismiss_card(),
+                _ => self.upd_clicked(clicked),
             }
         }
         Some(true)
@@ -953,15 +959,15 @@ mod tests {
         };
         show(&mut notice, 0, None, None);
         assert_eq!(notice.generation(), 0, "nothing at all");
-        show(&mut notice, 0, None, Some(&own));
+        show(&mut notice, 0, None, Some((OTHER_CARD, &own)));
         assert_eq!(notice.generation(), OTHER_CARD);
         let update = NoticeView {
             title: "Aero Client 9.9.9 is available".to_owned(),
             ..own.clone()
         };
-        show(&mut notice, 5, Some(&update), Some(&own));
+        show(&mut notice, 5, Some(&update), Some((OTHER_CARD, &own)));
         assert_eq!(notice.generation(), 5, "the updater's card wins");
-        show(&mut notice, 6, None, Some(&own));
+        show(&mut notice, 6, None, Some((OTHER_CARD, &own)));
         assert_eq!(notice.generation(), OTHER_CARD, "and gives the place back");
         show(&mut notice, 6, None, None);
         assert_eq!(notice.generation(), 6, "closed: the updater's (empty) card");

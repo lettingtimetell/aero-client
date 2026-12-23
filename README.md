@@ -76,13 +76,30 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - Optional graphics, each zero-cost when off: TAA/FXAA anti-aliasing, screen-space ambient
   occlusion, anisotropic filtering, per-pixel motion blur, menu blur, volumetric clouds and
   built-in shader effects
+- Ray Traced Shaders (mod menu, Graphics > Shader packs; off until you switch it on): hardware
+  ray tracing. Torches, lamps and lava light the world in color with real shadows; wet streets,
+  puddles, metal and water mirror it; by day there is a warm sun, blue shade and light that falls
+  into rooms through the windows; rain, snow and lightning follow the biome. Five presets go from
+  Performance to Path traced, in replays and exported videos too. It shows the LabPBR normal and
+  specular maps of your resource packs, and works without any. It needs a graphics card with ray
+  tracing, Vulkan as the Graphics API and a restart after you switch it on, and costs a lot of
+  GPU time: for screenshots, replays and exploring more than for PvP
+- Voice Chat (mod menu, Chat & Menus > Voice; off until you switch it on): on servers that run
+  the [AeroVoice plugin](https://github.com/lettingtimetell/aero-voice) you hear the players near
+  you, quieter with distance and from the right direction, with the echo of the room and muffled by
+  walls, and groups hear each other from anywhere. At first you only listen and your microphone
+  stays off; to talk, set "Talk with" (Muted by default) to push to talk, a toggle key or voice
+  activation. There is a volume for every player, your choice of microphone and output, and, if
+  you like, the same echo and walls for the game's own sounds. The server decides who may hear whom
 - Particle settings: every kind of particle can be switched off or scaled (Video Settings >
   Particle Settings..., or the mod menu's Particles), and a kind that is off is never created
-- Replays: record a session, play it back, export it as an MP4 video; the replay browser shows
-  your recordings by folder and sorts them by date, name, server, length, size and more; a replay
-  shows the recorded player's CPS, keystrokes, FPS, reach and Toggle Sprint; a clip of a 1.8.9
-  game starts from a saved state of the world, and a full replay of a 1.8.9 game saves a state
-  about once a minute, so a jump far into it starts close by
+- Replays: record a session, with your voice and the voices you hear in Voice Chat (or only yours,
+  or none), play it back, and export it as an MP4 video, where each person can have an audio track
+  or a sound file of their own; the replay browser shows your recordings by folder and sorts them
+  by date, name, server, length, size and more; a replay shows the recorded player's CPS,
+  keystrokes, FPS, reach and Toggle Sprint; a clip of a 1.8.9 game starts from a saved state of
+  the world, and a full replay of a 1.8.9 game saves a state about once a minute, so a jump far
+  into it starts close by
 - Animated title screens, and a now-playing widget for the music playing on your PC
 - Sound on the output device you choose (Options > Music & Sounds > Device): it moves there at
   once, and while that device is unplugged the game plays on the default one and goes back when
@@ -91,6 +108,11 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   profile shows that you play Aero Client, whether you are in the menus, in game or watching a
   replay (never the server or your player name), and for how long
 - A lower frame rate while the game window is in the background or minimized, to save CPU
+- Memory Limit (Video Settings; on Auto unless you pick a size or Off): if a fault ever makes
+  the game's memory grow without end, the game says so, leaves the world as Disconnect does (a
+  replay being recorded is kept) and tells you why, and on Windows a cap that the system
+  enforces keeps it from filling up the PC. Auto goes by the PC's memory and stays well above
+  the largest worlds measured
 - Its own Microsoft sign-in (see [Signing in](#signing-in))
 - Tells servers that it is Aero Client: when it joins a server it sends the client brand `Aero`
   where vanilla sends `vanilla`
@@ -105,6 +127,16 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - In 1.7.10 mode, on a server that sends a HitFix check (a plugin message on `HitFixcheck`):
   answers at once on `HitFixYes` with the same bytes, with HitFix on or off. A server that
   doesn't send the check gets nothing, and nothing is sent in 1.8.9 mode or in replays
+- While Voice Chat is on, on a server that announces the `aero:voice` channel (one that runs the
+  AeroVoice plugin): registers the channel, says which version of the voice protocol it speaks,
+  whether it will try UDP and whether you have muted your microphone or everybody else, and sends
+  what you do with groups. A small packet without sound every few seconds keeps the UDP connection
+  open. Your voice is sent only once you have chosen how to talk and agreed, when it asks, that
+  others may hear and record you, and then only while you talk: over UDP to the server (or to an
+  address that the server names), encrypted with keys that came over the game's connection, or
+  inside that connection where UDP is blocked. With Voice Chat off nothing of it is sent, and one
+  line in your own chat says when a server offers voice chat (an option of the mod turns that
+  off). A server that doesn't announce the channel gets nothing, and nothing is sent in replays
 - An update check against this repository's releases for the downloaded client (installed or
   portable), each time it starts and whenever the player clicks Check now; with a signing key
   compiled in, it downloads, verifies and installs signed updates
@@ -114,36 +146,38 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - **Experimental** (see the notice above). With a mod off, or a setting at its vanilla default,
   the client is meant to behave exactly like vanilla 1.8.9, or in 1.7.10 mode like vanilla 1.7.10
   (some looks and sounds stay 1.8.9's). A few client features are on by default and can each be
-  switched off: a lower frame rate in the background, Borderless Fullscreen, Modern Keybinds (it
-  changes how your input is read), Aim Delay Fix (in 1.8.9 mode, clicks and the block outline go
-  where the crosshair points; vanilla aims them where you looked on the last game tick, a tick
-  behind a fast turn), 60 TPS PvP Mode (it changes nothing on servers that don't offer it), the
-  four fixes above (Slim Arm Fix, Quick Respawn, XP Orb Fix, Safe Chat Links), HitFix (1.7.10
+  switched off: a lower frame rate in the background, Borderless Fullscreen, the Memory Limit
+  (above; it leaves a world only when the game takes far more memory than it should), Modern
+  Keybinds (it changes how your input is read), Aim Delay Fix (in 1.8.9 mode, clicks and the block
+  outline go where the crosshair points; vanilla aims them where you looked on the last game tick,
+  a tick behind a fast turn), 60 TPS PvP Mode (it changes nothing on servers that don't offer it),
+  the four fixes above (Slim Arm Fix, Quick Respawn, XP Orb Fix, Safe Chat Links), HitFix (1.7.10
   mode only; off applies what the server sends once a tick, as vanilla 1.7.10), Centered Inventory
-  (the inventory stays centred when potion
-  effects are listed beside it), Item Renderer (the held item's sealed edges and resource packs'
-  custom item textures), 1.7 Animations (1.7's block-hit, held item
-  positions and poses; its "Using items stops mining" lets go of attack for you when you block,
-  draw a bow, eat or drink while mining, and presses it again afterwards, sending what a player
-  who does that by hand sends), a small "Aero Client" logo in the corner of inventory screens,
-  and three chat settings (chat kept between servers, a 1,000-line history, shadows under chat
-  symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where vanilla
-  starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
-  1.7 Animations included. Eleven differences have no switch: the client brand above; the answer
+  (the inventory stays centred when potion effects are listed beside it), Item Renderer (the held
+  item's sealed edges and resource packs' custom item textures), 1.7 Animations (1.7's block-hit,
+  held item positions and poses; its "Using items stops mining" lets go of attack for you when you
+  block, draw a bow, eat or drink while mining, and presses it again afterwards, sending what a
+  player who does that by hand sends), a small "Aero Client" logo in the corner of inventory
+  screens, and three chat settings (chat kept between servers, a 1,000-line history, shadows under
+  chat symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where
+  vanilla starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
+  1.7 Animations included. Twelve differences have no switch: the client brand above; the answer
   to a server that offers 60 TPS PvP Mode (above), sent with the mode switched off too; in 1.7.10
-  mode, the answer to a server's HitFix check (above), sent with HitFix off too; chat you
-  type can be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10
-  disconnects you for a longer message); the Aero title screen; the F5 camera passes through
-  cobwebs; the GUI scale follows your monitor's height, so that a setting looks as it does at
-  1080p; the Options screen has no Snooper Settings (the client sends no usage data); in a world,
-  the options pages with lists (Video Settings, Resource Packs, Language, Controls, Accounts) show
-  the game through them, where vanilla draws its dirt background; the vignette darkens and clears
-  at the pace vanilla has at 60 FPS, whatever the frame rate (vanilla's pace follows the frame
-  rate); and in 1.7.10 mode each packet leaves at once, as in 1.8.9, where vanilla 1.7.10 lets a
-  small packet wait while an earlier one is unacknowledged (Nagle's algorithm). A new
-  player's server list starts with one entry, Mega Skywars (`megaskywars.com`, a server run by
-  the project's publisher), which can be edited or removed like any other, and the Aero title
-  screen has a Discord button that opens the project's Discord invite in your browser.
+  mode, the answer to a server's HitFix check (above), sent with HitFix off too; chat you type can
+  be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10 disconnects
+  you for a longer message); the Aero title screen; the F5 camera passes through cobwebs; a held
+  item stays up, and a sword's block stays drawn, while only the item's durability changes
+  (vanilla lowers it and raises it again); the GUI scale follows your monitor's height, so that a
+  setting looks as it does at 1080p; the Options screen has no Snooper Settings (the client sends
+  no usage data); in a world, the options pages with lists (Video Settings, Resource Packs,
+  Language, Controls, Accounts) show the game through them, where vanilla draws its dirt
+  background; the vignette darkens and clears at the pace vanilla has at 60 FPS, whatever the
+  frame rate (vanilla's pace follows the frame rate); and in 1.7.10 mode each packet leaves at
+  once, as in 1.8.9, where vanilla 1.7.10 lets a small packet wait while an earlier one is
+  unacknowledged (Nagle's algorithm). A new player's server list starts with one entry, Mega
+  Skywars (`megaskywars.com`, a server run by the project's publisher), which can be edited or
+  removed like any other, and the Aero title screen has a Discord button that opens the project's
+  Discord invite in your browser.
 - **Windows x86_64** is the only platform with releases. The client also builds and runs on
   x86_64 Linux, so far tried under WSLg with a software renderer and on one Linux PC;
   `mc-rs/packaging/linux/build-aero.sh` packs it (`--glibc=2.28` links it for older
@@ -205,7 +239,8 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `launch-mc-rs.ps1`, `launch-mc-rs.cmd` | Starts the installed client |
 | `package-aero-client.ps1` | Builds `release/Aero Client.zip`, the portable client for other players |
 | `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, the Linux archive script, and the generic Windows/Linux/macOS packaging scripts |
-| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with three DirectX 12 patches (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
+| `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with four patches (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
+| `mc-rs/tools/texgen/` | A small program that makes a texture pack with normal and specular maps for the ray traced shader pack; its README says how |
 | `mc-rs/optimization/` | The ms/frame benchmark tool (`quick_ab.py`), the PGO training inputs and the benchmark fixtures the tests replay |
 | `parity/wire/` | Packets as the real 1.8.9 client (serverbound) and the real 1.7.10 client write them, read by the wire tests of `mc-parity`, `mc-protocol` and `mc-client` |
 
@@ -223,6 +258,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-zlib` | Deflate that writes the same bytes as Java's `Deflater` (zlib, built from source) |
 | `mc-assets` | Asset index, resource packs, block models, blockstates, texture atlas, custom item textures |
 | `mc-audio` | Positional audio and music, on the system's default output device or one the player chooses |
+| `mc-voice` | Voice chat for servers with the AeroVoice plugin: protocol, encrypted UDP, Opus, microphone, mixing, echo and walls |
 | `mc-auth` | Microsoft-account authentication, the server-join handshake, and profile textures read the way vanilla reads them |
 | `mc-data` | Static game tables: blocks, items, entities, biomes, potions |
 | `mc-math` | Vectors, AABBs and bit-exact `MathHelper` arithmetic |
@@ -254,6 +290,8 @@ A client that merely behaves unlike vanilla is an ordinary bug: open an issue fo
 
 Copyright (C) 2026 pvps and contributors.
 
+Ray Traced Shaders is based on work by [vandor-ui](https://github.com/vandor-ui).
+
 Aero Client is free software: you can redistribute it and/or modify it under the terms of the
 GNU General Public License as published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version (`GPL-3.0-or-later`). The full text of version 3
@@ -274,10 +312,11 @@ General Public License for more details.
   read profile textures (`json.rs` and `adapters.rs` in `mc-rs/crates/mc-auth/src/textures/`,
   translated from Gson 2.2.4, Apache-2.0).
 - wgpu-hal 30.0.0 in `mc-rs/vendor/wgpu-hal/`: MIT OR Apache-2.0 (`LICENSE.MIT` and
-  `LICENSE.APACHE` in that folder). It is the crates.io release with three DirectX 12 patches:
-  one new file, `src/dx12/shader_disk_cache.rs`, and changes in `src/dx12/mod.rs`,
-  `src/dx12/device.rs`, `src/dx12/shader_compilation.rs`, `src/dx12/command.rs` and
-  `src/dx12/adapter.rs`, each marked `Aero Client patch`; `AERO-PATCH.md` in that folder says
+  `LICENSE.APACHE` in that folder). It is the crates.io release with four patches: one new file,
+  `src/dx12/shader_disk_cache.rs`, and changes in `src/dx12/mod.rs`, `src/dx12/device.rs`,
+  `src/dx12/shader_compilation.rs`, `src/dx12/command.rs`, `src/dx12/adapter.rs`,
+  `src/vulkan/command.rs`, `src/vulkan/mod.rs`, `src/vulkan/device.rs` and
+  `src/vulkan/adapter.rs`, each marked `Aero Client patch`; `AERO-PATCH.md` in that folder says
   what the patches do and why.
 - The other Rust dependencies listed in `mc-rs/Cargo.lock` are downloaded by cargo, each under its
   own licence; every one is compatible with GPL-3.0-or-later. The portable zip carries their

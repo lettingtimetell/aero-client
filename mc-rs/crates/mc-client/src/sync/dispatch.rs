@@ -289,15 +289,15 @@ pub(crate) fn explosion_affected_positions(explosion: &s2c::Explosion) -> Vec<Bl
         .collect()
 }
 
-/// Snapshot the already-loaded hanging entities that `EntityPainting.onValidSurface` would see
-/// while constructing another hanging entity. `World.getEntitiesWithinAABBExcludingEntity` is an
-/// insertion-order world query; `EntityTracker::iter` supplies that same resident-only view.
+/// Snapshot the hanging entities that `EntityPainting.onValidSurface` would see while constructing
+/// another one. `World.getEntitiesWithinAABBExcludingEntity` asks the chunks, so only those in a
+/// loaded column are there (`EntityTracker::iter_in_columns`).
 /// The id being spawned is excluded because `WorldClient.addEntityToWorld` removes an old
 /// generation before inserting the new one, while Java constructs the replacement first.
 fn existing_hanging_boxes(state: &ClientState, excluding_id: i32) -> Vec<Aabb> {
     state
         .entities
-        .iter()
+        .iter_in_columns()
         .filter_map(|(network_id, tracked)| {
             if network_id == excluding_id {
                 return None;
@@ -373,7 +373,6 @@ pub fn apply_prebuilt_chunks(
             for column in columns {
                 state.world.install_full_column(position, column);
             }
-            let _ = state.entities.activate_chunk(&state.world, position);
             events.push(ClientEvent::ChunkLoaded(position));
             Ok(())
         }
@@ -387,7 +386,6 @@ pub fn apply_prebuilt_chunks(
             }
             for entry in &bulk.columns {
                 let position = ChunkPos::new(entry.chunk_x, entry.chunk_z);
-                let _ = state.entities.activate_chunk(&state.world, position);
                 events.push(ClientEvent::ChunkLoaded(position));
             }
             Ok(())
@@ -1362,15 +1360,8 @@ pub fn apply(
                 &chunk.data,
             )?;
             if unloading {
-                for network_id in state.entities.unload_in_chunk(&state.world, position) {
-                    events.push(ClientEvent::EntityRemoved { network_id });
-                }
-            } else {
-                // `WorldClient.spawnEntityInWorld` queues packet-created objects until the
-                // resident column exists. A full/partial chunk payload is the retry boundary;
-                // do this after `apply_chunk_data` so the same generation enters the loaded-list
-                // order before the ChunkLoaded notification is observed.
-                let _ = state.entities.activate_chunk(&state.world, position);
+                // Its entities stay: they only miss a tick.
+                state.entities.unload_in_chunk(position);
             }
             events.push(if unloading {
                 ClientEvent::ChunkUnloaded(position)
@@ -1403,7 +1394,6 @@ pub fn apply(
             }
             for column in &bulk.columns[..loaded] {
                 let position = ChunkPos::new(column.chunk_x, column.chunk_z);
-                let _ = state.entities.activate_chunk(&state.world, position);
                 events.push(ClientEvent::ChunkLoaded(position));
             }
             if let Some(error) = unreadable {
@@ -2180,8 +2170,8 @@ mod tests {
     #[test]
     fn remote_s1d_swing_effects_do_not_cross_same_batch_id_reuse() {
         let mut state = ClientState::new();
-        // SpawnMob is deferred until its column is resident; this test is about the live swing
-        // consumer, so establish the same loaded-column boundary as a real client world.
+        // With its column there the zombie ticks from the next tick on; without it, from the one
+        // after that.
         state.world.load_empty_chunk(ChunkPos::new(0, 0));
         spawn_remote_zombie(&mut state, 9);
 
@@ -3083,7 +3073,8 @@ mod tests {
                 );
             }
             for id in [20, 21] {
-                let tracked = state.entities.get_loaded(id).expect("kept in the world");
+                let tracked = state.entities.get(id).expect("kept in the world");
+                assert!(tracked.listed, "{id} goes on ticking (1.7.10: {v5})");
                 assert_eq!(tracked.position(&state.world), DVec3::new(2.0, 64.0, 2.0));
             }
             let pig = state.entities.get(21).expect("pig");
@@ -3922,8 +3913,14 @@ mod tests {
         assert!(!state.world.is_chunk_loaded(after));
     }
 
+    /// The S21 that empties a column takes the entities filed in it out of the world's list, and the
+    /// living ones are back at the end of the next tick (java18 `WorldClient.onEntityRemoved`,
+    /// `:209-226`, and `tick`, `:76-87`): they stay the same entities, no ride ends, and no event
+    /// says that they left. One in its death animation leaves for good at the start of that tick,
+    /// which no packet tells either, as when the animation ends. A column sent with sections touches
+    /// nobody.
     #[test]
-    fn chunk_unload_removes_current_column_entities_in_order_before_the_chunk_event() {
+    fn an_unloading_column_keeps_its_living_entities_and_drops_the_dying() {
         fn zombie(entity_id: i32, x: i32, z: i32) -> S2CPlay {
             S2CPlay::SpawnMob(s2c::SpawnMob {
                 entity_id,
@@ -3940,17 +3937,21 @@ mod tests {
                 metadata: Vec::new(),
             })
         }
+        let list =
+            |state: &ClientState| -> Vec<i32> { state.entities.iter().map(|(id, _)| id).collect() };
 
         let mut state = ClientState::new();
         let column = ChunkPos::new(5, 5);
         state.world.load_empty_chunk(column);
+        state.world.load_empty_chunk(ChunkPos::new(6, 5));
 
-        // Deliberately non-numeric insertion order: a surviving rider, its doomed vehicle, an
-        // entity that entered the column after spawning elsewhere, and an unrelated survivor.
+        // Not in the order of their ids: a rider and its vehicle, one that walks into the column,
+        // one that dies there, and one beside it.
         drain(&mut state, zombie(30, 97, 81));
         drain(&mut state, zombie(20, 81, 81));
-        drain(&mut state, zombie(10, -31, -31));
-        drain(&mut state, zombie(40, -31, -31));
+        drain(&mut state, zombie(10, 97, 81));
+        drain(&mut state, zombie(50, 82, 82));
+        drain(&mut state, zombie(40, 97, 90));
         drain(
             &mut state,
             S2CPlay::EntityAttach(s2c::EntityAttach {
@@ -3959,17 +3960,31 @@ mod tests {
                 attach_type: s2c::AttachType::Vehicle,
             }),
         );
+        drain(
+            &mut state,
+            S2CPlay::EntityTeleport(s2c::EntityTeleport {
+                entity_id: 10,
+                x: 82 * 32,
+                y: 64 * 32,
+                z: 82 * 32,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                on_ground: true,
+            }),
+        );
+        drain(
+            &mut state,
+            S2CPlay::EntityStatus(s2c::EntityStatus {
+                entity_id: 50,
+                opcode: 3,
+            }),
+        );
+        for _ in 0..3 {
+            state.entities.tick_interpolation(&mut state.world);
+        }
+        let living = [30, 20, 10].map(|id| (id, state.entities.get(id).expect("spawned").entity));
 
-        let doomed_vehicle = state.entities.get(20).expect("doomed vehicle").entity;
-        let moved = state.entities.get(10).expect("moved entity").entity;
-        state
-            .world
-            .ecs
-            .get::<&mut mc_world::entity::Position>(moved)
-            .expect("live position")
-            .0 = DVec3::new(82.0, 64.0, 82.0);
-
-        let non_unload = drain(
+        let sent_again = drain(
             &mut state,
             S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
                 chunk_x: column.x,
@@ -3980,73 +3995,129 @@ mod tests {
             }),
         );
         assert!(matches!(
-            non_unload.as_slice(),
+            sent_again.as_slice(),
             [ClientEvent::ChunkLoaded(pos)] if *pos == column
         ));
-        assert!(state.entities.get(20).is_some());
-        assert!(state.entities.get(10).is_some());
-        assert_eq!(
-            state
-                .entities
-                .get(30)
-                .expect("rider remains mounted")
-                .riding_entity(),
-            Some(20),
-            "a nonempty S21 must not run the chunk-unload entity path"
-        );
-        assert!(state
-            .world
-            .ecs
-            .get::<&mc_world::entity::Position>(doomed_vehicle)
-            .is_ok());
+        assert_eq!(list(&state), [30, 20, 10, 50, 40]);
 
-        let events = drain(
-            &mut state,
+        let emptied = || {
             S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
                 chunk_x: column.x,
                 chunk_z: column.z,
                 ground_up_continuous: true,
                 primary_bit_mask: 0,
                 data: Vec::new(),
-            }),
+            })
+        };
+        let events = drain(&mut state, emptied());
+        assert!(
+            matches!(events.as_slice(), [ClientEvent::ChunkUnloaded(pos)] if *pos == column),
+            "{events:?}"
         );
+        assert_eq!(list(&state), [40], "the others miss the next tick");
+        let the_same = |state: &ClientState| {
+            for (id, entity) in living {
+                let tracked = state.entities.get(id).expect("still here");
+                assert_eq!(tracked.entity, entity, "{id}");
+                assert!(!state.entities.is_resident(id), "{id}: nowhere to be seen");
+            }
+            let rider = state.entities.get(30).expect("rider");
+            assert_eq!(rider.riding_entity(), Some(20), "the ride goes on");
+        };
+        the_same(&state);
 
-        assert!(matches!(
-            events.as_slice(),
-            [
-                ClientEvent::EntityRemoved { network_id: 20 },
-                ClientEvent::EntityRemoved { network_id: 10 },
-                ClientEvent::ChunkUnloaded(pos)
-            ] if *pos == column
-        ));
-        // `WorldClient.onEntityRemoved` requeues a live object when its chunk unloads.  The
-        // loaded-list view is suppressed, but the id map and ECS generation survive so a later
-        // load can re-admit the same object instead of manufacturing a replacement.
-        assert!(state.entities.get(20).is_some());
-        assert!(state.entities.get(10).is_some());
-        assert!(!state.entities.is_resident(20));
-        assert!(!state.entities.is_resident(10));
-        assert!(state.entities.get(40).is_some());
-        assert!(state
-            .world
-            .ecs
-            .get::<&mc_world::entity::Position>(doomed_vehicle)
-            .is_ok());
-        assert!(state
-            .world
-            .ecs
-            .get::<&mc_world::entity::Position>(moved)
-            .is_ok());
-        assert_eq!(
-            state
-                .entities
-                .get(30)
-                .expect("rider survives")
-                .riding_entity(),
-            Some(20),
-            "chunk unload parks the vehicle generation; Java clears the mount only when the
-             deferred unloaded-entity list is actually removed"
+        state.entities.tick_interpolation(&mut state.world);
+        assert_eq!(list(&state), [40, 30, 20, 10], "back, in the same order");
+        assert!(state.entities.get(50).is_none());
+        the_same(&state);
+        let events = drain(&mut state, emptied());
+        assert!(
+            matches!(events.as_slice(), [ClientEvent::ChunkUnloaded(_)]),
+            "a column that is away holds nobody: {events:?}"
         );
+        assert_eq!(list(&state), [40, 30, 20, 10]);
+    }
+
+    /// Two players stand together, and the server teleports both to the same far place in one tick.
+    /// Neither ever leaves the other's tracking range, so all that a client hears is that the old
+    /// columns go, where the other one now is, and at some time the new columns. The other one
+    /// walks there on its own and is seen as soon as its column is.
+    #[test]
+    fn a_player_who_is_teleported_along_is_there_with_the_new_column() {
+        let (old, new) = (ChunkPos::new(0, 0), ChunkPos::new(100, 100));
+        let column = |at: ChunkPos, sections: u16| {
+            let sent = sections != 0;
+            let length = mc_world::expected_chunk_data_len(sections, true, true);
+            S2CPlay::ChunkData(mc_protocol::chunk::ChunkData {
+                chunk_x: at.x,
+                chunk_z: at.z,
+                ground_up_continuous: true,
+                primary_bit_mask: sections,
+                data: vec![0; if sent { length } else { 0 }],
+            })
+        };
+        let teleport = || {
+            S2CPlay::EntityTeleport(s2c::EntityTeleport {
+                entity_id: 9,
+                x: 1608 * 32,
+                y: 64 * 32,
+                z: 1608 * 32,
+                yaw: Angle(0),
+                pitch: Angle(0),
+                on_ground: true,
+            })
+        };
+        for moved_first in [false, true] {
+            for wait in [0, 1, 2, 3, 4, 5, 200] {
+                let what = format!("moved first: {moved_first}, {wait} ticks without a column");
+                let mut state = ClientState::new();
+                drain(&mut state, join());
+                drain(&mut state, column(old, 1));
+                drain(
+                    &mut state,
+                    S2CPlay::SpawnPlayer(s2c::SpawnPlayer {
+                        entity_id: 9,
+                        player_uuid: uuid::Uuid::from_u128(9),
+                        x: 8 * 32,
+                        y: 64 * 32,
+                        z: 8 * 32,
+                        yaw: Angle(0),
+                        pitch: Angle(0),
+                        current_item: 0,
+                        metadata: Vec::new(),
+                    }),
+                );
+                let entity = state.entities.get(9).expect("spawned").entity;
+                state.entities.tick_interpolation(&mut state.world);
+                assert!(state.entities.is_resident(9), "{what}");
+
+                let mut packets = [column(old, 0), teleport()];
+                if moved_first {
+                    packets.reverse();
+                }
+                for packet in packets {
+                    let events = drain(&mut state, packet);
+                    let gone = |e: &ClientEvent| matches!(e, ClientEvent::EntityRemoved { .. });
+                    assert!(!events.iter().any(gone), "{what}: nobody left");
+                }
+                for _ in 0..wait {
+                    state.entities.tick_interpolation(&mut state.world);
+                    assert!(!state.entities.is_resident(9), "{what}");
+                }
+                drain(&mut state, column(new, 1));
+                // One update is missed, and three walk to the teleport's place.
+                let left = usize::max(4_usize.saturating_sub(wait), 1);
+                for tick in 1..=left {
+                    assert!(!state.entities.is_resident(9), "{what}, tick {tick}");
+                    state.entities.tick_interpolation(&mut state.world);
+                }
+                assert!(state.entities.is_resident(9), "{what}");
+                let tracked = state.entities.get(9).expect("the same player");
+                assert_eq!(tracked.entity, entity, "{what}");
+                let off = tracked.position(&state.world) - DVec3::new(1608.0, 64.0, 1608.0);
+                assert!(off.length() < 1e-9, "{what}: {off}");
+            }
+        }
     }
 
     #[test]

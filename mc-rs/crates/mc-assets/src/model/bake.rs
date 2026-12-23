@@ -1461,6 +1461,32 @@ pub fn item_frame_model(map: bool) -> &'static BakedModel {
         .unwrap_or_else(empty_model_static)
 }
 
+/// The installed bake's atlas layout (size, extra mip levels, every sprite's rectangle), for
+/// atlases that must line up with it ([`crate::pbr`]). `None` before the first install.
+#[must_use]
+pub fn installed_atlas_layout() -> Option<crate::pbr::AtlasLayout> {
+    let assets = registry()?;
+    let (w, h) = (assets.atlas.w, assets.atlas.h);
+    let sprites = assets
+        .sprites
+        .values()
+        .map(|sprite| crate::pbr::SpriteRect {
+            location: sprite.location.clone(),
+            // `uv_for_placement` insets the edges by a hundredth of a texel.
+            x: ((sprite.uv.min_u * w as f32).floor() as u32).min(w),
+            y: ((sprite.uv.min_v * h as f32).floor() as u32).min(h),
+            width: sprite.width,
+            height: sprite.height,
+        })
+        .collect();
+    Some(crate::pbr::AtlasLayout {
+        width: w,
+        height: h,
+        mip_levels: assets.atlas.mipmaps.len() as u32,
+        sprites,
+    })
+}
+
 /// How many times block models have been installed: `0` before [`install`], `1` after it, one
 /// more per [`reinstall`]. Lets a caller assert a reload actually took effect.
 #[must_use]

@@ -85,6 +85,12 @@ pub trait ResourcePack {
         None
     }
 
+    /// Where this pack reads from, for a thread that opens it again ([`PackSource::open`]): packs
+    /// are not `Send`. `None` (the default) for one that cannot be opened again.
+    fn source(&self) -> Option<PackSource> {
+        None
+    }
+
     /// Human-readable pack name, used in log messages and the resource-pack screen.
     // java: AbstractResourcePack.java:93 (getPackName)
     fn name(&self) -> &str {
@@ -123,6 +129,46 @@ pub trait ResourcePack {
     fn list_files(&self, namespace: &str, dir_prefix: &str) -> Vec<String> {
         let _ = (namespace, dir_prefix);
         Vec::new()
+    }
+}
+
+/// A pack on disk, as [`ResourcePack::source`] gives it: plain data that any thread can hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackSource {
+    /// An unpacked directory.
+    Folder {
+        /// The directory.
+        root: PathBuf,
+        /// The per-resource read cap, in bytes.
+        max_resource_size: u64,
+    },
+    /// A zip archive.
+    Zip {
+        /// The file.
+        path: PathBuf,
+        /// The budget it is read with.
+        limits: ZipLimits,
+    },
+}
+
+impl PackSource {
+    /// Opens the pack again, with the limits it was opened with.
+    ///
+    /// # Errors
+    ///
+    /// The directory or file is not there any more, or the archive is refused.
+    pub fn open(&self) -> Result<Box<dyn ResourcePack>, AssetError> {
+        Ok(match self {
+            PackSource::Folder {
+                root,
+                max_resource_size,
+            } => {
+                Box::new(FolderResourcePack::open(root)?.with_max_resource_size(*max_resource_size))
+            }
+            PackSource::Zip { path, limits } => {
+                Box::new(ZipResourcePack::open_with_limits(path, *limits)?)
+            }
+        })
     }
 }
 

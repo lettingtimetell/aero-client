@@ -1,4 +1,4 @@
-//! Shader packs: Classic, Dreamy and Underwater.
+//! Shader packs: Classic, Dreamy, Underwater and Ray Traced (whose presets include path tracing).
 //!
 //! This module file holds the shared core (pack selection, the shadow map, sun lighting, water,
 //! tone mapping, bloom and the shared WGSL helpers). The Dreamy pack brings its own shared pieces
@@ -25,23 +25,37 @@
 //!   `@group(0)` as everywhere (`Gpu::camera_bind_group`).
 //! * **MSAA:** with `msaaSamples` above 1 no pack runs ([`ShaderCore::running`] is `None`).
 
+// Where it rains, snows or stays dry, for the Ray Traced pack's ground.
+pub mod climate;
 pub mod config;
 pub mod frame;
+// Work on a thread of its own that no frame may wait for.
+mod making;
+// A resource pack's normal and specular maps for the Ray Traced pack.
+pub mod materials;
+// Cuts the ray-traced passes into submissions that a slow graphics card gets through in time.
+mod pace;
 pub mod post;
 pub mod rays;
+// Ray Traced (and its path-traced lighting): hardware ray queries against the terrain.
+pub mod raytrace;
 pub mod shadow;
 pub mod shared;
 pub mod sky;
 
 pub use config::{
-    BloomSettings, CoreConfig, LightingSettings, PackMesh, ShadowSettings, ToneCurve,
-    TonemapSettings, WaterSettings, WavingSettings,
+    BloomSettings, CoreConfig, LightingSettings, PackMesh, RayTracingSettings, RtMode,
+    ShadowSettings, ToneCurve, TonemapSettings, WaterSettings, WavingSettings,
 };
-pub use frame::{EyeMedium, FrameInputs, LightColors, PackFrame, PackFrameUniform, PackId};
+pub use frame::{
+    day_amount, EyeMedium, FrameInputs, LightColors, PackFrame, PackFrameUniform, PackId,
+};
+pub use materials::{MaterialAtlases, MaterialUpload};
 pub use post::FinalPhase;
 pub use rays::RaysPhase;
+pub use raytrace::{RtPhase, RtStage};
 pub use shadow::{ShadowFrame, ShadowPhase, ShadowUniform, ShadowView};
-pub use shared::ShaderCore;
+pub use shared::{RtWeather, ShaderCore, VideoLight};
 pub use sky::SkyGlowPhase;
 
 /// WGSL shared by every pack pass: the `PackFrame` and `ShadowUniform` structs and pure helpers

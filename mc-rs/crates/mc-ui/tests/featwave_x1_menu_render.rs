@@ -487,6 +487,7 @@ struct McMenu {
     vanilla: mc_render::input::KeyBindings,
     options: mc_render::GameSettings,
     game_dir: std::path::PathBuf,
+    ray_tracing: Option<mc_render::RayTracing>,
 }
 
 impl McMenu {
@@ -510,6 +511,7 @@ impl McMenu {
             vanilla: mc_render::input::KeyBindings::vanilla(),
             options: mc_render::GameSettings::default(),
             game_dir: game_dir.to_path_buf(),
+            ray_tracing: None,
         }
     }
 
@@ -543,6 +545,8 @@ impl McMenu {
                 options: Some(&self.options),
                 game_dir: Some(&self.game_dir),
                 window_system: None,
+                ray_tracing: self.ray_tracing,
+                voice: None,
             },
         };
         let frame = self.screen.build(&mut env, &mut list);
@@ -690,9 +694,10 @@ fn amber_pixels(px: &[u8], (w, _): (u32, u32), rect: [f32; 4]) -> usize {
 /// The states, each saved as `mc-<state>-<w>x<h>.png` under `MC_X1_PNG_DIR`: Keybinds with
 /// clashes (Zoom on Q, Minecraft's Drop Item; a chat macro on Markers' key while Chat Macros is
 /// off), Profiles (two saved, one picked, what loading it changes), FPS on the shared HUD style
-/// (with "Move on screen") and Toggle Sprint on its own style, a live warning (Anti-Aliasing
-/// with MSAA on) and the HUD editor's tray; at 1280x720, 1920x1080 and 2560x1440 for the first
-/// three. The pause menu and title screen buttons are in the next test.
+/// (with "Move on screen") and Toggle Sprint on its own style, live warnings (Anti-Aliasing
+/// with MSAA on; the ray traced shader pack on DirectX 12, and after a lost device) and the HUD
+/// editor's tray; at 1280x720, 1920x1080 and 2560x1440 for the first three. The pause menu and
+/// title screen buttons are in the next test.
 #[test]
 fn the_menu_extras_render_at_720p_1080p_and_1440p() {
     let Some(rm) = jar_assets() else {
@@ -812,14 +817,43 @@ fn the_menu_extras_render_at_720p_1080p_and_1440p() {
         );
         save_mc(&px, size, "warning");
 
+        // Another: the ray traced shader pack on DirectX 12. Where rays work there is none.
+        menu.options.msaa_samples = 1;
+        menu.ray_tracing = Some(mc_render::RayTracing::NeedsVulkan);
+        menu.open_mod("shaders_raytraced", 3200);
+        let (list, frame) = menu.settle(3216, 3600);
+        let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
+        assert!(
+            amber_pixels(&px, size, frame.rects[2].rect) > 50,
+            "window 3 says why the pack does not ray trace"
+        );
+        save_mc(&px, size, "raytracing");
+        menu.ray_tracing = Some(mc_render::RayTracing::DeviceLost);
+        let (list, frame) = menu.settle(3616, 3650);
+        let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
+        assert!(
+            amber_pixels(&px, size, frame.rects[2].rect) > 50,
+            "window 3 says why the game switched the pack off"
+        );
+        save_mc(&px, size, "raytracing-lost");
+        menu.ray_tracing = Some(mc_render::RayTracing::On);
+        let (list, frame) = menu.settle(3666, 3700);
+        let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
+        assert_eq!(
+            amber_pixels(&px, size, frame.rects[2].rect),
+            0,
+            "nothing to say where the pack ray traces"
+        );
+        save_mc(&px, size, "raytracing-on");
+
         // The HUD editor's tray.
         let edit = menu.screen.edit_hud_rect().expect("Edit HUD");
-        menu.click(edit.center(), 3200);
-        menu.settle(3216, 3700);
+        menu.click(edit.center(), 3700);
+        menu.settle(3716, 4200);
         let tray = menu.screen.tray_rect().expect("the tray's pill");
-        menu.click(tray.center(), 3700);
-        menu.hover((tray.x - 40.0, tray.y - 120.0), 3710);
-        let (list, frame) = menu.settle(3716, 3900);
+        menu.click(tray.center(), 4200);
+        menu.hover((tray.x - 40.0, tray.y - 120.0), 4210);
+        let (list, frame) = menu.settle(4216, 4400);
         assert!(menu.screen.hud_editing());
         let px = render_mc(&mut gpu, &rm, &mut menu, list, frame);
         save_mc(&px, size, "tray");

@@ -12,6 +12,8 @@
 //! * **the records** (local player per tick, camera per frame, sounds) through
 //!   [`RecState::push_client`], on the same clock, in push order.
 //! * **The microphone** (option, off by default) while a recording runs.
+//! * **The voice chat** (option: everybody, only the player's own voice, or nobody): each voice
+//!   on its own (`voices.rs`).
 //!
 //! # Sinks
 //!
@@ -51,6 +53,8 @@ use crate::session::Session;
 mod desktop;
 // The Bookmark key, date folders and lobby-hop merging.
 mod nw_ra;
+// The voice chat while recording.
+mod voices;
 
 /// The mod's catalog id.
 const MOD_ID: &str = "replay";
@@ -139,6 +143,9 @@ pub(crate) enum PacketClass {
     },
     /// State a world reset does not clear.
     Sticky(Sticky),
+    /// The voice chat's own message (`aero:voice`), never recorded: it holds the session's keys,
+    /// or what other people say. A replay is watched and shared; it has no use for either.
+    Voice,
     /// Everything else.
     Plain,
 }
@@ -200,10 +207,12 @@ pub(crate) fn classify(raw: &[u8]) -> PacketClass {
             let channel = varint(raw, &mut pos)
                 .and_then(|len| usize::try_from(len).ok())
                 .and_then(|len| raw.get(pos..pos + len));
-            if channel == Some(b"MC|Brand".as_slice()) {
-                PacketClass::Sticky(Sticky::Brand)
-            } else {
-                PacketClass::Plain
+            match channel {
+                Some(b"MC|Brand") => PacketClass::Sticky(Sticky::Brand),
+                Some(channel) if channel == mc_voice::wire::CHANNEL.as_bytes() => {
+                    PacketClass::Voice
+                }
+                _ => PacketClass::Plain,
             }
         }
         _ => PacketClass::Plain,
@@ -404,6 +413,8 @@ struct Recording {
     title_unix_ms: u64,
     /// It holds 60 Hz sub-tick records (its file is marked so).
     sub_ticks: bool,
+    /// The voice chat in it (`voices.rs`).
+    voices: voices::FileVoices,
 }
 
 impl Recording {
@@ -574,6 +585,10 @@ struct Conn {
     mic_ring: std::collections::VecDeque<MicSlot>,
     /// Desktop audio while something records (`desktop.rs`).
     desktop: Option<desktop::Desktop>,
+    /// The voice chat while something records (`voices.rs`).
+    voices: Option<Box<voices::Voices>>,
+    /// A bug showed in that: no more voices on this connection.
+    voices_broke: bool,
     /// The start key was pressed while no world could be rebuilt: start at the next reset.
     pending_start: bool,
     /// The game being played, from the sidebar ([`game_title`]); titles files and clips.
@@ -669,6 +684,11 @@ pub(crate) struct RecState {
     /// Tests: a fake desktop audio capture opened instead of the real one.
     #[cfg(test)]
     test_desktop: Option<mc_replay::desktop::DesktopCapture>,
+    /// Whose voices of the voice chat are kept (`voices.rs`).
+    voice_opts: voices::VoiceOptions,
+    /// Tests: voices taken instead of a voice chat's.
+    #[cfg(test)]
+    test_voices: Option<voices::test_voices::TestVoices>,
     /// What the last Bookmark key press did, and when: its confirmation.
     bookmark_flash: Option<(nw_ra::Flash, Instant)>,
 }
@@ -763,6 +783,7 @@ impl RecState {
         self.enabled = settings.enabled(MOD_ID);
         self.opts = RecOptions::read(settings);
         self.desktop_opts = desktop::DesktopOptions::read(settings);
+        self.voice_opts = voices::VoiceOptions::read(settings);
     }
 
     fn library(&self) -> Library {
@@ -791,6 +812,9 @@ impl RecState {
             return;
         };
         let class = classify(&raw);
+        if class == PacketClass::Voice {
+            return;
+        }
         let reset = match class {
             PacketClass::Join { dimension } => {
                 conn.dimension = Some(dimension);
@@ -801,7 +825,7 @@ impl RecState {
                 conn.dimension = Some(dimension);
                 changed.then_some(false)
             }
-            PacketClass::Sticky(_) | PacketClass::Plain => None,
+            PacketClass::Sticky(_) | PacketClass::Voice | PacketClass::Plain => None,
         };
         if let Some(join) = reset {
             self.world_reset(join);
@@ -813,7 +837,7 @@ impl RecState {
         let sticky = match class {
             PacketClass::Join { .. } => Some(Sticky::Join),
             PacketClass::Sticky(kind) => Some(kind),
-            PacketClass::Respawn { .. } | PacketClass::Plain => None,
+            PacketClass::Respawn { .. } | PacketClass::Voice | PacketClass::Plain => None,
         };
         if let Some(kind) = sticky {
             let protect = conn.buffer.as_ref().map_or(0, |b| b.sticky_len);
@@ -912,6 +936,7 @@ impl RecState {
                         has_mic: false,
                         title_unix_ms,
                         sub_ticks: false,
+                        voices: voices::FileVoices::default(),
                     });
                     self.generation += 1;
                 }
@@ -1005,6 +1030,7 @@ impl RecState {
                     has_mic: false,
                     title_unix_ms,
                     sub_ticks,
+                    voices: voices::FileVoices::default(),
                 });
                 self.generation += 1;
                 self.notices.push(Notice {
@@ -1103,6 +1129,8 @@ impl RecState {
         }
         // Desktop audio's frames for the window too.
         desktop::add_to_clip(conn, window, &mut mic, &mut meta);
+        // And the voices of the voice chat.
+        voices::add_to_clip(conn, window, base, &mut mic);
         // A marker in the running recording too, so the moment is easy to find there.
         if let Some(recording) = conn.recording.as_mut() {
             let time = recording.time(now);
@@ -1121,7 +1149,7 @@ impl RecState {
         if buffer.sub_ticks {
             meta.format_version = meta.format_version.max(FORMAT_VERSION_SUB_TICKS);
         }
-        tracing::info!(file = %nw_ra::log_name(&path), mic_frames = mic.len(), "saving a clip");
+        tracing::info!(file = %nw_ra::log_name(&path), sound_frames = mic.len(), "saving a clip");
         // The state is built from protocol 47 (1.8.9) packets; a session in another protocol
         // keeps the clips it had.
         let finishing = if state_clips_enabled() && meta.protocol == 47 {
@@ -1305,7 +1333,8 @@ impl Client {
     /// Start of the frame, before packets are applied. Follows the
     /// session (tap on/off, buffer, the recording ending with it), sets this frame's time,
     /// drives the writers, the microphone and finished jobs. Mod off and nothing pending: a
-    /// generation compare and two tests.
+    /// generation compare and two tests. Also right after a connection was opened
+    /// ([`Client::rec_before_connect`]), so that its session is followed before its first packet.
     pub(crate) fn rec_begin_frame(&mut self) {
         let generation = self.mods.settings.generation();
         if self.rec.seen != Some(generation) {
@@ -1407,6 +1436,7 @@ impl Client {
             }
             self.rec_mic(now);
             self.rec_desktop(now);
+            self.rec_voices(now);
         }
         if full {
             tracing::warn!(
@@ -1423,6 +1453,21 @@ impl Client {
             .is_some_and(|conn| conn.recording.is_some() || conn.buffer.is_some());
         self.rec_poll_jobs();
         self.rec_show_notices();
+    }
+
+    /// A connection is about to be opened. Returns whether its packets have to
+    /// come with their bytes from the first one on. Asking for them in the next frame is too late:
+    /// a server on this machine or in the same house has sent the start of the world by then, and
+    /// without its JoinGame a whole game is not recorded.
+    pub(crate) fn rec_before_connect(&mut self) -> bool {
+        // The settings as they are now (a connection can be opened before the first frame).
+        self.rec.sync(&self.mods.settings);
+        // What was followed until now ends here, before the next session is there: a session is
+        // told from the one before it by its tap, and the next one's is on from the start.
+        if self.rec.conn.is_some() {
+            self.rec_end_session();
+        }
+        self.rec.enabled && !self.rec.blocked && self.rec.opts.can_record()
     }
 
     /// Open, keep or close the recorder's view of the current session.
@@ -1476,6 +1521,8 @@ impl Client {
             mic: None,
             mic_ring: std::collections::VecDeque::new(),
             desktop: None,
+            voices: None,
+            voices_broke: false,
             pending_start: false,
             game_title: None,
             board_seen: None,
@@ -1682,9 +1729,10 @@ impl Client {
         }
     }
 
-    /// Show queued notices as toasts (in game only; the toast draws over a world).
+    /// Show queued notices as toasts (in game only; the toast draws over a world). They wait
+    /// while a video is written: it shows what the replay shows.
     fn rec_show_notices(&mut self) {
-        if self.rec.notices.is_empty() {
+        if self.rec.notices.is_empty() || self.export_running() {
             return;
         }
         let now_ms = self.started.elapsed().as_millis() as i64;
@@ -1865,6 +1913,20 @@ mod tests {
             data: Vec::new(),
         });
         assert_eq!(classify(&bytes(&other)), PacketClass::Plain);
+        // The voice chat's messages, and only those: the announcement that names its channel is
+        // an ordinary one.
+        let voice = S2CPlay::PluginMessage(s2c::PluginMessage {
+            channel: "aero:voice".into(),
+            data: vec![1, 2, 3],
+        });
+        assert_eq!(classify(&bytes(&voice)), PacketClass::Voice);
+        for channel in ["REGISTER", "aero:voices", "aero:voic", ""] {
+            let other = S2CPlay::PluginMessage(s2c::PluginMessage {
+                channel: channel.into(),
+                data: b"aero:voice".to_vec(),
+            });
+            assert_eq!(classify(&bytes(&other)), PacketClass::Plain, "{channel:?}");
+        }
         assert_eq!(
             classify(&[0x3E, 1, 2]),
             PacketClass::Sticky(Sticky::Scoreboard)
@@ -1917,6 +1979,11 @@ mod tests {
             data: Vec::new(),
         });
         assert_eq!(classify(&bytes(&other)), PacketClass::Plain);
+        let voice = S2CPlay5::PluginMessage(s2c5::PluginMessage {
+            channel: "aero:voice".into(),
+            data: vec![1, 2, 3],
+        });
+        assert_eq!(classify(&bytes(&voice)), PacketClass::Voice);
         let tab = S2CPlay5::PlayerListItem(s2c5::PlayerListItem {
             name: "Steve".into(),
             online: true,
@@ -2110,10 +2177,14 @@ mod client_tests {
     use crate::net::{NetHandle, ReplaySource};
     use crate::session::{JoinSettings, Session};
 
+    // Real connections, to a server that answers at once.
+    mod first_packet;
     // The desktop audio tests, with these helpers.
     mod nw_re_desktop;
     // Clips that start from a saved state.
     mod m_clips;
+    // The voice chat while recording.
+    mod voices;
 
     /// An offline client with its game dir in a temp folder.
     fn client() -> Option<(Client, tempfile::TempDir)> {
@@ -2976,6 +3047,23 @@ mod client_tests {
                 );
             }
         }
+    }
+
+    /// A clip can be finished while a video is written: the notice comes up when that is done.
+    #[test]
+    fn a_notice_waits_until_the_video_is_written() {
+        let Some((mut client, _dir)) = client() else {
+            return;
+        };
+        client.tw_export_start_for_test();
+        client.rec.notice("Clip saved", "Last 30 s");
+        for _ in 0..3 {
+            client.rec_show_notices();
+            assert!(!client.achievement_toast.is_active());
+        }
+        client.export_cancel();
+        client.rec_show_notices();
+        assert!(client.achievement_toast.is_active());
     }
 
     /// A clip whose start cannot be saved on its own (here the state

@@ -110,6 +110,12 @@ pub struct ConnectOptions {
     /// The version the connection plays: 1.8.9 from both constructors, another one through
     /// [`ConnectOptions::with_version`]. The handshake carries its protocol number.
     pub version: GameVersion,
+    /// Where the task notes the address it connected to, for [`super::NetHandle::server_ip`]:
+    /// [`super::NetRuntime::connect`] puts its handle's own here.
+    pub(crate) server_ip: super::channel::ServerIp,
+    /// Whether the replay recorder's tap ([`super::NetHandle::set_raw_tap`]) is on when the task
+    /// starts, so that no packet is decoded before it is. Off from both constructors.
+    pub(crate) raw_tap: bool,
 }
 
 impl ConnectOptions {
@@ -127,6 +133,8 @@ impl ConnectOptions {
             capture: None,
             session_join_url: None,
             version: GameVersion::V1_8_9,
+            server_ip: super::channel::ServerIp::default(),
+            raw_tap: false,
         }
     }
 
@@ -142,6 +150,8 @@ impl ConnectOptions {
             capture: None,
             session_join_url: None,
             version: GameVersion::V1_8_9,
+            server_ip: super::channel::ServerIp::default(),
+            raw_tap: false,
         }
     }
 
@@ -150,6 +160,13 @@ impl ConnectOptions {
     #[must_use]
     pub fn with_version(mut self, version: GameVersion) -> Self {
         self.version = version;
+        self
+    }
+
+    /// Start with the replay recorder's tap on ([`ConnectOptions::raw_tap`]).
+    #[must_use]
+    pub(crate) fn with_raw_tap(mut self, on: bool) -> Self {
+        self.raw_tap = on;
         self
     }
 
@@ -410,9 +427,11 @@ async fn open_connection(
         .await
         .map_err(|_| OpenError::UnknownHost)?;
     let resolved = super::first_ipv4_address(addresses).ok_or(OpenError::UnknownHost)?;
-    Connection::connect(resolved)
+    let connection = Connection::connect(resolved)
         .await
-        .map_err(|error| OpenError::Connect { error, resolved })
+        .map_err(|error| OpenError::Connect { error, resolved })?;
+    let _ = opts.server_ip.set(resolved.ip());
+    Ok(connection)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

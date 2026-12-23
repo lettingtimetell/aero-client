@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 
 use zip::ZipArchive;
 
-use crate::pack::{read_capped, PackMetadata, ResourcePack};
+use crate::pack::{read_capped, PackMetadata, PackSource, ResourcePack};
 use crate::{parse_language_sections, AssetError, LanguageInfo, ResourceLocation};
 
 /// Budget applied to an untrusted archive.
@@ -273,6 +273,13 @@ impl ResourcePack for ZipResourcePack {
     /// The entry list read at open time. `open` would inflate the whole entry.
     fn lists(&self, l: &ResourceLocation) -> Option<bool> {
         Some(self.contains(l))
+    }
+
+    fn source(&self) -> Option<PackSource> {
+        Some(PackSource::Zip {
+            path: self.path.clone(),
+            limits: self.limits,
+        })
     }
 
     fn name(&self) -> &str {

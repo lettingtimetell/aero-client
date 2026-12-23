@@ -137,6 +137,8 @@ pub struct ModHud {
     slots: Vec<HudSlot>,
     seen_generation: u64,
     any_enabled: bool,
+    /// An element that is drawn although its mod is off ([`ModHud::show_also`]).
+    also: Option<(&'static str, &'static str)>,
 }
 
 impl Default for ModHud {
@@ -182,6 +184,17 @@ impl ModHud {
             slots,
             seen_generation: 0,
             any_enabled: false,
+            also: None,
+        }
+    }
+
+    /// Draw the element `(mod_id, element_id)` also while its mod is off: a replay shows who
+    /// talks to somebody without voice chat too. `None` ends it.
+    pub fn show_also(&mut self, element: Option<(&'static str, &'static str)>) {
+        if self.also != element {
+            self.also = element;
+            // The next sync reads everything again.
+            self.seen_generation = 0;
         }
     }
 
@@ -194,7 +207,8 @@ impl ModHud {
         self.seen_generation = settings.generation();
         self.any_enabled = false;
         for slot in &mut self.slots {
-            slot.enabled = settings.enabled_at(slot.mod_index);
+            slot.enabled =
+                settings.enabled_at(slot.mod_index) || self.also == Some(slot.element.id());
             if let Some(placement) = settings.placement_at(slot.mod_index, slot.element_index) {
                 slot.placement = placement;
             }

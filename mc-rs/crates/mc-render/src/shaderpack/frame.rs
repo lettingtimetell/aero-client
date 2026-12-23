@@ -30,11 +30,19 @@ pub enum PackId {
     Dreamy,
     /// Under the sea (`shaders_underwater`).
     Underwater,
+    /// Hardware ray tracing, made for the night (`shaders_raytraced`); its presets include path
+    /// tracing.
+    RayTraced,
 }
 
 impl PackId {
     /// Every pack, in the order exclusivity keeps one when several are on at load.
-    pub const ALL: [PackId; 3] = [PackId::Classic, PackId::Dreamy, PackId::Underwater];
+    pub const ALL: [PackId; 4] = [
+        PackId::Classic,
+        PackId::Dreamy,
+        PackId::Underwater,
+        PackId::RayTraced,
+    ];
 
     /// The pack's mod id in the catalog and the settings file.
     #[must_use]
@@ -43,7 +51,14 @@ impl PackId {
             PackId::Classic => "shaders_classic",
             PackId::Dreamy => "shaders_dreamy",
             PackId::Underwater => "shaders_underwater",
+            PackId::RayTraced => "shaders_raytraced",
         }
+    }
+
+    /// Whether the pack ray traces (it needs a GPU with hardware ray queries).
+    #[must_use]
+    pub const fn ray_traced(self) -> bool {
+        matches!(self, PackId::RayTraced)
     }
 }
 
@@ -84,8 +99,10 @@ pub struct PackFrame {
     /// Unit vector toward the sun as the pack lights the world: where `sky/dome` draws it, turned
     /// by the running pack's sun-path tilt ([`super::CoreConfig::sun_tilt`]; none by default).
     pub sun_dir: Vec3,
-    /// Unit vector toward the sun disc as the sky draws it (vanilla's path). Screen-space effects
-    /// anchored on the visible sun (light rays, glints) use this one.
+    /// Unit vector toward the sun disc as the sky draws it: on vanilla's path, whatever the pack's
+    /// tilt. Screen-space effects anchored on the visible sun (light rays, glints) use this one.
+    /// For the pack whose sky follows its tilt (`sky::dome::SkyPhase::sun_path_tilt`) the glue sets
+    /// it to [`Self::sun_dir`].
     pub sun_disc: Vec3,
     /// Unit vector toward the moon (`-sun_dir`).
     pub moon_dir: Vec3,
@@ -212,8 +229,8 @@ pub fn sun_direction(celestial_angle: f32) -> Vec3 {
 }
 
 /// The rotation that tilts the sun's path by `degrees` toward the south (+Z) about the east-west
-/// axis; the same matrix `sky::dome::SkyPhase::celestial_tilt` applies to the sun and moon quads.
-/// Sunrise stays exactly east and sunset exactly west.
+/// axis; the same matrix `sky::dome::SkyPhase` applies to the sun and moon quads when told to
+/// (`SkyPhase::sun_path_tilt`). Sunrise stays exactly east and sunset exactly west.
 #[must_use]
 pub fn sun_path_tilt(degrees: f32) -> glam::Mat3 {
     glam::Mat3::from_rotation_x(degrees.to_radians())
@@ -291,7 +308,7 @@ impl PackFrame {
             Dimension::Nether | Dimension::End => 0.0,
         };
         let day = match env.dimension {
-            Dimension::Overworld => smoothstep(-0.18, 0.18, sun_dir.y),
+            Dimension::Overworld => day_amount(sun_dir.y),
             Dimension::Nether | Dimension::End => 0.0,
         };
         let golden = match env.dimension {
@@ -513,6 +530,13 @@ fn normalize_luma(c: Vec3) -> Vec3 {
     } else {
         Vec3::ONE
     }
+}
+
+/// How much of a day it is with the sun this high (the y of its direction): 0 at night .. 1 by
+/// day, smooth through dusk and dawn.
+#[must_use]
+pub fn day_amount(sun_height: f32) -> f32 {
+    smoothstep(-0.18, 0.18, sun_height)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {

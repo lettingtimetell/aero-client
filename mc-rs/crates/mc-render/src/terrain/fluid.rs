@@ -316,10 +316,16 @@ pub fn render_fluid(
     // Shader-pack meshing: water flagged for shader water, and no per-face shade
     // under a pack's sun shading. With no pack both are vanilla's (material 0, the face factor).
     let pack = settings.pack;
-    let mat = if pack.flags && !lava {
-        super::phase::pack::material::WATER
+    // The ray-traced packs also tag lava as a light block (`light.w` = its light kind).
+    let (mat, kind) = if pack.flags && !lava {
+        (super::phase::pack::material::WATER, 0)
+    } else if pack.flags && pack.rt {
+        (
+            super::phase::pack::material::EMISSIVE,
+            super::phase::pack::material::light_kind::LAVA,
+        )
     } else {
-        0
+        (0, 0)
     };
     let face = |f: f32| if pack.flat_shade { 1.0 } else { f };
 
@@ -359,7 +365,7 @@ pub fn render_fluid(
         };
 
         let br = mixed_brightness(world, state, pos);
-        let light = [sky_byte(br), block_byte(br), mat, 0];
+        let light = [sky_byte(br), block_byte(br), mat, kind];
         let color = shade(tr, tg, tb, 1.0);
         let top = [
             TerrainVertex::new([x, y + h0, z], [u0, v0], color, light),
@@ -377,7 +383,7 @@ pub fn render_fluid(
 
     if down {
         let br = mixed_brightness(world, state, pos.down());
-        let light = [sky_byte(br), block_byte(br), mat, 0];
+        let light = [sky_byte(br), block_byte(br), mat, kind];
         // java: `worldRendererIn.pos(...).color(f3, f3, f3, 1.0F)` with `f3 = 0.5F`
         // (`BlockFluidRenderer.java:53`, `:146-149`) — the bottom face is a flat grey and is
         // the **only** face that does not take the `colorMultiplier` tint. In a swamp
@@ -423,7 +429,7 @@ pub fn render_fluid(
         let vbot = flow.interpolate_v(8.0);
 
         let br = mixed_brightness(world, state, np);
-        let light = [sky_byte(br), block_byte(br), mat, 0];
+        let light = [sky_byte(br), block_byte(br), mat, kind];
         // java: north/south sides get 0.8, west/east 0.6 — the same constants as
         // `FaceBakery.getFaceBrightness`.
         let f = if i < 2 { 0.8 } else { 0.6 };

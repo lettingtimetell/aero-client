@@ -67,7 +67,20 @@ GOOD TO KNOW
   - HitFix (mod menu, PvP > Feel, on by default) is for 1.7.10 mode: what the server sends
     shows the frame it arrives, as in 1.8.9, not up to a tick later, so hits, health and blocks
     show sooner. A server can turn it off. Off: once a tick, as in the original 1.7.10.
-  - New mods, off until you switch them on: Toggle Chat (Chat & Menus > Chat; pick a key that
+  - Ray Traced Shaders (mod menu, Graphics > Shader packs, off until you switch them on): real
+    light and shadows from torches, lamps, the sun and the moon. You need a graphics card with
+    ray tracing, Vulkan (Options > Video Settings > Graphics API) and a restart after you switch
+    them on; if something is missing, their own page in the menu says what. Any resource pack
+    works. They take a lot from the graphics card: for screenshots, replays and exploring more
+    than for PvP.
+  - Voice Chat (mod menu, Chat & Menus > Voice, off until you switch it on) works on servers that
+    offer it: you hear the players near you, and your groups from anywhere. At first you only
+    listen and your microphone stays off. To talk, set "Talk with" to push to talk, a toggle key
+    or voice activation; your microphone and the output for voices are in the mod's settings.
+    Others can record what you say, for example in their replays.
+  - Memory Limit (Options > Video Settings, on Auto): if a fault ever makes the game's memory
+    grow without end, the game leaves the world and tells you why, before your PC runs out.
+  - Also off until you switch them on: Toggle Chat (Chat & Menus > Chat; pick a key that
     hides or shows the chat), Saturation (HUD > Vanilla HUD; your saturation in yellow on the
     hunger bar) and Pot Counter (HUD > Gear; the Instant Health potions you carry).
   - 1.7.10 servers: on the title screen, click 1.7.10 in the "1.7.10 | 1.8.9" switch above
@@ -92,7 +105,11 @@ GOOD TO KNOW
     asks Hypixel, and only Hypixel, which game and map you are in. On a server that offers
     60 TPS PvP Mode, it also says whether the mode is on and, in a 60 TPS group, sends your
     movement up to 60 times a second. In 1.7.10 mode, a server that checks for HitFix gets an
-    answer that says Aero Client has it, with HitFix on or off.
+    answer that says Aero Client has it, with HitFix on or off. With Voice Chat on, on a server
+    that offers it, Aero Client also tells the server that you use it, whether you muted your
+    microphone or everyone else, and what you do with groups. Once you have chosen how to talk
+    and agreed, it sends your voice to that server while you talk (or to an address the server
+    names for it). With Voice Chat off it sends nothing of this.
 
 
 IF SOMETHING GOES WRONG
@@ -119,6 +136,11 @@ IF SOMETHING GOES WRONG
 
   "Microsoft sign-in isn't set up in this build of Aero Client"
       This copy was built without sign-in. Get Aero Client from its official download page.
+
+  "Memory limit reached", or the game says it closed itself to protect your PC
+      The game took far more memory than it should, so it stopped before your PC ran out. If
+      it happens again, send the two files named below. If you use a very large resource pack
+      or render distance, raise the limit: Options > Video Settings > Memory Limit.
 
   The game closed with an error
       Send the two files in  game\logs  named latest-launch.log and latest-launch.errors.log

@@ -227,6 +227,7 @@ impl CoreConfig {
         PackMesh {
             flat_shade: self.lighting.is_some(),
             flags: self.waving.is_some() || self.water.is_some() || self.lighting.is_some(),
+            rt: false,
         }
     }
 
@@ -317,9 +318,186 @@ impl CoreConfig {
     }
 }
 
+/// Which ray-traced look runs ([`RayTracingSettings::mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtMode {
+    /// Ray-traced sun and moon shadows, block lights, ambient occlusion and reflections over a
+    /// sky-light ambient.
+    #[default]
+    RayTraced,
+    /// Path-traced diffuse light: bounce rays replace the ambient and the occlusion.
+    PathTraced,
+}
+
+/// The most diffuse paths a pixel traces ([`RayTracingSettings::paths`]).
+pub const MAX_PATHS: u32 = 4;
+
+/// The Ray Traced pack's settings (its presets pick the mode and the quality). Held by the core beside the
+/// [`CoreConfig`] ([`super::ShaderCore::set_ray_tracing`]); `None` there = no ray tracing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayTracingSettings {
+    /// Ray traced or path traced.
+    pub mode: RtMode,
+    /// Trace the lighting at half resolution (each axis) and upsample it.
+    pub half_resolution: bool,
+    /// Sun and moon shadows by shadow rays.
+    pub sun_shadows: bool,
+    /// Sun and moon shadow softness, 0..=1 (0 = hard).
+    pub sun_softness: f32,
+    /// Torches, lava, glowstone and every other light block light the world, with ray-traced
+    /// shadows.
+    pub block_lights: bool,
+    /// Shadow rays toward block lights per pixel, 1..=4.
+    pub light_samples: u32,
+    /// Block light brightness, 0..=4.
+    pub light_strength: f32,
+    /// Block light reach, 0.5..=2 (1 = vanilla's light radius).
+    pub light_range: f32,
+    /// Block light colour saturation, 0..=2 (1 = natural; higher = neon).
+    pub light_saturation: f32,
+    /// What vanilla's block light keeps as a bounce fill, 0..=1.
+    pub light_fill: f32,
+    /// Ray-traced ambient occlusion (the Ray Traced pack; path tracing has its own).
+    pub ambient_occlusion: bool,
+    /// Occlusion ray length in blocks, 1..=8.
+    pub ao_radius: f32,
+    /// Glossy blocks (metal, gem and polished blocks, ice) reflect the world.
+    pub reflections: bool,
+    /// Ray-traced reflections on water, glass and ice.
+    pub water_reflections: bool,
+    /// Surfaces open to the sky are wet, 0..=1 (0 = dry unless it rains).
+    pub wetness: f32,
+    /// Rain makes surfaces wet.
+    pub rain_wetness: bool,
+    /// The pack's own falling rain and snow instead of vanilla's curtain.
+    pub real_rain: bool,
+    /// Puddles on wet ground, 0..=1.
+    pub puddles: f32,
+    /// How brightly light blocks glow, 0..=4.
+    pub emissive: f32,
+    /// Sky light brightness, 0..=2.
+    pub sky_light: f32,
+    /// Sunlight brightness, 0..=2.
+    pub sunlight: f32,
+    /// How much of the sunlight the clouds hold back, 0..=1.
+    pub cloud_shadows: f32,
+    /// How strongly a lightning flash lights the world, 0..=1.
+    pub lightning: f32,
+    /// Moonlight brightness, 0..=3.
+    pub moonlight: f32,
+    /// A floor under the night's darkness, 0..=2 (0 = pitch black away from lights).
+    pub night_brightness: f32,
+    /// Exposure in stops, -3..=3.
+    pub exposure: f32,
+    /// Temporal accumulation and the edge-aware filter.
+    pub denoise: bool,
+    /// Path tracing: bounces per path, 1..=4.
+    pub bounces: u32,
+    /// Path tracing: bounce light strength, 0..=2.
+    pub gi_strength: f32,
+    /// Diffuse paths traced per pixel, 1..=[`MAX_PATHS`] (the higher presets).
+    pub paths: u32,
+    /// How far you see into water, 0.25..=3 (1 = default; higher = clearer).
+    pub water_clarity: f32,
+    /// Water wave strength, 0..=2 (0 = flat).
+    pub water_waves: f32,
+    /// Sunlight through the water's waves ripples on the floor below.
+    pub caustics: bool,
+}
+
+impl Default for RayTracingSettings {
+    fn default() -> Self {
+        RayTracingSettings {
+            mode: RtMode::RayTraced,
+            half_resolution: false,
+            sun_shadows: true,
+            sun_softness: 0.35,
+            block_lights: true,
+            light_samples: 1,
+            light_strength: 1.0,
+            light_range: 1.0,
+            light_saturation: 1.25,
+            light_fill: 0.25,
+            ambient_occlusion: true,
+            ao_radius: 3.0,
+            reflections: true,
+            water_reflections: true,
+            wetness: 0.0,
+            rain_wetness: true,
+            real_rain: true,
+            puddles: 0.6,
+            emissive: 1.5,
+            sky_light: 1.0,
+            sunlight: 1.0,
+            cloud_shadows: 0.4,
+            lightning: 1.0,
+            moonlight: 1.0,
+            night_brightness: 0.6,
+            exposure: 0.0,
+            denoise: true,
+            bounces: 2,
+            gi_strength: 1.0,
+            paths: 1,
+            water_clarity: 1.0,
+            water_waves: 1.0,
+            caustics: true,
+        }
+    }
+}
+
+impl RayTracingSettings {
+    /// Every value clamped into its documented range; non-finite values become the default.
+    #[must_use]
+    pub fn sanitized(self) -> RayTracingSettings {
+        fn fin(value: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+            if value.is_finite() {
+                value.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        }
+        let d = RayTracingSettings::default();
+        RayTracingSettings {
+            mode: self.mode,
+            half_resolution: self.half_resolution,
+            sun_shadows: self.sun_shadows,
+            sun_softness: fin(self.sun_softness, d.sun_softness, 0.0, 1.0),
+            block_lights: self.block_lights,
+            light_samples: self.light_samples.clamp(1, 4),
+            light_strength: fin(self.light_strength, d.light_strength, 0.0, 4.0),
+            light_range: fin(self.light_range, d.light_range, 0.5, 2.0),
+            light_saturation: fin(self.light_saturation, d.light_saturation, 0.0, 2.0),
+            light_fill: fin(self.light_fill, d.light_fill, 0.0, 1.0),
+            ambient_occlusion: self.ambient_occlusion,
+            ao_radius: fin(self.ao_radius, d.ao_radius, 1.0, 8.0),
+            reflections: self.reflections,
+            water_reflections: self.water_reflections,
+            wetness: fin(self.wetness, d.wetness, 0.0, 1.0),
+            rain_wetness: self.rain_wetness,
+            real_rain: self.real_rain,
+            puddles: fin(self.puddles, d.puddles, 0.0, 1.0),
+            emissive: fin(self.emissive, d.emissive, 0.0, 4.0),
+            sky_light: fin(self.sky_light, d.sky_light, 0.0, 2.0),
+            sunlight: fin(self.sunlight, d.sunlight, 0.0, 2.0),
+            cloud_shadows: fin(self.cloud_shadows, d.cloud_shadows, 0.0, 1.0),
+            lightning: fin(self.lightning, d.lightning, 0.0, 1.0),
+            moonlight: fin(self.moonlight, d.moonlight, 0.0, 3.0),
+            night_brightness: fin(self.night_brightness, d.night_brightness, 0.0, 2.0),
+            exposure: fin(self.exposure, d.exposure, -3.0, 3.0),
+            denoise: self.denoise,
+            bounces: self.bounces.clamp(1, 4),
+            gi_strength: fin(self.gi_strength, d.gi_strength, 0.0, 2.0),
+            paths: self.paths.clamp(1, MAX_PATHS),
+            water_clarity: fin(self.water_clarity, d.water_clarity, 0.25, 3.0),
+            water_waves: fin(self.water_waves, d.water_waves, 0.0, 2.0),
+            caustics: self.caustics,
+        }
+    }
+}
+
 /// What the terrain mesher writes for a pack. The default
-/// (`flat_shade: false, flags: false`) is vanilla meshing, byte for byte; any other value
-/// re-meshes the world once when it changes.
+/// (`flat_shade: false, flags: false, rt: false`) is vanilla meshing, byte for byte; any other
+/// value re-meshes the world once when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct PackMesh {
     /// Leave vanilla's fixed per-face shade (top 1.0, sides 0.8 and 0.6, bottom 0.5) out of the
@@ -328,6 +506,9 @@ pub struct PackMesh {
     /// Write material flags (plants, leaves, water) into the vertex's two spare light bytes, for
     /// waving plants and shader water.
     pub flags: bool,
+    /// Also tag light blocks (torches, lava, glowstone, ...) and glossy blocks, for the
+    /// ray-traced packs. Only with `flags`.
+    pub rt: bool,
 }
 
 impl PackMesh {
@@ -335,6 +516,7 @@ impl PackMesh {
     pub const VANILLA: PackMesh = PackMesh {
         flat_shade: false,
         flags: false,
+        rt: false,
     };
 
     /// Whether this is vanilla meshing.
@@ -389,7 +571,8 @@ mod tests {
             lit.mesh(),
             PackMesh {
                 flat_shade: true,
-                flags: true
+                flags: true,
+                rt: false,
             }
         );
         let post_only = CoreConfig {

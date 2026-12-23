@@ -149,6 +149,10 @@ mod mouse_look;
 // fields.
 #[path = "tps60.rs"]
 mod tps60;
+// The held item while its durability changes: what the hand and the player's own F5 body keep
+// drawing. A child of this module like `mods`, for `Client`'s private fields.
+#[path = "held_item_fix.rs"]
+mod held_item_fix;
 // The replay playback API's types, nameable outside the crate (tools, tests).
 pub use mods::tw_replay_play::{PlaybackStats, ReplayCameraMode, ReplayCameraPose, ReplaySound};
 
@@ -2570,6 +2574,9 @@ pub struct Client {
     /// `ItemRenderer.itemToRender`: the latched held-stack object (container
     /// identity and value) the first-person equip animation compares the hotbar against.
     first_person_latch: crate::app::first_person_equip::EquipLatch,
+    /// A block that ended because its sword's stack was replaced, still drawn. See
+    /// `app/held_item_fix.rs`.
+    pub(crate) held_item_fix: held_item_fix::HeldItemFixState,
 
     // ---- FIELD SLOTS ---------------------------------------------------------------
     // One slot per feature area: new `Client` fields go under their area's marker, so that
@@ -2881,6 +2888,9 @@ pub struct Client {
     background_fps: std::cell::Cell<mods::background_fps::BackgroundFpsSnapshot>,
     /// The Graphics API option's session side. See `app/mods/graphics_api.rs`.
     pub(crate) graphics_api: mods::graphics_api::GraphicsApiState,
+    /// The memory limit's watch and what it wants done. See `app/mods/memory_limit/mod.rs`. Boxed,
+    /// so that a client on the stack stays as small as it was.
+    pub(crate) memory_limit: Box<mods::memory_limit::MemoryLimitState>,
     /// Slim Arm Fix: the settings generation last handed to the player models. See
     /// `app/mods/slim_arm_fix.rs`.
     pub(crate) slim_arm_fix: mods::slim_arm_fix::SlimArmFixState,
@@ -2897,6 +2907,9 @@ pub struct Client {
     /// Toggle Chat: its key's state and whether the chat is hidden (never saved). See
     /// `app/mods/toggle_chat.rs`.
     pub(crate) toggle_chat: mods::toggle_chat::ToggleChat,
+    /// Voice Chat: idle while the mod is off. See `app/mods/aero_voice/mod.rs`. Boxed, so that a
+    /// client on the stack stays as small as it was.
+    pub(crate) voice: Box<mods::aero_voice::VoiceState>,
 }
 
 /// The pair of numbers vanilla recomputes on each one-second boundary for the debug line.
@@ -3628,7 +3641,7 @@ fn guardian_look_at_for(
         .with_watched(world, |watched| watched.guardian_target())
         .flatten();
     let target_eyes = match watched_target {
-        Some(target_id) => tracked_previous_eye_position(world, entities.get_loaded(target_id)?)?,
+        Some(target_id) => tracked_previous_eye_position(world, entities.get(target_id)?)?,
         None => render_view_eyes?,
     };
     let self_look =
@@ -4507,6 +4520,7 @@ impl Client {
         let mods_runtime = mods::ModRuntime::load(&config.game_dir);
         // The title screen's version line names the picked version (`app/mods/game_version.rs`).
         let ui = mods::game_version::with_version_line(ui, &config, &mods_runtime.settings);
+        let voice = Box::new(mods::aero_voice::VoiceState::new(&config.game_dir));
         let m3_state = mods::m3_controls::M3State::new(&mods_runtime.settings);
         let assets = mods::m8_ctm::seed_assets(assets, &mods_runtime.settings);
         let assets = mods::cit::seed_assets(assets, &mods_runtime.settings);
@@ -4672,6 +4686,7 @@ impl Client {
             bow_break_entity_rng: mc_math::JavaRandom::new(BOW_BREAK_ENTITY_RNG_SEED),
             local_status_sound_rng: mc_math::JavaRandom::new(LOCAL_STATUS_SOUND_RNG_SEED),
             first_person_latch: crate::app::first_person_equip::EquipLatch::default(),
+            held_item_fix: Default::default(),
             // ---- WAVE-1 INIT SLOTS ------------------------------------------------------
             // Initialise the fields you added under here, under the
             // matching marker.
@@ -4777,12 +4792,14 @@ impl Client {
             acc,
             background_fps: Default::default(),
             graphics_api: Default::default(),
+            memory_limit: Default::default(),
             slim_arm_fix: Default::default(),
             quick_respawn: Default::default(),
             xp_orb_fix: Default::default(),
             hitfix: Default::default(),
             safe_chat_links: Default::default(),
             toggle_chat: Default::default(),
+            voice,
         })
     }
 
@@ -4947,6 +4964,9 @@ impl Client {
             render.first_person.with(|phase| phase.render_state = state);
             self.first_person_latch.mark_model_stale();
         }
+        // The new sky, clouds, weather and fog start with a clear noon. The next tick would tell
+        // them the world's time and weather, but a paused replay has no next tick.
+        self.sync_environment();
         // The meshes are gone with the renderer that owned them; ask for them back.
         for pos in std::mem::take(&mut self.uploaded_sections) {
             self.mesh_queue.enqueue(pos);
@@ -5438,9 +5458,13 @@ impl Client {
         .with_proxy(self.config.proxy.clone())
         .with_lan_auth_tolerance(self.current_server_lan)
         .with_version(version);
+        // The replay recorder has this connection's packets from the first one
+        // on, and follows its session from here (nothing while the Replay mod is off).
+        let options = options.with_raw_tap(self.rec_before_connect());
         let handle = self.runtime.connect(options);
         self.camera_path = None;
         self.session = Some(Session::with_version(handle, self.join_settings(), version));
+        self.rec_begin_frame();
         self.ui = Ui::Connecting(Box::new(ConnectingScreen::with_parent(
             format!("{host}:{port}"),
             parent,
@@ -5604,6 +5628,7 @@ impl Client {
     /// engine all go at once.
     fn unload_world(&mut self) {
         self.auto_gg_disconnect();
+        self.voice_disconnect();
         self.third_person_obstructed = false;
         self.appearance.reset_capes();
         self.focus_lost_at = None;
@@ -5700,6 +5725,7 @@ impl Client {
         self.bow_break_entity_rng = mc_math::JavaRandom::new(BOW_BREAK_ENTITY_RNG_SEED);
         self.local_status_sound_rng = mc_math::JavaRandom::new(LOCAL_STATUS_SOUND_RNG_SEED);
         self.first_person_latch = crate::app::first_person_equip::EquipLatch::default();
+        self.held_item_fix = Default::default();
         self.lightning_spawn_nonce = 0;
         self.spawner_rng = mc_math::JavaRandom::new(0x5DEECE66D);
         self.barrier_rng = mc_math::JavaRandom::new(BARRIER_REVEAL_RNG_SEED);
@@ -5959,6 +5985,9 @@ impl Client {
     // in isolation — the failure mode this whole wave is fixing is a handler that exists and is
     // never reached.
     pub(crate) fn react(&mut self, event: &ClientEvent) {
+        // Voice Chat reads the server's announcement and its own messages here, in both protocol
+        // modes, and answers at once (`app/mods/aero_voice/mod.rs`; a match for other events).
+        self.voice_on_event(event);
         match event {
             ClientEvent::SocketConnected => {
                 if let Ui::Connecting(screen) = &mut self.ui {
@@ -6450,13 +6479,13 @@ impl Client {
                     .as_ref()
                     .filter(|session| {
                         *entity_id == session.state().local.entity_id
-                            || session.state().entities.get_loaded(*entity_id).is_some()
+                            || session.state().entities.get(*entity_id).is_some()
                     })
                     .and_then(|session| match session.render_view_target() {
                         crate::session::RenderViewTarget::Entity { network_id, .. } => session
                             .state()
                             .entities
-                            .get_loaded(network_id)
+                            .get(network_id)
                             .map(|tracked| match tracked.kind.entity_type() {
                                 Some(mc_data::EntityType::Creeper) =>
                                     mc_render::post::SuperSecretShaderAction::Load("creeper"),
@@ -7158,6 +7187,9 @@ impl Client {
         let now_ms =
             mc_render::entity::item::animation_clock_ms(self.started.elapsed().as_millis() as u64)
                 as i64;
+        // In a replay the game is the recorded one: an unlock shows on the recording's clock, and
+        // the hint and its option, which are the viewer's own, stay out of it.
+        let recorded_ms = self.nw_rq_recorded_ms();
         let mut has_positive_achievement = false;
 
         for entry in entries {
@@ -7173,9 +7205,14 @@ impl Client {
                     if !first_snapshot && previous == 0 {
                         let (title, description, icon) =
                             self.achievement_toast_content(achievement, false);
-                        self.achievement_toast
-                            .display(title, description, icon, now_ms);
-                        if achievement == mc_data::Achievement::OpenInventory {
+                        let toast = &mut self.achievement_toast;
+                        match recorded_ms {
+                            Some(at) => toast.display_recorded(title, description, icon, at),
+                            None => toast.display(title, description, icon, now_ms),
+                        }
+                        if achievement == mc_data::Achievement::OpenInventory
+                            && recorded_ms.is_none()
+                        {
                             // java: `handleStatistics:1476-1480` clears this profile option and
                             // immediately calls `saveOptions()` when the real unlock arrives.
                             self.settings.show_inventory_achievement_hint = false;
@@ -7190,6 +7227,7 @@ impl Client {
         if first_snapshot
             && !has_positive_achievement
             && self.settings.show_inventory_achievement_hint
+            && recorded_ms.is_none()
         {
             // java: `handleStatistics:1489-1492` queues an unformatted open-inventory hint only
             // when this first response has no positive achievement at all.
@@ -7656,7 +7694,7 @@ impl Client {
             return local_fallback();
         }
 
-        let Some(target) = session.state().entities.get_loaded(collector_id) else {
+        let Some(target) = session.state().entities.get(collector_id) else {
             return local_fallback();
         };
         if !target.kind.is_living() {
@@ -9803,7 +9841,7 @@ impl Client {
         let mut entities: Vec<(i32, i32, i32, interact::Pickable)> = session
             .state()
             .entities
-            .iter()
+            .iter_in_columns()
             .filter(|(network_id, _)| *network_id != view_entity)
             .filter_map(|(network_id, tracked)| {
                 // java: players are not an `EntityList` type, so `mc_data` has no row for them
@@ -9881,12 +9919,7 @@ impl Client {
             // A server may reuse a numeric id that happens to equal a dragon-part id. Java's
             // world id map gives the real tracked entity precedence, so do not let the synthetic
             // snapshot shadow that generation in the crosshair candidate list.
-            if session
-                .state()
-                .entities
-                .get_loaded(part.network_id)
-                .is_some()
-            {
+            if session.state().entities.get(part.network_id).is_some() {
                 continue;
             }
             let pos = part.position;
@@ -9926,8 +9959,8 @@ impl Client {
         }
         // java: `World.getEntitiesInAABBexcluding` walks chunk columns `x` outer, `z` inner,
         // then each chunk's ascending Y slice (`World.java:2998-3009`, `Chunk.java:1033-1066`).
-        // `EntityTracker::iter` preserves spawn order inside a bucket; this stable key sort
-        // restores the cross-chunk/slice order while retaining that insertion order. A stable
+        // `EntityTracker::iter_in_columns` keeps the world list's order inside a bucket; this stable
+        // key sort restores the cross-chunk/slice order while retaining that order. A stable
         // order is load-bearing because `getMouseOver` keeps the first strict-minimum intercept.
         entities.sort_by_key(|(chunk_x, chunk_z, slice_y, _)| (*chunk_x, *chunk_z, *slice_y));
         let entities = entities.into_iter().map(|(_, _, _, pickable)| pickable);
@@ -11471,6 +11504,7 @@ impl Client {
         // — the `C07PacketPlayerDigging(RELEASE_USE_ITEM)` that asks the server to fire the
         // arrow, swallow the food or drink the potion — had no caller anywhere in the crate.
         let use_held = game_input::using_item(keys);
+        self.held_item_fix.note_use_button(use_held);
         let was_using = self.controller.is_using_item();
         // 1.7 Animations' "Using items stops mining" holding attack
         // released for the player; a fresh attack press once the use is over.
@@ -11703,7 +11737,7 @@ impl Client {
                 .as_ref()
                 .and_then(|session| interact::pick_block_item(&session.state().world, hit.pos)),
             HitResult::Entity(entity) => self.session.as_ref().and_then(|session| {
-                let tracked = session.state().entities.get_loaded(entity.network_id)?;
+                let tracked = session.state().entities.get(entity.network_id)?;
                 // `Watched::frame_item` borrows an ECS metadata guard, so clone within the
                 // closure before the guard is released. This is the live equivalent of
                 // `EntityItemFrame.getDisplayedItem()`.
@@ -12795,7 +12829,7 @@ impl Client {
                                 target, true, false, false, None, None, None, None, None,
                             ));
                         }
-                        let tracked = state.entities.get_loaded(entity.network_id)?;
+                        let tracked = state.entities.get(entity.network_id)?;
                         // java: `hitVec - entityIn.posX/Y/Z`, the live fields the pick's box was
                         // built from (L7's `position`), not the `prev + (cur - prev) * 1.0` lerp,
                         // which misses `cur` by an ulp on a moving target (H3).
@@ -12877,7 +12911,7 @@ impl Client {
                             sheep_sheared,
                         };
                         // The remote tracker stores rider -> vehicle edges. The local player is
-                        // session-owned, so check it first; a loaded remote player is the other
+                        // session-owned, so check it first; a remote player is the other
                         // player case in EntityMinecartEmpty.interactFirst. For a horse, any
                         // non-empty edge is an occupied adult horse.
                         let rideable_occupancy = if matches!(
@@ -12892,7 +12926,7 @@ impl Client {
                             } else {
                                 state
                                     .entities
-                                    .iter()
+                                    .iter_all()
                                     .find(|(_, rider)| {
                                         rider.riding_entity() == Some(entity.network_id)
                                     })
@@ -14102,7 +14136,7 @@ impl Client {
         }
         let world = &session.state().world;
         let players = &session.state().players;
-        for (_, tracked) in session.state().entities.iter() {
+        for (_, tracked) in session.state().entities.iter_in_columns() {
             // java: `EntitySelectors.NOT_SPECTATING` drops spectator players before
             // `checkNoEntityCollision` sees them, and `!entity.isDead` drops a living entity
             // whose `onDeathUpdate` reached `deathTime == 20`.
@@ -14187,7 +14221,7 @@ impl Client {
         session
             .state()
             .entities
-            .iter()
+            .iter_in_columns()
             .filter_map(|(_, tracked)| {
                 if tracked.uuid.is_some_and(|uuid| {
                     players.get(&uuid).is_some_and(|info| {
@@ -14258,7 +14292,7 @@ impl Client {
                 ));
             }
         }
-        for (_, tracked) in session.state().entities.iter() {
+        for (_, tracked) in session.state().entities.iter_in_columns() {
             if tracked.uuid.is_some_and(|uuid| {
                 players.get(&uuid).is_some_and(|info| {
                     info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
@@ -14290,7 +14324,7 @@ impl Client {
         session
             .state()
             .entities
-            .iter()
+            .iter_in_columns()
             .filter_map(|(_, tracked)| {
                 let kind = tracked.kind.entity_type()?;
                 if !matches!(
@@ -15940,7 +15974,7 @@ impl Client {
             }
 
             if let Some(entity_id) = horse_id {
-                if let Some(tracked) = state.entities.get_loaded(entity_id).filter(|tracked| {
+                if let Some(tracked) = state.entities.get(entity_id).filter(|tracked| {
                     tracked.kind.entity_type() == Some(mc_data::EntityType::EntityHorse)
                 }) {
                     if let Some(horse) = tracked
@@ -16097,15 +16131,36 @@ impl Client {
         let current = held
             .zip(identity)
             .map(|(stack, identity)| (identity, stack));
-        let latch_matches = self.first_person_latch.matches(current);
-        let slot = i32::from(self.held_slot());
+        let hotbar_slot = self.held_slot();
+        let v5 = self.plays_1_7_10();
+        let mut latch_matches = if v5 {
+            let raised_in = self.render.as_ref().map(|render| {
+                render
+                    .first_person
+                    .with(|phase| phase.render_state.equipped_item_slot)
+            });
+            self.first_person_latch
+                .matches_v5(current, raised_in == Some(i32::from(hotbar_slot)))
+        } else {
+            self.first_person_latch.matches(current, hotbar_slot)
+        };
+        // Another object takes the drawn one's place at once: the same stack with another
+        // durability (`app/held_item_fix.rs`), and in 1.7.10 any with the same item and damage.
+        let followed = !latch_matches
+            && ((v5 && self.first_person_latch.takes_over_v5(current, hotbar_slot))
+                || self.held_item_fix_follows(current, hotbar_slot));
+        latch_matches |= followed;
+        let slot = i32::from(hotbar_slot);
         let swing_ticks = self.first_person_swing_ticks();
-        let use_state = self.controller.item_in_use_render_state();
+        let use_state = self.drawn_item_use();
         let action = Self::first_person_use_action(use_state.map(|state| state.action));
         let max_item_use_duration = held
             .and_then(|stack| interact::item_use_duration(stack, self.use_guards()))
             .unwrap_or(32);
-        let item_use_count = self.controller.item_in_use_count();
+        let item_use_count = use_state.map_or_else(
+            || self.controller.item_in_use_count(),
+            |use_state| use_state.remaining_count,
+        );
         let map_id = held.and_then(Self::filled_map_id);
         // Keep this predicate coupled to the same current stack that drives model selection, but
         // apply it only at the strict equip-swap edge below so the outgoing model cannot inherit
@@ -16204,6 +16259,9 @@ impl Client {
                 // In the 60 TPS mode this runs once per sub-tick and the use count is in
                 // sub-ticks; the renderer keeps the equip animation on vanilla's path.
                 phase.render_state.set_tick_rate(tick_rate);
+                if followed {
+                    phase.render_state.item_to_render = identity;
+                }
                 let swapped =
                     phase
                         .render_state
@@ -16270,7 +16328,7 @@ impl Client {
             });
             // java: `itemToRender = itemstack` once `equippedProgress < 0.1`.
             if swapped {
-                self.first_person_latch.latch(current);
+                self.first_person_latch.latch(current, hotbar_slot);
             }
         }
     }
@@ -16731,7 +16789,7 @@ impl Client {
         self.player_hud.food = next_food;
     }
 
-    /// Advance the client-local half of every resident furnace cart in tracker insertion order.
+    /// Advance the client-local half of every furnace cart in the world's list, in its order.
     ///
     /// java: `EntityMinecartFurnace.onUpdate`.  The shadow owns only private fuel/push fields,
     /// the powered watcher bit, and the `SMOKE_LARGE` callback.  Cart movement, rail alignment,
@@ -16763,10 +16821,9 @@ impl Client {
                 .collect::<Vec<_>>()
         };
 
-        // `EntityTracker::iter` is the resident/world-tick view; a chunk unload parks the Java
-        // entity object rather than destroying it.  Validate existing shadows through the id map
-        // so a parked cart keeps its private fuel until re-admission, while a real despawn or id
-        // reuse still drops the old generation before the next resident tick.
+        // A cart whose column unloads misses a tick or more and stays the same object. Validate
+        // existing shadows through the id map, so that it keeps its private fuel meanwhile, while a
+        // real despawn or id reuse still drops the old generation.
         let shadow_ids = self
             .furnace_minecart_predictions
             .keys()
@@ -16903,6 +16960,8 @@ impl Client {
         // `EntityPlayer.onUpdate` decrements it. Keep FOV and held-item rendering on the same
         // pre-decrement use tick.
         self.update_fov_modifier_hand();
+        // Whether a block that ends here is still drawn (`app/held_item_fix.rs`).
+        self.held_item_fix_tick(held.as_ref(), held_slot, held_identity);
         self.controller
             .tick_item_in_use_at_slot(held.as_ref(), held_slot, held_identity);
         self.tick_first_person(held.as_ref());
@@ -17193,10 +17252,7 @@ impl Client {
                 }
             }
 
-            for (_, tracked) in state.entities.iter() {
-                if tracked.kind != crate::sync::entities::TrackedKind::Player {
-                    continue;
-                }
+            for (_, tracked) in state.entities.players() {
                 let spectating = tracked.uuid.is_some_and(|uuid| {
                     state.players.get(&uuid).is_some_and(|info| {
                         info.game_mode == mc_protocol::play::s2c::GameMode::Spectator
@@ -17608,7 +17664,7 @@ impl Client {
                         if local_eye.is_some_and(|(local_id, _)| local_id == id) {
                             return local_eye.map(|(_, eye)| eye);
                         }
-                        tracked_eye_position(world, state.entities.get_loaded(id)?)
+                        tracked_eye_position(world, state.entities.get(id)?)
                     };
                     Some((
                         network_id,
@@ -17621,10 +17677,17 @@ impl Client {
                 .collect::<Vec<_>>()
         };
 
+        // By id: a Wither whose column unloads misses a tick or more and keeps its heads.
+        let tracker = self
+            .session
+            .as_ref()
+            .map(|session| &session.state().entities);
         self.wither_heads.retain(|network_id, _| {
-            observations
-                .iter()
-                .any(|(live_id, ..)| live_id == network_id)
+            tracker
+                .and_then(|tracker| tracker.get(*network_id))
+                .is_some_and(|tracked| {
+                    tracked.kind.entity_type() == Some(mc_data::EntityType::WitherBoss)
+                })
         });
         for (network_id, position, prev_body_yaw, body_yaw, targets) in observations {
             let heads = self.wither_heads.entry(network_id).or_default();
@@ -17677,8 +17740,15 @@ impl Client {
         };
         self.rain_sound_counter = pass.rain_sound_counter;
         let ungated = self.plays_1_7_10();
+        // A pack that draws its own splashes leaves the drops out (steam and
+        // the sound stay).
+        let own_splashes = self.wx_own_splashes();
         for effect in pass.effects {
             match effect {
+                mc_world::world::AmbientEffect::Particle(particle)
+                    if own_splashes
+                        && particle.particle_id
+                            == mc_world::world::ambient_particle::WATER_DROP => {}
                 // 1.7.10 adds its drops to the renderer ungated (`app/particles_v5.rs`).
                 mc_world::world::AmbientEffect::Particle(particle) if ungated => {
                     self.add_rain_particle_v5(&particle);
@@ -19141,9 +19211,11 @@ impl Client {
                 } else if let crate::session::RenderViewTarget::Entity { network_id, .. } =
                     session.render_view_target()
                 {
-                    session.state().entities.get_loaded(network_id).map_or(
-                        (20.0, 0, 0, 10),
-                        |tracked| {
+                    session
+                        .state()
+                        .entities
+                        .get(network_id)
+                        .map_or((20.0, 0, 0, 10), |tracked| {
                             (
                                 tracked
                                     .with_watched(&session.state().world, |watched| {
@@ -19155,8 +19227,7 @@ impl Client {
                                 tracked.render.hurt_time as i32,
                                 10,
                             )
-                        },
-                    )
+                        })
                 } else {
                     (20.0, 0, 0, 10)
                 }
@@ -20855,8 +20926,7 @@ impl Client {
                     apply_local_held_item_pose(
                         &mut params.entity,
                         local_equipment[0].is_some(),
-                        self.controller
-                            .item_in_use_render_state()
+                        self.drawn_item_use()
                             .filter(|use_state| use_state.remaining_count > 0)
                             .map(|use_state| use_state.action),
                     );
@@ -21689,11 +21759,21 @@ impl Client {
                     phase,
                 );
             });
+            // Voice Chat: a small speaker beside the name of whoever talks (a look at an empty
+            // list while nobody does).
+            let speaker = self.voice.speaker_beside(key);
+            if let Some(speaker) = speaker {
+                let style = self.nameplate_cache.style();
+                render.nameplates.with(|phase| {
+                    mc_ui::nameplate::push_speaker(&self.font, &request, style, speaker, phase);
+                });
+            }
             // The label's box for the motion target, so a moving label
             // is not reprojected as the wall behind it (TAA / Camera + objects only).
             if note_labels {
                 let scale = self.nameplate_cache.style().scale;
-                self.x9.note_label(key, &self.font, &request, scale);
+                let beside = speaker.map_or(0, |_| mc_ui::nameplate::SPEAKER_BESIDE_PX);
+                self.x9.note_label(key, &self.font, &request, scale, beside);
             }
         }
         // NAME-5: vanilla loads a unicode page the first time a glyph needs it. Before this only
@@ -21953,6 +22033,8 @@ impl Client {
             self.mod_fog_inputs(&mut phase.inputs);
             // (Underwater pack: while it draws it owns the distance fade; one bool)
             self.tw_underwater_fog_inputs(&mut phase.inputs);
+            // The Ray Traced pack by day: the world outside a window is not dimmed.
+            self.tw_raytraced_fog_inputs(&mut phase.inputs, &phase.environment, partial_ticks);
             (
                 FogState::compute(&phase.environment, phase.inputs, partial_ticks),
                 phase.distance(),
@@ -22478,8 +22560,8 @@ impl Client {
         let now_ms =
             mc_render::entity::item::animation_clock_ms(self.started.elapsed().as_millis() as u64);
         // The in-game HUD's millisecond clock (the damaged-heart blink, the
-        // tab list, toasts) follows the replay's clock while one is watched, so a replayed or
-        // exported frame does not depend on how fast it was reached. `now_ms` otherwise.
+        // tab list) follows the replay's clock while one is watched, so a replayed or exported
+        // frame does not depend on how fast it was reached. `now_ms` otherwise.
         let hud_now_ms = self.tw_rb_hud_clock_ms(now_ms);
         // Replays: while recording, write the open screen and the inventory
         // this frame's clicks changed; while watching in the Player camera, put the recorded
@@ -22497,7 +22579,7 @@ impl Client {
         // semantic cases that vanilla permits in spectator mode.
         let crosshair_target = match self.render_hit {
             HitResult::Entity(entity) => self.session.as_ref().and_then(|session| {
-                let tracked = session.state().entities.get_loaded(entity.network_id)?;
+                let tracked = session.state().entities.get(entity.network_id)?;
                 if tracked.kind.is_living() {
                     Some(mc_ui::screens::hud::CrosshairTarget::LivingEntity)
                 } else if tracked.kind.entity_type() == Some(mc_data::EntityType::ItemFrame) {
@@ -23307,10 +23389,20 @@ impl Client {
         ctx: &ScreenCtx,
         now_ms: i64,
     ) {
-        if self.session.is_some() {
-            self.achievement_toast
-                .draw(d, &mut self.font, Some(atlas), ctx, now_ms);
+        if self.session.is_none() {
+            return;
         }
+        // An unlock in a replay runs on the recording's clock. The client's own notices run on
+        // the PC's, and are no part of a video.
+        let now_ms = if self.achievement_toast.is_recorded() {
+            self.nw_rq_recorded_ms().unwrap_or(now_ms)
+        } else if self.export_running() {
+            return;
+        } else {
+            now_ms
+        };
+        self.achievement_toast
+            .draw(d, &mut self.font, Some(atlas), ctx, now_ms);
     }
 
     /// Rebuild [`Self::sidebar_cache`] when the scoreboard revision or the local username it
@@ -23462,11 +23554,11 @@ impl Client {
             });
         // #27 / C2-9: each remote row used to scan every tracked entity (`entities.iter().find`,
         // a HashMap probe per step; item piles and holograms included), and Dinnerbone/Grumm
-        // rows a second time (`any`). One pass now indexes the first tracked entity per UUID, in
-        // the same `iter()` order, so `find`'s "first match wins" and `any` answer as before.
+        // rows a second time (`any`). One pass now indexes the first tracked player per UUID, in
+        // the world's order, so `find`'s "first match wins" and `any` answer as before.
         let mut entity_by_uuid: HashMap<uuid::Uuid, &crate::sync::entities::TrackedEntity> =
             HashMap::with_capacity(state.players.len());
-        for (_, tracked) in state.entities.iter() {
+        for (_, tracked) in state.entities.players() {
             if let Some(uuid) = tracked.uuid {
                 entity_by_uuid.entry(uuid).or_insert(tracked);
             }
@@ -24095,6 +24187,7 @@ impl Client {
             shader: self.active_shader.clone(),
             tps: self.tps_debug_line(),
             hitfix: self.hitfix_debug_line(),
+            voice: self.voice.debug_line(),
         }
     }
 
@@ -24619,17 +24712,18 @@ impl Client {
     fn build_options_page(&mut self, page: OptionsPage) -> Option<Ui> {
         let in_world = self.session.is_some();
         Some(match page {
-            // Vanilla's rows, and the Graphics API option on Windows (`app/mods/graphics_api.rs`).
+            // Vanilla's rows, the Graphics API option on Windows (`app/mods/graphics_api.rs`) and
+            // the Memory Limit (`app/mods/memory_limit/mod.rs`).
             // "Particle Settings..." beside Done opens the Particles mod in the mod menu.
             OptionsPage::Video => {
-                let video = OptionListScreen::video(in_world).with_particle_settings();
-                Ui::OptionList(
-                    page,
-                    Box::new(match self.graphics_api_status() {
-                        Some(status) => video.with_graphics_api(status),
-                        None => video,
-                    }),
-                )
+                let mut video = OptionListScreen::video(in_world).with_particle_settings();
+                if let Some(status) = self.graphics_api_status() {
+                    video = video.with_graphics_api(status);
+                }
+                if let Some(status) = self.memory_limit_status() {
+                    video = video.with_memory_limit(status);
+                }
+                Ui::OptionList(page, Box::new(video))
             }
             OptionsPage::Chat => Ui::OptionList(page, Box::new(OptionListScreen::chat(in_world))),
             OptionsPage::SkinCustomisation => {
@@ -25148,9 +25242,15 @@ impl Client {
         // The shell's exit hook and `main` both shut the client down;
         // the second call returns the first report instead of saving every file again.
         if self.shutdown_report.is_none() {
+            // Before anything that takes time: whatever still stops the game now is no sign that
+            // the graphics driver can't build ray tracing's passes.
+            self.ray_tracing_shutdown();
             // Write unsaved mod settings first; a no-op when nothing changed.
             self.persist_toggle_state();
             self.flush_mod_settings();
+            // Voice Chat closes its devices and writes people's volumes (nothing to wait for
+            // while the mod is off).
+            self.voice_shutdown();
             // A screenshot still being written lands first (up to 3 s;
             // nothing to wait for in the usual case).
             self.x2_shutdown();
@@ -25443,6 +25543,7 @@ impl ShutdownTarget for Client {
         // other, and with it every pipeline, buffer and texture.
         self.uploaded_sections.clear();
         self.render = None;
+        self.memory_limit_release_device();
     }
 }
 
@@ -25932,7 +26033,7 @@ fn emit_leash_geometry(
                 false,
             )
         } else {
-            let Some(holder) = entities.get_loaded(holder_id) else {
+            let Some(holder) = entities.get(holder_id) else {
                 return false;
             };
             if tracked.leash_holder_entity() != Some(holder.entity) {
@@ -27326,6 +27427,12 @@ impl mc_render::ShellApp for Client {
         self.graphics_api_opening_backend(backend);
     }
 
+    // Only a start with the ray traced shader pack on asks for ray tracing
+    // (`app/mods/tw_shaders.rs`).
+    fn wants_ray_tracing(&self) -> bool {
+        self.shader_packs_want_ray_tracing()
+    }
+
     fn init(&mut self, gpu: &Gpu, phases: &mut PhaseList) {
         self.frame_diagnostics_enabled = false;
         self.diagnostic_frame_index = 0;
@@ -27334,6 +27441,11 @@ impl mc_render::ShellApp for Client {
         self.mesh_queue.set_diagnostics_enabled(false);
         // The Graphics API the context runs on (`app/mods/graphics_api.rs`).
         self.graphics_api_context_ready(gpu);
+        // The memory is watched from here on (`app/mods/memory_limit/mod.rs`).
+        self.memory_limit_context_ready(gpu);
+        // A device lost with the Ray Traced shader pack on is noted from now on
+        // (`app/mods/rt_loss.rs`).
+        self.ray_tracing_context_ready(gpu);
         if self.is_loading() {
             // Only the UI phase exists yet: there is no atlas to build terrain from. The rest is
             // registered from `frame`, through `FrameCtx::phases`.
@@ -27449,11 +27561,16 @@ impl mc_render::ShellApp for Client {
 
     fn on_focus_changed(&mut self, focused: bool) {
         self.note_focus_changed_at(focused, Instant::now());
+        self.memory_limit_focus_changed(focused);
+        self.voice_focus_changed(focused);
         // A press held on the title screen's version slider never gets its release now.
         self.version_slider_focus_changed(focused);
     }
 
     fn before_ticks(&mut self, camera: &mut Camera) {
+        // What the memory limit wants done happens here, between two frames
+        // (`app/mods/memory_limit/mod.rs`; a compare and a load).
+        self.memory_limit_frame();
         // java: `Minecraft.runGameLoop:1104-1121` drains `scheduledTasks` before the elapsed-tick
         // loop. `PacketThreadUtil` puts every off-thread packet handler on that queue, so polling
         // from `frame` applied inbound state one whole tick too late. Do this even on a zero-tick
@@ -27490,6 +27607,7 @@ impl mc_render::ShellApp for Client {
     fn tick(&mut self, ctx: &mut mc_render::TickCtx<'_>) {
         // (a replay being watched runs its recorded ticks in `before_ticks`)
         if self.tw_rb_owns_ticks() {
+            self.voice_tick();
             return;
         }
         // Which sub-tick this is: in the 60 TPS mode, three per world tick (`app/tps60.rs`). At
@@ -27570,6 +27688,9 @@ impl mc_render::ShellApp for Client {
         if world {
             // java: `EntityRenderer.updateRenderer`'s smooth-camera filter (`app/mouse_look.rs`).
             self.smooth_camera_tick();
+            // Voice Chat: what the last tick's worth of talking needs (two `u64` compares and a
+            // `bool` while it is off).
+            self.voice_tick();
         }
         // The 60 TPS mode's end of a sub-tick: a teleport confirmation no movement packet took,
         // and SYNC (nothing at the vanilla rate).
@@ -27672,10 +27793,12 @@ impl mc_render::ShellApp for Client {
             let mut progress = |stage: &str, percent: i32| {
                 tracing::debug!(stage, percent, "reloading resource packs");
             };
+            self.memory_limit_reloading(true);
             match self.reload_resource_packs(Some(ctx.gpu), Some(ctx.phases), &mut progress) {
                 Ok(outcome) => tracing::info!(?outcome, "resource packs reloaded"),
                 Err(error) => tracing::error!(%error, "resource pack reload failed"),
             }
+            self.memory_limit_reloading(false);
         }
         // Match Minecraft.setIngameFocus/setIngameNotInFocus before sampling the raw delta. A
         // GUI transition ungrabs while preserving MouseHelper.deltaX/Y; the next gameplay grab
@@ -27716,9 +27839,13 @@ impl mc_render::ShellApp for Client {
         self.x2_shell_frame(ctx.input);
         // Toggle Chat's key (`app/mods/toggle_chat.rs`; a u64 compare and a few `bool`s while off)
         self.toggle_chat_shell_frame(ctx.input);
+        // Voice Chat's keys (`app/mods/aero_voice/mod.rs`; two u64 compares and a `bool` while off)
+        self.voice_shell_frame(ctx.input);
         // (the replay start/pause/stop/clip keys; a `bool` while off)
         self.rec_shell_frame(ctx.input);
         Client::frame(self, ctx.gpu, ctx.camera, ctx.partial_ticks);
+        // Voice Chat's ears are this frame's camera (two `bool` tests otherwise).
+        self.voice_listener_frame(ctx.camera);
         // Closes the `S20c → S21` clear-colour row: `ctx.phases` and `self` are only both in
         // scope here, never inside `Client::frame` itself (see `FrameCtx`'s own doc on why).
         ctx.phases.clear_color = self.pending_clear_color;
@@ -27760,6 +27887,9 @@ impl mc_render::ShellApp for Client {
     fn device_lost(&mut self, reason: &str) -> Option<String> {
         // The run ends with a report: leave the shutdown to `main`.
         crate::app::stability::note_device_lost();
+        // With the Ray Traced shader pack on, the loss is put down to the pack
+        // (`app/mods/rt_loss.rs`), before the start check below hears of it.
+        self.ray_tracing_device_lost();
         // In the first seconds of a start, the start check says the GPU failed, before anything
         // can end the process (`app/mods/graphics_api.rs`).
         self.graphics_api_device_lost();
@@ -31090,6 +31220,37 @@ mod tests {
             !reload.contains("self.chat.refresh(") && !reload.contains(".refresh(&layout"),
             "Minecraft.refreshResources never calls GuiNewChat.refreshChat"
         );
+    }
+
+    /// A resource pack changed while a replay is paused: no tick follows that would tell the new
+    /// sky what time it is.
+    #[test]
+    fn rebuilt_phases_know_the_time_and_the_weather_without_a_tick() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let Ok(gpu) = mc_render::Gpu::headless(64, 64, mc_render::GpuOptions::default()) else {
+            eprintln!("skip: no wgpu adapter available on this machine");
+            return;
+        };
+        let (mut session, _to_game, _to_net) = offline_session(mc_world::World::new());
+        session.state_mut().env.world_time = 18_000;
+        client.session = Some(session);
+        let mut phases = PhaseList::new();
+        client.install(&gpu, &mut phases, 64, 64);
+        let times = |client: &Client| {
+            let render = client.render.as_ref().expect("installed");
+            [
+                render.sky.with(|phase| phase.environment.world_time),
+                render.clouds.with(|phase| phase.environment.world_time),
+                render.weather.with(|phase| phase.environment.world_time),
+                render.fog.with(|phase| phase.environment.world_time),
+            ]
+        };
+        client.sync_environment();
+        assert_eq!(times(&client), [18_000; 4], "what a tick does");
+        client.reinstall(&gpu, &mut phases, 64, 64);
+        assert_eq!(times(&client), [18_000; 4]);
     }
 
     /// F-P2-client.gui-02-7: the live resource listener re-measures `ascii.png`, but the
@@ -47442,7 +47603,7 @@ mod tests {
         client.lightning_spawn_nonce = 17;
         client
             .first_person_latch
-            .latch(Some((11, &stack_named("stone", 1))));
+            .latch(Some((11, &stack_named("stone", 1))), 0);
         client.statistics.insert("stale.stat".to_owned(), 9);
         client.spawner_rng.next_i32();
         client.wither_heads.insert(7, WitherHeadState::default());
@@ -49892,8 +50053,8 @@ mod tests {
                 mc_world::Metadata::new(),
             );
             assert!(
-                state.entities.get_loaded(61).is_some(),
-                "the target is resident"
+                state.entities.is_resident(61),
+                "the target is in a loaded column"
             );
         }
         client.hit = HitResult::Entity(interact::EntityHit {
@@ -63215,8 +63376,8 @@ mod tests {
             .split_once("struct UploadTaskDeadline")
             .expect("the Java upload gate remains in the renderer");
         let (gate, _) = gate
-            .split_once("struct ReadyMeshQueue")
-            .expect("the deadline gate stays immediately before ready-task retention");
+            .split_once("struct UploadDeadlineResult")
+            .expect("the deadline gate stays immediately before the dispatch's result");
         assert!(
             gate.contains("if !self.completed_task"),
             "the first queued upload must run even after an expired deadline"

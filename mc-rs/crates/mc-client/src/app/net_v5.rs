@@ -590,20 +590,14 @@ mod tests {
     /// `Minecraft.setDimensionAndSpawnPlayer` calls `WorldClient.removeAllEntities`, which drops
     /// only the unloaded and the dead ones (`WorldClient.java:298-354`).
     ///
-    /// An unloaded column takes the entities inside it out of the world, but
-    /// `WorldClient.onEntityRemoved` (:181-203) keeps each live one known by its id and queues it
-    /// to spawn again once its column is back. Without positions the model cannot tell which
-    /// entities were inside, so every id alive at an unload is uncertain until an S13 or S0D
-    /// removes it or a spawn adds it again. The entities are `None` when any id is still
-    /// uncertain at the end.
-    fn recorded_world_v5(
-        capture: &mc_parity::Capture,
-    ) -> (HashSet<(i32, i32)>, Option<HashSet<i32>>) {
+    /// An unloaded column leaves them all in the world: `WorldClient.onEntityRemoved` (:181-203)
+    /// keeps the living ones, and the next ticks put them back (`tick`, :65-76). It drops the dying,
+    /// which the server removes by itself within a second.
+    fn recorded_world_v5(capture: &mc_parity::Capture) -> (HashSet<(i32, i32)>, HashSet<i32>) {
         use mc_parity::replay::{decode_frame_for, Decoded};
 
         let mut columns = HashSet::new();
         let mut entities = HashSet::new();
-        let mut uncertain = HashSet::new();
         let mut dimension = None;
         for frame in capture.frames_in(mc_parity::Direction::Clientbound) {
             if frame.state != mc_protocol::State::Play {
@@ -619,13 +613,11 @@ mod tests {
                 S2CPlay5::JoinGame(join) => {
                     columns.clear();
                     entities.clear();
-                    uncertain.clear();
                     dimension = Some(i32::from(join.dimension));
                 }
                 S2CPlay5::Respawn(respawn) if dimension != Some(respawn.dimension) => {
                     columns.clear();
                     entities.clear();
-                    uncertain.clear();
                     dimension = Some(respawn.dimension);
                 }
                 S2CPlay5::MapChunkBulk(bulk) => {
@@ -634,8 +626,8 @@ mod tests {
                 S2CPlay5::ChunkData(chunk) if chunk.ground_up_continuous => {
                     if chunk.primary_bit_mask != 0 {
                         columns.insert((chunk.chunk_x, chunk.chunk_z));
-                    } else if columns.remove(&(chunk.chunk_x, chunk.chunk_z)) {
-                        uncertain.extend(entities.iter().copied());
+                    } else {
+                        columns.remove(&(chunk.chunk_x, chunk.chunk_z));
                     }
                 }
                 S2CPlay5::SpawnPlayer(s2c::SpawnPlayer { entity_id, .. })
@@ -644,22 +636,19 @@ mod tests {
                 | S2CPlay5::SpawnPainting(s2c::SpawnPainting { entity_id, .. })
                 | S2CPlay5::SpawnExperienceOrb(s2c::SpawnExperienceOrb { entity_id, .. }) => {
                     entities.insert(entity_id);
-                    uncertain.remove(&entity_id);
                 }
                 S2CPlay5::DestroyEntities(destroy) => {
                     for id in &destroy.entity_ids {
                         entities.remove(id);
-                        uncertain.remove(id);
                     }
                 }
                 S2CPlay5::CollectItem(collect) => {
                     entities.remove(&collect.collected_entity_id);
-                    uncertain.remove(&collect.collected_entity_id);
                 }
                 _ => {}
             }
         }
-        (columns, uncertain.is_empty().then_some(entities))
+        (columns, entities)
     }
 
     /// A real 1.7.10 recording and what java17's handlers leave after it ([`recorded_world_v5`]).
@@ -667,8 +656,7 @@ mod tests {
         path: std::path::PathBuf,
         capture: mc_parity::Capture,
         columns: HashSet<(i32, i32)>,
-        /// `None` when the model cannot tell them.
-        entities: Option<HashSet<i32>>,
+        entities: HashSet<i32>,
     }
 
     /// Every 1.7.10 play session in `MC_V5_CAPTURES_DIR`: the `.mccap` files whose header says
@@ -716,8 +704,8 @@ mod tests {
         recordings
     }
 
-    /// The columns of `session`'s world are the ones java17 leaves after `recording`, and so are
-    /// its entities when the model can tell them ([`recorded_world_v5`]).
+    /// The columns and the entities of `session`'s world are the ones java17 leaves after
+    /// `recording` ([`recorded_world_v5`]).
     fn assert_recorded_world(session: &Session, recording: &RealRecording) {
         let name = recording.path.display();
         let loaded: HashSet<(i32, i32)> = session
@@ -727,10 +715,9 @@ mod tests {
             .map(|(pos, _)| (pos.x, pos.z))
             .collect();
         assert_eq!(loaded, recording.columns, "{name}: columns");
-        if let Some(entities) = &recording.entities {
-            let tracked: HashSet<i32> = session.state().entities.iter().map(|(id, _)| id).collect();
-            assert_eq!(&tracked, entities, "{name}: entities");
-        }
+        let entities = session.state().entities.iter_all();
+        let tracked: HashSet<i32> = entities.map(|(id, _)| id).collect();
+        assert_eq!(tracked, recording.entities, "{name}: entities");
     }
 
     /// Every real 1.7.10 recording ([`real_recordings_v5`]) plays end to end through `--replay`:
@@ -781,9 +768,9 @@ mod tests {
         let session = client.session.as_ref().expect("session");
         let name = recording.path.display();
         println!(
-            "{name}: {replayed} packets, {} columns, {:?} entities",
+            "{name}: {replayed} packets, {} columns, {} entities",
             recording.columns.len(),
-            recording.entities.as_ref().map(HashSet::len)
+            recording.entities.len()
         );
         assert_eq!(session.phase(), &Phase::Playing, "{name}");
         assert!(

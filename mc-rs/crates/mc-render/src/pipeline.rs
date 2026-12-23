@@ -4871,6 +4871,8 @@ impl PhaseList {
             gpu.write_camera_uniform(restore, &unjittered);
         }
 
+        // Parts of a frame that was recorded and then given up do not belong to this one.
+        drop(gpu.take_frame_parts());
         let mut enc = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

@@ -626,10 +626,14 @@ impl Client {
             max_size: 0,
             h265: settings.choice(MOD_ID, options::ids::EXPORT_CODEC) == 1,
             motion_blur: settings.choice(MOD_ID, options::ids::EXPORT_MOTION_BLUR),
+            ray_tracing: settings.choice(MOD_ID, options::ids::EXPORT_RAY_TRACING),
             game_audio: settings.bool(MOD_ID, options::ids::EXPORT_AUDIO),
             mic: settings.bool(MOD_ID, options::ids::EXPORT_MIC),
             desktop: settings.bool(MOD_ID, options::ids::EXPORT_DESKTOP),
             separate_tracks: settings.bool(MOD_ID, options::ids::EXPORT_TRACKS),
+            voices: settings.bool(MOD_ID, options::ids::EXPORT_VOICES),
+            separate_files: settings.bool(MOD_ID, options::ids::EXPORT_FILES),
+            plain_voices: settings.choice(MOD_ID, options::ids::EXPORT_VOICE_SOUND) == 1,
             file_name: String::new(),
         }
     }
@@ -961,6 +965,7 @@ impl Client {
         // Sound menu starts from the channels' volumes (unmuted).
         overlay.set_has_desktop(meta.has_desktop);
         overlay.set_sound_channels(self.nw_re_channels());
+        overlay.set_voices(self.replay_voice_chat());
         self.tw_view.overlay = Some(overlay);
         self.tw_view.watching = Some((path, id));
         self.tw_view.flying = false;
@@ -996,6 +1001,17 @@ impl Client {
         }
     }
 
+    /// The Sound menu, while it is open, shows who talks and how everybody is heard now.
+    fn replay_show_voices(&mut self) {
+        let open = ReplayViewerOverlay::shows_sound_menu;
+        if self.tw_view.overlay.as_ref().is_some_and(open) {
+            let voices = self.replay_voice_chat();
+            if let Some(overlay) = self.tw_view.overlay.as_mut() {
+                overlay.set_voices(voices);
+            }
+        }
+    }
+
     /// The controls' requests, into the engine (and the export job).
     fn replay_viewer_events(&mut self) {
         let events: Vec<ViewerEvent> = match self.tw_view.overlay.as_mut() {
@@ -1013,6 +1029,7 @@ impl Client {
             if let Some(overlay) = self.tw_view.overlay.as_mut() {
                 overlay.set_status(status);
             }
+            self.replay_show_voices();
         }
     }
 
@@ -1047,6 +1064,15 @@ impl Client {
                     muted,
                     volume,
                 } => self.nw_re_set_channel(channel, muted, volume),
+                // The Sound menu's people.
+                ViewerEvent::Person { id, muted, volume } => {
+                    self.replay_set_person(id, muted, volume);
+                }
+                ViewerEvent::OnlyPerson(only) => self.replay_set_only(only),
+                ViewerEvent::VoicesFromPlayer(from_player) => {
+                    self.replay_set_ears(from_player);
+                }
+                ViewerEvent::ShowTalking(shows) => self.replay_set_shows_talking(shows),
                 ViewerEvent::Exit => {
                     self.replay_export_cancel();
                     let watching = self.tw_view.watching.clone();
@@ -1084,10 +1110,14 @@ impl Client {
             None => ExportTarget::Quality(request.quality),
         };
         job.motion_blur = request.blend_frames.max(1);
+        job.ray_samples = request.ray_samples;
         job.game_audio = request.game_audio;
         job.mic = request.mic;
         job.desktop = request.desktop;
         job.separate_tracks = request.separate_tracks;
+        job.voices = request.voices;
+        job.separate_files = request.separate_files;
+        job.plain_voices = request.plain_voices;
         let stem = request.file_name.trim_end_matches(".mp4");
         job.path = default_export_folder(&self.config.game_dir)
             .join(format!("{}.mp4", safe_file_name(stem)));
@@ -1147,6 +1177,10 @@ impl Client {
             | ExportPhase::Rendering
             | ExportPhase::Finishing => ExportState::Failed("The export stopped.".to_owned()),
         };
+        let window = self.tw_view.overlay.as_mut();
+        if let Some(dialog) = window.and_then(ReplayViewerOverlay::export_dialog) {
+            dialog.set_sound_files(outcome.sound_files);
+        }
         self.replay_export_show(ExportProgress {
             frames_done: outcome.frames_done,
             frames_total: outcome.frames_total,
@@ -1192,8 +1226,11 @@ impl Client {
             let status = self.replay_status();
             if let Some(overlay) = self.tw_view.overlay.as_mut() {
                 overlay.set_window_size((gpu.config.width, gpu.config.height));
+                let ray_traced = self.tw_shaders.core().running_ray_tracing().is_some();
+                overlay.set_ray_traced(ray_traced);
                 overlay.set_status(status);
             }
+            self.replay_show_voices();
         }
         let Some(slot) = self.tw_view.slot.clone() else {
             return;

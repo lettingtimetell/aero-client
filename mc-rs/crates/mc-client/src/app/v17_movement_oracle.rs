@@ -439,7 +439,7 @@ pub(super) fn sync_horse_window(client: &mut Client) {
         let state = session.state();
         state
             .entities
-            .get_loaded(horse_id)?
+            .get(horse_id)?
             .with_watched(&state.world, |watched| watched.horse())
             .flatten()
             .map(|horse| horse.horse_type)

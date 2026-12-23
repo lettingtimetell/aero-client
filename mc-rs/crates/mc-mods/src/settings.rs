@@ -200,6 +200,15 @@ pub const RUNTIME_STATE: &[(&str, &str)] = &[
     // window, not how the mod is set up.
     ("replay", crate::mods::replay::ids::BROWSER_SORT),
     ("replay", crate::mods::replay::ids::BROWSER_VIEW),
+    // Voice Chat: this computer's devices.
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::INPUT_DEVICE,
+    ),
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::OUTPUT_DEVICE,
+    ),
 ];
 
 /// Whether option `option_id` of `mod_id` is in [`RUNTIME_STATE`].
@@ -1863,7 +1872,7 @@ fn value_from_json(kind: &OptionKind, json: &Value) -> Option<OptionValue> {
         OptionKind::Keybind => json_f64(json).and_then(|v| {
             (v.fract() == 0.0 && v.abs() < 1.0e6).then_some(OptionValue::Key(v as i32))
         }),
-        OptionKind::Text { .. } | OptionKind::HiddenText { .. } => json
+        OptionKind::Text { .. } | OptionKind::HiddenText { .. } | OptionKind::Device { .. } => json
             .as_str()
             .map(|text| OptionValue::Text(Cow::Owned(text.to_owned()))),
         OptionKind::Button { .. } => Some(OptionValue::Action),
@@ -2148,9 +2157,12 @@ mod tests {
                     (OptionKind::Keybind, OptionValue::Key(code)) => {
                         OptionValue::Key(if *code == 47 { 48 } else { 47 })
                     }
-                    (OptionKind::Text { .. } | OptionKind::HiddenText { .. }, _) => {
-                        OptionValue::Text("ab".into())
-                    }
+                    (
+                        OptionKind::Text { .. }
+                        | OptionKind::HiddenText { .. }
+                        | OptionKind::Device { .. },
+                        _,
+                    ) => OptionValue::Text("ab".into()),
                     _ => continue,
                 };
                 s.set_value_at(m, o, moved);

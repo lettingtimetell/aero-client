@@ -196,7 +196,7 @@ impl Client {
         let mut entities: Vec<(i32, i32, i32, interact::Pickable)> = session
             .state()
             .entities
-            .iter()
+            .iter_in_columns()
             .filter(|(network_id, _)| *network_id != local)
             .filter_map(|(network_id, tracked)| {
                 let kind = tracked.kind.entity_type();
@@ -238,13 +238,7 @@ impl Client {
         // java17: `Chunk.getEntitiesWithinAABBForEntity` appends `getParts()` after the dragon,
         // as 1.8.9 does (`Chunk.java`); see `pick_result_at`.
         for part in session.state().entities.dragon_parts() {
-            if part.network_id == local
-                || session
-                    .state()
-                    .entities
-                    .get_loaded(part.network_id)
-                    .is_some()
-            {
+            if part.network_id == local || session.state().entities.get(part.network_id).is_some() {
                 continue;
             }
             let border =
@@ -723,7 +717,7 @@ impl Client {
                 .as_ref()
                 .and_then(|session| interact::v5::pick_block_item(&session.state().world, hit.pos)),
             HitResult::Entity(entity) => self.session.as_ref().and_then(|session| {
-                let tracked = session.state().entities.get_loaded(entity.network_id)?;
+                let tracked = session.state().entities.get(entity.network_id)?;
                 let frame_item = tracked
                     .with_watched(&session.state().world, |watched| {
                         watched.frame_item().cloned()
@@ -1029,7 +1023,7 @@ impl Client {
     /// has dropped the entity.
     fn entity_facts_v5(&self, session: &Session, network_id: i32) -> Option<EntityFactsV5> {
         let state = session.state();
-        let tracked = state.entities.get_loaded(network_id)?;
+        let tracked = state.entities.get(network_id)?;
         let world = &state.world;
         let kind = tracked.kind.entity_type();
         // java17: `EntityMinecartCommandBlock.interactFirst` opens the editor on the client in
@@ -1083,7 +1077,7 @@ impl Client {
             } else {
                 state
                     .entities
-                    .iter()
+                    .iter_all()
                     .find(|(_, rider)| rider.riding_entity() == Some(network_id))
                     .map_or(interact::RideableOccupancy::Empty, |(_, rider)| {
                         if rider.kind == crate::sync::entities::TrackedKind::Player {

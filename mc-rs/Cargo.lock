@@ -159,6 +159,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "anymap3"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
+
+[[package]]
 name = "arboard"
 version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -177,6 +183,12 @@ dependencies = [
  "windows-sys 0.52.0",
  "x11rb",
 ]
+
+[[package]]
+name = "array-init"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
 
 [[package]]
 name = "arrayref"
@@ -832,6 +844,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "easyfft"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "767e39eef2ad8a3b6f1d733be3ec70364d21d437d06d4f18ea76ce08df20b75f"
+dependencies = [
+ "array-init",
+ "generic_singleton",
+ "num-complex",
+ "realfft",
+ "rustfft",
+]
+
+[[package]]
 name = "either"
 version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1050,6 +1075,16 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "generic_singleton"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab6e923c8e978e57cf63e2e200ca967d1d20f0ea2662b28f6d4e11c44aa6ab16"
+dependencies = [
+ "anymap3",
+ "parking_lot",
 ]
 
 [[package]]
@@ -1767,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "mc-assets"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "image",
  "mc-core",
@@ -1786,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "mc-audio"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "kira",
  "lewton",
@@ -1801,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "mc-auth"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1825,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "mc-client"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1857,8 +1892,10 @@ dependencies = [
  "mc-update",
  "mc-version",
  "mc-video",
+ "mc-voice",
  "mc-world",
  "mimalloc",
+ "opus-rs",
  "reqwest",
  "rustc-demangle",
  "serde_json",
@@ -1876,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "mc-core"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "foldhash",
  "tracing",
@@ -1885,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "mc-data"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "mc-core",
  "serde_json",
@@ -1894,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "mc-discord"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "mc-core",
  "serde_json",
@@ -1904,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "mc-math"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "glam",
  "mc-core",
@@ -1913,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "mc-media"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "image",
  "libc",
@@ -1928,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mods"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "mc-core",
  "mc-version",
@@ -1937,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "mc-nbt"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "flate2",
  "mc-core",
@@ -1950,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "mc-parity"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "flate2",
  "image",
@@ -1975,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "mc-physics"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "mc-core",
  "mc-data",
@@ -1987,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "mc-protocol"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "aes",
  "bytes",
@@ -2010,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "mc-render"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2032,12 +2069,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wgpu",
+ "windows",
  "winit",
 ]
 
 [[package]]
 name = "mc-replay"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "cpal",
@@ -2058,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "mc-shell"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -2067,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "mc-ui"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -2097,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "mc-update"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "base64",
  "flate2",
@@ -2116,11 +2154,11 @@ dependencies = [
 
 [[package]]
 name = "mc-version"
-version = "1.2.1"
+version = "1.3.0"
 
 [[package]]
 name = "mc-video"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "mc-core",
  "mc-render",
@@ -2132,8 +2170,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-voice"
+version = "1.3.0"
+dependencies = [
+ "aes-gcm",
+ "cpal",
+ "mc-core",
+ "nnnoiseless",
+ "opus-rs",
+ "rtrb",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "mc-world"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "flate2",
  "hecs",
@@ -2149,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "mc-zlib"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "flate2",
  "libz-sys",
@@ -2317,6 +2371,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nnnoiseless"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "805d5964d1e7a0006a7fdced7dae75084d66d18b35f1dfe81bd76929b1f8da0c"
+dependencies = [
+ "easyfft",
+ "once_cell",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2339,6 +2403,16 @@ dependencies = [
  "rand 0.8.7",
  "smallvec",
  "zeroize",
+]
+
+[[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+ "serde",
 ]
 
 [[package]]
@@ -2799,6 +2873,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "opus-rs"
+version = "0.1.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3012,6 +3092,15 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "primal-check"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0d895b311e3af9902528fbb8f928688abbd95872819320517cc24ca6b2bd08"
+dependencies = [
+ "num-integer",
+]
 
 [[package]]
 name = "proc-macro-crate"
@@ -3299,6 +3388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "realfft"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+dependencies = [
+ "rustfft",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3477,6 +3575,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustfft"
+version = "6.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21db5f9893e91f41798c88680037dba611ca6674703c1a18601b01a72c8adb89"
+dependencies = [
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "primal-check",
+ "strength_reduce",
+ "transpose",
 ]
 
 [[package]]
@@ -3841,6 +3953,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "strength_reduce"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
 
 [[package]]
 name = "strict-num"
@@ -4221,6 +4339,16 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "transpose"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad61aed86bc3faea4300c7aee358b4c6d0c8d6ccc36524c96e4c92ccf26e77e"
+dependencies = [
+ "num-integer",
+ "strength_reduce",
 ]
 
 [[package]]

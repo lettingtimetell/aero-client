@@ -27,7 +27,8 @@ struct TerrainPackUniform {
     light: vec4<f32>,
     // x: 1 = plants wave, y: 1 = leaves wave, z: amplitude, w: speed.
     waving: vec4<f32>,
-    // x: 1 = shader water, y: wave strength, z: clarity, w: 1 = reflections.
+    // x: 1 = shader water, -1 = the ray-traced water pass draws the water (eye in the air), y:
+    // wave strength, z: clarity, w: 1 = reflections.
     water: vec4<f32>,
     // rgb: water tint (linear), w: shadow strength.
     water_tint: vec4<f32>,
@@ -82,7 +83,7 @@ fn wave_offset(world: vec3<f32>, material: u32, weight: f32) -> vec3<f32> {
 fn vs_pack(in: VsIn) -> VsOutPack {
     var out: VsOutPack;
     let rest = (in.pos - vec3<f32>(8.0)) * 1.000001 + vec3<f32>(8.0) + in.chunk_offset.xyz;
-    let material = in.light.z;
+    let material = in.light.z & 7u;
     var rel = rest;
     if (material == MAT_PLANT || material == MAT_LEAVES) {
         rel += wave_offset(rest + pack.eye.xyz, material, f32(in.light.w) / 255.0);
@@ -430,7 +431,16 @@ fn fs_pack_translucent(in: VsOutPack) -> @location(0) vec4<f32> {
     if (in.material == MAT_WATER && tp.water.x > 0.5) {
         return water_shade(in, texel, n);
     }
+    if (rt_draws_water(in.material)) {
+        discard;
+    }
     return pack_shade(in, texel, n);
+}
+
+// Whether the ray-traced water pass draws this water fragment instead (it does while the eye is
+// in the air; under water the vanilla water stays).
+fn rt_draws_water(material: u32) -> bool {
+    return material == MAT_WATER && tp.water.x < -0.5 && pack.misc.x < 0.5;
 }
 
 // The translucent layer without scene inputs (shader water off): shading and shadows only.
@@ -438,7 +448,7 @@ fn fs_pack_translucent(in: VsOutPack) -> @location(0) vec4<f32> {
 fn fs_pack_translucent_plain(in: VsOutPack) -> @location(0) vec4<f32> {
     let n = face_normal(in.rel);
     let texel = textureSample(atlas_tex, atlas_samp, in.uv);
-    if (texel.a <= terrain.params.x) {
+    if (texel.a <= terrain.params.x || rt_draws_water(in.material)) {
         discard;
     }
     return pack_shade(in, texel, n);

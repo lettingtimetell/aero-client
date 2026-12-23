@@ -678,6 +678,9 @@ pub struct InputState {
     cursor_recentre: bool,
     /// A focus loss let go of the game's grab and no request has come since ([`Self::on_focus`]).
     grab_released_by_focus: bool,
+    /// The window lost the focus and has not got it back. Not the same as `!focused`: a window
+    /// that has not heard about its focus yet reads the pointer as a focused one does.
+    focus_lost: bool,
     /// Raw Mouse Input is OFF and the window system can do it: grabbed look reads OS
     /// pointer positions instead of raw device counts. See [`Self::set_os_pointer_look`].
     os_pointer_look: bool,
@@ -710,6 +713,7 @@ impl Default for InputState {
             window_size: (0, 0),
             cursor_recentre: false,
             grab_released_by_focus: false,
+            focus_lost: false,
             os_pointer_look: false,
             os_pointer_look_wanted: false,
             os_pointer_look_available: true,
@@ -902,10 +906,10 @@ impl InputState {
     /// the look read lie the ticks and the frame's own work, a share of the frame that grows
     /// when the frame rate drops.
     ///
-    /// Outside the OS-pointer look (raw input, or no grab) this does nothing and returns
-    /// `false`: the position is left to the window's events.
+    /// Outside the OS-pointer look (raw input, no grab, or another window has the focus) this
+    /// does nothing and returns `false`: the position is left to the window's events.
     pub fn poll_pointer(&mut self, position: Option<(f64, f64)>) -> bool {
-        if !(self.os_pointer_look && self.grabbed()) {
+        if !self.pointer_looks() {
             self.pointer_motion = (0.0, 0.0);
             return false;
         }
@@ -913,6 +917,18 @@ impl InputState {
             self.on_cursor_moved(x, y);
         }
         std::mem::take(&mut self.pointer_motion) != (0.0, 0.0)
+    }
+
+    /// Whether the pointer's movement turns the view now: the OS-pointer look, in game, in a
+    /// window that has not lost the focus.
+    ///
+    /// The game asks for its grab every frame while no screen is open, so with "pause on lost
+    /// focus" off it holds the request while another window is in front, and the pointer still
+    /// reports its moves over this one. Vanilla reads the mouse there no more:
+    /// `EntityRenderer.updateCameraAndRender` calls `mouseXYChange` only if `inGameHasFocus &&
+    /// Display.isActive()`.
+    fn pointer_looks(&self) -> bool {
+        self.os_pointer_look && self.grabbed() && !self.focus_lost
     }
 
     /// The shell warped the pointer to `(x, y)` (physical pixels): measure the next OS-pointer
@@ -1174,10 +1190,10 @@ impl InputState {
     ///
     /// While grabbed with Raw Mouse Input off ([`Self::set_os_pointer_look`]), the movement from
     /// the previous position is also the look delta, as LWJGL 2's `WindowsMouse.handleMouseMoved`
-    /// accumulates `x - last_x`.
+    /// accumulates `x - last_x`. Not while another window has the focus ([`Self::on_focus`]).
     pub fn on_cursor_moved(&mut self, x: f64, y: f64) {
         self.cursor = (x, y);
-        if self.os_pointer_look && self.grabbed() {
+        if self.pointer_looks() {
             if let Some((last_x, last_y)) = self.pointer_anchor {
                 let motion = (x - last_x, y - last_y);
                 self.mouse_delta.0 += motion.0;
@@ -1187,7 +1203,8 @@ impl InputState {
             }
             self.pointer_anchor = Some((x, y));
         } else {
-            // A position from outside the grab is never a look delta's starting point.
+            // A position from outside the grab, or from while another window had the focus, is
+            // never a look delta's starting point.
             self.pointer_anchor = None;
         }
     }
@@ -1196,9 +1213,11 @@ impl InputState {
     /// walking leaves the player sprinting forever.
     ///
     /// It also lets go of the grab, which [`Self::request_cursor`] then knows was the focus's
-    /// doing and not the game's.
+    /// doing and not the game's. Until the focus is back, the pointer's movement over the window
+    /// turns nothing, whatever the game asks for.
     pub fn on_focus(&mut self, focused: bool) {
         self.focused = focused;
+        self.focus_lost = !focused;
         if !focused {
             self.clear_held();
             let released =
@@ -2489,6 +2508,55 @@ mod tests {
         input.on_raw_motion(3.0, 0.0);
         assert!(!input.poll_pointer(Some((90.0, 90.0))));
         assert_eq!(input.take_mouse_delta(), (3, 0));
+    }
+
+    /// Raw Mouse Input OFF, "pause on lost focus" off, another window in front: the game stays in
+    /// its world and asks for the grab again every frame, and the pointer still reports its moves
+    /// over the window. They turn nothing, as in vanilla, whose mouse look needs
+    /// `Display.isActive()`; the pointer's position is still known. With the focus back, look goes
+    /// on from the first position after it, without the way the pointer went in between.
+    #[test]
+    fn the_pointer_over_a_window_without_the_focus_turns_nothing() {
+        let mut input = InputState::new();
+        input.set_window_size(854, 480);
+        input.on_focus(true);
+        input.set_os_pointer_look(true);
+        input.request_cursor(CursorMode::Grabbed);
+        input.pointer_recentred(427.0, 240.0);
+        input.on_cursor_moved(431.0, 238.0);
+        assert_eq!(input.take_mouse_delta(), (4, -2), "focused: it looks");
+
+        // The turn of the last focused moment is dropped with the focus, as it always was.
+        input.on_cursor_moved(440.0, 230.0);
+        input.on_focus(false);
+        assert_eq!(input.take_mouse_delta(), (0, 0));
+        for frame in 0..3 {
+            // The game's request, every frame while no screen is open.
+            input.request_cursor(CursorMode::Grabbed);
+            assert!(input.grabbed());
+            input.on_cursor_moved(100.0 + 50.0 * f64::from(frame), 90.0);
+            input.on_cursor_moved(130.0 + 50.0 * f64::from(frame), 70.0);
+            assert_eq!(input.take_mouse_delta(), (0, 0), "frame {frame}");
+            assert_eq!(input.cursor(), (130.0 + 50.0 * f64::from(frame), 70.0));
+            assert!(
+                !input.poll_pointer(Some((10.0, 10.0))),
+                "the pointer is another window's: never warped"
+            );
+            assert_eq!(input.take_mouse_delta(), (0, 0), "frame {frame}");
+        }
+
+        input.on_focus(true);
+        input.request_cursor(CursorMode::Grabbed);
+        input.on_cursor_moved(700.0, 400.0);
+        assert_eq!(
+            input.take_mouse_delta(),
+            (0, 0),
+            "nothing of the way it went meanwhile"
+        );
+        input.pointer_recentred(427.0, 240.0);
+        input.on_cursor_moved(430.0, 245.0);
+        assert!(input.poll_pointer(None), "and a poll warps again");
+        assert_eq!(input.take_mouse_delta(), (3, 5));
     }
 
     /// Where the window system lets no program move the pointer, the OS-pointer look cannot work

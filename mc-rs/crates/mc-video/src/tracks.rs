@@ -1,7 +1,8 @@
 //! Several audio tracks in one MP4.
 //!
-//! An export can carry one audio track per sound channel (game, microphone, desktop audio) after
-//! the normal mixed one, for video editors. Players must still play the mix and only the mix:
+//! An export can carry one audio track per sound channel (game, microphone, desktop audio, each
+//! voice of the voice chat) after the normal mixed one, for video editors. Players must still play
+//! the mix and only the mix:
 //!
 //! * the writer puts a copy of the mix after the channel tracks
 //!   (`Mix, Game sound, Microphone, Desktop, Mix`): measured on Windows 11, Windows' playback
@@ -13,12 +14,14 @@
 //!   way the languages of one film do, so a player picks one of them;
 //! * only the first audio track (the mix) keeps `track_enabled`; the others are disabled. That is
 //!   what ffmpeg writes for tracks that are not the default, and what players read that way;
-//! * each audio track's handler name (`hdlr`) says what it holds ("Mix", "Game sound",
-//!   "Microphone", "Desktop"), written over Media Foundation's "SoundHandler", so the index keeps
-//!   its size and no chunk offset moves (a longer name is cut to fit).
+//! * each audio track says what it holds ("Mix", "Game sound", "Microphone", a player's name),
+//!   in its handler's name (`hdlr`) and as the `name` in its user data (`udta`), where ffmpeg and
+//!   video editors look for a track's title. The writers put the index (`moov`) at the end of the
+//!   file, where it can grow for that. In a file whose index has something behind it, the names
+//!   are written over Media Foundation's "SoundHandler" and cut to its size.
 //!
 //! Media Foundation writes every track enabled and in no group, so [`label_audio_tracks`] edits
-//! the finished file's `moov` in place.
+//! the finished file's `moov`.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -36,6 +39,7 @@ const AUDIO_GROUP: u16 = 1;
 /// Label the audio tracks of the MP4 at `path`, in file order, with `names` (missing names keep
 /// what is there); only the first stays enabled, and all join one alternate group. `Ok(false)`
 /// (nothing written) when the file has no `moov` or no audio track, or its boxes are malformed.
+/// Names are whole in a file that ends with its index, and cut to 12 bytes in any other.
 ///
 /// # Errors
 /// File system errors.
@@ -74,9 +78,18 @@ pub fn label_audio_tracks(path: &Path, names: &[&str]) -> io::Result<bool> {
     let mut data = vec![0_u8; size as usize];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut data)?;
+    let mut end = length;
+    if offset + size == length {
+        if let Some(named) = with_names(&data, names) {
+            data = named;
+            end = offset + data.len() as u64;
+        }
+    }
     if !label_in_moov(&mut data, names) {
         return Ok(false);
     }
+    // The room first: a full disk leaves the index as it is.
+    file.set_len(end)?;
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&data)?;
     file.sync_all()?;
@@ -109,6 +122,75 @@ fn child(data: &[u8], start: usize, end: usize, kind: &[u8; 4]) -> Option<(usize
         at += size;
     }
     None
+}
+
+/// A box of `kind` around `body`; `None` if it gets too long for one.
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Option<Vec<u8>> {
+    let size = u32::try_from(body.len() + 8).ok()?;
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+/// The box at the start of `data` with each of its child boxes replaced by what `change` makes of
+/// it, whole boxes both. `None` when a box is malformed.
+fn with_children(
+    data: &[u8],
+    mut change: impl FnMut(&[u8; 4], &[u8]) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let (kind, header, size) = box_at(data, 0, data.len())?;
+    let mut body = Vec::with_capacity(size);
+    let mut at = header;
+    while at + 8 <= size {
+        let (child, _, length) = box_at(data, at, size)?;
+        body.extend_from_slice(&change(&child, &data[at..at + length])?);
+        at += length;
+    }
+    body.extend_from_slice(&data[at..size]);
+    boxed(&kind, &body)
+}
+
+/// A `moov` box (its full bytes) with room for the audio tracks' whole `names`, and with the names
+/// in their user data as well. `None` when there is no audio track or a box is malformed.
+fn with_names(moov: &[u8], names: &[&str]) -> Option<Vec<u8>> {
+    let mut names = names.iter();
+    let mut audio = 0;
+    let named = with_children(moov, |kind, trak| {
+        let (_, header, size) = box_at(trak, 0, trak.len())?;
+        let is_audio = kind == b"trak" && {
+            let handler = child(trak, header, size, b"mdia")
+                .and_then(|(body, end)| child(trak, body, end, b"hdlr"));
+            handler.is_some_and(|(body, _)| trak.get(body + 8..body + 12) == Some(b"soun"))
+        };
+        if !is_audio {
+            return Some(trak.to_vec());
+        }
+        audio += 1;
+        let Some(name) = names.next() else {
+            return Some(trak.to_vec());
+        };
+        let has_data = child(trak, header, size, b"udta").is_some();
+        let mut named = with_children(trak, |kind, data| match kind {
+            b"mdia" => with_children(data, |kind, data| match kind {
+                b"hdlr" => {
+                    let (_, header, _) = box_at(data, 0, data.len())?;
+                    let fixed = data.get(header..header + 24)?;
+                    boxed(b"hdlr", &[fixed, name.as_bytes(), &[0]].concat())
+                }
+                _ => Some(data.to_vec()),
+            }),
+            _ => Some(data.to_vec()),
+        })?;
+        if !has_data {
+            named.extend_from_slice(&boxed(b"udta", &boxed(b"name", name.as_bytes())?)?);
+            let size = u32::try_from(named.len()).ok()?;
+            named[..4].copy_from_slice(&size.to_be_bytes());
+        }
+        Some(named)
+    })?;
+    (audio > 0).then_some(named)
 }
 
 /// Edit a `moov` box (its full bytes, header included); `false` when it has no audio track or a
@@ -171,10 +253,12 @@ pub fn label_in_moov(moov: &mut [u8], names: &[&str]) -> bool {
             let slot = &mut moov[track.hdlr.0 + 24..track.hdlr.1];
             // Keep the terminating zero: cut the name to the room Media Foundation left.
             let room = slot.len().saturating_sub(1);
-            let bytes = name.as_bytes();
-            let cut = bytes.len().min(room);
+            let mut cut = name.len().min(room);
+            while !name.is_char_boundary(cut) {
+                cut -= 1;
+            }
             slot.fill(0);
-            slot[..cut].copy_from_slice(&bytes[..cut]);
+            slot[..cut].copy_from_slice(&name.as_bytes()[..cut]);
         }
     }
     true
@@ -185,10 +269,7 @@ mod tests {
     use super::*;
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(body);
-        out
+        super::boxed(kind, body).expect("a short box")
     }
 
     /// A track as Media Foundation writes it: tkhd version `version` with flags 1 and group 0,
@@ -271,6 +352,95 @@ mod tests {
             "cut to the 12 bytes there were"
         );
         assert_eq!(text.matches("SoundHandler").count(), 0);
+    }
+
+    /// Every audio track's handler name and title, in file order.
+    fn names_of(moov: &[u8]) -> Vec<(String, Option<String>)> {
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("text");
+        let mut names = Vec::new();
+        let mut at = 8;
+        while at < moov.len() {
+            let (kind, header, size) = box_at(moov, at, moov.len()).expect("a box");
+            let (body, end) = (at + header, at + size);
+            at = end;
+            if &kind != b"trak" {
+                continue;
+            }
+            let (mdia, mdia_end) = child(moov, body, end, b"mdia").expect("mdia");
+            let (hdlr, hdlr_end) = child(moov, mdia, mdia_end, b"hdlr").expect("hdlr");
+            if &moov[hdlr + 8..hdlr + 12] != b"soun" {
+                continue;
+            }
+            assert_eq!(moov[hdlr_end - 1], 0, "ends with a zero");
+            let title = child(moov, body, end, b"udta").map(|(from, to)| {
+                let (from, to) = child(moov, from, to, b"name").expect("a name");
+                text(&moov[from..to])
+            });
+            names.push((text(&moov[hdlr + 24..hdlr_end - 1]), title));
+        }
+        names
+    }
+
+    /// An index at the end of its file grows: names are whole, whatever their length, the rest
+    /// stays as it was, and players still take the mix.
+    #[test]
+    fn an_index_at_the_end_gets_whole_names() {
+        let parts = [
+            boxed(b"mvhd", &[0; 100]),
+            trak(0, b"vide"),
+            trak(0, b"soun"),
+            trak(1, b"soun"),
+            trak(0, b"soun"),
+        ];
+        let moov = boxed(b"moov", &parts.concat());
+        let long = "J\u{f6}rg, who has a longer name than most";
+        let folder = std::env::temp_dir().join(format!("mc-video-names-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let path = folder.join("names.mp4");
+        let start = [boxed(b"ftyp", b"isom"), boxed(b"mdat", &[7; 40])].concat();
+        // At the end, and with something behind it.
+        for behind in [Vec::new(), boxed(b"free", &[0; 4])] {
+            std::fs::write(&path, [&start[..], &moov, &behind].concat()).expect("written");
+            assert!(label_audio_tracks(&path, &["Mix", "Kim", long]).expect("labelled"));
+            let bytes = std::fs::read(&path).expect("the file");
+            assert_eq!(bytes[..start.len()], start, "the sound stays where it was");
+            assert_eq!(bytes[bytes.len() - behind.len()..], behind);
+            let now = &bytes[start.len()..bytes.len() - behind.len()];
+            assert_eq!(box_at(now, 0, now.len()).expect("the index").2, now.len());
+            let whole = |name: &str| (name.to_owned(), Some(name.to_owned()));
+            let cut = |name: &str| (name.to_owned(), None);
+            let expected = if behind.is_empty() {
+                [whole("Mix"), whole("Kim"), whole(long)]
+            } else {
+                assert_eq!(now.len(), moov.len());
+                [cut("Mix"), cut("Kim"), cut("J\u{f6}rg, who h")]
+            };
+            for ((name, title), expected) in names_of(now).iter().zip(&expected) {
+                let shown = name.trim_end_matches('\0').to_owned();
+                assert_eq!((shown, title.clone()), *expected);
+            }
+            assert_eq!(tkhd_of(now, 0), (1, 0), "the video track is untouched");
+            assert_eq!([1, 2, 3].map(|n| tkhd_of(now, n)), [(1, 1), (0, 1), (0, 1)]);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// An audio track without a header cannot be labelled: the file stays as it is, to the last
+    /// byte, although there would be room for the names behind its index.
+    #[test]
+    fn a_file_that_cannot_be_labelled_stays_as_it_is() {
+        let mut hdlr = vec![0_u8; 24];
+        hdlr[8..12].copy_from_slice(b"soun");
+        let mdia = boxed(b"mdia", &boxed(b"hdlr", &hdlr));
+        let moov = boxed(b"moov", &boxed(b"trak", &mdia));
+        assert!(with_names(&moov, &["Mix"]).is_some_and(|named| named.len() > moov.len()));
+        let bytes = [boxed(b"mdat", &[7; 40]), moov].concat();
+        let name = format!("mc-video-no-header-{}.mp4", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, &bytes).expect("written");
+        assert!(!label_audio_tracks(&path, &["Mix"]).expect("read"));
+        assert_eq!(std::fs::read(&path).expect("the file"), bytes);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Negative control: no audio track, or a damaged box, changes nothing.

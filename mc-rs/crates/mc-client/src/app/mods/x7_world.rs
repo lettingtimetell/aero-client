@@ -81,6 +81,9 @@ impl Client {
         phase.vanilla_sky = settings.vanilla_sky;
         phase.vanilla_sun_and_moon = settings.sun_and_moon;
         phase.vanilla_stars = settings.stars;
+        // The ray traced pack's sun and moon stand where its light comes from; the other packs
+        // leave them on vanilla's path.
+        phase.sun_path_tilt = self.tw_shaders.sky_tilt();
     }
 
     /// Whether vanilla would draw its vignette this frame, apart from

@@ -42,6 +42,7 @@ pub mod nv12;
 pub mod size;
 mod thread;
 pub mod tracks;
+pub mod wav;
 
 #[cfg(windows)]
 mod mf;

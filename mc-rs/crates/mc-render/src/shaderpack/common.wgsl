@@ -45,8 +45,8 @@ struct PackFrame {
     moon_screen: vec4<f32>,
     // rgb: vanilla sunrise/sunset glow (display), a: its strength.
     sunrise: vec4<f32>,
-    // xyz: toward the sun disc as the sky draws it (vanilla's path). `sun_dir` is the lighting
-    // direction, which a pack's sun-path tilt may turn; anchor glints and rays on this one.
+    // xyz: toward the sun disc as the sky draws it: on vanilla's path, or on the tilted one of
+    // `sun_dir` for the pack whose sky follows it. Anchor glints and rays on this one.
     sun_disc: vec4<f32>,
 };
 

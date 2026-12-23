@@ -519,3 +519,7 @@ fn a_pause_leaves_the_client_where_an_exit_leaves_it() {
 /// The third-person visuals (the own label, capes, looks) frame by frame at both rates.
 #[path = "tps60_visual_tests.rs"]
 mod visual;
+
+/// The held sword while its durability changes in the middle of a block-hit, at both rates.
+#[path = "held_item_fix_tests.rs"]
+mod held_item_fix;

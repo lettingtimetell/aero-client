@@ -31,6 +31,9 @@ use crate::screens::modmenu::text::{TextStyle, Weight};
 use crate::widget::keys::Modifiers;
 use crate::widget::DrawList;
 
+mod sound;
+pub use sound::{ReplayPerson, ReplayVoiceChat};
+
 const BAR_MARGIN: f32 = 24.0;
 const BAR_BOTTOM: f32 = 20.0;
 const BAR_H: f32 = 128.0;
@@ -88,7 +91,8 @@ pub enum ViewerEvent {
     /// Leave the replay (back to the browser).
     Exit,
     /// The Sound menu changed a channel (0 game, 1 microphone, 2 desktop
-    /// audio): its mute for this viewing and its volume (0..=2, the Replay mod's option).
+    /// audio, 3 voice chat): its mute for this viewing and its volume (0..=2, the Replay mod's
+    /// option).
     Sound {
         /// Which channel.
         channel: usize,
@@ -97,14 +101,26 @@ pub enum ViewerEvent {
         /// Its volume, 1 = 100%.
         volume: f32,
     },
+    /// The Sound menu changed how one person of the voice chat is heard, for this viewing.
+    Person {
+        /// Who ([`ReplayPerson::id`]).
+        id: u16,
+        /// Muted while watching.
+        muted: bool,
+        /// Their volume, 1 = 100%.
+        volume: f32,
+    },
+    /// Hear only this person; `None`: everybody again.
+    OnlyPerson(Option<u16>),
+    /// Hear voices nearby where the recorded player was (the Replay mod's option), or from the
+    /// camera.
+    VoicesFromPlayer(bool),
+    /// Show who is talking in the replay, or not (the Replay mod's option).
+    ShowTalking(bool),
 }
 
-/// The Sound menu's rows: label, and the tip of a channel the replay lacks.
-const SOUND_CHANNELS: [(&str, &str); 3] = [
-    ("Game sound", ""),
-    ("Microphone", "This replay has no microphone track"),
-    ("Desktop audio", "This replay has no desktop audio"),
-];
+/// The channels of the Sound menu ([`ViewerEvent::Sound`]).
+const SOUND_CHANNELS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Target {
@@ -139,6 +155,8 @@ enum Target {
     SoundMute(usize),
     SoundDown(usize),
     SoundUp(usize),
+    /// The Sound menu's part about the voice chat.
+    Voice(sound::Voice),
     /// The question before leaving: its card (between the buttons), No and Yes.
     LeaveCard,
     LeaveNo,
@@ -177,6 +195,8 @@ pub struct ReplayViewerOverlay {
     tips: TipClock,
     cursor: (f32, f32),
     pressed: Option<Target>,
+    /// The mouse went down on the picture, beside every control.
+    pressed_picture: bool,
     drag: Option<Drag>,
     /// The latest scrub position, sent once per frame.
     pending_seek: Option<u64>,
@@ -197,6 +217,8 @@ pub struct ReplayViewerOverlay {
     free_since: Option<Instant>,
     /// This PC can encode H.265 (the export window offers it).
     h265_available: bool,
+    /// A ray-traced shader pack is on (the export window asks how clean its light shall be).
+    ray_traced: bool,
     /// Why exporting cannot work on this PC, for the export window
     /// ([`ExportDialog::set_unavailable`]).
     export_unavailable: Option<String>,
@@ -204,7 +226,12 @@ pub struct ReplayViewerOverlay {
     has_desktop: bool,
     /// The Sound menu is open; each channel's `(muted, volume)`.
     sound_menu: bool,
-    sound: [(bool, f32); 3],
+    sound: [(bool, f32); SOUND_CHANNELS],
+    /// Who speaks in the replay's voice chat; the first of them in the menu, and how many it
+    /// shows.
+    voices: ReplayVoiceChat,
+    people_from: usize,
+    people_shown: usize,
     /// Since when the question before leaving is up (Exit, Esc).
     leave: Option<Instant>,
     events: Vec<ViewerEvent>,
@@ -235,6 +262,7 @@ impl ReplayViewerOverlay {
             tips: TipClock::default(),
             cursor: (-1.0, -1.0),
             pressed: None,
+            pressed_picture: false,
             drag: None,
             pending_seek: None,
             speed_menu: false,
@@ -247,10 +275,14 @@ impl ReplayViewerOverlay {
             exit_after_export: false,
             free_since: None,
             h265_available: true,
+            ray_traced: false,
             export_unavailable: None,
             has_desktop: false,
             sound_menu: false,
-            sound: [(false, 1.0); 3],
+            sound: [(false, 1.0); SOUND_CHANNELS],
+            voices: ReplayVoiceChat::default(),
+            people_from: 0,
+            people_shown: 0,
             leave: None,
             events: Vec::new(),
         }
@@ -259,6 +291,12 @@ impl ReplayViewerOverlay {
     /// Whether this PC can encode H.265 (when it cannot, the export window greys it out).
     pub fn set_h265_available(&mut self, available: bool) {
         self.h265_available = available;
+    }
+
+    /// Whether a ray-traced shader pack is on: every export window opened from now on asks how
+    /// clean its light shall be.
+    pub fn set_ray_traced(&mut self, on: bool) {
+        self.ray_traced = on;
     }
 
     /// Why exporting cannot work on this PC (on Linux: no ffmpeg), or `None`: every export window
@@ -272,9 +310,9 @@ impl ReplayViewerOverlay {
         self.has_desktop = has;
     }
 
-    /// The sound channels' `(muted, volume)` (game, microphone, desktop audio) for the
-    /// Sound menu; the client sets them when the replay opens.
-    pub fn set_sound_channels(&mut self, channels: [(bool, f32); 3]) {
+    /// The sound channels' `(muted, volume)` (game, microphone, desktop audio, voice
+    /// chat) for the Sound menu; the client sets them when the replay opens.
+    pub fn set_sound_channels(&mut self, channels: [(bool, f32); SOUND_CHANNELS]) {
         self.sound = channels;
     }
 
@@ -283,7 +321,8 @@ impl ReplayViewerOverlay {
         match index {
             0 => true,
             1 => self.info.has_mic,
-            _ => self.has_desktop,
+            2 => self.has_desktop,
+            _ => !self.voices.people.is_empty(),
         }
     }
 
@@ -295,8 +334,7 @@ impl ReplayViewerOverlay {
         let Some(slot) = self.sound.get_mut(index) else {
             return;
         };
-        // 5% steps from 0% to 200%, as the Replay mod's sliders.
-        let volume = ((volume * 20.0).round() / 20.0).clamp(0.0, 2.0);
+        let volume = sound::steps(volume);
         *slot = (muted, volume);
         self.events.push(ViewerEvent::Sound {
             channel: index,
@@ -393,6 +431,7 @@ impl ReplayViewerOverlay {
         self.speed_menu = false;
         self.sound_menu = false;
         self.pressed = None;
+        self.pressed_picture = false;
         self.tips.suppress();
     }
 
@@ -469,8 +508,10 @@ impl ReplayViewerOverlay {
             now,
         );
         dialog.set_h265_available(self.h265_available);
+        dialog.set_ray_traced(self.ray_traced);
         dialog.set_unavailable(self.export_unavailable.clone());
         dialog.set_has_desktop(self.has_desktop);
+        dialog.set_people(self.voices.heard());
         dialog.start_now(now);
         self.export = Some(dialog);
         self.exit_after_export = true;
@@ -537,6 +578,7 @@ impl ReplayViewerOverlay {
                         | Target::SoundMute(_)
                         | Target::SoundDown(_)
                         | Target::SoundUp(_)
+                        | Target::Voice(_)
                         | Target::LeaveCard
                         | Target::LeaveNo
                         | Target::LeaveYes
@@ -612,6 +654,7 @@ impl ReplayViewerOverlay {
                         | Target::SoundMute(_)
                         | Target::SoundDown(_)
                         | Target::SoundUp(_)
+                        | Target::Voice(_)
                 )
             )
         {
@@ -621,6 +664,7 @@ impl ReplayViewerOverlay {
             return true;
         }
         self.pressed = target;
+        self.pressed_picture = target.is_none();
         match target {
             Some(Target::Track) => {
                 let resume = self.status.playing;
@@ -662,6 +706,7 @@ impl ReplayViewerOverlay {
         if button != 0 {
             return;
         }
+        let on_picture = std::mem::take(&mut self.pressed_picture);
         if std::mem::take(&mut self.swallow_release) {
             return;
         }
@@ -679,8 +724,10 @@ impl ReplayViewerOverlay {
         }
         let Some(pressed) = self.pressed.take() else {
             // A click on the world itself: play or pause, as a video player does, whether the
-            // controls show or not (unless the release lands on a showing control).
-            if self.shown <= 0.5 || self.hits.at(x, y).is_none() {
+            // controls show or not (unless the release lands on a showing control). Only a whole
+            // click: the button of a screen over the viewer closes it as the mouse goes down, and
+            // the release comes here.
+            if on_picture && (self.shown <= 0.5 || self.hits.at(x, y).is_none()) {
                 self.toggle_play();
             }
             return;
@@ -707,6 +754,10 @@ impl ReplayViewerOverlay {
             }
             Some(Target::Speed | Target::SpeedOption(_)) => {
                 self.change_speed(if delta > 0.0 { 1 } else { -1 }, now);
+                true
+            }
+            Some(Target::SoundMenu | Target::Voice(_)) => {
+                self.scroll_people(delta);
                 true
             }
             Some(_) => true,
@@ -974,8 +1025,10 @@ impl ReplayViewerOverlay {
             now,
         );
         dialog.set_h265_available(self.h265_available);
+        dialog.set_ray_traced(self.ray_traced);
         dialog.set_unavailable(self.export_unavailable.clone());
         dialog.set_has_desktop(self.has_desktop);
+        dialog.set_people(self.voices.heard());
         self.export = Some(dialog);
     }
 
@@ -996,6 +1049,7 @@ impl ReplayViewerOverlay {
                 self.sound_menu = !self.sound_menu;
                 self.speed_menu = false;
             }
+            Target::Voice(voice) => self.voice_clicked(voice),
             Target::SoundMute(i) => {
                 if let Some(&(muted, volume)) = self.sound.get(i) {
                     self.set_channel(i, !muted, volume);
@@ -2000,79 +2054,7 @@ impl ReplayViewerOverlay {
 
         // ---- The Sound menu, above the Sound button ----
         if self.sound_menu {
-            let row_h = 40.0 * s;
-            let w = 330.0 * s;
-            let h = row_h * SOUND_CHANNELS.len() as f32 + 12.0 * s;
-            let menu = Rect::new((sound_r.right() - w).max(bar.x), bar.y - h - 10.0 * s, w, h);
-            glass.rects.push(GlassRect {
-                rect: [menu.x, menu.y, menu.w, menu.h],
-                radius: 14.0 * s,
-                alpha,
-            });
-            style::panel(painter, menu, 14.0 * s, 0.0, s);
-            self.hits.push(menu, Target::SoundMenu, None);
-            for (i, &(label, missing)) in SOUND_CHANNELS.iter().enumerate() {
-                let present = self.has_channel(i);
-                let (muted, volume) = self.sound[i];
-                let cy = menu.y + 6.0 * s + row_h * (i as f32 + 0.5);
-                // The switch: on = heard.
-                let sw = Rect::new(menu.x + 16.0 * s, cy - 10.0 * s, 38.0 * s, 20.0 * s);
-                let row = Rect::new(menu.x + 8.0 * s, cy - 16.0 * s, 190.0 * s, 32.0 * s);
-                let hover = present && row.contains(self.cursor.0, self.cursor.1);
-                let on = if present && !muted { 1.0 } else { 0.0 };
-                style::switch(painter, sw, on, hover, !present);
-                fonts.shadowed_mid(
-                    painter,
-                    label,
-                    sw.right() + 10.0 * s,
-                    cy,
-                    styles::body(s),
-                    white(if present { 0.92 } else { 0.4 }),
-                    s,
-                );
-                let tip = if present {
-                    Tip::new(if muted { "Unmute" } else { "Mute" }, None)
-                } else {
-                    Tip::new(missing, None)
-                };
-                self.hits.push(row, Target::SoundMute(i), Some(tip));
-                // - 100% +
-                let side = 26.0 * s;
-                let plus = Rect::new(menu.right() - 14.0 * s - side, cy - side * 0.5, side, side);
-                let minus = Rect::new(plus.x - 58.0 * s - side, plus.y, side, side);
-                for (rect, text, target) in [
-                    (minus, "-", Target::SoundDown(i)),
-                    (plus, "+", Target::SoundUp(i)),
-                ] {
-                    let hover = present && rect.contains(self.cursor.0, self.cursor.1);
-                    let fill = if hover { 0.18 } else { 0.08 };
-                    painter.round_rect(rect, 8.0 * s, Fill::Solid(white(fill)));
-                    let tw = fonts.width(text, styles::button(s));
-                    fonts.shadowed_mid(
-                        painter,
-                        text,
-                        rect.x + (rect.w - tw) * 0.5,
-                        cy,
-                        styles::button(s),
-                        white(if present { 0.95 } else { 0.4 }),
-                        s,
-                    );
-                    if present {
-                        self.hits.push(rect, target, None);
-                    }
-                }
-                let percent = format!("{}%", (volume * 100.0).round() as i32);
-                let tw = fonts.width(&percent, styles::button(s));
-                fonts.shadowed_mid(
-                    painter,
-                    &percent,
-                    minus.right() + (plus.x - minus.right() - tw) * 0.5,
-                    cy,
-                    styles::button(s),
-                    white(if present && !muted { 0.95 } else { 0.45 }),
-                    s,
-                );
-            }
+            self.draw_sound_menu(painter, fonts, glass, (bar, sound_r), s, alpha);
         }
     }
 

@@ -23,8 +23,8 @@ use super::state::{NavRow, Pane, Target, View};
 use super::text::{TextStyle, Weight};
 use super::widgets::{
     argb_to_hsva, badge_arrow_zones, draw_badge, draw_checker, draw_focus_ring, draw_icon,
-    draw_pin, draw_slider_track, draw_switch, draw_wrapped, hsva_to_argb, ms_since, shadowed,
-    still_armed,
+    draw_pin, draw_slider_track, draw_switch, draw_wrapped, fit_ellipsis, hsva_to_argb, ms_since,
+    shadowed, still_armed,
 };
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 
@@ -36,6 +36,9 @@ pub(super) const DYN_H: f32 = 30.0;
 pub(super) const HEADING_H: f32 = 30.0;
 /// The column left of each setting that holds its changed dot and reset arrow.
 pub(super) const GUTTER: f32 = 14.0;
+/// The part of a line that a device's name may take, and the room for the arrow after it.
+const DEVICE_PART: f32 = 0.68;
+const DEVICE_ARROW_W: f32 = 14.0;
 /// How long the settings a search result opened glow.
 pub(super) const FLASH_MS: f32 = 1600.0;
 
@@ -63,7 +66,7 @@ pub(super) const PROFILE_HEAD_H: f32 = 26.0;
 
 /// Why a setting shows dimmed: the rule that dims it (the hover text is
 /// [`OptionRule::reason`]), `None` when it shows normally.
-type Why = Option<&'static OptionRule>;
+pub(super) type Why = Option<&'static OptionRule>;
 
 /// The key of a block's open or closed state: (mod, block index).
 fn group_key(m: usize, block: usize) -> (usize, u8) {
@@ -106,6 +109,7 @@ pub(super) fn nav_option(target: Target) -> Option<(usize, usize)> {
         | Target::Text(m, o)
         | Target::Button(m, o)
         | Target::Swatch(m, o)
+        | Target::Device(m, o)
         | Target::Label(m, o) => Some((m, o)),
         _ => None,
     }
@@ -154,6 +158,10 @@ impl ModMenuScreen {
             let drawn = match self.view {
                 Some(View::Keybinds) => self.draw_keybinds_details(painter, env, rect, s),
                 Some(View::Profiles) => self.draw_profiles_details(painter, env, rect, s),
+                Some(View::Voice(page)) => {
+                    self.draw_voice_details(painter, env, rect, s, page);
+                    true
+                }
                 _ => false,
             };
             if drawn {
@@ -545,7 +553,7 @@ impl ModMenuScreen {
     /// How setting `o` of mod `m` shows right now (the `menu_rules::option_state`):
     /// `None` hidden, `Some(None)` normally, `Some(Some(rule))` dimmed. A setting found by search
     /// (now, or the result that opened it) is never hidden: it shows dimmed instead.
-    fn option_shown(&self, settings: &ModSettings, m: usize, o: usize) -> Option<Why> {
+    pub(super) fn option_shown(&self, settings: &ModSettings, m: usize, o: usize) -> Option<Why> {
         let mut state = menu_rules::option_state(settings, m, o);
         if self.flash_options.contains(&o) || self.found.option_hit(m, o) {
             state = state.for_search_hit();
@@ -710,7 +718,7 @@ impl ModMenuScreen {
     /// One setting: its label (with the changed dot in the gutter) and its widget at the right,
     /// or a slider's full-width track under it; the colour editor opens below a colour.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn draw_option_row(
+    pub(super) fn draw_option_row(
         &mut self,
         painter: &mut Painter<'_>,
         env: &mut MenuEnv<'_>,
@@ -736,15 +744,17 @@ impl ModMenuScreen {
             .value_at(m, o)
             .cloned()
             .unwrap_or(OptionValue::Action);
-        let changed = option.kind.is_persisted() && value != option.default;
+        // A device belongs to this computer: another one is no changed setting.
+        let changed = option.kind.is_persisted()
+            && !matches!(option.kind, OptionKind::Device { .. })
+            && value != option.default;
         let hover = self.drag.is_none()
             && area
                 .hit(painter, full)
                 .is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
-        let details = Pane::Details.index();
-        let index = self.nav[details].len();
-        let focused =
-            self.keyboard && self.pane == Pane::Details && self.cursors[details] == Some(index);
+        let pane = area.pane.index();
+        let index = self.nav[pane].len();
+        let focused = self.keyboard && self.pane == area.pane && self.cursors[pane] == Some(index);
         self.draw_flash(painter, env, o, full);
         if focused {
             draw_focus_ring(painter, full, 8.0 * s, s);
@@ -788,6 +798,7 @@ impl ModMenuScreen {
             OptionKind::Text { .. } => Target::Text(m, o),
             OptionKind::Button { .. } => Target::Button(m, o),
             OptionKind::Color { .. } => Target::Swatch(m, o),
+            OptionKind::Device { .. } => Target::Device(m, o),
             _ => Target::Label(m, o),
         };
         match option.kind {
@@ -898,6 +909,28 @@ impl ModMenuScreen {
                     }
                 }
             }
+            OptionKind::Device { .. } => {
+                let style = TextStyle::new(11.0 * s);
+                let room = inner_w * DEVICE_PART - (16.0 + DEVICE_ARROW_W) * s;
+                let name = option.kind.format_value(&value);
+                let name = fit_ellipsis(env, &name, room, style);
+                let right = line.right() - DEVICE_ARROW_W * s;
+                draw_badge(painter, env, &name, right, y, OPT_H * s, s, hover, false);
+                // An arrow down, and up while the list is open.
+                let (cx, cy) = (line.right() - 5.0 * s, y + OPT_H * s * 0.5);
+                let tip = if self.device_list == Some((m, o)) {
+                    -1.8 * s
+                } else {
+                    1.8 * s
+                };
+                let color = white(if hover { 0.9 } else { 0.6 });
+                for side in [-3.5 * s, 3.5 * s] {
+                    painter.line(cx + side, cy - tip, cx, cy + tip, 1.3 * s, color);
+                }
+                if let Some(hit) = area.hit(painter, line) {
+                    self.hits.push((hit, Target::Device(m, o)));
+                }
+            }
             OptionKind::Color { alpha } => {
                 let argb = match value {
                     OptionValue::Color(c) => c,
@@ -994,13 +1027,16 @@ impl ModMenuScreen {
         }
         painter.alpha = saved_alpha;
         let span = area.span(y, y + full_h);
-        self.nav[details].push(NavRow {
+        self.nav[pane].push(NavRow {
             enter: primary,
             space: matches!(option.kind, OptionKind::Toggle).then_some(primary),
             span,
         });
         if self.reveal_option == Some(o) || (focused && self.reveal_nav == Some(Pane::Details)) {
             *reveal = Some(span);
+        }
+        if self.device_list == Some((m, o)) {
+            return self.draw_device_list(painter, env, *area, option, y + full_h);
         }
         y + full_h
     }
@@ -1968,6 +2004,10 @@ pub(super) fn option_widget_width(
             _ => 0.0,
         },
         OptionKind::Text { .. } => (inner_w * 0.55).max(80.0 * s),
+        OptionKind::Device { .. } => {
+            let whole = badge(&option.kind.format_value(value), false) + DEVICE_ARROW_W * s;
+            whole.min(inner_w * DEVICE_PART)
+        }
         OptionKind::Color { alpha } => {
             let hex = if alpha { "#FFFFFFFF" } else { "#FFFFFF" };
             env.text.measure(hex, TextStyle::new(10.5 * s), env.mc_font) + 38.0 * s

@@ -223,6 +223,19 @@ impl Environment {
     /// than rounding.
     #[must_use]
     pub fn skylight_subtracted(&self, partial_ticks: f32) -> u8 {
+        self.skylight_taken(partial_ticks) as u8
+    }
+
+    /// The light brightness (`World.getLightBrightness`) out in the open, 0..1, without the steps
+    /// of [`Environment::skylight_subtracted`]'s whole levels (never above theirs).
+    #[must_use]
+    pub fn open_sky_brightness(&self, partial_ticks: f32) -> f32 {
+        let missing = self.skylight_taken(partial_ticks) / 15.0;
+        (1.0 - missing) / (missing * 3.0 + 1.0)
+    }
+
+    /// [`Environment::skylight_subtracted`] before it is cut to a whole number.
+    fn skylight_taken(&self, partial_ticks: f32) -> f32 {
         let f = self.celestial_angle(partial_ticks);
         let mut f1 = 1.0 - (cos(f * std::f32::consts::PI * 2.0) * 2.0 + 0.5);
         f1 = clamp_f32(f1, 0.0, 1.0);
@@ -232,7 +245,7 @@ impl Environment {
         f1 = (f64::from(f1) * (1.0 - f64::from(self.weather.rain_strength * 5.0) / 16.0)) as f32;
         f1 = (f64::from(f1) * (1.0 - f64::from(self.weather.thunder_strength * 5.0) / 16.0)) as f32;
         f1 = 1.0 - f1;
-        (f1 * 11.0) as u8
+        f1 * 11.0
     }
 
     /// `0..8`. java: `WorldProvider.getMoonPhase` — `(int)(worldTime / 24000L % 8L + 8L) % 8`,

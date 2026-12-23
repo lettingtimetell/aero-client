@@ -5,14 +5,16 @@
 //!   read the client's `options.txt` settings ([`super::MenuGame::options`]); without them (tests,
 //!   harnesses) none shows. A switch the window system makes pointless (Raw Mouse Input and
 //!   Borderless Fullscreen on Wayland) gets its note the same way
-//!   ([`super::MenuGame::window_system`]).
+//!   ([`super::MenuGame::window_system`]), and so does the Ray Traced shader pack on a device
+//!   that can't ray trace ([`super::MenuGame::ray_tracing`]), or while Fullbright is on beside it.
 //! * **The shared HUD style's STYLE block** (decision D5, `mc_mods::hud_style`): a readout's STYLE
 //!   heading gets a "HUD style / Custom" choice. On the HUD style its rows edit the shared style
 //!   (every readout on it changes together) and fold away behind a summary line, so up to 39
 //!   repeated settings disappear from view; on Custom they are its own, as before.
 
 use mc_mods::{hud_style, presets, ModSettings, OptionValue};
-use mc_render::{GameSettings, WindowSystem};
+use mc_render::context::BackendOverride;
+use mc_render::{GameSettings, RayTracing, WindowSystem};
 
 use super::keybinds::draw_warn_mark;
 use super::layout::Area;
@@ -71,10 +73,14 @@ pub(super) fn live_warning(id: &str, options: &GameSettings) -> Option<String> {
             "Does nothing while MSAA is on (yours: {msaa}x, msaaSamples in options.txt). Set \
              msaaSamples to 1 and restart to use it."
         )),
-        "shaders_classic" | "shaders_dreamy" | "shaders_underwater" if msaa > 1 => Some(format!(
-            "Stays off while MSAA is on (yours: {msaa}x, msaaSamples in options.txt). Set \
-             msaaSamples to 1 and restart to use it."
-        )),
+        "shaders_classic" | "shaders_dreamy" | "shaders_underwater" | "shaders_raytraced"
+            if msaa > 1 =>
+        {
+            Some(format!(
+                "Stays off while MSAA is on (yours: {msaa}x, msaaSamples in options.txt). Set \
+                 msaaSamples to 1 and restart to use it."
+            ))
+        }
         "volumetric_clouds" if options.clouds == 0 => {
             Some("Hidden right now: Clouds is Off in Video Settings.".to_owned())
         }
@@ -99,6 +105,85 @@ pub(super) fn window_system_warning(
         ("borderless_fullscreen", WindowSystem::Wayland) => Some(
             "Wayland has no exclusive fullscreen: fullscreen is always a borderless window here, \
              whatever this switch says.",
+        ),
+        _ => None,
+    }
+}
+
+/// Why the Ray Traced shader pack does not ray trace on this device, and what to do about it;
+/// `None` when it does, and for every other mod. `on`: the pack is switched on. What a restart
+/// would do is said only then: a restart with the pack off changes nothing. That the game switched
+/// the pack off is said only while it is off.
+#[must_use]
+pub(super) fn ray_tracing_warning(
+    id: &str,
+    state: Option<RayTracing>,
+    options: Option<&GameSettings>,
+    on: bool,
+) -> Option<&'static str> {
+    const RESTART: &str = "Restart the game to turn on ray tracing.";
+    if id != "shaders_raytraced" {
+        return None;
+    }
+    match state? {
+        RayTracing::On => None,
+        RayTracing::AfterRestart => on.then_some(RESTART),
+        RayTracing::NeedsVulkan => {
+            let chosen = options.is_some_and(|o| o.graphics_api == BackendOverride::Vulkan);
+            if chosen {
+                on.then_some(RESTART)
+            } else {
+                Some(
+                    "Your graphics card can ray trace, but not with DirectX 12. Set Graphics API to \
+                     Vulkan in Video Settings, then restart.",
+                )
+            }
+        }
+        RayTracing::Unsupported => Some(
+            "Your graphics card or its driver can't ray trace. This pack only adds its bloom and \
+             colors here.",
+        ),
+        RayTracing::Refused => Some(
+            "Your graphics driver could not start ray tracing. This pack only adds its bloom and \
+             colors here. A driver update may help.",
+        ),
+        RayTracing::DeviceLost => (!on).then_some(
+            "Your graphics card stopped responding with these shaders, so they were turned off. \
+             Turn them on to try again.",
+        ),
+        RayTracing::EndedWhileBuilding => (!on).then_some(
+            "The game ended while your graphics driver was getting these shaders ready, so they \
+             were turned off. Turn them on to try again.",
+        ),
+        RayTracing::TurnedOff => Some(
+            "Ray tracing is switched off: the game was started with MC_RAY_TRACING set to off.",
+        ),
+    }
+}
+
+/// Fullbright and the Ray Traced pack together: the pack lights the world itself, so Fullbright
+/// only reaches what the game draws over that world (players, mobs, chests, the hand). Said on
+/// both pages while both are on and the device ray traces.
+#[must_use]
+pub(super) fn fullbright_warning(
+    id: &str,
+    state: Option<RayTracing>,
+    settings: &ModSettings,
+) -> Option<&'static str> {
+    const PACK: &str = "shaders_raytraced";
+    const FULLBRIGHT: &str = "fullbright";
+    let both = matches!(state, Some(RayTracing::On))
+        && settings.enabled(PACK)
+        && settings.enabled(FULLBRIGHT);
+    match id {
+        PACK if both => Some(
+            "Fullbright is on: players, mobs, chests and your hand stay bright at night while the \
+             world around them gets dark. Turn it off to see them in the same light.",
+        ),
+        FULLBRIGHT if both => Some(
+            "The Ray Traced shaders light the world themselves, so Fullbright only brightens \
+             players, mobs, chests and your hand now. For brighter nights raise Night brightness \
+             on their page.",
         ),
         _ => None,
     }
@@ -140,6 +225,15 @@ impl ModMenuScreen {
             .and_then(|options| live_warning(descriptor.id, options))
             .or_else(|| {
                 window_system_warning(descriptor.id, env.game.window_system).map(str::to_owned)
+            })
+            .or_else(|| {
+                let on = env.settings.enabled(descriptor.id);
+                let state = env.game.ray_tracing;
+                ray_tracing_warning(descriptor.id, state, env.game.options, on).map(str::to_owned)
+            })
+            .or_else(|| {
+                let state = env.game.ray_tracing;
+                fullbright_warning(descriptor.id, state, env.settings).map(str::to_owned)
             });
         let Some(text) = text else {
             return y;
@@ -468,6 +562,90 @@ mod tests {
         options.clouds = 0;
         assert!(live_warning("volumetric_clouds", &options).is_some());
         assert_eq!(live_warning("fps", &options), None);
+    }
+
+    /// The Ray Traced pack's note says what helps on this device: a restart, Vulkan, or nothing.
+    /// Nothing shows for a device that ray traces, for other mods, or without the facts.
+    #[test]
+    fn the_ray_traced_packs_note_says_what_helps() {
+        const ID: &str = "shaders_raytraced";
+        let auto = GameSettings::default();
+        let vulkan = GameSettings {
+            graphics_api: BackendOverride::Vulkan,
+            ..GameSettings::default()
+        };
+        let note = |state, options, on| ray_tracing_warning(ID, Some(state), Some(options), on);
+        for on in [false, true] {
+            assert_eq!(ray_tracing_warning(ID, None, Some(&auto), on), None);
+            assert_eq!(note(RayTracing::On, &auto, on), None);
+            for state in [
+                RayTracing::AfterRestart,
+                RayTracing::NeedsVulkan,
+                RayTracing::Unsupported,
+            ] {
+                let other = ray_tracing_warning("shaders_classic", Some(state), Some(&auto), on);
+                assert_eq!(other, None);
+            }
+            let vulkan_note = note(RayTracing::NeedsVulkan, &auto, on).unwrap();
+            assert!(vulkan_note.contains("Set Graphics API to Vulkan in Video Settings"));
+            assert!(vulkan_note.contains("restart"));
+            let card = note(RayTracing::Unsupported, &auto, on).unwrap();
+            assert!(card.contains("can't ray trace") && !card.contains("Vulkan"));
+            assert!(note(RayTracing::Refused, &auto, on)
+                .unwrap()
+                .contains("driver"));
+            let off = note(RayTracing::TurnedOff, &auto, on).unwrap();
+            assert!(off.contains("MC_RAY_TRACING"));
+        }
+        // A restart only helps with the pack on; Vulkan already picked takes one too.
+        let restart = note(RayTracing::AfterRestart, &auto, true).unwrap();
+        assert!(restart.contains("Restart"));
+        assert_eq!(note(RayTracing::NeedsVulkan, &vulkan, true), Some(restart));
+        assert_eq!(note(RayTracing::AfterRestart, &auto, false), None);
+        assert_eq!(note(RayTracing::NeedsVulkan, &vulkan, false), None);
+        // After a lost device the pack is off, and switching it on is the way to try again.
+        let lost = note(RayTracing::DeviceLost, &auto, false).unwrap();
+        assert!(lost.contains("stopped responding") && lost.contains("turned off"));
+        assert!(lost.contains("Turn them on to try again"));
+        assert_eq!(note(RayTracing::DeviceLost, &auto, true), None);
+        // So it is after a game that ended while the driver was busy with the pack's shaders.
+        let ended = note(RayTracing::EndedWhileBuilding, &auto, false).unwrap();
+        assert!(ended.contains("driver was getting these shaders ready"));
+        assert!(ended.contains("turned off") && ended.contains("Turn them on to try again"));
+        assert_eq!(note(RayTracing::EndedWhileBuilding, &auto, true), None);
+        let other = Some(RayTracing::DeviceLost);
+        assert_eq!(
+            ray_tracing_warning("shaders_classic", other, Some(&auto), false),
+            None
+        );
+    }
+
+    /// Fullbright's page and the Ray Traced pack's say what the two do together, only while both
+    /// are on and the device ray traces.
+    #[test]
+    fn fullbright_beside_the_ray_traced_pack_is_explained_on_both_pages() {
+        let ids = ["shaders_raytraced", "fullbright"];
+        let mut settings = ModSettings::new();
+        for (pack, fullbright) in [(false, false), (true, false), (false, true), (true, true)] {
+            settings.set_enabled(ids[0], pack);
+            settings.set_enabled(ids[1], fullbright);
+            for id in ids {
+                let on = fullbright_warning(id, Some(RayTracing::On), &settings);
+                assert_eq!(on.is_some(), pack && fullbright, "{id} {pack} {fullbright}");
+                for state in [None, Some(RayTracing::AfterRestart)] {
+                    assert_eq!(fullbright_warning(id, state, &settings), None);
+                }
+            }
+            let other = fullbright_warning("shaders_classic", Some(RayTracing::On), &settings);
+            assert_eq!(other, None);
+        }
+        let on_the_pack = fullbright_warning(ids[0], Some(RayTracing::On), &settings).unwrap();
+        assert!(on_the_pack.starts_with("Fullbright is on"));
+        let on_fullbright = fullbright_warning(ids[1], Some(RayTracing::On), &settings).unwrap();
+        // The option it names has to be there under that name.
+        assert!(on_fullbright.contains("Night brightness"));
+        let pack = settings.catalog().iter().find(|d| d.id == ids[0]).unwrap();
+        assert!(pack.options.iter().any(|o| o.label == "Night brightness"));
     }
 
     /// On Wayland no program moves the pointer and there is no exclusive fullscreen, so Raw

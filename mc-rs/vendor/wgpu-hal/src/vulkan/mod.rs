@@ -529,6 +529,11 @@ struct DeviceShared {
     /// As above, for texture views.
     texture_view_identity_factory: ResourceIdentityFactory<vk::ImageView>,
 
+    // Aero Client patch (memory of idle encoders; see AERO-PATCH.md beside Cargo.toml).
+    /// The pools of encoders between two recordings that still hold the memory of their last ones,
+    /// the longest waiting first.
+    idle_pools: Mutex<Vec<vk::CommandPool>>,
+
     empty_descriptor_set_layout: vk::DescriptorSetLayout,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
@@ -1086,10 +1091,19 @@ pub struct CommandEncoder {
     counters: Arc<wgt::HalCounters>,
 
     current_pipeline_is_multiview: bool,
+
+    // Aero Client patch (memory of idle encoders; see AERO-PATCH.md beside Cargo.toml).
+    /// Acceleration structures built since the last reset.
+    acceleration_structure_builds: usize,
+    /// Whether `raw` was put into [`DeviceShared::idle_pools`]. (Another encoder's reset may have
+    /// taken it out again.)
+    idle: bool,
 }
 
 impl Drop for CommandEncoder {
     fn drop(&mut self) {
+        self.leave_idle_pools(); // Aero Client patch (memory of idle encoders)
+
         // SAFETY:
         //
         // VUID-vkDestroyCommandPool-commandPool-00041: wgpu_hal requires that a
@@ -1125,6 +1139,15 @@ impl CommandEncoder {
     /// - The command buffer handle must not be manually destroyed
     pub unsafe fn raw_handle(&self) -> vk::CommandBuffer {
         self.active
+    }
+
+    /// Aero Client patch (memory of idle encoders): takes the pool out of the idle ones, so that no
+    /// other encoder's reset touches it from here on.
+    fn leave_idle_pools(&mut self) {
+        if mem::take(&mut self.idle) {
+            let raw = self.raw;
+            self.device.idle_pools.lock().retain(|&pool| pool != raw);
+        }
     }
 }
 

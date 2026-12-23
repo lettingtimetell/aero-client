@@ -35,6 +35,7 @@ impl ModMenuScreen {
         self.return_to_hud = false;
         self.mode_since = now;
         self.color_editor = None;
+        self.device_list = None;
         self.capture = None;
         self.text_focus = None;
         self.name_focus = None;

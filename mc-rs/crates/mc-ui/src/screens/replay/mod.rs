@@ -49,7 +49,7 @@ use crate::screens::modmenu::text::MenuText;
 
 pub use browser::{BrowserEvent, ReplayBrowserScreen};
 pub use export::{ExportDialog, ExportEvent, ExportProgress, ExportRequest, ExportSettings};
-pub use viewer::{ReplayViewerOverlay, ViewerEvent};
+pub use viewer::{ReplayPerson, ReplayViewerOverlay, ReplayVoiceChat, ViewerEvent};
 
 /// LWJGL key codes the replay screens use (beyond `widget::keys`).
 pub mod key {

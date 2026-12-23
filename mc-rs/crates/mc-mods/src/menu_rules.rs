@@ -489,6 +489,70 @@ pub static RULES: &[OptionRule] = &[
         Cond::On("shiny_potions"),
         "Needs Shiny potions on",
     ),
+    // Ray Traced: occlusion belongs to ray-traced lighting, bounces to path-traced lighting.
+    hide(
+        "shaders_raytraced",
+        "ambient_occlusion",
+        Cond::ChoiceIn("lighting", RT_RAY_TRACED),
+    ),
+    hide(
+        "shaders_raytraced",
+        "ao_radius",
+        Cond::ChoiceIn("lighting", RT_RAY_TRACED),
+    ),
+    hide(
+        "shaders_raytraced",
+        "bounces",
+        Cond::ChoiceIn("lighting", RT_PATH_TRACED),
+    ),
+    dim(
+        "shaders_raytraced",
+        "gi_strength",
+        Cond::ChoiceIn("lighting", RT_PATH_TRACED),
+        "Needs Path traced lighting",
+    ),
+    dim(
+        "shaders_raytraced",
+        "light_strength",
+        Cond::On("block_lights"),
+        NEEDS_BLOCK_LIGHTS,
+    ),
+    dim(
+        "shaders_raytraced",
+        "light_range",
+        Cond::On("block_lights"),
+        NEEDS_BLOCK_LIGHTS,
+    ),
+    dim(
+        "shaders_raytraced",
+        "light_saturation",
+        Cond::On("block_lights"),
+        NEEDS_BLOCK_LIGHTS,
+    ),
+    dim(
+        "shaders_raytraced",
+        "light_samples",
+        Cond::On("block_lights"),
+        NEEDS_BLOCK_LIGHTS,
+    ),
+    dim(
+        "shaders_raytraced",
+        "sun_softness",
+        Cond::On("sun_shadows"),
+        NEEDS_SUN_SHADOWS,
+    ),
+    dim(
+        "shaders_raytraced",
+        "ao_radius",
+        Cond::On("ambient_occlusion"),
+        "Needs Ambient occlusion on",
+    ),
+    dim(
+        "shaders_raytraced",
+        "bloom_strength",
+        Cond::On("bloom"),
+        "Needs Bloom on",
+    ),
     // Replay: the microphone's volume does nothing while the microphone is not recorded.
     dim(
         "replay",
@@ -671,6 +735,54 @@ pub static RULES: &[OptionRule] = &[
         Cond::On("background"),
         NEEDS_BACKGROUND,
     ),
+    // Voice Chat: the level and the time belong to voice activation, the strength to the echo,
+    // and who only listens talks to nobody, with no key.
+    hide(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::THRESHOLD,
+        Cond::ChoiceIn(crate::mods::aero_voice::ACTIVATION, VOICE_ACTIVATION),
+    ),
+    hide(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::HOLD,
+        Cond::ChoiceIn(crate::mods::aero_voice::ACTIVATION, VOICE_ACTIVATION),
+    ),
+    dim(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::TALK_TO,
+        Cond::ChoiceIn(crate::mods::aero_voice::ACTIVATION, VOICE_TALKING),
+        VOICE_ONLY_LISTENS,
+    ),
+    dim(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::KEY_TALK,
+        Cond::ChoiceIn(crate::mods::aero_voice::ACTIVATION, VOICE_TALKING),
+        VOICE_ONLY_LISTENS,
+    ),
+    dim(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::KEY_GROUP,
+        Cond::ChoiceIn(crate::mods::aero_voice::ACTIVATION, VOICE_TALKING),
+        VOICE_ONLY_LISTENS,
+    ),
+    dim(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::KEY_WHISPER,
+        Cond::ChoiceIn(crate::mods::aero_voice::ACTIVATION, VOICE_TALKING),
+        VOICE_ONLY_LISTENS,
+    ),
+    dim(
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::ECHO_STRENGTH,
+        Cond::ChoiceIn(crate::mods::aero_voice::ECHO, VOICE_ECHO),
+        "Needs Echo",
+    ),
+    dim(
+        crate::mods::aero_voice::ID,
+        "background_color",
+        Cond::On("background"),
+        NEEDS_HUD_BACKGROUND,
+    ),
     // Particles: the list and particle physics work with the mod off; its switch
     // turns on the PvP extras, so these three wait for it.
     dim("particles", "always_crit", Cond::ModOn, NEEDS_MOD_ON),
@@ -682,6 +794,19 @@ pub static RULES: &[OptionRule] = &[
 const BUILD_HEIGHT: &str = crate::mods::build_height::ID;
 const BEDWARS_RESOURCES: &str = crate::mods::bedwars_resources::ID;
 const NEEDS_BLOCKS_LEFT: &str = "Needs Blocks left on";
+
+/// Voice Chat's choices, short for the rows above.
+const VOICE_ACTIVATION: &[usize] = &[crate::mods::aero_voice::VOICE_ACTIVATION];
+const VOICE_TALKING: &[usize] = &[
+    crate::mods::aero_voice::PUSH_TO_TALK,
+    crate::mods::aero_voice::VOICE_ACTIVATION,
+    crate::mods::aero_voice::TOGGLE_KEY,
+];
+const VOICE_ONLY_LISTENS: &str = "\"Talk with\" is set to Muted";
+const VOICE_ECHO: &[usize] = &[
+    crate::mods::aero_voice::ECHO_VOICES,
+    crate::mods::aero_voice::ECHO_ALL,
+];
 
 /// The crosshair styles, short for the rows above.
 const CROSSHAIR_CROSS: usize = crate::mods::crosshair::STYLE_CROSS;
@@ -971,6 +1096,50 @@ pub static GROUPS: &[OptionGroup] = &[
         options: &["quality"],
         collapsed: true,
     },
+    // Ray Traced Shaders: the preset first, then the look.
+    group(
+        "shaders_raytraced",
+        "Quality",
+        &[
+            "preset",
+            "lighting",
+            "half_resolution",
+            "paths",
+            "light_samples",
+            "ambient_occlusion",
+            "ao_radius",
+            "bounces",
+            "denoise",
+        ],
+    ),
+    group(
+        "shaders_raytraced",
+        "Night",
+        &["night_brightness", "moonlight", "exposure"],
+    ),
+    group("shaders_raytraced", "Block lights", RT_BLOCK_LIGHTS),
+    group(
+        "shaders_raytraced",
+        "Sun and sky",
+        &[
+            "sunlight",
+            "sun_shadows",
+            "sun_softness",
+            "sun_path_tilt",
+            "sky_light",
+            "light_rays",
+            "cloud_shadows",
+            "lightning",
+            "gi_strength",
+        ],
+    ),
+    group("shaders_raytraced", "Wet streets and reflections", RT_WET),
+    group(
+        "shaders_raytraced",
+        "Water",
+        &["water_clarity", "water_waves", "caustics"],
+    ),
+    group("shaders_raytraced", "Glow", &["bloom", "bloom_strength"]),
     // Replay: "Replay viewer" stays on top (ungrouped); the four keys go under KEYS.
     group(
         "replay",
@@ -997,6 +1166,7 @@ pub static GROUPS: &[OptionGroup] = &[
             "export_quality",
             "export_codec",
             "export_motion_blur",
+            "export_ray_tracing",
             "export_audio",
             "export_mic",
         ],
@@ -1040,7 +1210,21 @@ pub static GROUPS: &[OptionGroup] = &[
             "desktop_volume",
             "game_volume",
             "export_desktop",
+            "export_voices",
             "export_tracks",
+            "export_files",
+            "export_voice_sound",
+        ],
+    ),
+    // Replay: the voice chat, what a recording keeps of it and how a replay plays it.
+    group(
+        "replay",
+        "Voice chat",
+        &[
+            "voice_chat",
+            "voice_chat_volume",
+            "voice_chat_from",
+            "voice_chat_talking",
         ],
     ),
     // Particles: what its switch turns on, under a heading of its own (the rest
@@ -1083,6 +1267,58 @@ pub static GROUPS: &[OptionGroup] = &[
         &[
             crate::mods::build_height::MANUAL_HEIGHT,
             crate::mods::build_height::HEIGHT,
+        ],
+    ),
+    group(
+        crate::mods::aero_voice::ID,
+        "Talking",
+        &[
+            crate::mods::aero_voice::ACTIVATION,
+            crate::mods::aero_voice::THRESHOLD,
+            crate::mods::aero_voice::HOLD,
+            crate::mods::aero_voice::TALK_TO,
+        ],
+    ),
+    group(
+        crate::mods::aero_voice::ID,
+        "Your microphone",
+        &[
+            crate::mods::aero_voice::INPUT_DEVICE,
+            crate::mods::aero_voice::MICROPHONE_VOLUME,
+            crate::mods::aero_voice::AUTO_VOLUME,
+            crate::mods::aero_voice::NOISE_SUPPRESSION,
+        ],
+    ),
+    group(
+        crate::mods::aero_voice::ID,
+        "What you hear",
+        &[
+            crate::mods::aero_voice::OUTPUT_DEVICE,
+            crate::mods::aero_voice::VOLUME,
+            crate::mods::aero_voice::NEARBY_VOLUME,
+            crate::mods::aero_voice::GROUP_VOLUME,
+            crate::mods::aero_voice::ANNOUNCEMENT_VOLUME,
+            crate::mods::aero_voice::EVEN_OUT,
+            crate::mods::aero_voice::DUCKING,
+        ],
+    ),
+    group(
+        crate::mods::aero_voice::ID,
+        "Rooms and walls",
+        &[
+            crate::mods::aero_voice::ECHO,
+            crate::mods::aero_voice::ECHO_STRENGTH,
+            crate::mods::aero_voice::MUFFLING,
+            crate::mods::aero_voice::DIRECTION,
+        ],
+    ),
+    group(
+        crate::mods::aero_voice::ID,
+        "On screen",
+        &[
+            crate::mods::aero_voice::SHOW_SILENT,
+            crate::mods::aero_voice::NAME_ICON,
+            crate::mods::aero_voice::NOTICES,
         ],
     ),
 ];
@@ -1131,6 +1367,11 @@ pub static ALWAYS_APPLY: &[(&str, &str)] = &[
     ("particles", "size"),
     ("particles", "table"),
     ("particles", crate::mods::particles::PHYSICS),
+    // Voice Chat: the line about a server's voice chat is for players who have the mod off.
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::NOTICES,
+    ),
 ];
 
 /// Whether option `option_id` of `mod_id` works while the mod is off ([`ALWAYS_APPLY`]).
@@ -1235,11 +1476,35 @@ pub const fn group(
 }
 
 const NEEDS_BACKGROUND: &str = "Needs Background on";
+const NEEDS_HUD_BACKGROUND: &str = "Needs HUD background on";
 const NEEDS_STATUS_TEXT: &str = "Needs Show status text on";
 const NEEDS_SCOREBOARD: &str = "Needs Hide scoreboard off";
 const NEEDS_BOSS_BAR: &str = "Needs Hide boss bar off";
 const NEEDS_TITLES: &str = "Needs Hide titles off";
 const NEEDS_MOD_ON: &str = "Needs the mod on";
+const NEEDS_BLOCK_LIGHTS: &str = "Needs Colored block lights on";
+const NEEDS_SUN_SHADOWS: &str = "Needs Sun and moon shadows on";
+/// Ray Traced's `lighting` choices.
+const RT_RAY_TRACED: &[usize] = &[crate::mods::shaders_raytraced::LIGHTING_RAY_TRACED];
+const RT_PATH_TRACED: &[usize] = &[crate::mods::shaders_raytraced::LIGHTING_PATH_TRACED];
+/// Ray Traced's block-light settings (the light samples sit with the quality settings).
+const RT_BLOCK_LIGHTS: &[&str] = &[
+    "block_lights",
+    "light_strength",
+    "light_range",
+    "light_saturation",
+    "light_fill",
+    "emissive",
+];
+/// Ray Traced's wetness and reflection settings.
+const RT_WET: &[&str] = &[
+    "wetness",
+    "rain_wetness",
+    "puddles",
+    "real_rain",
+    "reflections",
+    "water_reflections",
+];
 
 // ---- what a setting looks like right now -------------------------------------------------------
 

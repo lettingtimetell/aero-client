@@ -843,6 +843,13 @@ impl super::Device {
         &self.shared.instance
     }
 
+    /// Aero Client patch (memory of idle encoders): how many encoders hold the memory of their last
+    /// recordings while they wait for the next one. For tests.
+    #[doc(hidden)]
+    pub fn idle_encoders_with_memory(&self) -> usize {
+        self.shared.idle_pools.lock().len()
+    }
+
     fn get_memory_properties(&self) -> Option<MemoryProperties> {
         if !self
             .shared
@@ -1400,6 +1407,9 @@ impl crate::Device for super::Device {
             temp_texture_views: Default::default(),
             counters: Arc::clone(&self.counters),
             current_pipeline_is_multiview: false,
+            // Aero Client patch (memory of idle encoders)
+            acceleration_structure_builds: 0,
+            idle: false,
         })
     }
 

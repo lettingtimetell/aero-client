@@ -239,7 +239,7 @@ impl ModMenuScreen {
                 .get(usize::from(c))
                 .is_some_and(|category| category.lists(settings.catalog()[m].id)),
             View::AllMods => true,
-            View::Keybinds | View::Profiles => false,
+            View::Keybinds | View::Profiles | View::Voice(_) => false,
         }
     }
 
@@ -261,7 +261,7 @@ impl ModMenuScreen {
                     .find_map(|id| catalog.iter().position(|d| d.id == *id))
             }),
             View::AllMods => self.order.by_name.first().copied(),
-            View::Keybinds | View::Profiles => None,
+            View::Keybinds | View::Profiles | View::Voice(_) => None,
         }
     }
 
@@ -329,6 +329,7 @@ impl ModMenuScreen {
                 View::MySetup => self.draw_my_setup(painter, env, rect, s),
                 View::Category(c) => self.draw_category(painter, env, rect, s, c),
                 View::AllMods => self.draw_all_mods(painter, env, rect, s),
+                View::Voice(page) => self.draw_voice_list(painter, env, rect, s, page),
             }
         }
         self.reveal = None;

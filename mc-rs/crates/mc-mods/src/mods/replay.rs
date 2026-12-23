@@ -52,6 +52,8 @@ pub mod ids {
     pub const EXPORT_CODEC: &str = "export_codec";
     /// Frames blended into each exported frame.
     pub const EXPORT_MOTION_BLUR: &str = "export_motion_blur";
+    /// How much ray-traced light an exported frame gathers.
+    pub const EXPORT_RAY_TRACING: &str = "export_ray_tracing";
     /// Include game sound in exports.
     pub const EXPORT_AUDIO: &str = "export_audio";
     /// Include the microphone in exports.
@@ -81,8 +83,22 @@ pub mod ids {
     pub const GAME_VOLUME: &str = "game_volume";
     /// Include desktop audio in exports.
     pub const EXPORT_DESKTOP: &str = "export_desktop";
-    /// Exports also get one audio track per channel after the mixed one.
+    /// Exports also get one audio track per channel and person after the mixed one.
     pub const EXPORT_TRACKS: &str = "export_tracks";
+    /// Include the voice chat in exports.
+    pub const EXPORT_VOICES: &str = "export_voices";
+    /// Exports get a sound file per channel and person beside the video.
+    pub const EXPORT_FILES: &str = "export_files";
+    /// How people sound in tracks and files of their own ([`super::EXPORT_VOICE_SOUND_CHOICES`]).
+    pub const EXPORT_VOICE_SOUND: &str = "export_voice_sound";
+    /// Whose voices of the voice chat recordings keep ([`super::VOICE_CHAT_CHOICES`]).
+    pub const VOICE_CHAT: &str = "voice_chat";
+    /// Voice chat volume in replays and exports.
+    pub const VOICE_VOLUME: &str = "voice_chat_volume";
+    /// Whose ears hear voices nearby in a replay ([`super::VOICE_EARS_CHOICES`]).
+    pub const VOICE_EARS: &str = "voice_chat_from";
+    /// A replay shows who is talking.
+    pub const VOICE_TALKING: &str = "voice_chat_talking";
     // The replay browser's order and view, remembered (not drawn in the menu).
     /// The browser's sort order (`newest`, `oldest`, `name`, `server`, `longest`, `largest`,
     /// `bookmarks`, `account`).
@@ -96,6 +112,26 @@ pub const CHAT_TEXT_CHOICES: &[&str] = &["Everything", "Hide commands", "Nothing
 
 /// `desktop_source` choices: 0 every program except the game, 1 the Discord app.
 pub const DESKTOP_SOURCE_CHOICES: &[&str] = &["All other programs", "Discord only"];
+
+/// `voice_chat` choices: whose voices of the voice chat a recording keeps.
+pub const VOICE_CHAT_CHOICES: &[&str] = &["Everybody", "Only my voice", "Nobody"];
+
+/// `voice_chat_from` choices: whose ears hear voices nearby in a replay. The viewer calls the
+/// recorded view "Player" as well.
+pub const VOICE_EARS_CHOICES: &[&str] = &["Camera", "Player"];
+
+/// `export_voice_sound` choices: how people sound in tracks and files of their own.
+pub const EXPORT_VOICE_SOUND_CHOICES: &[&str] = &["As heard", "Plain"];
+
+/// The most audio tracks of an exported video, the mix and its copy at the end among them: 32
+/// channels, which common video editors take from one file.
+const EXPORT_MOST_TRACKS: usize = 16;
+
+/// The most audio tracks for people in a video that has a track for each of `sounds` other sounds.
+#[must_use]
+pub fn export_people_tracks(sounds: usize) -> usize {
+    EXPORT_MOST_TRACKS.saturating_sub(2 + sounds).max(1)
+}
 
 /// `desktop_audio`'s description, with what the capture needs on this system.
 #[cfg(windows)]
@@ -151,6 +187,13 @@ pub const EXPORT_CODEC_CHOICES: &[&str] = &["H.264 (plays everywhere)", "H.265 (
 
 /// `export_motion_blur` choices: frames rendered and blended per exported frame.
 pub const EXPORT_MOTION_BLUR_CHOICES: &[&str] = &["Off", "2x", "4x", "8x", "16x", "32x"];
+
+/// `export_ray_tracing` choices; [`EXPORT_RAY_TRACING_SAMPLES`] says what they ask for.
+pub const EXPORT_RAY_TRACING_CHOICES: &[&str] = &["Fast", "Clean", "Best"];
+
+/// How many times the ray-traced light is sampled for a second of an exported video, in the order of
+/// [`EXPORT_RAY_TRACING_CHOICES`]. 0: once a frame, as in the game.
+pub const EXPORT_RAY_TRACING_SAMPLES: [u32; 3] = [0, 540, 3600];
 
 /// The options, in menu order.
 static OPTIONS: &[OptionDescriptor] = &[
@@ -321,6 +364,18 @@ static OPTIONS: &[OptionDescriptor] = &[
                       motion blur.",
     },
     OptionDescriptor {
+        id: ids::EXPORT_RAY_TRACING,
+        label: "Export ray tracing",
+        kind: OptionKind::Choice {
+            choices: EXPORT_RAY_TRACING_CHOICES,
+        },
+        default: OptionValue::Choice(1),
+        description: "How clean the light is in videos you export with Ray Traced Shaders. Fast \
+                      looks like the game, with a little grain when things move. Clean takes \
+                      several times as long as Fast. Best is for slow and dark scenes and can \
+                      take fifty times as long.",
+    },
+    OptionDescriptor {
         id: ids::EXPORT_AUDIO,
         label: "Export game sound",
         kind: OptionKind::Toggle,
@@ -456,9 +511,83 @@ static OPTIONS: &[OptionDescriptor] = &[
         label: "Separate audio tracks",
         kind: OptionKind::Toggle,
         default: OptionValue::Bool(false),
-        description: "Adds one audio track per channel (game, microphone, desktop audio) after \
-                      the mixed track, for video editors. Players and chat apps play the mixed \
-                      track.",
+        description: "Adds more audio tracks after the mixed one, for video editors: the game, \
+                      your microphone, desktop audio, and each person in voice chat with their \
+                      name. If there are too many people, those who say the least share a track. \
+                      Players and chat apps play the mixed track.",
+    },
+    OptionDescriptor {
+        id: ids::EXPORT_VOICES,
+        label: "Export voice chat",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(true),
+        description: "Includes voice chat in exported videos, the way you hear it in the replay. \
+                      Anyone you mute in the replay's Sound menu is left out.",
+    },
+    OptionDescriptor {
+        id: ids::EXPORT_FILES,
+        label: "Separate audio files",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(false),
+        description: "Saves a WAV file for each sound and each person in voice chat, in a folder \
+                      beside the video. Every file is as long as the video, so you can put them \
+                      right under it in a video editor.",
+    },
+    OptionDescriptor {
+        id: ids::EXPORT_VOICE_SOUND,
+        label: "Voices in tracks and files",
+        kind: OptionKind::Choice {
+            choices: EXPORT_VOICE_SOUND_CHOICES,
+        },
+        default: OptionValue::Choice(0),
+        description: "How people sound in their own audio tracks and files. As heard: like in the \
+                      video, with distance, direction and echo. Plain: only their voice, at full \
+                      volume.",
+    },
+    OptionDescriptor {
+        id: ids::VOICE_CHAT,
+        label: "Voice chat in replays",
+        kind: OptionKind::Choice {
+            choices: VOICE_CHAT_CHOICES,
+        },
+        default: OptionValue::Choice(0),
+        description: "Recordings and clips keep your voice and every voice you hear in voice \
+                      chat, each on its own channel, so you can turn anyone up, down or off \
+                      later. Only my voice leaves out everyone else's. Nobody leaves out all \
+                      voices.",
+    },
+    OptionDescriptor {
+        id: ids::VOICE_VOLUME,
+        label: "Voice chat volume",
+        kind: OptionKind::Slider {
+            min: 0.0,
+            max: 200.0,
+            step: 5.0,
+            unit: "%",
+            decimals: 0,
+        },
+        default: OptionValue::Float(100.0),
+        description: "How loud voice chat is in replays and exports. The Sound menu of a replay \
+                      has a volume for every person too.",
+    },
+    OptionDescriptor {
+        id: ids::VOICE_EARS,
+        label: "Voices heard from",
+        kind: OptionKind::Choice {
+            choices: VOICE_EARS_CHOICES,
+        },
+        default: OptionValue::Choice(0),
+        description: "Where you hear voices nearby from in a replay. Camera: they come from where \
+                      people are in the picture. Player: as the player who recorded heard them, \
+                      wherever the camera is.",
+    },
+    OptionDescriptor {
+        id: ids::VOICE_TALKING,
+        label: "Show who is talking",
+        kind: OptionKind::Toggle,
+        default: OptionValue::Bool(true),
+        description: "In a replay, puts a small speaker beside the name of everyone who talks, \
+                      and lists them on the screen while the HUD is shown.",
     },
     // Not drawn: the replay browser's order and view, as the player left
     // them (the browser's own Sort menu and List / Folders switch change them).

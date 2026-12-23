@@ -1,6 +1,6 @@
-//! Realistic rain and snow for the Classic and Dreamy packs.
+//! Realistic rain and snow for the Classic, Dreamy and Ray Traced packs.
 //!
-//! While Classic or Dreamy runs, rain and snow are drawn here instead of vanilla's textured
+//! While one of them runs, rain and snow are drawn here instead of vanilla's textured
 //! curtain ([`crate::sky::WeatherPhase`] keeps only its lightning bolts and the world border:
 //! the glue hides its precipitation with `set_precipitation_hidden`). With no pack on, nothing
 //! here exists, and vanilla's weather is drawn exactly as before.
@@ -19,6 +19,9 @@
 //!   lit by the sky, the sun or moon and block light, depth-tested and softened against the
 //!   scene by hand.
 //!
+//! Ray Traced takes only what falls from here ([`WeatherLook::ground`] is off): its own lighting
+//! wets the ground, hazes the air and answers the lightning, and its water has its own rings.
+//!
 //! # The column map
 //!
 //! [`ColumnMap`] knows, for 8 x 8 chunks (128 x 128 columns) around the eye, where precipitation
@@ -32,9 +35,9 @@
 //! # Cost
 //!
 //! Pipelines and buffers are made when the pack starts running, not when rain starts, so the
-//! first drop never creates a pipeline mid-game. Dry weather records nothing. In rain: two
-//! full-screen passes (one depth read and a column lookup per pixel) and a few thousand
-//! instanced quads.
+//! first drop never creates a pipeline mid-game. For Ray Traced the thread that builds its passes
+//! makes them as well, ahead of a world. Dry weather records nothing. In rain: two full-screen
+//! passes (one depth read and a column lookup per pixel) and a few thousand instanced quads.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -460,6 +463,10 @@ pub struct WeatherLook {
     pub puddles: f32,
     /// How far snow cover goes, 0..1.
     pub snow_cover: f32,
+    /// The ground (wet, puddled or snowed on), the haze, the lightning flash and the rings on
+    /// water are drawn here too. Off: only what falls, and where it falls depends on the time
+    /// alone, so a replay shows the same rain whichever way it got there.
+    pub ground: bool,
 }
 
 impl WeatherLook {
@@ -488,6 +495,7 @@ impl WeatherLook {
         gloss: 0.6,
         puddles: 0.6,
         snow_cover: 0.95,
+        ground: true,
     };
 
     /// Dreamy: soft and pastel. Softer, lavender-tinted streaks, glowing flakes, a pale violet
@@ -516,6 +524,34 @@ impl WeatherLook {
         gloss: 0.75,
         puddles: 0.5,
         snow_cover: 0.9,
+        ground: true,
+    };
+
+    /// Ray Traced: natural. Clear streaks and small bursts where they land, thick white snow.
+    pub const RAY_TRACED: WeatherLook = WeatherLook {
+        rain_tint: [0.92, 0.95, 1.0],
+        rain_opacity: 0.52,
+        rain_drops: 10_000,
+        rain_speed: 15.0,
+        streak_width: 1.25,
+        streak_length: 0.9,
+        snow_tint: [1.0, 1.0, 1.0],
+        snow_opacity: 0.92,
+        snow_flakes: 20_000,
+        snow_speed: 1.5,
+        flake_size: 0.046,
+        flake_softness: 0.45,
+        glow: 0.0,
+        splashes: 1500,
+        splash_size: 0.15,
+        haze_tint: [1.0, 1.0, 1.0],
+        haze: 0.0,
+        haze_reach: 70.0,
+        wet_darkening: 0.0,
+        gloss: 0.0,
+        puddles: 0.0,
+        snow_cover: 0.0,
+        ground: false,
     };
 
     /// The look of a pack that has one.
@@ -524,6 +560,7 @@ impl WeatherLook {
         match pack {
             PackId::Classic => Some(WeatherLook::CLASSIC),
             PackId::Dreamy => Some(WeatherLook::DREAMY),
+            PackId::RayTraced => Some(WeatherLook::RAY_TRACED),
             PackId::Underwater => None,
         }
     }
@@ -571,7 +608,8 @@ pub struct WeatherParams {
     pub drift: [f32; 4],
     /// Snow flutter phases per class.
     pub flutter: [f32; 4],
-    /// x splash clock, y seconds modulo 1024, w snow everywhere.
+    /// x splash clock, y seconds modulo 1024, z no rings on water and faint ones on the ground,
+    /// w snow everywhere.
     pub clock: [f32; 4],
     /// rgb rain tint, a opacity.
     pub rain_color: [f32; 4],
@@ -651,8 +689,27 @@ struct WeatherState {
     sky_passes: u64,
 }
 
+/// What [`WeatherGpu`] is built from; it can go to another thread.
+pub(super) struct WeatherParts {
+    pub(super) device: wgpu::Device,
+    camera_layout: wgpu::BindGroupLayout,
+    sample_count: u32,
+    format: wgpu::TextureFormat,
+}
+
+impl WeatherParts {
+    pub(super) fn of(gpu: &Gpu) -> WeatherParts {
+        WeatherParts {
+            device: gpu.device.clone(),
+            camera_layout: gpu.camera_layout().clone(),
+            sample_count: gpu.sample_count(),
+            format: gpu.config.format,
+        }
+    }
+}
+
 /// The weather's GPU resources.
-struct WeatherGpu {
+pub(super) struct WeatherGpu {
     format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
     surface: wgpu::RenderPipeline,
@@ -675,9 +732,9 @@ struct BoundGroup {
 }
 
 impl WeatherGpu {
-    fn new(gpu: &Gpu) -> WeatherGpu {
-        let device = &gpu.device;
-        let format = gpu.config.format;
+    pub(super) fn new(parts: &WeatherParts) -> WeatherGpu {
+        let device = &parts.device;
+        let format = parts.format;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shaderpack/weather"),
             source: wgpu::ShaderSource::Wgsl(weather_source().into()),
@@ -722,7 +779,7 @@ impl WeatherGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shaderpack/weather"),
-            bind_group_layouts: &[Some(gpu.camera_layout()), Some(&layout)],
+            bind_group_layouts: &[Some(&parts.camera_layout), Some(&layout)],
             immediate_size: 0,
         });
         // Premultiplied colour; the frame's alpha is left as it is.
@@ -751,7 +808,7 @@ impl WeatherGpu {
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState {
-                    count: gpu.sample_count(),
+                    count: parts.sample_count,
                     ..Default::default()
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -841,8 +898,8 @@ impl WeatherGpu {
     }
 }
 
-/// The Classic and Dreamy packs' rain and snow: the state the two phases share. Cheap to clone;
-/// clones share one state.
+/// The packs' rain and snow: the state the two phases share. Cheap to clone; clones share one
+/// state.
 #[derive(Clone)]
 pub struct PackWeather {
     inner: Rc<RefCell<WeatherState>>,
@@ -863,6 +920,7 @@ impl PackWeather {
     /// An idle weather: nothing allocated, nothing drawn.
     #[must_use]
     pub fn new(core: ShaderCore) -> PackWeather {
+        core.set_wants_rain(true);
         PackWeather {
             inner: Rc::new(RefCell::new(WeatherState {
                 core,
@@ -901,7 +959,14 @@ impl PackWeather {
     /// rain and snow this frame, so vanilla's curtain must not.
     pub fn frame(&self, gpu: &Gpu, world: Option<&mc_world::World>, inputs: WeatherInputs) -> bool {
         let mut state = self.inner.borrow_mut();
-        let look = state.core.running().and_then(WeatherLook::of);
+        // The ray traced pack has a switch for it. Without ray tracing it only adds a finish to
+        // vanilla's picture, and vanilla's rain and snow stay.
+        let rt = state.core.running_ray_tracing();
+        let look = state
+            .core
+            .running()
+            .filter(|pack| !pack.ray_traced() || rt.is_some_and(|rt| rt.real_rain))
+            .and_then(WeatherLook::of);
         let Some(look) = look else {
             state.draw = WeatherDraw::default();
             state.look = None;
@@ -920,7 +985,19 @@ impl PackWeather {
             .as_ref()
             .is_none_or(|g| g.format != gpu.config.format)
         {
-            state.gpu = Some(WeatherGpu::new(gpu));
+            let core = state.core.clone();
+            let built = core.take_rain();
+            let built = built.filter(|built| built.format == gpu.config.format);
+            if built.is_none() && core.lacks_rain() && !core.waits_for_ray_tracing() {
+                // Still being built, behind the ray-traced passes: vanilla's falls until then.
+                state.draw = WeatherDraw::default();
+                return false;
+            }
+            state.gpu = Some(match built {
+                Some(built) => *built,
+                None => WeatherGpu::new(&WeatherParts::of(gpu)),
+            });
+            core.set_wants_rain(false);
             state.map.mark_all_dirty();
         }
         if !frame.dimension.has_weather() {
@@ -961,6 +1038,7 @@ impl PackWeather {
     pub fn release(&self) {
         let mut state = self.inner.borrow_mut();
         state.gpu = None;
+        state.core.set_wants_rain(true);
         state.map = ColumnMap::new();
         state.draw = WeatherDraw::default();
         state.wetness = 0.0;
@@ -1052,8 +1130,15 @@ impl WeatherState {
         let storm = f64::from(thunder);
         let wind = base * ((0.9 + 1.8 * storm) * (1.0 + 0.35 * (0.23 * t).sin()))
             + across * (0.45 * (0.071 * t + 1.3).sin());
-        self.drift[0] = (self.drift[0] + wind.x * dt).rem_euclid(PARTICLE_BOX);
-        self.drift[1] = (self.drift[1] + wind.z * dt).rem_euclid(PARTICLE_BOX);
+        if look.ground {
+            self.drift[0] = (self.drift[0] + wind.x * dt).rem_euclid(PARTICLE_BOX);
+            self.drift[1] = (self.drift[1] + wind.z * dt).rem_euclid(PARTICLE_BOX);
+        } else {
+            // The breeze's way since second 0 (a storm only leans the streaks).
+            let way = base * (0.9 * (t - 0.35 / 0.23 * (0.23 * t).cos()))
+                - across * (0.45 / 0.071 * (0.071 * t + 1.3).cos());
+            self.drift = [way.x, way.z].map(|v| v.rem_euclid(PARTICLE_BOX));
+        }
         let rain_speed = f64::from(look.rain_speed);
         let snow_speed = f64::from(look.snow_speed);
         let rain_fall = RAIN_CLASSES.map(|k| wrap(t * rain_speed * k, PARTICLE_BOX));
@@ -1067,8 +1152,11 @@ impl WeatherState {
         let air = frame.eye_medium == EyeMedium::Air;
         let scale = |n: u32| (n as f32 * rain).round() as u32;
         self.draw = WeatherDraw {
-            surface: air && (self.wetness > 0.003 || self.cover > 0.003),
-            haze: air && rain > 0.0 && (rain_columns + snow_columns > 0 || frame.lightning > 0.0),
+            surface: look.ground && air && (self.wetness > 0.003 || self.cover > 0.003),
+            haze: look.ground
+                && air
+                && rain > 0.0
+                && (rain_columns + snow_columns > 0 || frame.lightning > 0.0),
             drops: if air && raining {
                 scale(look.rain_drops)
             } else {
@@ -1113,7 +1201,7 @@ impl WeatherState {
             clock: [
                 wrap(t / SPLASH_SECONDS, 1024.0),
                 wrap(t, 1024.0),
-                0.0,
+                if look.ground { 0.0 } else { 1.0 },
                 if inputs.snow_everywhere { 1.0 } else { 0.0 },
             ],
             rain_color: [
@@ -1545,16 +1633,30 @@ mod tests {
     }
 
     #[test]
-    fn the_looks_are_sane_and_only_classic_and_dreamy_have_one() {
+    fn the_looks_are_sane_and_every_pack_but_underwater_has_one() {
         assert_eq!(WeatherLook::of(PackId::Classic), Some(WeatherLook::CLASSIC));
         assert_eq!(WeatherLook::of(PackId::Dreamy), Some(WeatherLook::DREAMY));
+        assert_eq!(
+            WeatherLook::of(PackId::RayTraced),
+            Some(WeatherLook::RAY_TRACED)
+        );
         assert_eq!(WeatherLook::of(PackId::Underwater), None);
-        for look in [WeatherLook::CLASSIC, WeatherLook::DREAMY] {
+        for look in [
+            WeatherLook::CLASSIC,
+            WeatherLook::DREAMY,
+            WeatherLook::RAY_TRACED,
+        ] {
             assert!(
                 look.rain_opacity > 0.0 && look.rain_opacity < 0.6,
                 "streaks stay see-through"
             );
-            assert!(look.rain_drops <= 8000 && look.snow_flakes <= 8000 && look.splashes <= 1500);
+            // The ray traced pack costs far more than its snow does: it may fall thicker.
+            let most = if look == WeatherLook::RAY_TRACED {
+                20_000
+            } else {
+                8000
+            };
+            assert!(look.rain_drops <= most && look.snow_flakes <= most && look.splashes <= 1500);
             assert!(look.haze <= 0.6, "the haze never hides players");
             assert!(look.wet_darkening <= 0.4);
             assert!(look.rain_speed > look.snow_speed * 4.0);
@@ -1690,6 +1792,39 @@ mod tests {
             state.cover
         );
         assert_eq!(state.wetness, 0.0, "snow does not wet the ground");
+    }
+
+    #[test]
+    fn the_ray_traced_look_is_only_what_falls_and_a_function_of_the_time() {
+        let look = WeatherLook::RAY_TRACED;
+        let inputs = WeatherInputs {
+            rain: 1.0,
+            thunder: 1.0,
+            seconds: 1234.5,
+            ..WeatherInputs::default()
+        };
+        let flash = PackFrame {
+            lightning: 1.0,
+            ..running_frame()
+        };
+        // One state plays its way to the moment, the other starts there.
+        let mut played = filled_state(|_, _| true);
+        for tick in 0..400 {
+            let seconds = inputs.seconds - 20.0 + f64::from(tick) * 0.05;
+            played.step(&flash, look, WeatherInputs { seconds, ..inputs });
+        }
+        played.step(&flash, look, inputs);
+        let mut sought = filled_state(|_, _| true);
+        sought.step(&flash, look, inputs);
+        for state in [&played, &sought] {
+            assert_eq!(state.draw.drops, look.rain_drops);
+            assert_eq!(state.draw.splashes, look.splashes);
+            assert!(!state.draw.surface && !state.draw.haze);
+            assert_eq!(state.params.clock[2], 1.0, "its water has its own rings");
+        }
+        assert_eq!(played.params.drift, sought.params.drift);
+        assert_eq!(played.params.rain_fall, sought.params.rain_fall);
+        assert_eq!(played.params.clock, sought.params.clock);
     }
 
     #[test]

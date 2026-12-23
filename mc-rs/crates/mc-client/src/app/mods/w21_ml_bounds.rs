@@ -41,8 +41,7 @@ impl Client {
         let state = session.state();
         let entities: HashSet<Uuid> = state
             .entities
-            .iter()
-            .filter(|(_, tracked)| tracked.kind == crate::sync::entities::TrackedKind::Player)
+            .players()
             .filter_map(|(_, tracked)| tracked.uuid)
             .collect();
         let local = state.local.uuid;
