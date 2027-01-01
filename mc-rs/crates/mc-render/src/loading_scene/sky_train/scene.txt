@@ -1,0 +1,529 @@
+# The Sky Train title scene: which blocks its models use, the cabin, and what stands along the line.
+# Read by sky_train/data.rs. Lengths of the cabin are sixteenths of a block; z = 0 is the window's
+# pane, the cabin lies at z > 0, the train runs towards -x. `name*rrggbb` tints a texture.
+
+set eye 0.1 1.5 2.3
+set view 25 -6 54
+set sway 0.012 0.2
+set window -1.625 0.5625 1.0625 2.125
+set windows -5.3125 0.5625 -2.625 2.125 2.0625 0.5625 4.75 2.125
+set window_corner 0.25 0.0625
+set cabin_sun 0.05 0.62 -0.62
+set bends 10
+set light_grid 2
+set lamp 1.1
+
+# the wall with the windows
+box -131 -9 -2 92 9 3 quartz_block_bottom*eef4ff hide=n
+box -131 34 -2 92 50 3 quartz_block_bottom*eef4ff hide=n
+box -131 9 -2 -85 34 3 quartz_block_bottom*eef4ff hide=nud
+box -42 9 -2 -26 34 3 quartz_block_bottom*eef4ff hide=nud
+box 17 9 -2 33 34 3 quartz_block_bottom*eef4ff hide=nud
+box 76 9 -2 92 34 3 quartz_block_bottom*eef4ff hide=nud
+# each window: a dark seal at the pane, a slim white lip, stepped round corners
+box -26 9 -1 17 9.6 0.8 wool_colored_gray hide=n
+box -26 33.4 -1 17 34 0.8 wool_colored_gray hide=n
+box -26 9.6 -1 -25.4 33.4 0.8 wool_colored_gray hide=n
+box 16.4 9.6 -1 17 33.4 0.8 wool_colored_gray hide=n
+box -26 9 -1 -21 10 2.4 quartz_block_bottom*eef4ff hide=n
+box -21 9 -1 -20.4 10 0.8 wool_colored_gray hide=n
+box -23 10 -1 -20.4 10.6 0.8 wool_colored_gray hide=n
+box -26 33 -1 -21 34 2.4 quartz_block_bottom*eef4ff hide=n
+box -21 33 -1 -20.4 34 0.8 wool_colored_gray hide=n
+box -23 32.4 -1 -20.4 33 0.8 wool_colored_gray hide=n
+box 12 9 -1 17 10 2.4 quartz_block_bottom*eef4ff hide=n
+box 11.4 9 -1 12 10 0.8 wool_colored_gray hide=n
+box 11.4 10 -1 14 10.6 0.8 wool_colored_gray hide=n
+box 12 33 -1 17 34 2.4 quartz_block_bottom*eef4ff hide=n
+box 11.4 33 -1 12 34 0.8 wool_colored_gray hide=n
+box 11.4 32.4 -1 14 33 0.8 wool_colored_gray hide=n
+box -26 10 -1 -23 11 2.4 quartz_block_bottom*eef4ff hide=n
+box -23 10 -1 -22.4 11 0.8 wool_colored_gray hide=n
+box -24 11 -1 -22.4 11.6 0.8 wool_colored_gray hide=n
+box -26 32 -1 -23 33 2.4 quartz_block_bottom*eef4ff hide=n
+box -23 32 -1 -22.4 33 0.8 wool_colored_gray hide=n
+box -24 31.4 -1 -22.4 32 0.8 wool_colored_gray hide=n
+box 14 10 -1 17 11 2.4 quartz_block_bottom*eef4ff hide=n
+box 13.4 10 -1 14 11 0.8 wool_colored_gray hide=n
+box 13.4 11 -1 15 11.6 0.8 wool_colored_gray hide=n
+box 14 32 -1 17 33 2.4 quartz_block_bottom*eef4ff hide=n
+box 13.4 32 -1 14 33 0.8 wool_colored_gray hide=n
+box 13.4 31.4 -1 15 32 0.8 wool_colored_gray hide=n
+box -26 11 -1 -24 12 2.4 quartz_block_bottom*eef4ff hide=n
+box -24 11 -1 -23.4 12 0.8 wool_colored_gray hide=n
+box -24.8 12 -1 -23.4 12.6 0.8 wool_colored_gray hide=n
+box -26 31 -1 -24 32 2.4 quartz_block_bottom*eef4ff hide=n
+box -24 31 -1 -23.4 32 0.8 wool_colored_gray hide=n
+box -24.8 30.4 -1 -23.4 31 0.8 wool_colored_gray hide=n
+box 15 11 -1 17 12 2.4 quartz_block_bottom*eef4ff hide=n
+box 14.4 11 -1 15 12 0.8 wool_colored_gray hide=n
+box 14.4 12 -1 15.8 12.6 0.8 wool_colored_gray hide=n
+box 15 31 -1 17 32 2.4 quartz_block_bottom*eef4ff hide=n
+box 14.4 31 -1 15 32 0.8 wool_colored_gray hide=n
+box 14.4 30.4 -1 15.8 31 0.8 wool_colored_gray hide=n
+box -26 12 -1 -24.8 13 2.4 quartz_block_bottom*eef4ff hide=n
+box -24.8 12 -1 -24.2 13 0.8 wool_colored_gray hide=n
+box -25.4 13 -1 -24.2 13.6 0.8 wool_colored_gray hide=n
+box -26 30 -1 -24.8 31 2.4 quartz_block_bottom*eef4ff hide=n
+box -24.8 30 -1 -24.2 31 0.8 wool_colored_gray hide=n
+box -25.4 29.4 -1 -24.2 30 0.8 wool_colored_gray hide=n
+box 15.8 12 -1 17 13 2.4 quartz_block_bottom*eef4ff hide=n
+box 15.2 12 -1 15.8 13 0.8 wool_colored_gray hide=n
+box 15.2 13 -1 16.4 13.6 0.8 wool_colored_gray hide=n
+box 15.8 30 -1 17 31 2.4 quartz_block_bottom*eef4ff hide=n
+box 15.2 30 -1 15.8 31 0.8 wool_colored_gray hide=n
+box 15.2 29.4 -1 16.4 30 0.8 wool_colored_gray hide=n
+box -26 13 -1 -25.4 14 2.4 quartz_block_bottom*eef4ff hide=n
+box -25.4 13 -1 -24.8 14 0.8 wool_colored_gray hide=n
+box -26 14 -1 -24.8 14.6 0.8 wool_colored_gray hide=n
+box -26 29 -1 -25.4 30 2.4 quartz_block_bottom*eef4ff hide=n
+box -25.4 29 -1 -24.8 30 0.8 wool_colored_gray hide=n
+box -26 28.4 -1 -24.8 29 0.8 wool_colored_gray hide=n
+box 16.4 13 -1 17 14 2.4 quartz_block_bottom*eef4ff hide=n
+box 15.8 13 -1 16.4 14 0.8 wool_colored_gray hide=n
+box 15.8 14 -1 17 14.6 0.8 wool_colored_gray hide=n
+box 16.4 29 -1 17 30 2.4 quartz_block_bottom*eef4ff hide=n
+box 15.8 29 -1 16.4 30 0.8 wool_colored_gray hide=n
+box 15.8 28.4 -1 17 29 0.8 wool_colored_gray hide=n
+box -27 34 3 18 35 3.5 snow hide=n
+box -27 9 3 -26 34 3.5 snow hide=n
+box 17 9 3 18 34 3.5 snow hide=n
+box -85 9 -1 -42 9.6 0.8 wool_colored_gray hide=n
+box -85 33.4 -1 -42 34 0.8 wool_colored_gray hide=n
+box -85 9.6 -1 -84.4 33.4 0.8 wool_colored_gray hide=n
+box -42.6 9.6 -1 -42 33.4 0.8 wool_colored_gray hide=n
+box -85 9 -1 -80 10 2.4 quartz_block_bottom*eef4ff hide=n
+box -80 9 -1 -79.4 10 0.8 wool_colored_gray hide=n
+box -82 10 -1 -79.4 10.6 0.8 wool_colored_gray hide=n
+box -85 33 -1 -80 34 2.4 quartz_block_bottom*eef4ff hide=n
+box -80 33 -1 -79.4 34 0.8 wool_colored_gray hide=n
+box -82 32.4 -1 -79.4 33 0.8 wool_colored_gray hide=n
+box -47 9 -1 -42 10 2.4 quartz_block_bottom*eef4ff hide=n
+box -47.6 9 -1 -47 10 0.8 wool_colored_gray hide=n
+box -47.6 10 -1 -45 10.6 0.8 wool_colored_gray hide=n
+box -47 33 -1 -42 34 2.4 quartz_block_bottom*eef4ff hide=n
+box -47.6 33 -1 -47 34 0.8 wool_colored_gray hide=n
+box -47.6 32.4 -1 -45 33 0.8 wool_colored_gray hide=n
+box -85 10 -1 -82 11 2.4 quartz_block_bottom*eef4ff hide=n
+box -82 10 -1 -81.4 11 0.8 wool_colored_gray hide=n
+box -83 11 -1 -81.4 11.6 0.8 wool_colored_gray hide=n
+box -85 32 -1 -82 33 2.4 quartz_block_bottom*eef4ff hide=n
+box -82 32 -1 -81.4 33 0.8 wool_colored_gray hide=n
+box -83 31.4 -1 -81.4 32 0.8 wool_colored_gray hide=n
+box -45 10 -1 -42 11 2.4 quartz_block_bottom*eef4ff hide=n
+box -45.6 10 -1 -45 11 0.8 wool_colored_gray hide=n
+box -45.6 11 -1 -44 11.6 0.8 wool_colored_gray hide=n
+box -45 32 -1 -42 33 2.4 quartz_block_bottom*eef4ff hide=n
+box -45.6 32 -1 -45 33 0.8 wool_colored_gray hide=n
+box -45.6 31.4 -1 -44 32 0.8 wool_colored_gray hide=n
+box -85 11 -1 -83 12 2.4 quartz_block_bottom*eef4ff hide=n
+box -83 11 -1 -82.4 12 0.8 wool_colored_gray hide=n
+box -83.8 12 -1 -82.4 12.6 0.8 wool_colored_gray hide=n
+box -85 31 -1 -83 32 2.4 quartz_block_bottom*eef4ff hide=n
+box -83 31 -1 -82.4 32 0.8 wool_colored_gray hide=n
+box -83.8 30.4 -1 -82.4 31 0.8 wool_colored_gray hide=n
+box -44 11 -1 -42 12 2.4 quartz_block_bottom*eef4ff hide=n
+box -44.6 11 -1 -44 12 0.8 wool_colored_gray hide=n
+box -44.6 12 -1 -43.2 12.6 0.8 wool_colored_gray hide=n
+box -44 31 -1 -42 32 2.4 quartz_block_bottom*eef4ff hide=n
+box -44.6 31 -1 -44 32 0.8 wool_colored_gray hide=n
+box -44.6 30.4 -1 -43.2 31 0.8 wool_colored_gray hide=n
+box -85 12 -1 -83.8 13 2.4 quartz_block_bottom*eef4ff hide=n
+box -83.8 12 -1 -83.2 13 0.8 wool_colored_gray hide=n
+box -84.4 13 -1 -83.2 13.6 0.8 wool_colored_gray hide=n
+box -85 30 -1 -83.8 31 2.4 quartz_block_bottom*eef4ff hide=n
+box -83.8 30 -1 -83.2 31 0.8 wool_colored_gray hide=n
+box -84.4 29.4 -1 -83.2 30 0.8 wool_colored_gray hide=n
+box -43.2 12 -1 -42 13 2.4 quartz_block_bottom*eef4ff hide=n
+box -43.8 12 -1 -43.2 13 0.8 wool_colored_gray hide=n
+box -43.8 13 -1 -42.6 13.6 0.8 wool_colored_gray hide=n
+box -43.2 30 -1 -42 31 2.4 quartz_block_bottom*eef4ff hide=n
+box -43.8 30 -1 -43.2 31 0.8 wool_colored_gray hide=n
+box -43.8 29.4 -1 -42.6 30 0.8 wool_colored_gray hide=n
+box -85 13 -1 -84.4 14 2.4 quartz_block_bottom*eef4ff hide=n
+box -84.4 13 -1 -83.8 14 0.8 wool_colored_gray hide=n
+box -85 14 -1 -83.8 14.6 0.8 wool_colored_gray hide=n
+box -85 29 -1 -84.4 30 2.4 quartz_block_bottom*eef4ff hide=n
+box -84.4 29 -1 -83.8 30 0.8 wool_colored_gray hide=n
+box -85 28.4 -1 -83.8 29 0.8 wool_colored_gray hide=n
+box -42.6 13 -1 -42 14 2.4 quartz_block_bottom*eef4ff hide=n
+box -43.2 13 -1 -42.6 14 0.8 wool_colored_gray hide=n
+box -43.2 14 -1 -42 14.6 0.8 wool_colored_gray hide=n
+box -42.6 29 -1 -42 30 2.4 quartz_block_bottom*eef4ff hide=n
+box -43.2 29 -1 -42.6 30 0.8 wool_colored_gray hide=n
+box -43.2 28.4 -1 -42 29 0.8 wool_colored_gray hide=n
+box -86 34 3 -41 35 3.5 snow hide=n
+box -86 9 3 -85 34 3.5 snow hide=n
+box -42 9 3 -41 34 3.5 snow hide=n
+box 33 9 -1 76 9.6 0.8 wool_colored_gray hide=n
+box 33 33.4 -1 76 34 0.8 wool_colored_gray hide=n
+box 33 9.6 -1 33.6 33.4 0.8 wool_colored_gray hide=n
+box 75.4 9.6 -1 76 33.4 0.8 wool_colored_gray hide=n
+box 33 9 -1 38 10 2.4 quartz_block_bottom*eef4ff hide=n
+box 38 9 -1 38.6 10 0.8 wool_colored_gray hide=n
+box 36 10 -1 38.6 10.6 0.8 wool_colored_gray hide=n
+box 33 33 -1 38 34 2.4 quartz_block_bottom*eef4ff hide=n
+box 38 33 -1 38.6 34 0.8 wool_colored_gray hide=n
+box 36 32.4 -1 38.6 33 0.8 wool_colored_gray hide=n
+box 71 9 -1 76 10 2.4 quartz_block_bottom*eef4ff hide=n
+box 70.4 9 -1 71 10 0.8 wool_colored_gray hide=n
+box 70.4 10 -1 73 10.6 0.8 wool_colored_gray hide=n
+box 71 33 -1 76 34 2.4 quartz_block_bottom*eef4ff hide=n
+box 70.4 33 -1 71 34 0.8 wool_colored_gray hide=n
+box 70.4 32.4 -1 73 33 0.8 wool_colored_gray hide=n
+box 33 10 -1 36 11 2.4 quartz_block_bottom*eef4ff hide=n
+box 36 10 -1 36.6 11 0.8 wool_colored_gray hide=n
+box 35 11 -1 36.6 11.6 0.8 wool_colored_gray hide=n
+box 33 32 -1 36 33 2.4 quartz_block_bottom*eef4ff hide=n
+box 36 32 -1 36.6 33 0.8 wool_colored_gray hide=n
+box 35 31.4 -1 36.6 32 0.8 wool_colored_gray hide=n
+box 73 10 -1 76 11 2.4 quartz_block_bottom*eef4ff hide=n
+box 72.4 10 -1 73 11 0.8 wool_colored_gray hide=n
+box 72.4 11 -1 74 11.6 0.8 wool_colored_gray hide=n
+box 73 32 -1 76 33 2.4 quartz_block_bottom*eef4ff hide=n
+box 72.4 32 -1 73 33 0.8 wool_colored_gray hide=n
+box 72.4 31.4 -1 74 32 0.8 wool_colored_gray hide=n
+box 33 11 -1 35 12 2.4 quartz_block_bottom*eef4ff hide=n
+box 35 11 -1 35.6 12 0.8 wool_colored_gray hide=n
+box 34.2 12 -1 35.6 12.6 0.8 wool_colored_gray hide=n
+box 33 31 -1 35 32 2.4 quartz_block_bottom*eef4ff hide=n
+box 35 31 -1 35.6 32 0.8 wool_colored_gray hide=n
+box 34.2 30.4 -1 35.6 31 0.8 wool_colored_gray hide=n
+box 74 11 -1 76 12 2.4 quartz_block_bottom*eef4ff hide=n
+box 73.4 11 -1 74 12 0.8 wool_colored_gray hide=n
+box 73.4 12 -1 74.8 12.6 0.8 wool_colored_gray hide=n
+box 74 31 -1 76 32 2.4 quartz_block_bottom*eef4ff hide=n
+box 73.4 31 -1 74 32 0.8 wool_colored_gray hide=n
+box 73.4 30.4 -1 74.8 31 0.8 wool_colored_gray hide=n
+box 33 12 -1 34.2 13 2.4 quartz_block_bottom*eef4ff hide=n
+box 34.2 12 -1 34.8 13 0.8 wool_colored_gray hide=n
+box 33.6 13 -1 34.8 13.6 0.8 wool_colored_gray hide=n
+box 33 30 -1 34.2 31 2.4 quartz_block_bottom*eef4ff hide=n
+box 34.2 30 -1 34.8 31 0.8 wool_colored_gray hide=n
+box 33.6 29.4 -1 34.8 30 0.8 wool_colored_gray hide=n
+box 74.8 12 -1 76 13 2.4 quartz_block_bottom*eef4ff hide=n
+box 74.2 12 -1 74.8 13 0.8 wool_colored_gray hide=n
+box 74.2 13 -1 75.4 13.6 0.8 wool_colored_gray hide=n
+box 74.8 30 -1 76 31 2.4 quartz_block_bottom*eef4ff hide=n
+box 74.2 30 -1 74.8 31 0.8 wool_colored_gray hide=n
+box 74.2 29.4 -1 75.4 30 0.8 wool_colored_gray hide=n
+box 33 13 -1 33.6 14 2.4 quartz_block_bottom*eef4ff hide=n
+box 33.6 13 -1 34.2 14 0.8 wool_colored_gray hide=n
+box 33 14 -1 34.2 14.6 0.8 wool_colored_gray hide=n
+box 33 29 -1 33.6 30 2.4 quartz_block_bottom*eef4ff hide=n
+box 33.6 29 -1 34.2 30 0.8 wool_colored_gray hide=n
+box 33 28.4 -1 34.2 29 0.8 wool_colored_gray hide=n
+box 75.4 13 -1 76 14 2.4 quartz_block_bottom*eef4ff hide=n
+box 74.8 13 -1 75.4 14 0.8 wool_colored_gray hide=n
+box 74.8 14 -1 76 14.6 0.8 wool_colored_gray hide=n
+box 75.4 29 -1 76 30 2.4 quartz_block_bottom*eef4ff hide=n
+box 74.8 29 -1 75.4 30 0.8 wool_colored_gray hide=n
+box 74.8 28.4 -1 76 29 0.8 wool_colored_gray hide=n
+box 32 34 3 77 35 3.5 snow hide=n
+box 32 9 3 33 34 3.5 snow hide=n
+box 76 9 3 77 34 3.5 snow hide=n
+# a line map over the windows: coloured lines with stops
+box -21.5 36 3 12.5 39 3.4 snow hide=n
+box -20 37.55 3.4 11 38.05 3.5 wool_colored_blue hide=n
+box -14.9 36.5 3.4 6.5 37 3.5 wool_colored_lime hide=n
+box -14.9 37 3.4 -14.4 37.55 3.5 wool_colored_lime hide=n
+box -19.5 37.35 3.5 -18.6 38.25 3.6 wool_colored_gray hide=n
+box -19.3 37.55 3.6 -18.8 38.05 3.65 snow hide=n
+box -15.3 37.35 3.5 -14.4 38.25 3.6 wool_colored_gray hide=n
+box -15.1 37.55 3.6 -14.6 38.05 3.65 snow hide=n
+box -11.1 37.35 3.5 -10.2 38.25 3.6 wool_colored_gray hide=n
+box -10.9 37.55 3.6 -10.4 38.05 3.65 snow hide=n
+box -6.9 37.35 3.5 -6 38.25 3.6 wool_colored_gray hide=n
+box -6.7 37.55 3.6 -6.2 38.05 3.65 wool_colored_orange hide=n
+box -2.7 37.35 3.5 -1.8 38.25 3.6 wool_colored_gray hide=n
+box -2.5 37.55 3.6 -2 38.05 3.65 snow hide=n
+box 1.5 37.35 3.5 2.4 38.25 3.6 wool_colored_gray hide=n
+box 1.7 37.55 3.6 2.2 38.05 3.65 snow hide=n
+box 5.7 37.35 3.5 6.6 38.25 3.6 wool_colored_gray hide=n
+box 5.9 37.55 3.6 6.4 38.05 3.65 snow hide=n
+box 9.9 37.35 3.5 10.8 38.25 3.6 wool_colored_gray hide=n
+box 10.1 37.55 3.6 10.6 38.05 3.65 snow hide=n
+box -12.1 36.3 3.5 -11.2 37.2 3.6 wool_colored_gray hide=n
+box -11.9 36.5 3.6 -11.4 37 3.65 snow hide=n
+box -7.9 36.3 3.5 -7 37.2 3.6 wool_colored_gray hide=n
+box -7.7 36.5 3.6 -7.2 37 3.65 snow hide=n
+box -3.7 36.3 3.5 -2.8 37.2 3.6 wool_colored_gray hide=n
+box -3.5 36.5 3.6 -3 37 3.65 snow hide=n
+box 0.5 36.3 3.5 1.4 37.2 3.6 wool_colored_gray hide=n
+box 0.7 36.5 3.6 1.2 37 3.65 snow hide=n
+box 4.7 36.3 3.5 5.6 37.2 3.6 wool_colored_gray hide=n
+box 4.9 36.5 3.6 5.4 37 3.65 snow hide=n
+box 37.5 36 3 71.5 39 3.4 snow hide=n
+box 39 37.55 3.4 70 38.05 3.5 wool_colored_blue hide=n
+box 44.1 36.5 3.4 65.5 37 3.5 wool_colored_lime hide=n
+box 44.1 37 3.4 44.6 37.55 3.5 wool_colored_lime hide=n
+box 39.5 37.35 3.5 40.4 38.25 3.6 wool_colored_gray hide=n
+box 39.7 37.55 3.6 40.2 38.05 3.65 snow hide=n
+box 43.7 37.35 3.5 44.6 38.25 3.6 wool_colored_gray hide=n
+box 43.9 37.55 3.6 44.4 38.05 3.65 snow hide=n
+box 47.9 37.35 3.5 48.8 38.25 3.6 wool_colored_gray hide=n
+box 48.1 37.55 3.6 48.6 38.05 3.65 snow hide=n
+box 52.1 37.35 3.5 53 38.25 3.6 wool_colored_gray hide=n
+box 52.3 37.55 3.6 52.8 38.05 3.65 wool_colored_orange hide=n
+box 56.3 37.35 3.5 57.2 38.25 3.6 wool_colored_gray hide=n
+box 56.5 37.55 3.6 57 38.05 3.65 snow hide=n
+box 60.5 37.35 3.5 61.4 38.25 3.6 wool_colored_gray hide=n
+box 60.7 37.55 3.6 61.2 38.05 3.65 snow hide=n
+box 64.7 37.35 3.5 65.6 38.25 3.6 wool_colored_gray hide=n
+box 64.9 37.55 3.6 65.4 38.05 3.65 snow hide=n
+box 68.9 37.35 3.5 69.8 38.25 3.6 wool_colored_gray hide=n
+box 69.1 37.55 3.6 69.6 38.05 3.65 snow hide=n
+box 46.9 36.3 3.5 47.8 37.2 3.6 wool_colored_gray hide=n
+box 47.1 36.5 3.6 47.6 37 3.65 snow hide=n
+box 51.1 36.3 3.5 52 37.2 3.6 wool_colored_gray hide=n
+box 51.3 36.5 3.6 51.8 37 3.65 snow hide=n
+box 55.3 36.3 3.5 56.2 37.2 3.6 wool_colored_gray hide=n
+box 55.5 36.5 3.6 56 37 3.65 snow hide=n
+box 59.5 36.3 3.5 60.4 37.2 3.6 wool_colored_gray hide=n
+box 59.7 36.5 3.6 60.2 37 3.65 snow hide=n
+box 63.7 36.3 3.5 64.6 37.2 3.6 wool_colored_gray hide=n
+box 63.9 36.5 3.6 64.4 37 3.65 snow hide=n
+# the wall curves into the ceiling, a light strip runs along the curve
+box -131 41 3 92 50 4 quartz_block_bottom*eef4ff
+box -131 43 4 92 50 5.5 quartz_block_bottom*eef4ff
+box -131 44.5 5.5 92 50 8 quartz_block_bottom*eef4ff
+box -131 45.6 8 92 50 11 sea_lantern finish=lamp
+box -131 45 11 92 50 16 quartz_block_bottom*eef4ff
+box -131 46 16 92 50 60 quartz_block_bottom*eef4ff
+# the floor
+box -131 -10 3 92 -9 60 quartz_block_bottom*9fb0c8 hide=ewdns
+# the bench along the wall: a white shell, a slim ledge, one blue cushion and back per seat
+box -131 -9 3 92 -4 17 quartz_block_bottom*c9d4e6
+box -131 -4 3 92 -3 21 quartz_block_bottom*eef4ff
+box -131 -3 3 92 8 4.4 quartz_block_bottom*eef4ff
+box -131 8 3 92 8.6 5.2 quartz_block_bottom*efe4d2 finish=polished
+box -25.65 -1 4.4 -12.05 8 6.6 wool_colored_light_blue finish=cloth
+box -25.05 -1 6.6 -12.65 5.4 7.4 wool_colored_light_blue finish=cloth
+box -25.65 -3 6.6 -12.05 -1 20.4 wool_colored_light_blue finish=cloth
+box -25.15 -1 8.5 -12.55 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -11.35 -1 4.4 2.25 8 6.6 wool_colored_light_blue finish=cloth
+box -10.75 -1 6.6 1.65 5.4 7.4 wool_colored_light_blue finish=cloth
+box -11.35 -3 6.6 2.25 -1 20.4 wool_colored_light_blue finish=cloth
+box -10.85 -1 8.5 1.75 -0.5 19.8 wool_colored_light_blue finish=cloth
+box 2.95 -1 4.4 16.55 8 6.6 wool_colored_light_blue finish=cloth
+box 3.55 -1 6.6 15.95 5.4 7.4 wool_colored_light_blue finish=cloth
+box 2.95 -3 6.6 16.55 -1 20.4 wool_colored_light_blue finish=cloth
+box 3.45 -1 8.5 16.05 -0.5 19.8 wool_colored_light_blue finish=cloth
+box 17.25 -1 4.4 30.85 8 6.6 wool_colored_light_blue finish=cloth
+box 17.85 -1 6.6 30.25 5.4 7.4 wool_colored_light_blue finish=cloth
+box 17.25 -3 6.6 30.85 -1 20.4 wool_colored_light_blue finish=cloth
+box 17.75 -1 8.5 30.35 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -42.95 -1 4.4 -29.35 8 6.6 wool_colored_light_blue finish=cloth
+box -42.35 -1 6.6 -29.95 5.4 7.4 wool_colored_light_blue finish=cloth
+box -42.95 -3 6.6 -29.35 -1 20.4 wool_colored_light_blue finish=cloth
+box -42.45 -1 8.5 -29.85 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -57.25 -1 4.4 -43.65 8 6.6 wool_colored_light_blue finish=cloth
+box -56.65 -1 6.6 -44.25 5.4 7.4 wool_colored_light_blue finish=cloth
+box -57.25 -3 6.6 -43.65 -1 20.4 wool_colored_light_blue finish=cloth
+box -56.75 -1 8.5 -44.15 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -71.55 -1 4.4 -57.95 8 6.6 wool_colored_light_blue finish=cloth
+box -70.95 -1 6.6 -58.55 5.4 7.4 wool_colored_light_blue finish=cloth
+box -71.55 -3 6.6 -57.95 -1 20.4 wool_colored_light_blue finish=cloth
+box -71.05 -1 8.5 -58.45 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -85.85 -1 4.4 -72.25 8 6.6 wool_colored_light_blue finish=cloth
+box -85.25 -1 6.6 -72.85 5.4 7.4 wool_colored_light_blue finish=cloth
+box -85.85 -3 6.6 -72.25 -1 20.4 wool_colored_light_blue finish=cloth
+box -85.35 -1 8.5 -72.75 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -100.15 -1 4.4 -86.55 8 6.6 wool_colored_light_blue finish=cloth
+box -99.55 -1 6.6 -87.15 5.4 7.4 wool_colored_light_blue finish=cloth
+box -100.15 -3 6.6 -86.55 -1 20.4 wool_colored_light_blue finish=cloth
+box -99.65 -1 8.5 -87.05 -0.5 19.8 wool_colored_light_blue finish=cloth
+box -114.45 -1 4.4 -100.85 8 6.6 wool_colored_light_blue finish=cloth
+box -113.85 -1 6.6 -101.45 5.4 7.4 wool_colored_light_blue finish=cloth
+box -114.45 -3 6.6 -100.85 -1 20.4 wool_colored_light_blue finish=cloth
+box -113.95 -1 8.5 -101.35 -0.5 19.8 wool_colored_light_blue finish=cloth
+# rests between the seats, a pole rises from the first one
+box -28.4 -3 5 -27 3.4 20 quartz_block_bottom*eef4ff
+box -28.7 3.4 5 -26.7 4.6 20.5 snow finish=polished
+box -72.3 -3 5 -70.9 3.4 20 quartz_block_bottom*eef4ff
+box -72.6 3.4 5 -70.6 4.6 20.5 snow finish=polished
+box 16.9 -3 5 18.3 3.4 20 quartz_block_bottom*eef4ff
+box 16.6 3.4 5 18.6 4.6 20.5 snow finish=polished
+box -28.1 4.6 8.6 -27.3 50 9.4 iron_block finish=polished
+# handles that hang in a row from a rail
+box -131 41.6 6.6 92 42.2 7.2 iron_block finish=polished
+box -16.3 32.4 6.78 -15.7 41.7 7.02 wool_colored_silver bone=3
+box -16.75 32 6.65 -15.25 32.45 7.15 snow bone=3
+box -17.15 31.6 6.65 -16.75 32 7.15 snow bone=3
+box -15.25 31.6 6.65 -14.85 32 7.15 snow bone=3
+box -17.5 30.1 6.65 -17.1 31.6 7.15 snow bone=3
+box -14.9 30.1 6.65 -14.5 31.6 7.15 snow bone=3
+box -17.15 29.7 6.65 -16.75 30.1 7.15 snow bone=3
+box -15.25 29.7 6.65 -14.85 30.1 7.15 snow bone=3
+box -16.75 29.25 6.65 -15.25 29.7 7.15 snow bone=3
+set bone3 -16 41.9 6.9
+box -7.8 32.4 6.78 -7.2 41.7 7.02 wool_colored_silver bone=4
+box -8.25 32 6.65 -6.75 32.45 7.15 snow bone=4
+box -8.65 31.6 6.65 -8.25 32 7.15 snow bone=4
+box -6.75 31.6 6.65 -6.35 32 7.15 snow bone=4
+box -9 30.1 6.65 -8.6 31.6 7.15 snow bone=4
+box -6.4 30.1 6.65 -6 31.6 7.15 snow bone=4
+box -8.65 29.7 6.65 -8.25 30.1 7.15 snow bone=4
+box -6.75 29.7 6.65 -6.35 30.1 7.15 snow bone=4
+box -8.25 29.25 6.65 -6.75 29.7 7.15 snow bone=4
+set bone4 -7.5 41.9 6.9
+box 0.7 32.4 6.78 1.3 41.7 7.02 wool_colored_silver bone=5
+box 0.25 32 6.65 1.75 32.45 7.15 snow bone=5
+box -0.15 31.6 6.65 0.25 32 7.15 snow bone=5
+box 1.75 31.6 6.65 2.15 32 7.15 snow bone=5
+box -0.5 30.1 6.65 -0.1 31.6 7.15 snow bone=5
+box 2.1 30.1 6.65 2.5 31.6 7.15 snow bone=5
+box -0.15 29.7 6.65 0.25 30.1 7.15 snow bone=5
+box 1.75 29.7 6.65 2.15 30.1 7.15 snow bone=5
+box 0.25 29.25 6.65 1.75 29.7 7.15 snow bone=5
+set bone5 1 41.9 6.9
+# a cat that watches the land go by: vanilla's cat, sitting upright on the ledge
+stand 0.8 8.6 5.0 36 0.35
+mob 0 20 0  4 16 6  -2 -19 -8  0 20.1 -1.2  -35.5234 0 0
+mob 0 0 0  5 4 5  -2.5 -2 -3  0 16.4 -5.2  -0 0 0 bone=1
+mob 0 0 24  3 2 2  -1.5 -2 -4  0 16.4 -5.2  -0 0 0 bone=1
+mob 0 0 10  1 1 2  -2 2 0  0 16.4 -5.2  -0 0 0 bone=1
+mob 0 6 10  1 1 2  1 2 0  0 16.4 -5.2  -0 0 0 bone=1
+mob 0 40 0  2 10 2  -1 -10 0  1.2 9.9 -6.2  3.43775 0 0
+mob 0 40 0  2 10 2  -1 -10 0  -1.2 9.9 -6.2  3.43775 0 0
+mob 0 8 13  2 6 2  -1 -6 1  1.7 3 3.5  90 0 0
+mob 0 8 13  2 6 2  -1 -6 1  -1.7 3 3.5  90 0 0
+mob 0 0 15  1 8 1  -0.5 -8 0  0 1.4 7  -88.8541 0 0
+mob 0 4 15  1 8 1  -0.5 -8 0  0 1.6 14.6  -5.72958 0 0 bone=2
+set bone1 -0.270 14.340 3.528
+set bone2 3.845 9.090 9.191
+shade -0.705725 8.7 3.21684 1.89428 12.4 6.21684
+shade -1.10572 12.4 2.51684 1.19428 14.6 4.51684
+set free_light 1 14 7.5
+
+# ---- light and finish
+set sun 0.66 0.55 0.32
+set look0 1.35 1.22 0.09 0.018
+set look1 2.6 1.0 1900 0.13
+set look2 2.6 1.05 1.0 3.0
+set look3 1.52 1.10 0.9 1.0
+set look4 0.85 0 0 0
+set train 4.0 0
+set through 430 38 0.86
+set water -26
+
+# ---- blocks, in the order of BLOCKS in sky_train_models.py (top/side/bottom)
+block quartz solid quartz_block_top/quartz_block_side/quartz_block_top
+block pillar solid quartz_block_lines_top/quartz_block_lines/quartz_block_lines_top
+block white solid quartz_block_bottom
+block blueglass mirror glass_light_blue
+block glass glass glass
+block grass solid grass_top*86c653/grass_side/dirt
+block dirt solid dirt
+block stone solid stone
+block leaves leaves leaves_oak*6cbb3c
+block jungleleaves leaves leaves_jungle*58bd3a
+block log solid log_oak_top/log_oak/log_oak_top
+block junglelog solid log_jungle_top/log_jungle/log_jungle_top
+block sand solid sand
+block lamp lamp sea_lantern
+block bluewool solid wool_colored_light_blue
+block prismarine solid prismarine_bricks
+block waterfall fall water_still
+block snow solid snow
+block birchleaves leaves leaves_birch*a2cf62
+block birchlog solid log_birch_top/log_birch/log_birch_top
+block cyanglass mirror glass_cyan
+block iron solid iron_block
+block pool pool water_still
+block andesite solid stone_andesite
+block limewool solid wool_colored_lime
+block rail rail rail_normal
+block tallgrass cross tallgrass*86c653
+block orchid cross flower_blue_orchid
+block dandelion cross flower_dandelion
+block poppy cross flower_rose
+block darkglass mirror glass_blue
+block whitewool solid wool_colored_white
+block redwool solid wool_colored_red
+block yellowwool solid wool_colored_yellow
+block greywool solid wool_colored_gray
+block tealclay solid hardened_clay_stained_light_blue
+block mossy solid cobblestone_mossy
+block cobble solid cobblestone
+block fern cross fern*86c653
+block orangewool solid wool_colored_orange
+block pinkwool solid wool_colored_pink
+block blackwool solid wool_colored_black
+block sheepface solid hardened_clay_stained_white
+block planks solid planks_birch
+block gravel solid gravel
+
+# ---- other lines
+line y=-6.5 z=-19 swing=7 period=620 deck=deck_1:4 decks=6 pier=pier:32 mast=mast:32 gap=620 speed=11 cars=car_front,car,car_back car=13.2 middle=3
+line y=-8 z=-60 swing=24 period=540 deck=deck_1:4 decks=6 pier=pier_far:24 gap=380 speed=-3 cars=car_front,car,car_back car=13.2 middle=2
+
+# ---- the land: rows of places, near to far
+band z=46..58 step=150 jitter=0.7 chance=0.66 y=-38..-31 cliff_a:1 cliff_b:1 isle_c:0.8
+band z=108..116 step=460 jitter=0.8 chance=1 y=-29..-28 dome_big:1
+band z=100..124 step=82 jitter=0.5 chance=0.85 y=-26..-26 dome_a:1.2 dome_b:1 dome_c:1 terraces_a:1 terraces_b:0.8 isle_a:0.7 isle_b:0.6 shells:0.8
+band z=142..172 step=62 jitter=0.5 chance=0.92 y=-26..-26 sail_a:1 sail_b:0.8 twist:1 drum_a:1 leaf_pair:1 hoop:0.8 needle:0.7 dome_a:0.5
+band z=200..255 step=46 jitter=0.7 chance=0.9 y=-26..-26 sail_a:0.7 sail_b:0.8 twist:1 drum_a:1 drum_b:1 leaf_pair:0.8 needle:0.5 isle_c:0.5 dome_a:0.5
+band z=300..360 step=58 jitter=0.8 chance=0.85 y=-26..-26 drum_a:1 drum_b:1 twist:0.7 needle:0.5 isle_a:1 cliff_a:0.7 turbine:1.2
+band z=330..420 step=52 jitter=0.8 chance=0.6 y=-26..-26 turbine:1
+band z=760..840 step=560 jitter=0.5 chance=0.9 y=-34..-26 range_a:1 range_b:1 range_c:1
+band z=1350..1450 step=620 jitter=0.4 chance=1 y=-40..-20 range_a:1 range_b:1 range_c:1
+band z=150..230 step=760 jitter=0.8 chance=0.8 y=2..26 balloon_a:1 balloon_b:1
+band z=120..260 step=170 jitter=0.9 chance=0.6 y=-26.5..-26.5 drift=-1.6 boat_a:1 boat_b:1
+band z=46..76 step=15 jitter=0.9 chance=0.24 y=-4..14 drift=-3.2 beat=5 gull_up:1 gull_level:1 gull_down:1 gull_level:1
+attach turbine rotor 0 34 3 0.55
+
+# ---- clouds: rows, near to far; the sprites' foot is at y
+clouds z=70..96 step=150 jitter=0.8 chance=0.36 y=-33..-24 size=28..46 opacity=0.95 wind=0.5 sprites=deck_a,deck_b,deck_c,deck_d,puff_a,puff_b
+clouds z=128..140 step=110 jitter=0.8 chance=0.55 y=-34..-23 size=36..60 opacity=0.98 wind=0.5 sprites=deck_a,deck_b,deck_c,deck_d,puff_a
+clouds z=178..198 step=110 jitter=0.8 chance=0.78 y=-34..-21 size=46..76 opacity=0.98 wind=0.6 sprites=deck_a,deck_b,deck_c,deck_d,bank_b
+clouds z=262..296 step=120 jitter=0.7 chance=0.86 y=-34..-20 size=60..96 opacity=0.98 wind=0.7 sprites=deck_a,deck_b,deck_c,bank_a,bank_b
+clouds z=330..390 step=290 jitter=0.6 chance=0.60 y=-36..-26 size=95..140 opacity=0.98 wind=0.7 sprites=tower_a,tower_b
+clouds z=430..520 step=200 jitter=0.7 chance=0.75 y=-34..-14 size=90..140 opacity=0.98 wind=0.8 sprites=bank_a,bank_b,deck_a,deck_c
+clouds z=640..760 step=320 jitter=0.8 chance=0.55 y=-34..-8 size=140..220 opacity=0.98 wind=0.8 sprites=tower_a,bank_a,bank_b
+clouds z=600..700 step=420 jitter=0.9 chance=0.32 y=120..190 size=46..85 opacity=0.94 wind=1.2 sprites=puff_a,puff_b
+clouds z=1500..1700 step=620 jitter=0.7 chance=0.5 y=-60..-10 size=320..520 opacity=0.97 wind=1.0 sprites=tower_a,tower_b,bank_a
+clouds z=13..19 step=140 jitter=0.9 chance=0.42 y=-9..-3 size=9..15 opacity=0.62 wind=0.3 sprites=puff_a,puff_b
+clouds inside=1 z=18..34 step=22 jitter=0.8 chance=0.9 y=-16..2 size=20..34 opacity=0.66 wind=0 sprites=deck_a,deck_b,deck_d,puff_a,puff_b
+attach drum_a sheep 3 48 3.5 0
+attach drum_a parrot_blue 9 48 -2.5 0
+attach drum_a parrot_blue 7 49 -5.5 0
+attach drum_b sheep 1 36 3.5 0
+attach drum_b sheep 6 30 2.5 0
+attach drum_b parrot_red -6 37 1.5 0
+attach drum_b parrot_red -3 35 7.5 0
+attach terraces_a sheep 15 10 1.5 0
+attach terraces_a parrot_blue 4 23 -3.5 0
+attach terraces_a parrot_blue 8 11 8.5 0
+attach terraces_b sheep -5 19 -4.5 0
+attach terraces_b sheep 6 11 3.5 0
+attach terraces_b sheep 9 11 -0.5 0
+attach terraces_b sheep 12 11 -2.5 0
+attach terraces_b parrot_blue 7 11 6.5 0
+attach terraces_b parrot_red -1 19 3.5 0
+attach cliff_a sheep -5 26 10.5 0
+attach cliff_a sheep -6 12 16.5 0
+attach cliff_a sheep_pink 13 19 8.5 0
+attach cliff_a sheep -15 24 5.5 0
+attach cliff_a parrot_red -10 31 10.5 0
+attach cliff_a parrot_blue -6 33 9.5 0
+attach cliff_b parrot_red 5 26 4.5 0
+attach cliff_b parrot_blue 6 27 -8.5 0
+attach isle_a sheep_pink 22 7 7.5 0
+attach isle_a sheep 0 5 16.5 0
+attach isle_a sheep 4 11 14.5 0
+attach isle_a sheep_pink -13 11 9.5 0
+attach isle_a parrot_red 14 17 -6.5 0
+attach isle_a parrot_blue 3 18 -0.5 0
+attach isle_b sheep 14 6 3.5 0
+attach isle_b sheep_pink -12 7 7.5 0
+attach isle_b sheep 7 5 10.5 0
+attach isle_b sheep_pink 11 7 -3.5 0
+attach isle_b parrot_blue -13 12 2.5 0
+attach isle_b parrot_red 15 13 4.5 0
+attach isle_c sheep_pink 16 9 15.5 0
+attach isle_c sheep_pink 23 9 11.5 0
+attach isle_c sheep -19 17 7.5 0
+attach isle_c sheep_pink -1 4 16.5 0
+attach isle_c parrot_blue -2 19 2.5 0
+attach isle_c parrot_blue 21 23 6.5 0

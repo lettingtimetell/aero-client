@@ -40,6 +40,14 @@
 //! property of the font, so it applies to all text and **whether or not the Chat module is
 //! on**; off (the default) is vanilla. The client half is
 //! `mc-client/src/app/mods/w28_symbols.rs`.
+//!
+//! [`HIDE_KEY`] ("Hide/show key"): a press in game (no screen open) hides the chat lines drawn over
+//! the game, and the next press shows them again. Messages still arrive and are kept while the
+//! chat is hidden, and opening the chat (T or /) shows them as usual. Only the drawing changes:
+//! vanilla's "Chat: Shown/Hidden" setting is never touched and nothing is sent to the server. The
+//! hidden state is not saved: the chat starts shown at every launch, and taking the key away shows
+//! it again. Not set by default, and it works **whether or not the Chat module is on**. The client
+//! half is `mc-client/src/app/mods/toggle_chat.rs`, the drawing `mc-ui`'s `ChatLog::set_hidden`.
 
 use crate::category::Category;
 use crate::descriptor::{ModDescriptor, OptionDescriptor, OptionKind, OptionValue};
@@ -56,8 +64,10 @@ pub const HISTORY_MAX: f32 = 5000.0;
 pub const SYMBOL_SHADOWS: &str = "symbol_shadows";
 /// "Unicode font for symbols": the option id.
 pub const UNICODE_SYMBOLS: &str = "unicode_symbols";
+/// "Hide/show key": the option id.
+pub const HIDE_KEY: &str = "hide_key";
 
-static OPTIONS: [OptionDescriptor; 10] = [
+static OPTIONS: [OptionDescriptor; 11] = [
     OptionDescriptor {
         id: "stack",
         label: "Stack repeated messages",
@@ -151,13 +161,21 @@ static OPTIONS: [OptionDescriptor; 10] = [
                       the unicode font, the game's own where the pack's is blank too. Works \
                       even with Chat off. Off is vanilla.",
     },
+    OptionDescriptor {
+        id: HIDE_KEY,
+        label: "Hide/show key",
+        kind: OptionKind::Keybind,
+        default: OptionValue::Key(0),
+        description: "Press it in game to hide the chat, and again to show it. Messages still \
+                      arrive while it is hidden. Works even with Chat off. Not set by default.",
+    },
 ];
 
 /// The catalog entry.
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "chat",
     name: "Chat",
-    category: Category::Interface,
+    category: Category::Chat,
     description: "Stack repeats, timestamps, background, raise and copy. Chat history is kept \
                   between servers either way (see History).",
     default_enabled: false,
@@ -188,6 +206,15 @@ mod tests {
         assert_eq!(group.title, "All text");
         let index = DESCRIPTOR.option_index(SYMBOL_SHADOWS).expect("index");
         assert!(settings_layout(&DESCRIPTOR).options().any(|i| i == index));
+    }
+
+    /// "Hide/show key" is a key that is not set by default and works with the Chat mod off.
+    #[test]
+    fn the_hide_key_is_not_set_by_default_and_works_with_chat_off() {
+        let option = DESCRIPTOR.option(HIDE_KEY).expect("the option");
+        assert!(matches!(option.kind, OptionKind::Keybind));
+        assert_eq!(option.default, OptionValue::Key(0));
+        assert!(applies_while_off(DESCRIPTOR.id, HIDE_KEY));
     }
 
     /// "Unicode font for symbols" is off by default

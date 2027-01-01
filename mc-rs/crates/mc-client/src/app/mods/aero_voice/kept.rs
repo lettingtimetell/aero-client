@@ -7,10 +7,17 @@
 //!
 //! People are kept by account id, with the last name seen for them, only while their volume is
 //! not the ordinary one: whoever is put back to 100% is forgotten.
+//!
+//! That the player agreed to be heard is not in it either: a game folder that came from somebody
+//! else must not open the microphone. It is in [`AGREED_FILE`] in the player's own folder on this
+//! computer, beside their accounts. Older versions kept it in the game folder. The first start
+//! takes it from there once, on a computer where the player has signed in before, and what a game
+//! folder says about it later does not count.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mc_auth::accounts::ACCOUNTS_FILE_NAME;
 use mc_voice::Person;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -19,6 +26,8 @@ use super::super::SettingsWriter;
 
 /// The file in the game folder.
 pub(crate) const FILE_NAME: &str = "mc-rs-voice.json";
+/// The file in the player's own folder that says whether they agreed to be heard.
+pub(crate) const AGREED_FILE: &str = "voice.json";
 /// The most people kept; the one set longest ago is forgotten first.
 pub(crate) const MOST_PEOPLE: usize = 1000;
 /// A larger file is not ours.
@@ -60,6 +69,7 @@ impl KnownPerson {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct State {
+    /// Only read, from the file of an older version.
     agreed: bool,
     muted: bool,
     deafened: bool,
@@ -72,6 +82,11 @@ struct State {
 pub(crate) struct Kept {
     path: PathBuf,
     state: State,
+    /// The player agreed to be heard, on this computer.
+    agreed: bool,
+    /// Where that is kept; `None` without a folder of the player's own: then for this run.
+    agreed_path: Option<PathBuf>,
+    agreed_writer: SettingsWriter,
     /// Grows with every change.
     revision: u64,
     /// The first and the last change that is not written yet.
@@ -81,8 +96,8 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// Read the file in `game_dir`. Without one, or with one that makes no sense (a copy is then
-    /// kept beside it), nothing is set.
-    pub(crate) fn load(game_dir: &Path) -> Kept {
+    /// kept beside it), nothing is set. `own_dir` is the player's own folder on this computer.
+    pub(crate) fn load(game_dir: &Path, own_dir: Option<&Path>) -> Kept {
         let path = game_dir.join(FILE_NAME);
         let state = match read(&path) {
             Ok(state) => state,
@@ -97,13 +112,30 @@ impl Kept {
                 State::default()
             }
         };
-        Kept {
+        let mut kept = Kept {
             path,
+            agreed: false,
+            agreed_path: own_dir.map(|dir| dir.join(AGREED_FILE)),
+            agreed_writer: SettingsWriter::default(),
             state,
             revision: 1,
             unsaved: None,
             writer: SettingsWriter::default(),
+        };
+        match kept.agreed_path.as_deref().map(read_agreed) {
+            Some(Some(agreed)) => kept.agreed = agreed,
+            // The first start of a version with this file.
+            Some(None) => {
+                let was_here = own_dir.is_some_and(|dir| dir.join(ACCOUNTS_FILE_NAME).is_file());
+                kept.agreed = kept.state.agreed && was_here;
+                if let Some(Err(error)) = own_dir.map(std::fs::create_dir_all) {
+                    tracing::warn!(%error, "no folder for the voice chat's answer");
+                }
+                kept.save_agreed();
+            }
+            None => {}
         }
+        kept
     }
 
     /// Grows with every change; the first one is 1.
@@ -113,12 +145,21 @@ impl Kept {
 
     /// The player confirmed that others can hear and record them.
     pub(crate) fn agreed(&self) -> bool {
-        self.state.agreed
+        self.agreed
     }
 
     pub(crate) fn set_agreed(&mut self, agreed: bool) {
-        if std::mem::replace(&mut self.state.agreed, agreed) != agreed {
-            self.changed();
+        if std::mem::replace(&mut self.agreed, agreed) != agreed {
+            // The voice chat reads the settings again.
+            self.revision += 1;
+            self.save_agreed();
+        }
+    }
+
+    fn save_agreed(&mut self) {
+        if let Some(path) = &self.agreed_path {
+            let text = format!("{}\n", json!({ "format": 1, "agreed": self.agreed }));
+            self.agreed_writer.submit(path.clone(), text);
         }
     }
 
@@ -243,7 +284,20 @@ impl Kept {
             self.save();
         }
         self.writer.wait_idle();
+        self.agreed_writer.wait_idle();
     }
+}
+
+/// Whether the player agreed, as the file in their own folder says: only a clear yes counts.
+/// `None` when there is no such file.
+fn read_agreed(path: &Path) -> Option<bool> {
+    let bytes = match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(about) if about.len() <= MOST_BYTES => std::fs::read(path).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    Some(value.get("agreed").and_then(Value::as_bool) == Some(true))
 }
 
 enum Unreadable {
@@ -335,7 +389,6 @@ fn to_json(state: &State) -> Value {
         .collect();
     json!({
         "format": 1,
-        "agreed": state.agreed,
         "muted": state.muted,
         "deafened": state.deafened,
         "people": people,
@@ -362,10 +415,91 @@ mod tests {
         Uuid::from_u128(n)
     }
 
+    /// The game folder `dir`, and the player's own folder in it.
+    fn load(dir: &tempfile::TempDir) -> Kept {
+        Kept::load(dir.path(), Some(&dir.path().join("own")))
+    }
+
+    /// What an older version wrote into the game folder when the player had agreed.
+    fn agreed_in_the_game_folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a folder");
+        let text = r#"{"format":1,"agreed":true,"muted":false,"deafened":false,"people":[]}"#;
+        std::fs::write(dir.path().join(FILE_NAME), text).expect("written");
+        dir
+    }
+
+    /// Somebody else's game folder says nothing about this player.
+    #[test]
+    fn a_shared_game_folder_agrees_to_nothing() {
+        // A computer that never saw the game: the folder was there before the first start.
+        let shared = agreed_in_the_game_folder();
+        let own = tempfile::tempdir().expect("a folder");
+        for _ in 0..2 {
+            let mut kept = Kept::load(shared.path(), Some(own.path()));
+            assert!(!kept.agreed());
+            kept.flush();
+            // Signing in changes nothing about it.
+            std::fs::write(own.path().join(ACCOUNTS_FILE_NAME), "{}").expect("written");
+        }
+        // Without a folder of the player's own nobody knows.
+        assert!(!Kept::load(shared.path(), None).agreed());
+        // Somebody who plays already, never agreed, and gets the folder later.
+        let own = tempfile::tempdir().expect("a folder");
+        std::fs::write(own.path().join(ACCOUNTS_FILE_NAME), "{}").expect("written");
+        let before = tempfile::tempdir().expect("a folder");
+        Kept::load(before.path(), Some(own.path())).flush();
+        assert!(!Kept::load(shared.path(), Some(own.path())).agreed());
+        // And who agreed here has not agreed for whoever gets their game folder.
+        let dir = tempfile::tempdir().expect("a folder");
+        let mut kept = load(&dir);
+        kept.set_agreed(true);
+        kept.set_muted(true);
+        kept.flush();
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).expect("the file");
+        assert!(!text.contains("agreed"), "{text}");
+    }
+
+    /// Whoever agreed in an older version is not asked again.
+    #[test]
+    fn an_update_keeps_the_answer() {
+        let game = agreed_in_the_game_folder();
+        let own = tempfile::tempdir().expect("a folder");
+        std::fs::write(own.path().join(ACCOUNTS_FILE_NAME), "{}").expect("written");
+        let mut kept = Kept::load(game.path(), Some(own.path()));
+        assert!(kept.agreed());
+        kept.set_muted(true);
+        kept.flush();
+        assert!(Kept::load(game.path(), Some(own.path())).agreed());
+        // The answer is about the player, not about one of their game folders.
+        let other = tempfile::tempdir().expect("a folder");
+        assert!(Kept::load(other.path(), Some(own.path())).agreed());
+    }
+
+    #[test]
+    fn a_broken_answer_is_a_no() {
+        for text in [
+            "",
+            "{",
+            "[true]",
+            "true",
+            r#"{"agreed":"yes"}"#,
+            r#"{"agreed":1}"#,
+        ] {
+            let game = agreed_in_the_game_folder();
+            let own = tempfile::tempdir().expect("a folder");
+            std::fs::write(own.path().join(ACCOUNTS_FILE_NAME), "{}").expect("written");
+            std::fs::write(own.path().join(AGREED_FILE), text).expect("written");
+            assert!(
+                !Kept::load(game.path(), Some(own.path())).agreed(),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn it_survives_a_restart() {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut kept = Kept::load(dir.path());
+        let mut kept = load(&dir);
         assert!(!kept.agreed() && !kept.muted() && !kept.deafened());
         assert!(kept.people().is_empty());
         kept.set_agreed(true);
@@ -373,7 +507,7 @@ mod tests {
         kept.set_person(account(1), "Robin", 150, false);
         kept.set_person(account(2), "Kim", 100, true);
         kept.flush();
-        let again = Kept::load(dir.path());
+        let again = load(&dir);
         assert!(again.agreed() && again.muted() && !again.deafened());
         assert_eq!(again.person(account(1)), (150, false));
         assert_eq!(again.person(account(2)), (100, true));
@@ -387,7 +521,7 @@ mod tests {
     #[test]
     fn no_file_without_a_change() {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut kept = Kept::load(dir.path());
+        let mut kept = load(&dir);
         kept.set_muted(false);
         kept.set_agreed(false);
         assert_eq!(kept.set_person(account(1), "Robin", 100, false), None);
@@ -402,7 +536,7 @@ mod tests {
     #[test]
     fn whoever_is_ordinary_again_is_forgotten() {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut kept = Kept::load(dir.path());
+        let mut kept = load(&dir);
         let set = kept.set_person(account(1), "Robin", 40, false);
         assert_eq!(
             set,
@@ -425,7 +559,7 @@ mod tests {
     #[test]
     fn the_last_name_is_kept_and_names_are_tidy() {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut kept = Kept::load(dir.path());
+        let mut kept = load(&dir);
         kept.set_person(account(1), "Rob\u{a7}4in\n", 40, false);
         assert_eq!(kept.people()[0].name, "Rob4in");
         kept.note_name(account(1), "Robin_New");
@@ -442,7 +576,7 @@ mod tests {
     #[test]
     fn there_is_an_end_to_the_people_and_to_the_volume() {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut kept = Kept::load(dir.path());
+        let mut kept = load(&dir);
         for n in 0..(MOST_PEOPLE as u128 + 5) {
             kept.set_person(account(n + 1), "Somebody", 50, false);
         }
@@ -469,7 +603,7 @@ mod tests {
             ),
         )
         .expect("written");
-        let kept = Kept::load(dir.path());
+        let kept = load(&dir);
         assert!(!kept.agreed(), "only a clear yes counts");
         assert!(kept.muted());
         assert_eq!(kept.person(account(1)), (0, false), "the last entry counts");
@@ -483,7 +617,7 @@ mod tests {
         for text in ["{ this is not json", "[]", "", "\"text\""] {
             let dir = tempfile::tempdir().expect("a folder");
             std::fs::write(dir.path().join(FILE_NAME), text).expect("written");
-            let kept = Kept::load(dir.path());
+            let kept = load(&dir);
             assert!(!kept.agreed() && kept.people().is_empty());
             let aside = std::fs::read_to_string(dir.path().join("mc-rs-voice.json.bad"));
             assert_eq!(aside.expect("a copy"), text);
@@ -494,7 +628,7 @@ mod tests {
     #[test]
     fn changes_are_written_together() {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut kept = Kept::load(dir.path());
+        let mut kept = load(&dir);
         kept.set_person(account(1), "Robin", 40, false);
         kept.save_when_due(Instant::now());
         assert!(kept.unsaved.is_some(), "not yet");

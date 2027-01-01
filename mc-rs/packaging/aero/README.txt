@@ -54,42 +54,54 @@ If you installed Aero Client with Aero-Client-Setup.exe instead of extracting th
 
 GOOD TO KNOW
 ------------
-  - Right Shift in game opens the mod menu (FPS, keystrokes, zoom, crosshair, shaders and more),
-    and so does the "Mods" button on the title screen and the pause menu. Type to search it.
-    To use another key, click "Keybinds" on the left of the menu, then the top row.
-  - 60 TPS PvP Mode (mod menu, PvP > Feel, on by default): on a server that offers it, the
+  - Right Shift in game opens the mod menu (63 mods: FPS, keystrokes, zoom, crosshair, shaders
+    and more), and so does the "Mods" button on the title screen and the pause menu. Pick a
+    category on the wheel, or type to search. To open the menu with another key, click "Keybinds"
+    under the wheel, then the top row.
+  - 60 TPS PvP Mode (mod menu, PvP, on by default): on a server that offers it, the
     players of a fight can play at 60 ticks a second instead of 20: your movement and clicks
     run 60 times a second, and you see the others in the fight move 60 times a second. On
     other servers, and in 1.7.10 mode, nothing changes. F3 shows the mode while you play.
-  - Four small fixes are on by default, each with its own switch in the mod menu: Slim Arm Fix,
-    Quick Respawn, XP Orb Fix and Safe Chat Links (point at a link in chat to see what a click
-    does).
-  - HitFix (mod menu, PvP > Feel, on by default) is for 1.7.10 mode: what the server sends
+  - Five small fixes are always on: Aim Delay Fix (clicks go where the crosshair points), Modern
+    Keybinds (movement keys that you still hold work again when a screen closes), Slim Arm Fix,
+    XP Orb Fix and Safe Chat Links (point at a link in chat to see what a click does).
+  - HitFix (mod menu, PvP, on by default) is for 1.7.10 mode: what the server sends
     shows the frame it arrives, as in 1.8.9, not up to a tick later, so hits, health and blocks
     show sooner. A server can turn it off. Off: once a tick, as in the original 1.7.10.
-  - Ray Traced Shaders (mod menu, Graphics > Shader packs, off until you switch them on): real
+  - Is the game slow on your PC? Try the two helpers in the mod menu, Graphics > Image Quality:
+    Entity Distance shows players, mobs and items only up to the distance you set, and 3D
+    Resolution draws the world smaller and stretches it.
+  - The title screen has seven animated scenes. Pick one in the mod menu, Interface > Aero Title
+    Screen > Menu scene. If yours feels slow on a laptop, try another.
+  - Ray Traced Shaders (mod menu, Graphics > Shaders > Ray Traced, off until you pick them): real
     light and shadows from torches, lamps, the sun and the moon. You need a graphics card with
     ray tracing, Vulkan (Options > Video Settings > Graphics API) and a restart after you switch
     them on; if something is missing, their own page in the menu says what. Any resource pack
     works. They take a lot from the graphics card: for screenshots, replays and exploring more
     than for PvP.
-  - Voice Chat (mod menu, Chat & Menus > Voice, off until you switch it on) works on servers that
+  - Voice Chat (mod menu, Chat & Replay, off until you switch it on) works on servers that
     offer it: you hear the players near you, and your groups from anywhere. At first you only
     listen and your microphone stays off. To talk, set "Talk with" to push to talk, a toggle key
     or voice activation; your microphone and the output for voices are in the mod's settings.
     Others can record what you say, for example in their replays.
   - Memory Limit (Options > Video Settings, on Auto): if a fault ever makes the game's memory
     grow without end, the game leaves the world and tells you why, before your PC runs out.
-  - Also off until you switch them on: Toggle Chat (Chat & Menus > Chat; pick a key that
-    hides or shows the chat), Saturation (HUD > Vanilla HUD; your saturation in yellow on the
-    hunger bar) and Pot Counter (HUD > Gear; the Instant Health potions you carry).
+  - Also off until you switch them on: Saturation (Interface > Vanilla HUD; your saturation in
+    yellow on the hunger bar), Pot Counter (HUD; the Instant Health potions you carry) and a key
+    that hides or shows the chat (Chat & Replay > Chat > Hide/show key).
+  - Discord Rich Presence is always on: while that app runs on your PC, your friends can see
+    there that you play Aero Client, and whether you are in the menus, in game or watching a
+    replay, but never the server or your player name. To hide it, turn off sharing your activity
+    in that app (User Settings > Activity Privacy).
   - 1.7.10 servers: on the title screen, click 1.7.10 in the "1.7.10 | 1.8.9" switch above
     Multiplayer. It counts from the next server you join, and stays until you click 1.8.9 again.
     You don't need to install Minecraft 1.7.10: it uses the same game files.
   - Replays: turn on "Replay" in the mod menu to record your games, and watch them with the
     "Replays" button on the title screen. Videos you export go to your Videos\Aero Client folder.
+    A replay holds the address of the server you played on: keep that in mind when you share one.
   - Your settings, screenshots, replays and logs are in the "game" folder next to this file.
-  - Texture packs go in  game\resourcepacks  (it appears after the first start).
+  - Texture packs go in  game\resourcepacks  (it appears after the first start). The game goes
+    on while a new pack loads. If your packs keep the game from starting, it switches them off.
   - Sound: to hear the game on other speakers or headphones, open Options > Music & Sounds and
     click "Device" until it shows them (Shift+click goes back). "System Default" plays where
     Windows' sound settings say.
@@ -101,7 +113,7 @@ GOOD TO KNOW
     stop the automatic checks, open the mod menu and turn off Aero Title Screen > Check
     automatically; "Check now" in the same section looks at any time.
   - When you join a server, Aero Client tells it its name ("Aero", where the original game says
-    "vanilla"). With Build Height or Bed Wars Resources on (mod menu, HUD > Bed Wars), it also
+    "vanilla"). With Build Height or Bed Wars Resources on (parts of Bed Wars, HUD), it also
     asks Hypixel, and only Hypixel, which game and map you are in. On a server that offers
     60 TPS PvP Mode, it also says whether the mode is on and, in a 60 TPS group, sends your
     movement up to 60 times a second. In 1.7.10 mode, a server that checks for HitFix gets an
@@ -144,8 +156,8 @@ IF SOMETHING GOES WRONG
 
   The game closed with an error
       Send the two files in  game\logs  named latest-launch.log and latest-launch.errors.log
-      to whoever gave you Aero Client. They can contain your Minecraft name and the servers
-      you joined, so don't post them in public.
+      to whoever gave you Aero Client. They contain your Minecraft name and its ID (UUID), and
+      can contain the servers you joined, so don't post them in public.
 
   Nothing happens at all
       Your antivirus may have blocked it. Allow the "Aero Client" folder, extract the zip

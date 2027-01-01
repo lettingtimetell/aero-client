@@ -1,5 +1,5 @@
-//! Toggle Chat (`mc_mods::mods::toggle_chat`), the client half: a key that hides the chat over
-//! the game, and shows it again.
+//! Chat's "Hide/show key" (`mc_mods::mods::chat::HIDE_KEY`), the client half: a key that hides the
+//! chat over the game, and shows it again. It works whether or not the Chat mod is on.
 //!
 //! * **In game only, once per press.** The key is sampled once per frame as a press edge, like
 //!   the Chat Macros keys: a key that is already down when the game regains input (it was
@@ -9,32 +9,30 @@
 //!   the game. Messages still arrive and are kept, and with the chat open (T, `/`, the bed's
 //!   chat) they show as usual. Vanilla's "Chat: Shown/Hidden", which the server is told about,
 //!   is never changed, and nothing is sent, in 1.8.9 and 1.7.10 mode alike.
-//! * **Not saved.** The chat starts shown at every launch, and turning the mod off shows it again
+//! * **Not saved.** The chat starts shown at every launch, and taking the key away shows it again
 //!   at once.
 //!
 //! The hook is [`Client::toggle_chat_shell_frame`], in `ShellApp::frame` after the Chat Macros
-//! keys: a `u64` compare and a few `bool` tests a frame while the mod is off.
+//! keys: a `u64` compare and a few `bool` tests a frame while no key is set.
 
-use mc_mods::mods::toggle_chat::{DESCRIPTOR, KEY};
+use mc_mods::mods::chat::{DESCRIPTOR, HIDE_KEY as KEY};
 use mc_mods::ModSettings;
 use mc_render::input::Input;
 use mc_render::InputState;
 
 use super::super::{Client, Ui};
 
-/// The mod's switch and key as last read, the key's state at the last sample, and whether the
-/// chat is hidden (`Client::toggle_chat`).
+/// The key as last read, its state at the last sample, and whether the chat is hidden
+/// (`Client::toggle_chat`).
 #[derive(Debug)]
 pub(crate) struct ToggleChat {
-    /// The settings generation the switch and the key were read at (`0` = never; the store
-    /// starts at 1).
+    /// The settings generation the key was read at (`0` = never; the store starts at 1).
     seen: u64,
-    enabled: bool,
     key: Input,
     /// Whether the key was down at the previous sample.
     down: bool,
-    /// False until one sample has been taken since the mod turned on, so a key held at that
-    /// moment is not a press.
+    /// False until one sample has been taken since the key was set, so a key held at that moment
+    /// (the press that set it) is not a press.
     armed: bool,
     /// The chat is hidden over the game. Never saved.
     pub(crate) hidden: bool,
@@ -44,7 +42,6 @@ impl Default for ToggleChat {
     fn default() -> Self {
         Self {
             seen: 0,
-            enabled: false,
             key: Input::Unbound,
             down: false,
             armed: false,
@@ -54,25 +51,32 @@ impl Default for ToggleChat {
 }
 
 impl ToggleChat {
-    /// Re-read the switch and the key when the settings changed. Turning the mod off shows the
-    /// chat again.
+    /// Re-read the key when the settings changed. Without one the chat is shown again.
     fn sync(&mut self, settings: &ModSettings) {
         let generation = settings.generation();
         if self.seen == generation {
             return;
         }
         self.seen = generation;
-        self.enabled = settings.enabled(DESCRIPTOR.id);
-        self.key = Input::from_lwjgl(settings.key(DESCRIPTOR.id, KEY));
-        if !self.enabled {
+        let key = Input::from_lwjgl(settings.key(DESCRIPTOR.id, KEY));
+        if key != self.key {
+            self.key = key;
+            self.armed = false;
+        }
+        if !self.set() {
             self.hidden = false;
         }
+    }
+
+    /// Whether a key is set.
+    fn set(&self) -> bool {
+        self.key != Input::Unbound
     }
 
     /// One sample of the key: `down` is its physical state, `in_game` whether the world has the
     /// input. A press edge in game hides the chat, or shows it again.
     fn sample(&mut self, down: bool, in_game: bool) {
-        if !self.enabled {
+        if !self.set() {
             self.armed = false;
             self.down = false;
             return;
@@ -87,15 +91,15 @@ impl ToggleChat {
 }
 
 impl Client {
-    /// The Toggle Chat key, sampled once per frame from the live input, and the chat log told
+    /// The key that hides the chat, sampled once per frame from the live input, and the chat log told
     /// whether its lines are hidden.
     pub(crate) fn toggle_chat_shell_frame(&mut self, input: &InputState) {
         let state = &mut self.toggle_chat;
         state.sync(&self.mods.settings);
-        if state.enabled || state.armed {
+        if state.set() || state.armed {
             let in_game =
                 matches!(self.ui, Ui::InGame) && !self.debug_f3_held && self.session.is_some();
-            let down = state.key != Input::Unbound && input.is_down(state.key);
+            let down = state.set() && input.is_down(state.key);
             state.sample(down, in_game);
         }
         // Every frame, so a log swapped in (a replay opening or closing) follows too.
@@ -125,10 +129,10 @@ mod tests {
     /// H, LWJGL 35: free in vanilla 1.8.9.
     const H: i32 = 35;
 
-    fn enabled_with_key(key: i32) -> ModSettings {
+    fn with_key(key: i32) -> ModSettings {
         let mut settings = ModSettings::new();
-        settings.set_enabled(DESCRIPTOR.id, true);
         settings.set_value(DESCRIPTOR.id, KEY, OptionValue::Key(key));
+        assert!(!settings.enabled(DESCRIPTOR.id), "the Chat mod stays off");
         settings
     }
 
@@ -139,7 +143,7 @@ mod tests {
     #[test]
     fn the_key_flips_the_chat_once_per_press_and_only_in_game() {
         let mut state = ToggleChat::default();
-        state.sync(&enabled_with_key(H));
+        state.sync(&with_key(H));
         assert_eq!(state.key, Input::Key(KeyCode::KeyH));
         let mut flips = Vec::new();
         let mut sample = |state: &mut ToggleChat, down: bool, in_game: bool| {
@@ -164,36 +168,41 @@ mod tests {
         assert!(!state.hidden);
     }
 
-    /// Turning the mod off shows the chat at once; turned back on, a key held at that moment is
-    /// not a press, and the chat stays shown until the next one.
+    /// Taking the key away shows the chat at once; set again, a key held at that moment is not a
+    /// press, and the chat stays shown until the next one.
     #[test]
-    fn turning_the_mod_off_shows_the_chat_and_rearms() {
-        let mut settings = enabled_with_key(H);
+    fn taking_the_key_away_shows_the_chat_and_rearms() {
+        let mut settings = with_key(H);
         let mut state = ToggleChat::default();
         state.sync(&settings);
         state.sample(false, true);
         state.sample(true, true);
         assert!(state.hidden);
-        settings.set_enabled(DESCRIPTOR.id, false);
+        settings.set_value(DESCRIPTOR.id, KEY, OptionValue::Key(0));
         state.sync(&settings);
-        assert!(!state.hidden, "off: shown again");
+        assert!(!state.hidden, "no key: shown again");
         state.sample(false, true);
         state.sample(true, true);
-        assert!(!state.hidden, "off: the key does nothing");
-        settings.set_enabled(DESCRIPTOR.id, true);
+        assert!(!state.hidden, "no key: nothing to press");
+        settings.set_value(DESCRIPTOR.id, KEY, OptionValue::Key(H));
         state.sync(&settings);
-        state.sample(true, true); // held when turned on: not a press
+        state.sample(true, true); // held as it was set: not a press
         assert!(!state.hidden);
         state.sample(false, true);
         state.sample(true, true);
         assert!(state.hidden);
+        // Turning the Chat mod on or off changes nothing here.
+        for on in [true, false] {
+            settings.set_enabled(DESCRIPTOR.id, on);
+            state.sync(&settings);
+            assert!(state.hidden, "Chat on: {on}");
+        }
     }
 
     /// An unbound key (the default) never hides the chat.
     #[test]
     fn the_default_unbound_key_does_nothing() {
-        let mut settings = ModSettings::new();
-        settings.set_enabled(DESCRIPTOR.id, true);
+        let settings = ModSettings::new();
         let mut state = ToggleChat::default();
         state.sync(&settings);
         assert_eq!(state.key, Input::Unbound);
@@ -288,7 +297,7 @@ mod tests {
 
     /// The hook end to end on a real `InputState`, in 1.8.9 and 1.7.10 mode: a press in game
     /// hides the chat and the next shows it; holding, a press with the chat open or with F3 held
-    /// flips nothing; turning the mod off shows it. Vanilla's chat setting never changes and
+    /// flips nothing; taking the key away shows it. Vanilla's chat setting never changes and
     /// nothing is sent.
     #[test]
     fn the_shell_frame_hook_hides_and_shows_the_chat_in_both_modes() {
@@ -297,7 +306,6 @@ mod tests {
                 return;
             };
             let vanilla_visibility = client.settings.chat_visibility;
-            client.mods.settings.set_enabled(DESCRIPTOR.id, true);
             client
                 .mods
                 .settings
@@ -349,9 +357,10 @@ mod tests {
             client.toggle_chat_shell_frame(&input);
             assert!(client.chat.is_hidden(), "{version:?}: a new log");
 
-            client.mods.settings.set_enabled(DESCRIPTOR.id, false);
+            let settings = &mut client.mods.settings;
+            settings.set_value(DESCRIPTOR.id, KEY, OptionValue::Key(0));
             client.toggle_chat_shell_frame(&input);
-            assert!(!client.chat.is_hidden(), "{version:?}: mod off: shown");
+            assert!(!client.chat.is_hidden(), "{version:?}: no key: shown");
             assert_eq!(client.settings.chat_visibility, vanilla_visibility);
             assert_eq!(queued(&mut to_net), 0, "{version:?}: nothing sent");
         }
@@ -364,7 +373,6 @@ mod tests {
         let Some((mut client, _dir, mut to_net)) = in_game(GameVersion::V1_8_9) else {
             return;
         };
-        client.mods.settings.set_enabled(DESCRIPTOR.id, true);
         client
             .mods
             .settings
@@ -393,14 +401,13 @@ mod tests {
         assert_eq!(queued(&mut to_net), 0);
     }
 
-    /// Not saved: the settings file keeps the switch and the key, and the next launch, reading
-    /// it, starts with the chat shown, whatever this one did.
+    /// Not saved: the settings file keeps the key, and the next launch, reading it, starts with the
+    /// chat shown, whatever this one did.
     #[test]
     fn the_hidden_chat_is_not_saved() {
         let Some((mut client, _dir, _to_net)) = in_game(GameVersion::V1_8_9) else {
             return;
         };
-        client.mods.settings.set_enabled(DESCRIPTOR.id, true);
         client
             .mods
             .settings
@@ -412,11 +419,10 @@ mod tests {
         assert!(client.chat.is_hidden());
 
         let (saved, _) = ModSettings::from_json_str(&client.mods.settings.to_json_string());
-        assert!(saved.enabled(DESCRIPTOR.id));
         assert_eq!(saved.key(DESCRIPTOR.id, KEY), H);
         let mut next_launch = ToggleChat::default();
         next_launch.sync(&saved);
-        assert!(next_launch.enabled && !next_launch.hidden, "starts shown");
+        assert!(next_launch.set() && !next_launch.hidden, "starts shown");
         assert!(!mc_ui::screens::chat::ChatLog::new().is_hidden());
     }
 }

@@ -28,7 +28,7 @@ static OPTIONS: [OptionDescriptor; 1] = [OptionDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "stuck_arrows",
     name: "Stuck Arrows",
-    category: Category::Pvp,
+    category: Category::Visuals,
     description: "Arrows stuck in players. Turn off to hide every stuck arrow.",
     default_enabled: true,
     options: &OPTIONS,

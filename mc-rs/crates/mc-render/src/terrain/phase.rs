@@ -34,11 +34,12 @@ use mc_data::RenderLayer;
 use mc_math::{BlockPos, ChunkPos, ChunkSectionPos, DVec3};
 use wgpu::util::{DeviceExt, DrawIndexedIndirectArgs};
 
+use super::cover::SectionCells;
 use super::cull::{SectionSource, SectionWalk, VisibleSection};
 use super::frustum::Frustum;
 use super::jobs::{
-    next_mesh_revision, GpuBudget, GpuMemoryReport, GpuMemoryWindow, GpuResidency, MeshRevision,
-    MeshTaskResult, UploadPlan,
+    next_mesh_revision, BlankSection, GpuBudget, GpuMemoryReport, GpuMemoryWindow, GpuResidency,
+    MeshRevision, MeshTaskResult, UploadPlan,
 };
 use super::mesher::ChunkMesh;
 use super::sort::{needs_resort, sort_translucent};
@@ -61,6 +62,9 @@ pub mod aniso;
 pub mod pack;
 #[path = "ready_queue.rs"]
 mod ready_queue;
+// The lists of faces that point toward the eye: a child module for the same reason as `pack`.
+#[path = "facing.rs"]
+mod facing;
 // The ray-traced packs' scene (acceleration structures, light list): a
 // child module for the same reason as `pack`.
 #[path = "rt.rs"]
@@ -203,6 +207,14 @@ const SECTION_RESERVE_MAX_RENDER_DISTANCE: u32 = 16;
 fn section_reserve_target(render_distance: u32) -> usize {
     let r = render_distance.clamp(2, SECTION_RESERVE_MAX_RENDER_DISTANCE) as usize;
     (2 * r + 1) * (2 * r + 1) * 16
+}
+
+/// Whether sections without blocks are recorded directly ([`TerrainRenderer::install_blank`]);
+/// `MC_BLANK_SECTIONS=0` sends them the way of the meshes. Read once.
+#[must_use]
+pub fn blank_sections_directly() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_BLANK_SECTIONS").is_none_or(|value| value != "0"))
 }
 
 /// Kill switch for removing a whole world's sections in bulk (see
@@ -765,12 +777,17 @@ struct LayerSlice {
     stride: u64,
     /// Names this upload ([`next_slice_serial`]); the ray-traced scene keys on it.
     serial: u64,
+    /// Which way its faces point, where faces turned away are left out ([`facing`]).
+    facings: Option<Box<facing::Facings>>,
     /// Present when this range belongs to the vertex arena rather than to its own buffer.
     _lease: Option<ArenaLease>,
 }
 
 struct DrawItem {
     buffer: Rc<wgpu::Buffer>,
+    /// The buffer with the section's own list of indices, or `None` for the shared one.
+    indices: Option<Rc<facing::Pool>>,
+    first_index: u32,
     quads: u32,
     base_vertex: i32,
     first_instance: u32,
@@ -778,8 +795,19 @@ struct DrawItem {
 
 struct IndirectGroup {
     buffer: Rc<wgpu::Buffer>,
+    /// As [`DrawItem::indices`].
+    indices: Option<Rc<facing::Pool>>,
     command_start: usize,
     command_count: usize,
+}
+
+/// Whether two draws read the same index buffer.
+fn same_indices(a: &Option<Rc<facing::Pool>>, b: &Option<Rc<facing::Pool>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
 }
 
 /// Draw arguments cached for one layer while the visible section order and resident buffers
@@ -789,6 +817,8 @@ struct LayerDrawPlan {
     visible_signature: u64,
     /// [`TerrainRenderer::layer_generations`] for this plan's layer when it was built.
     layer_generation: u64,
+    /// [`facing::FaceSkip::version`] when it was built.
+    faces_version: u64,
     use_indirect: bool,
     items: Vec<DrawItem>,
     groups: Vec<IndirectGroup>,
@@ -828,6 +858,23 @@ impl ChunkBuffers {
             .enumerate()
             .filter(|(_, layer)| layer.is_some())
             .fold(0, |mask, (index, _)| mask | 1 << index)
+    }
+
+    /// The record of a section without blocks: what [`ChunkMesh::empty`] leaves.
+    fn blank() -> Self {
+        Self {
+            layers: std::array::from_fn(|_| None),
+            visibility: SetVisibility::all(true),
+            occlusion: SectionOcclusion::default(),
+            translucent_cpu: Buffer::new(),
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.layer_mask() == 0
+            && self.translucent_cpu.is_empty()
+            && self.visibility == SetVisibility::all(true)
+            && self.occlusion == SectionOcclusion::default()
     }
 
     /// The parts of this record each per-frame cache reads; see [`ResidentChange`].
@@ -1371,7 +1418,7 @@ pub struct TerrainRenderer {
     /// transform to the temporary texture-upload array, so a live setting change must replay
     /// these source levels rather than converting whatever bytes currently happen to be on the
     /// GPU a second time. Shared by the owners of the shared atlas.
-    atlas_source_levels: std::rc::Rc<RefCell<Vec<Vec<u8>>>>,
+    atlas_source_levels: std::rc::Rc<mc_assets::RawAtlasLevels>,
     atlas_width: u32,
     atlas_height: u32,
     atlas_mip_level_count: u32,
@@ -1490,6 +1537,8 @@ pub struct TerrainRenderer {
     draw_plans: [Option<LayerDrawPlan>; LAYER_COUNT],
     draw_plan_rebuilds: u64,
     draw_plan_cache_hits: u64,
+    /// Leaves out the faces that point away from the eye, on graphics cards that gain by it.
+    face_skip: facing::FaceSkip,
     /// Hash of the selected section order and instance slots from the last begin-frame walk;
     /// with [`crate::w14_cpu::EXACT_SIGNATURE_ENV`] on, a version that moves exactly when they
     /// change (see [`TerrainRenderer::next_visible_signature`]).
@@ -1792,6 +1841,58 @@ fn upload_atlas_rect_with_anaglyph(
     );
 }
 
+/// Upload `atlas` with its mip levels for the terrain; the texture is the shared one inside the
+/// client's install sweep.
+fn terrain_atlas(
+    gpu: &Gpu,
+    atlas: &Atlas,
+    anaglyph: bool,
+) -> (wgpu::Texture, crate::atlas_transfer::AtlasShadow) {
+    let mip_level_count = atlas.mipmaps.len() as u32 + 1;
+    let mut atlas_source_levels = Vec::with_capacity(mip_level_count as usize);
+    atlas_source_levels.push(atlas.texture.clone());
+    atlas_source_levels.extend(atlas.mipmaps.iter().cloned());
+    // Inside the client's install sweep this is the first owner of the
+    // one shared GPU block atlas (`atlas_transfer::AtlasShareScope`); a plain create otherwise.
+    let texture = crate::atlas_transfer::share_atlas_texture(
+        gpu,
+        &wgpu::TextureDescriptor {
+            label: Some("terrain atlas"),
+            size: wgpu::Extent3d {
+                width: atlas.w,
+                height: atlas.h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: JAVA_TERRAIN_ATLAS_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        &atlas_source_levels,
+        anaglyph,
+    );
+    upload_atlas_level_with_anaglyph(
+        gpu,
+        &texture,
+        0,
+        &atlas_source_levels[0],
+        atlas.w,
+        atlas.h,
+        anaglyph,
+    );
+    for (index, pixels) in atlas_source_levels.iter().enumerate().skip(1) {
+        let level = index as u32;
+        let (width, height) = atlas_mip_dimensions(atlas.w, atlas.h, level);
+        upload_atlas_level_with_anaglyph(gpu, &texture, level, pixels, width, height, anaglyph);
+    }
+    // One raw shadow for every owner of the shared GPU atlas.
+    let atlas_source_levels =
+        crate::atlas_transfer::share_atlas_shadow(&texture, atlas_source_levels);
+    (texture, atlas_source_levels)
+}
+
 impl TerrainRenderer {
     /// Build the pipelines and upload the atlas.
     ///
@@ -1911,48 +2012,9 @@ impl TerrainRenderer {
         options: TerrainOptions,
         anaglyph: bool,
     ) -> Self {
-        let mip_level_count = atlas.mipmaps.len() as u32 + 1;
-        let mut atlas_source_levels = Vec::with_capacity(mip_level_count as usize);
-        atlas_source_levels.push(atlas.texture.clone());
-        atlas_source_levels.extend(atlas.mipmaps.iter().cloned());
-        // Inside the client's install sweep this is the first owner of the
-        // one shared GPU block atlas (`atlas_transfer::AtlasShareScope`); a plain create otherwise.
-        let texture = crate::atlas_transfer::share_atlas_texture(
-            gpu,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain atlas"),
-                size: wgpu::Extent3d {
-                    width: atlas.w,
-                    height: atlas.h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: JAVA_TERRAIN_ATLAS_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            &atlas_source_levels,
-            anaglyph,
-        );
-        upload_atlas_level_with_anaglyph(
-            gpu,
-            &texture,
-            0,
-            &atlas_source_levels[0],
-            atlas.w,
-            atlas.h,
-            anaglyph,
-        );
-        for (index, pixels) in atlas_source_levels.iter().enumerate().skip(1) {
-            let level = index as u32;
-            let (width, height) = atlas_mip_dimensions(atlas.w, atlas.h, level);
-            upload_atlas_level_with_anaglyph(gpu, &texture, level, pixels, width, height, anaglyph);
-        }
-        // One raw shadow for every owner of the shared GPU atlas.
-        let atlas_source_levels =
-            crate::atlas_transfer::share_atlas_shadow(&texture, atlas_source_levels);
+        let (texture, atlas_source_levels) =
+            crate::atlas_transfer::ready_atlas(gpu, atlas, anaglyph)
+                .unwrap_or_else(|| terrain_atlas(gpu, atlas, anaglyph));
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         // java: TextureMap uses GL_NEAREST for magnification — Minecraft's look depends on it.
         let mipmapped_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2215,7 +2277,7 @@ impl TerrainRenderer {
             atlas_source_levels,
             atlas_width: atlas.w,
             atlas_height: atlas.h,
-            atlas_mip_level_count: mip_level_count,
+            atlas_mip_level_count: atlas.mipmaps.len() as u32 + 1,
             aniso: aniso::AnisoState::default(),
             pack: pack::PackState::default(),
             rt: rt::RtState::default(),
@@ -2266,6 +2328,11 @@ impl TerrainRenderer {
             draw_plans: [None, None, None, None],
             draw_plan_rebuilds: 0,
             draw_plan_cache_hits: 0,
+            face_skip: facing::FaceSkip::new(
+                options.cull_backfaces
+                    && !options.packed_vertices
+                    && facing::FaceSkip::wanted(&gpu.adapter_info()),
+            ),
             visible_signature: 0,
             signature_list: Vec::new(),
             translucent_resort: None,
@@ -2314,21 +2381,10 @@ impl TerrainRenderer {
         // Atlas animator records are raw CPU pixels. Keep the latest frame in the retained
         // source level, then apply Java's transform only to the upload-owned rectangle. This is
         // what makes both mip-specific animation and a later false -> true -> false toggle exact.
-        let (level_width, _) =
-            atlas_mip_dimensions(self.atlas_width, self.atlas_height, upload.mip_level);
-        {
-            let mut source_levels = self.atlas_source_levels.borrow_mut();
-            let Some(source) = source_levels.get_mut(upload.mip_level as usize) else {
-                return false;
-            };
-            for row in 0..upload.height {
-                let src_start = (row * upload.width * 4) as usize;
-                let dst_start = (((upload.y + row) * level_width + upload.x) * 4) as usize;
-                let count = (upload.width * 4) as usize;
-                source[dst_start..dst_start + count]
-                    .copy_from_slice(&upload.rgba[src_start..src_start + count]);
-            }
+        if upload.mip_level as usize >= self.atlas_source_levels.level_count() {
+            return false;
         }
+        self.atlas_source_levels.note(upload);
         sink(&self.atlas_texture, self.anaglyph);
         true
     }
@@ -2453,7 +2509,8 @@ impl TerrainRenderer {
     /// revision, then remove the old GPU allocation.  This is the empty/tile-preserving half of
     /// the worker handoff: a stale blank result must not erase a newer non-empty upload.
     pub fn remove_if_revision(&mut self, pos: ChunkSectionPos, revision: MeshRevision) -> bool {
-        if !self.accept_mesh_revision(pos, revision) {
+        // Only asked, not noted: the revision that `invalidate_mesh_revision` notes is newer.
+        if !self.accepts_mesh_revision(pos, revision) {
             return false;
         }
         self.ready_uploads.cancel(pos);
@@ -2463,6 +2520,24 @@ impl TerrainRenderer {
         }
         self.invalidate_mesh_revision(pos);
         removed
+    }
+
+    /// Record a section without blocks, as uploading its empty mesh would, but at once and not
+    /// after the meshes that wait. Whether the section is resident now: `false` when a newer
+    /// revision of it is known.
+    pub fn install_blank(&mut self, section: BlankSection) -> bool {
+        let BlankSection { pos, revision } = section;
+        if !self.accept_mesh_revision(pos, revision) {
+            return false;
+        }
+        self.ready_uploads.cancel(pos);
+        // Most of them were blank before: only a section beside them changed.
+        if !self.chunks.get(&pos).is_some_and(ChunkBuffers::is_blank) {
+            self.rt_forget_lights(pos);
+            self.install_resident(pos, ChunkBuffers::blank());
+            self.residency.remove(pos);
+        }
+        true
     }
 
     /// Upload ready terrain tasks using Java 1.8.9's absolute finish-time gate.
@@ -2609,6 +2684,14 @@ impl TerrainRenderer {
         }
     }
 
+    /// Which way a layer's faces point, where faces turned away are left out. Not for the
+    /// translucent layer: sorting moves its quads about.
+    fn layer_facings(&self, layer: RenderLayer, buf: &Buffer) -> Option<Box<facing::Facings>> {
+        (layer != RenderLayer::Translucent)
+            .then(|| self.face_skip.facings(buf))
+            .flatten()
+    }
+
     /// `Err(mesh)`when the GPU had no memory for it or the device is lost:
     /// nothing of it is resident and the caller keeps the mesh for a later frame. Boxed so the
     /// success path stays a plain `Ok(())` (the box is made only on a refusal).
@@ -2673,6 +2756,7 @@ impl TerrainRenderer {
                 quads: buf.quad_count() as u32,
                 stride,
                 serial: next_slice_serial(),
+                facings: self.layer_facings(layer, buf),
                 _lease: Some(ArenaLease {
                     arena: Rc::clone(&self.arena),
                     page,
@@ -2796,6 +2880,7 @@ impl TerrainRenderer {
                     quads: slice.quads,
                     stride,
                     serial: next_slice_serial(),
+                    facings: None,
                     _lease: None,
                 });
             }
@@ -2812,9 +2897,14 @@ impl TerrainRenderer {
                 not_uploaded.push(mesh.pos);
                 continue;
             }
-            let layers = slices
+            let mut layers = slices
                 .remove(&mesh.pos)
                 .unwrap_or_else(|| std::array::from_fn(|_| None));
+            for (layer, buf) in mesh.layers() {
+                if let Some(slice) = &mut layers[layer_index(layer)] {
+                    slice.facings = self.layer_facings(layer, buf);
+                }
+            }
             let bytes: u64 = layers.iter().flatten().map(|s| s.len).sum();
             self.rt_scan_lights(&mesh);
             // An all-air section is still recorded: it has no buffers to draw, but the culling
@@ -3255,6 +3345,13 @@ impl TerrainRenderer {
         let mut arena = self.arena.borrow_mut();
         arena.page_bytes = page_bytes;
         arena.grow_limit = grow_limit;
+    }
+
+    /// Leave out the faces that point away from the eye, or draw them all, whatever the graphics
+    /// card. Takes effect for sections uploaded afterwards.
+    pub fn set_face_skip(&mut self, on: bool) {
+        self.face_skip
+            .set_on(on && self.options.cull_backfaces && !self.options.packed_vertices);
     }
 
     /// `(rebuilds, cache hits)` for the per-layer S23 submission plans.
@@ -3700,6 +3797,33 @@ impl TerrainRenderer {
         self.walk.reached(pos).unwrap_or(true)
     }
 
+    /// What a line of sight meets in the section at `pos`, whose newest mesh is `revision`
+    /// ([`super::cover`]). After this frame's walk ([`Self::prepare_culling_walk`]).
+    pub(crate) fn cover_cells(
+        &self,
+        pos: ChunkSectionPos,
+        revision: MeshRevision,
+    ) -> SectionCells<'_> {
+        // Nothing may still take a section out of the picture after the walk, and the mesh it is
+        // drawn from must be the newest.
+        let newest = !self.enforce_gpu_budget
+            && self.mesh_revisions.get(&pos) == Some(&revision)
+            && !self.invalid_mesh_revisions.contains(&pos)
+            && !self.ready_uploads.contains(pos);
+        let Some(chunk) = self.chunks.get(&pos).filter(|_| newest) else {
+            return SectionCells::Unsure;
+        };
+        if chunk.occlusion.has_gaps() {
+            SectionCells::Unsure
+        } else if chunk.occlusion.is_empty() {
+            SectionCells::Open
+        } else if self.walk.reached(pos) == Some(true) {
+            SectionCells::Some(&chunk.occlusion)
+        } else {
+            SectionCells::Unsure
+        }
+    }
+
     /// The rest of the per-frame setup, once the walk's result is in `self.visible`.
     /// `rebuilt` is false when `begin_frame` reused last frame's draw list, whose signature and
     /// uploaded offsets are then still exact.
@@ -3766,6 +3890,11 @@ impl TerrainRenderer {
         if needs_resort(self.last_sort_pos, cam.pos) {
             self.schedule_translucent_resort(cam.pos);
         }
+
+        // Shader packs move the corners of leaves and plants, so they get every face.
+        let whole = self.shader_pack_active();
+        self.face_skip
+            .begin_frame(&self.offset_scratch, &cam.view_proj(), whole);
     }
 
     fn ensure_indirect_capacity(&mut self, gpu: &Gpu, layer: usize, count: usize) {
@@ -3800,6 +3929,7 @@ impl TerrainRenderer {
         // queue write conditional on visibility, resident geometry, and the direct/indirect A/B
         // mode actually changing.
         let visible_signature = self.visible_signature;
+        let faces_version = self.face_skip.version();
         for &layer in layers {
             let li = layer_index(layer);
             let layer_generation = self.layer_generations[li];
@@ -3812,6 +3942,7 @@ impl TerrainRenderer {
             let cache_valid = self.draw_plans[li].as_ref().is_some_and(|plan| {
                 plan.visible_signature == visible_signature
                     && plan.layer_generation == layer_generation
+                    && plan.faces_version == faces_version
                     && plan.use_indirect == use_indirect
             });
             if cache_valid {
@@ -3831,23 +3962,41 @@ impl TerrainRenderer {
                     submission_index(draw_position, self.visible.len(), layer)
                 };
                 let (info, slot) = &self.visible[visible_index];
-                let Some(chunk) = self.chunks.get(&info.pos) else {
+                let Some(chunk) = self.chunks.get_mut(&info.pos) else {
                     continue;
                 };
-                let Some(slice) = &chunk.layers[li] else {
+                let Some(slice) = &mut chunk.layers[li] else {
                     continue;
                 };
-                let item = DrawItem {
+                let mut item = DrawItem {
                     buffer: slice.buffer.clone(),
+                    indices: self.face_skip.whole(slice.quads),
+                    first_index: 0,
                     quads: slice.quads,
                     base_vertex: slice.base_vertex(),
                     first_instance: *slot,
                 };
-                quads += slice.quads as usize;
+                if let Some(facings) = &mut slice.facings {
+                    match self.face_skip.faces(gpu, facings, *slot) {
+                        facing::Faces::All => {}
+                        facing::Faces::None => continue,
+                        facing::Faces::Some {
+                            pool,
+                            first_index,
+                            quads,
+                        } => {
+                            item.indices = Some(pool);
+                            item.first_index = first_index;
+                            item.quads = quads;
+                        }
+                    }
+                }
+                quads += item.quads as usize;
                 if use_indirect {
                     let command_start = commands.len();
                     let same_buffer = groups.last().is_some_and(|group: &IndirectGroup| {
                         Rc::ptr_eq(&group.buffer, &item.buffer)
+                            && same_indices(&group.indices, &item.indices)
                             && group.command_start + group.command_count == command_start
                     });
                     if same_buffer {
@@ -3855,6 +4004,7 @@ impl TerrainRenderer {
                     } else {
                         groups.push(IndirectGroup {
                             buffer: item.buffer.clone(),
+                            indices: item.indices.clone(),
                             command_start,
                             command_count: 1,
                         });
@@ -3862,7 +4012,7 @@ impl TerrainRenderer {
                     commands.push(DrawIndexedIndirectArgs {
                         index_count: item.quads * 6,
                         instance_count: 1,
-                        first_index: 0,
+                        first_index: item.first_index,
                         base_vertex: item.base_vertex,
                         first_instance: item.first_instance,
                     });
@@ -3882,6 +4032,7 @@ impl TerrainRenderer {
             self.draw_plans[li] = Some(LayerDrawPlan {
                 visible_signature,
                 layer_generation,
+                faces_version,
                 use_indirect,
                 items,
                 groups,
@@ -3916,6 +4067,16 @@ impl TerrainRenderer {
             }
         };
         pass.set_index_buffer(self.index_buffer.slice(..), self.index_format);
+        let mut bound_indices = &None;
+        let bind_indices = |pass: &mut wgpu::RenderPass<'static>,
+                            indices: &Option<Rc<facing::Pool>>| {
+            match indices {
+                Some(pool) => {
+                    pass.set_index_buffer(pool.buffer().slice(..), wgpu::IndexFormat::Uint16);
+                }
+                None => pass.set_index_buffer(self.index_buffer.slice(..), self.index_format),
+            }
+        };
         for &layer in layers {
             let li = layer_index(layer);
             let plan = self.draw_plans[li].as_ref().unwrap();
@@ -3947,6 +4108,10 @@ impl TerrainRenderer {
             self.stats.vertex_buffer_binds += 1;
             if plan.use_indirect {
                 for group in &plan.groups {
+                    if !same_indices(bound_indices, &group.indices) {
+                        bind_indices(pass, &group.indices);
+                        bound_indices = &group.indices;
+                    }
                     pass.set_vertex_buffer(0, group.buffer.slice(..));
                     self.stats.vertex_buffer_binds += 1;
                     pass.multi_draw_indexed_indirect(
@@ -3966,8 +4131,12 @@ impl TerrainRenderer {
                         self.stats.vertex_buffer_binds += 1;
                         bound = Some(id);
                     }
+                    if !same_indices(bound_indices, &item.indices) {
+                        bind_indices(pass, &item.indices);
+                        bound_indices = &item.indices;
+                    }
                     pass.draw_indexed(
-                        0..item.quads * 6,
+                        item.first_index..item.first_index + item.quads * 6,
                         item.base_vertex,
                         item.first_instance..item.first_instance + 1,
                     );
@@ -5064,6 +5233,73 @@ mod w18_oc_tests {
             .collect();
         out.sort_unstable_by_key(|&(pos, i, ..)| (pos.x, pos.y, pos.z, i));
         out
+    }
+
+    /// A blank section leaves the same state as its empty mesh would, over whatever was there.
+    #[test]
+    fn a_blank_section_is_recorded_as_its_empty_mesh_would_be() {
+        let Ok(gpu) = Gpu::headless(8, 8, crate::context::GpuOptions::default()) else {
+            eprintln!("skip: no GPU adapter in this environment");
+            return;
+        };
+        let at = |x| ChunkSectionPos::new(x, 4, 0);
+        // Never seen, blank, with geometry, removed, and with a mesh that waits.
+        let before = results(&[at(0), at(5), at(2)]);
+        let again: Vec<_> = (0..5).map(|x| (at(x), 1, next_mesh_revision())).collect();
+        let mut meshed = renderer(&gpu);
+        let mut direct = renderer(&gpu);
+        for renderer in [&mut meshed, &mut direct] {
+            upload(&gpu, renderer, &before);
+            upload(&gpu, renderer, &[(at(1), 1, before[0].2)]);
+            renderer.remove(at(3));
+        }
+        let waiting = |revision| MeshTaskResult::with_revision(mesh(at(4), 3), revision);
+        for renderer in [&mut meshed, &mut direct] {
+            assert!(renderer.accept_mesh_revision(at(4), before[0].2));
+            renderer
+                .ready_uploads
+                .push_latest_revisioned(waiting(before[0].2));
+        }
+        // The removed section takes only what was asked for after it went.
+        let later: Vec<_> = again
+            .iter()
+            .map(|&(pos, quads, _)| (pos, quads, next_mesh_revision()))
+            .collect();
+        let stale = BlankSection {
+            pos: at(3),
+            revision: again[3].2,
+        };
+        assert!(!direct.install_blank(stale));
+        upload(&gpu, &mut meshed, &later);
+        let generation = direct.chunk_generation;
+        for &(pos, _, revision) in &later {
+            assert!(direct.install_blank(BlankSection { pos, revision }));
+        }
+        assert!(direct.chunk_generation > generation);
+        assert_eq!(slices(&direct), slices(&meshed));
+        assert_eq!(slices(&direct).len(), 1, "only the one that was not named");
+        assert_eq!(direct.mesh_revisions.len(), meshed.mesh_revisions.len());
+        assert_eq!(direct.gpu_memory(), meshed.gpu_memory());
+        assert!(direct.ready_uploads.is_empty());
+        for &(pos, _, revision) in &later {
+            assert_eq!(direct.mesh_revisions.get(&pos), Some(&revision));
+            assert_eq!(meshed.mesh_revisions.get(&pos), Some(&revision));
+            assert!(!direct.invalid_mesh_revisions.contains(&pos));
+            assert!(direct.chunks[&pos].is_blank() && meshed.chunks[&pos].is_blank());
+        }
+        // Once more changes nothing but the revision, and an older one is refused.
+        let generation = direct.chunk_generation;
+        let revision = next_mesh_revision();
+        assert!(direct.install_blank(BlankSection {
+            pos: at(0),
+            revision
+        }));
+        assert_eq!(direct.mesh_revisions.get(&at(0)), Some(&revision));
+        assert_eq!(direct.chunk_generation, generation);
+        assert!(!direct.install_blank(BlankSection {
+            pos: at(0),
+            revision: later[0].2,
+        }));
     }
 
     #[test]
@@ -6289,7 +6525,7 @@ mod tests {
             y: 2,
             width: 4,
             height: 3,
-            rgba: vec![0xAB; 4 * 3 * 4],
+            rgba: vec![0xAB; 4 * 3 * 4].into(),
         };
         assert!(atlas_animation_rect_valid(&valid, 16, 16, 3));
 
@@ -6300,7 +6536,7 @@ mod tests {
         wrong_level.mip_level = 3;
         assert!(!atlas_animation_rect_valid(&wrong_level, 16, 16, 3));
         let mut wrong_payload = valid;
-        wrong_payload.rgba.pop();
+        std::sync::Arc::make_mut(&mut wrong_payload.rgba).pop();
         assert!(!atlas_animation_rect_valid(&wrong_payload, 16, 16, 3));
 
         let oversized = AtlasAnimationUpload {
@@ -6309,7 +6545,7 @@ mod tests {
             y: 0,
             width: u32::MAX,
             height: u32::MAX,
-            rgba: Vec::new(),
+            rgba: Vec::new().into(),
         };
         assert!(!atlas_animation_rect_valid(&oversized, 16, 16, 1));
     }
@@ -6526,7 +6762,7 @@ fn fs() -> @location(0) vec4<f32> {
             y: 0,
             width: 1,
             height: 2,
-            rgba: [0u8, 255, 0, 23].repeat(2),
+            rgba: [0u8, 255, 0, 23].repeat(2).into(),
         };
         assert!(renderer.upload_atlas_animation(&gpu, &animated));
 
@@ -6836,7 +7072,8 @@ mod atlas_batch_owner_contract_tests {
             height: 2,
             rgba: vec![
                 151, 13, 79, 23, 2, 173, 61, 37, 83, 7, 199, 47, 113, 157, 11, 59,
-            ],
+            ]
+            .into(),
         };
         let mip = mc_assets::AtlasAnimationUpload {
             mip_level: 1,
@@ -6844,7 +7081,7 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71],
+            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71].into(),
         };
         let tail = mc_assets::AtlasAnimationUpload {
             mip_level: 2,
@@ -6852,28 +7089,28 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![251, 101, 5, 83],
+            rgba: vec![251, 101, 5, 83].into(),
         };
         let mut short = base.clone();
-        short.rgba.pop();
+        std::sync::Arc::make_mut(&mut short.rgba).pop();
         let mut right = mip.clone();
         right.x = 2;
         let mut zero_width = base.clone();
         zero_width.width = 0;
-        zero_width.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_width.rgba).clear();
         let mut level = tail.clone();
         level.mip_level = 3;
         let mut overflow = tail.clone();
         overflow.x = u32::MAX;
         let mut overlap = base.clone();
-        overlap.rgba.reverse();
+        std::sync::Arc::make_mut(&mut overlap.rgba).reverse();
         let mut bottom = mip.clone();
         bottom.y = 1;
         let mut zero_height = base.clone();
         zero_height.height = 0;
-        zero_height.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_height.rgba).clear();
         let mut long = tail.clone();
-        long.rgba.push(1);
+        std::sync::Arc::make_mut(&mut long.rgba).push(1);
         vec![
             base,
             short,

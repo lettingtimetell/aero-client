@@ -320,6 +320,13 @@ pub(crate) struct AttributeStore {
 }
 
 impl AttributeStore {
+    /// How many names this client does not know are kept for one entity, far more than any server
+    /// software adds. Nothing here reads their values.
+    const MAX_UNKNOWN: usize = 64;
+
+    /// The most modifiers an attribute this client does not know is kept with.
+    const MAX_UNKNOWN_MODIFIERS: usize = 256;
+
     /// Replace one named attribute, retaining the previous snapshot if the wire modifier list is
     /// malformed. The Java map is case-insensitive by both unlocalized name and description.
     pub(crate) fn apply(
@@ -327,8 +334,14 @@ impl AttributeStore {
         property: &mc_protocol::play::s2c::AttributePropertySnapshot,
     ) -> Result<(), AttributeResolutionError> {
         let snapshot = AttributeSnapshot::from_wire(property.base_value, &property.modifiers)?;
-        self.snapshots
-            .insert(canonical_attribute_key(&property.key), snapshot);
+        let key = canonical_attribute_key(&property.key);
+        let room = Self::MAX_UNKNOWN + KNOWN_ATTRIBUTES.len();
+        if KNOWN_ATTRIBUTES.contains(&key.as_str())
+            || ((self.snapshots.contains_key(&key) || self.snapshots.len() < room)
+                && property.modifiers.len() <= Self::MAX_UNKNOWN_MODIFIERS)
+        {
+            self.snapshots.insert(key, snapshot);
+        }
         Ok(())
     }
 
@@ -342,6 +355,17 @@ impl AttributeStore {
         keys.iter().find_map(|key| self.get(key))
     }
 }
+
+/// The attributes vanilla's entities register, as [`canonical_attribute_key`] writes them.
+const KNOWN_ATTRIBUTES: [&str; 7] = [
+    "generic.maxhealth",
+    "generic.followrange",
+    "generic.knockbackresistance",
+    "generic.movementspeed",
+    "generic.attackdamage",
+    "horse.jumpstrength",
+    "zombie.spawnreinforcements",
+];
 
 /// Collapse the description aliases registered by vanilla's `ServersideAttributeMap` onto the
 /// same identity as their unlocalized names. Modded names have no client-side description map,
@@ -1673,7 +1697,7 @@ impl Session {
         self.begin_poll();
         let mut events = Vec::new();
         for _ in 0..budget {
-            if !self.poll_next(&mut events) {
+            if self.drain_is_over() || !self.poll_next(&mut events) {
                 break;
             }
         }
@@ -1688,6 +1712,19 @@ impl Session {
     /// See `crate::net::replay`.
     pub(crate) fn begin_poll(&mut self) {
         self.handle.advance();
+    }
+
+    /// Start another drain in the same frame (1.7.10's tick takes what arrived since the frame's
+    /// own), without a capture's clock step.
+    pub(crate) fn begin_pull(&mut self) {
+        self.handle.begin_drain();
+    }
+
+    /// Whether the drain should stop for this frame although more packets may be waiting: a loop of
+    /// [`Session::poll_next`] asks before each one ([`NetHandle::drain_is_over`]).
+    #[must_use]
+    pub(crate) fn drain_is_over(&self) -> bool {
+        self.handle.drain_is_over()
     }
 
     /// Apply the next inbound message and append its events to `events`.
@@ -1791,6 +1828,11 @@ impl Session {
         // Keep the old controller mode because respawn first applies it to the
         // freshly-created player, then applies S07's mode (Java :2456, :1072).
         let game_mode_before_packet = self.state.local.game_mode;
+        let changes_blocks = matches!(
+            packet,
+            mc_protocol::play::S2CPlay::BlockChange(_)
+                | mc_protocol::play::S2CPlay::MultiBlockChange(_)
+        );
         let applied = match prebuilt {
             Some((assumed_sky, columns)) => crate::sync::dispatch::apply_prebuilt_chunks(
                 &mut self.state,
@@ -1809,6 +1851,13 @@ impl Session {
                 // errors take that latter path in `net::task` and are represented by
                 // ToGame::Disconnected above, so do not conflate the two boundaries.
                 tracing::error!(%error, "clientbound packet handler failed; continuing connection");
+            }
+        }
+        if changes_blocks {
+            // Only in the 60 TPS mode: a block the server put back (a refused break) may come
+            // back around the player's feet.
+            if let Some(predictor) = self.predictor.as_mut() {
+                predictor.leave_overlap(&self.state.world);
             }
         }
     }
@@ -1877,7 +1926,7 @@ impl Session {
         // axis whose S12 component was exactly zero.
         if let Some(velocity) = self.state.local.pending_velocity.take() {
             if let Some(predictor) = self.predictor.as_mut() {
-                predictor.state.vel = velocity;
+                predictor.state.set_velocity(velocity);
             }
         }
         for event in events.iter().skip(from) {
@@ -2064,6 +2113,7 @@ impl Session {
                     let local = properties.entity_id == self.state.local.entity_id;
                     if local {
                         let mut movement_attribute_updated = false;
+                        let mut rejected = false;
                         for property in &properties.properties {
                             match self.effects.attributes.apply(property) {
                                 Ok(()) => {
@@ -2071,7 +2121,10 @@ impl Session {
                                         canonical_attribute_key(&property.key)
                                             == "generic.movementspeed";
                                 }
+                                // One line a packet, as for a remote entity.
+                                Err(_) if rejected => {}
                                 Err(error) => {
+                                    rejected = true;
                                     tracing::error!(
                                         ?error,
                                         entity_id = properties.entity_id,
@@ -2307,6 +2360,9 @@ impl Session {
                     let confirm = match self.predictor.as_mut() {
                         Some(predictor) => {
                             predictor.apply_correction(&correction);
+                            // Only in the 60 TPS mode: the server can set the player back to a
+                            // point just inside a block.
+                            predictor.leave_overlap(&self.state.world);
                             predictor.state.prev_pos = predictor.state.pos;
                             // S14 shipped a `set_position` re-application here, working around
                             // `Predictor::apply_correction` assigning the public `pos` field
@@ -2431,7 +2487,7 @@ impl Session {
         // side of the multiply (the 0.6 used to hit the stale motion and the deferred S12 then
         // overwrote it, so that hit took full knockback).
         if let Some(velocity) = self.state.local.pending_velocity.take() {
-            predictor.state.vel = velocity;
+            predictor.state.set_velocity(velocity);
         }
         predictor.state.vel.x *= 0.6;
         predictor.state.vel.z *= 0.6;
@@ -3676,7 +3732,7 @@ impl Session {
         // `pending_velocity` and `react_to` assigns it at that same packet. Nothing is left here
         // on the live path; this only serves harnesses that call `sync::apply` directly.
         if let Some(velocity) = local.pending_velocity.take() {
-            s.vel = velocity;
+            s.set_velocity(velocity);
         }
     }
 
@@ -8759,6 +8815,43 @@ mod tests {
         assert_eq!(session.effects.movement_speed, Some(0.31));
         session.push_server_movement_state();
         assert_eq!(session.predictor().unwrap().state.movement_speed, 0.31);
+    }
+
+    /// Attributes this client does not know are kept up to a limit.
+    #[test]
+    fn made_up_attribute_names_stay_bounded_and_the_known_ones_apply() {
+        let property = |key: String, base_value: f64| s2c::AttributePropertySnapshot {
+            key,
+            base_value,
+            modifiers: Vec::new(),
+        };
+        let mut store = AttributeStore::default();
+        for index in 0..100_000 {
+            store
+                .apply(&property(format!("made.up{index}"), 1.0))
+                .expect("no modifiers");
+        }
+        assert!(
+            store.snapshots.len() <= 100,
+            "{} attributes of one entity",
+            store.snapshots.len()
+        );
+        for name in KNOWN_ATTRIBUTES {
+            store
+                .apply(&property(name.to_ascii_uppercase(), 2.5))
+                .expect("no modifiers");
+            assert_eq!(store.get(name).map(|kept| kept.base_value), Some(2.5));
+        }
+        store
+            .apply(&property("Movement Speed".into(), 0.25))
+            .expect("no modifiers");
+        assert_eq!(
+            store
+                .get("generic.movementSpeed")
+                .map(|kept| kept.base_value),
+            Some(0.25)
+        );
+        assert!(store.snapshots.len() <= 107);
     }
 
     /// Unknown names stay in the generation-local store so a client extension can consume them,

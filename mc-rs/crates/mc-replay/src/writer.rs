@@ -39,6 +39,16 @@ use crate::{Record, ReplayError, ReplayKind, ReplayMeta, ReplayTime, StreamId};
 /// length varint.
 const RECORD_OVERHEAD: usize = 22;
 
+/// The most record bytes that wait for the worker. A game records some hundred kilobytes a second,
+/// so not even a disk that stands still for minutes gets here.
+const MAX_WAITING_BYTES: u64 = 256 << 20;
+/// With more waiting than this, blocks are packed at [`BEHIND_LEVEL`] until the worker has caught
+/// up: larger, but several times faster.
+const BEHIND_BYTES: u64 = 32 << 20;
+const BEHIND_LEVEL: i32 = 1;
+/// The most emptied buffers kept for later blocks. The worker is rarely more than one behind.
+const POOLED_BUFFERS: usize = 8;
+
 /// How a writer cuts, compresses and syncs blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriterOptions {
@@ -212,6 +222,8 @@ pub struct Finished {
 /// The counters shared with the worker.
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
+    /// Record bytes sealed that the worker has not finished.
+    waiting: AtomicU64,
     blocks: AtomicU64,
     raw_bytes: AtomicU64,
     stored_bytes: AtomicU64,
@@ -306,6 +318,8 @@ pub struct Writer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     options: WriterOptions,
+    /// [`MAX_WAITING_BYTES`]; less in tests.
+    max_waiting: u64,
     last_time: ReplayTime,
     records: u64,
     finished: bool,
@@ -446,7 +460,7 @@ impl Writer {
             Sink::Memory(_) => None,
         };
         let (tx, rx) = mpsc::channel::<Job>();
-        let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
+        let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(POOLED_BUFFERS);
         let shared = Arc::new(Shared::default());
         let worker_shared = Arc::clone(&shared);
         // Only files hold states (a memory writer's blocks are cut into
@@ -488,6 +502,7 @@ impl Writer {
             shared,
             thread,
             options,
+            max_waiting: MAX_WAITING_BYTES,
             last_time: 0,
             records: 0,
             finished: false,
@@ -619,6 +634,16 @@ impl Writer {
         block.streams = 0;
         block.flags = 0;
         block.opened_at = None;
+        if self.shared.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let bytes = sealed.raw.len() as u64;
+        let waiting = self.shared.waiting.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if waiting > self.max_waiting {
+            self.shared
+                .fail("the server sent more than could be saved in time".into());
+            return;
+        }
         // A dead worker has already recorded why in `shared`; the block is dropped.
         let _ = self.tx.send(Job::Block(sealed));
     }
@@ -961,12 +986,13 @@ impl Packer {
 fn worker(
     mut sink: Sink,
     rx: &mpsc::Receiver<Job>,
-    pool: &mpsc::Sender<Vec<u8>>,
+    pool: &mpsc::SyncSender<Vec<u8>>,
     shared: &Shared,
     options: WriterOptions,
     mut states: Option<StateFeed>,
 ) {
     let mut packer = Packer::new(options.level);
+    let mut quick_packer = None;
     // A file writer creates its file first, here rather than on the caller's (game) thread.
     if let Sink::File(file) = &mut sink {
         if let Err(error) = file.open() {
@@ -980,8 +1006,15 @@ fn worker(
     while let Ok(job) = rx.recv() {
         match job {
             Job::Block(sealed) => {
+                let bytes = sealed.raw.len() as u64;
                 if !shared.failed.load(Ordering::Relaxed) {
-                    let stored = store_block(&mut sink, &mut packer, &sealed, shared, options);
+                    let packer = if shared.waiting.load(Ordering::Relaxed) > BEHIND_BYTES {
+                        quick_packer
+                            .get_or_insert_with(|| Packer::new(options.level.min(BEHIND_LEVEL)))
+                    } else {
+                        &mut packer
+                    };
+                    let stored = store_block(&mut sink, packer, &sealed, shared, options);
                     match stored {
                         // What was stored, as it was stored (a copy: the
                         // buffer goes back to the game thread now).
@@ -999,7 +1032,9 @@ fn worker(
                 }
                 let mut raw = sealed.raw;
                 raw.clear();
-                let _ = pool.send(raw);
+                // Dropped when enough are there.
+                let _ = pool.try_send(raw);
+                shared.waiting.fetch_sub(bytes, Ordering::Relaxed);
             }
             Job::Prelude(prelude) => {
                 if let Err(error) =
@@ -1626,6 +1661,72 @@ mod w21_mw_tests {
 #[cfg(test)]
 mod worker_panic_tests {
     use super::*;
+
+    /// Keep `writer`'s worker busy until the returned sender is dropped.
+    fn hold(writer: &Writer) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel::<()>();
+        let _ = writer.tx.send(Job::Run(TestWork(Box::new(move || {
+            let _ = held.recv();
+        }))));
+        release
+    }
+
+    /// What waits for the worker has a limit: past it the recording ends with an error, and
+    /// nothing more is kept.
+    #[test]
+    fn a_worker_too_far_behind_ends_the_recording() {
+        let mut writer = Writer::memory(WriterOptions::default(), 64 << 20);
+        assert_eq!(writer.max_waiting, MAX_WAITING_BYTES);
+        writer.max_waiting = 4 << 20;
+        let release = hold(&writer);
+        let record = vec![7; 1 << 20];
+        let waiting = |writer: &Writer| writer.shared.waiting.load(Ordering::Relaxed);
+        for _ in 0..3 {
+            writer.push(0, StreamId::Packet, &record);
+        }
+        assert!(!writer.failed());
+        for _ in 0..40 {
+            writer.push(0, StreamId::Packet, &record);
+        }
+        assert!(writer.failed());
+        assert_eq!(
+            writer.error().as_deref(),
+            Some("the server sent more than could be saved in time")
+        );
+        assert!(waiting(&writer) < 6 << 20, "{}", waiting(&writer));
+        drop(release);
+    }
+
+    /// Blocks packed in a hurry hold the same records, and the memory of a rush is given back.
+    #[test]
+    fn a_rush_is_recorded_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rush.aeroreplay");
+        let mut writer = Writer::create(&path, &ReplayMeta::default(), WriterOptions::default())
+            .expect("writer");
+        let release = hold(&writer);
+        let record = |n: usize| vec![n as u8; 1 << 20];
+        let many = (BEHIND_BYTES >> 20) as usize + 16;
+        for n in 0..many {
+            writer.push(n as u64, StreamId::Packet, &record(n));
+        }
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while writer.shared.waiting.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(writer.pool.try_iter().count() <= POOLED_BUFFERS);
+        let finished = writer
+            .finish(ReplayMeta::default())
+            .wait(Duration::from_secs(30))
+            .expect("a file");
+        let reader = crate::Reader::open(&finished.path).expect("a replay");
+        let store = crate::RecordStore::read_all(&reader).expect("readable");
+        assert_eq!(store.len(), many);
+        for (n, read) in store.iter().enumerate() {
+            assert!(read.time == n as u64 && read.payload == record(n), "{n}");
+        }
+    }
 
     /// A panic on the worker thread is the recording's failure, not the
     /// game's crash: the thread is contained when it panics (what the client's hook checks), the

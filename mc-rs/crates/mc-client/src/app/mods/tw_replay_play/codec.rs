@@ -2617,6 +2617,16 @@ impl FrameRecord {
                 (world, Some((last, partial)))
             }
         };
+        // The frame timer's partials are within a tick.
+        let within = |partial: f32| {
+            if (0.0..=1.0).contains(&partial) {
+                partial
+            } else {
+                0.0
+            }
+        };
+        let partial = within(partial);
+        let sub = sub.map(|(last, partial)| (last, within(partial)));
         Some(Self {
             client_tick,
             partial,
@@ -2921,6 +2931,32 @@ mod tests {
         moved.height = recorded.height;
         moved.set_position(recorded.pos);
         assert_eq!(live.aabb(), moved.aabb());
+    }
+
+    /// A file can hold a partial that no timer gives: the frame is then right at its tick.
+    #[test]
+    fn a_frames_partials_are_within_a_tick() {
+        for (partial, read) in [
+            (0.0, 0.0),
+            (0.999_999_9, 0.999_999_9),
+            (1.0, 1.0),
+            (1.5, 0.0),
+            (1.0e30, 0.0),
+            (-0.25, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NAN, 0.0),
+        ] {
+            let frame = FrameRecord {
+                partial,
+                yaw: 400.0,
+                sub: Some((1, partial)),
+                ..FrameRecord::decode(&[1; 16]).expect("a frame")
+            };
+            let decoded = FrameRecord::decode(&frame.encode()).expect("a frame");
+            assert_eq!(decoded.partial, read);
+            assert_eq!(decoded.sub, Some((1, read)));
+            assert_eq!(decoded.yaw, 400.0);
+        }
     }
 
     #[test]

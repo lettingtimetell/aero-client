@@ -611,7 +611,7 @@ static OPTIONS: &[OptionDescriptor] = &[
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "replay",
     name: "Replay",
-    category: Category::Replay,
+    category: Category::Chat,
     description: "Records your games so you can watch them again from any angle, then export \
                   them to video at any frame rate. The clip key saves the last moments of play.",
     default_enabled: false,

@@ -31,7 +31,8 @@ run from the repository root unless a step says `cd mc-rs`.
   methods may be named in comments and tests, for example `java: RenderGuardian.doRender`), not
   against a comment in this code. The parity tests (`mc-parity`, the `*_java_parity` and
   `*_oracle` tests) encode this; extend them when you change behaviour. Four differences in what
-  the client sends are deliberate. The client brand: after joining a server the client always
+  the client sends are deliberate and have no switch. The client brand: after joining a server the
+  client always
   sends `Aero` in the `MC|Brand` message where vanilla sends `vanilla`. Typed chat (the chat
   box, the sleep screen's, macros) is sent up to 256
   characters, always, where vanilla cuts at 100; a server's `run_command` click keeps vanilla's
@@ -41,11 +42,17 @@ run from the repository root unless a step says `cd mc-rs`.
   replays nothing is sent. And in 1.7.10 mode a server's HitFix check (a plugin message on
   `HitFixcheck`) is answered at once on `HitFixYes` with the same bytes, with HitFix on or off; a
   server that doesn't send it gets nothing, and in 1.8.9 mode and in replays nothing is sent.
-  Five differences in what it shows are deliberate too: the Aero title
+  Two differences in how input is read are always on: in 1.8.9 mode clicks and the block outline
+  go where the crosshair points (Aim Delay Fix; the packets and their order stay vanilla's), and
+  movement keys that are still held work again when a screen closes (Modern Keybinds).
+  Eight differences in what it shows are deliberate too: the Aero title
   screen, an F5 camera
   that passes through cobwebs, a GUI scale that follows the monitor's height, an Options
-  screen without Snooper Settings (the client sends no usage data), and a held item that stays
-  up while only its durability changes. In 1.7.10 mode
+  screen without Snooper Settings (the client sends no usage data), a held item that stays
+  up while only its durability changes, slim arms at the classic arms' height (Slim Arm Fix),
+  experience orbs that fly to the middle of the body (XP Orb Fix), and a line that says what a
+  click on a link or command does (Safe Chat Links). Tests that compare the client with vanilla
+  switch these five fixes off where they matter. In 1.7.10 mode
   the same rule goes for vanilla 1.7.10's packets and game logic (cited as `java17:`), and code
   for 1.7.10 must not change what the client does in 1.8.9.
 - **No regressions in ms/frame.** Performance is measured in milliseconds per frame, not FPS. A
@@ -263,6 +270,9 @@ cargo test -p <crate>
   one that opens the speakers and is ignored unless you ask for it.
 - `mc-rs/tools/texgen` is a workspace of its own that the commands above don't reach: add
   `--manifest-path tools/texgen/Cargo.toml`.
+- `mc-rs/tools/title-scenes` holds the programs that made the models and the baked light of four
+  title scenes. Their results are committed, so building and testing need neither Python nor
+  Blender; the comment at the top of the main ones says how to run them.
 - No test talks to a real server or to an online service: network tests run against small local
   stand-ins (a fake game server, a fake session or release server on loopback).
 - `cargo test -p mc-parity --test wire_c2s` checks every serverbound packet against bytes the real
@@ -445,6 +455,9 @@ anywhere else). The installer:
   in-game updater writes there: the page refuses Program Files, Windows, a network path and any
   folder where Setup cannot make a test folder. A folder that already holds a portable copy is
   fine: Setup replaces the program and keeps `game\`;
+- gives the folder of a new copy to that user, administrators and Windows alone (`KeepFolderPrivate`),
+  because Windows lets every user of the PC change what is in a folder on a drive's root. A copy that
+  was there before keeps its rights;
 - installs exactly the zip's folder (`Aero Client.exe`, `README.txt`, `app\`), so the in-game
   updater updates an installed copy the way it updates an unzipped one, and removes the
   `Play Aero Client.cmd` that earlier packages had. Keep `app\aero-client.ico` in every release:

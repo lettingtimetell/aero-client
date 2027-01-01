@@ -4,10 +4,13 @@
 //! Nothing in this module ever touches [`mc_world::World`]. The only things that cross the
 //! boundary into the game loop are the two enums in [`channel`].
 
+pub(crate) mod backlog;
 pub mod capture;
 pub mod channel;
 pub(crate) mod chunk_v5;
 pub(crate) mod hitfix;
+#[cfg(test)]
+mod hostile_tests;
 pub mod ping;
 pub mod replay;
 pub mod task;
@@ -118,6 +121,8 @@ impl NetRuntime {
         let (handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
         // The address the task connects to, for whoever sends something else there.
         options.server_ip = handle.server_ip_cell();
+        // What waits for the game, counted by both ends.
+        options.backlog = handle.backlog();
         // The replay recorder's tap flag, shared with the task, and set as asked
         // before the task starts: a server nearby can answer within the caller's next few lines.
         handle.set_raw_tap(options.raw_tap);

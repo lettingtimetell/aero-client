@@ -19,7 +19,7 @@ use crate::descriptor::ModDescriptor;
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "held_item_name",
     name: "Held Item Name",
-    category: Category::Hud,
+    category: Category::Interface,
     description: "The name of the item you switch to, shown above the hotbar for two seconds. \
                   Turn it off to hide it.",
     default_enabled: true,

@@ -49,8 +49,6 @@
 //       drawBlockDamageTexture / preRenderDamagedBlocks, client/renderer/DestroyBlockProgress.java,
 //       client/resources/model/SimpleBakedModel.java (Builder), client/renderer/block/model/BreakingFour.java
 
-use std::cell::RefCell;
-
 use crate::pipeline::PassTarget;
 use crate::{Camera, Gpu, RenderPhase};
 use mc_assets::model::facebakery::{breaking_vertex_uv, facing_from_vertex_data};
@@ -723,7 +721,7 @@ pub struct BlockOverlayPhase {
     crack_texture: Option<wgpu::Texture>,
     /// Raw base and resident mip bytes used to replay the GPU texture on anaglyph toggles.
     /// Shared by the owners of the shared atlas.
-    crack_source_levels: Option<std::rc::Rc<RefCell<Vec<Vec<u8>>>>>,
+    crack_source_levels: Option<std::rc::Rc<mc_assets::RawAtlasLevels>>,
     crack_atlas_width: u32,
     crack_atlas_height: u32,
     crack_atlas_mip_level_count: u32,
@@ -838,44 +836,54 @@ impl BlockOverlayPhase {
         ) = match atlas {
             None => (None, None, None, None, 0),
             Some(atlas) => {
-                // Re-upload the same CPU-side atlas bytes `TerrainRenderer`/`ParticlePhase`
-                // already uploaded into their own textures — this crate has no shared-GPU-atlas
-                // cache (each consumer independently owns its texture), so this follows that
-                // existing precedent rather than inventing a new sharing mechanism.
-                let mut source_levels = Vec::with_capacity(1 + atlas.mipmaps.len());
-                source_levels.push(atlas.texture.clone());
-                source_levels.extend(atlas.mipmaps.iter().cloned());
-                assert!(
-                    valid_source_levels(&source_levels, atlas.w, atlas.h),
-                    "invalid block overlay atlas source levels"
-                );
-                // Inside the client's install sweep this adopts the one
-                // shared GPU block atlas (`atlas_transfer::AtlasShareScope`); otherwise a plain
-                // private texture as before.
-                let texture = crate::atlas_transfer::share_atlas_texture(
-                    gpu,
-                    &wgpu::TextureDescriptor {
-                        label: Some("block overlay atlas"),
-                        size: wgpu::Extent3d {
-                            width: atlas.w,
-                            height: atlas.h,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: source_levels.len() as u32,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: JAVA_BLOCK_OVERLAY_ATLAS_FORMAT,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    },
-                    &source_levels,
-                    anaglyph,
-                );
-                for (level, rgba) in source_levels.iter().enumerate() {
-                    let level = level as u32;
-                    let (width, height) = atlas_mip_dimensions(atlas.w, atlas.h, level);
-                    upload_crack_atlas_level(gpu, &texture, level, rgba, width, height, anaglyph);
-                }
+                let (texture, source_levels) =
+                    crate::atlas_transfer::ready_atlas(gpu, atlas, anaglyph).unwrap_or_else(|| {
+                        // Re-upload the same CPU-side atlas bytes `TerrainRenderer`/`ParticlePhase`
+                        // already uploaded into their own textures — this crate has no shared-GPU-atlas
+                        // cache (each consumer independently owns its texture), so this follows that
+                        // existing precedent rather than inventing a new sharing mechanism.
+                        let mut source_levels = Vec::with_capacity(1 + atlas.mipmaps.len());
+                        source_levels.push(atlas.texture.clone());
+                        source_levels.extend(atlas.mipmaps.iter().cloned());
+                        assert!(
+                            valid_source_levels(&source_levels, atlas.w, atlas.h),
+                            "invalid block overlay atlas source levels"
+                        );
+                        // Inside the client's install sweep this adopts the one
+                        // shared GPU block atlas (`atlas_transfer::AtlasShareScope`); otherwise a plain
+                        // private texture as before.
+                        let texture = crate::atlas_transfer::share_atlas_texture(
+                            gpu,
+                            &wgpu::TextureDescriptor {
+                                label: Some("block overlay atlas"),
+                                size: wgpu::Extent3d {
+                                    width: atlas.w,
+                                    height: atlas.h,
+                                    depth_or_array_layers: 1,
+                                },
+                                mip_level_count: source_levels.len() as u32,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: JAVA_BLOCK_OVERLAY_ATLAS_FORMAT,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                    | wgpu::TextureUsages::COPY_DST,
+                                view_formats: &[],
+                            },
+                            &source_levels,
+                            anaglyph,
+                        );
+                        for (level, rgba) in source_levels.iter().enumerate() {
+                            let level = level as u32;
+                            let (width, height) = atlas_mip_dimensions(atlas.w, atlas.h, level);
+                            upload_crack_atlas_level(
+                                gpu, &texture, level, rgba, width, height, anaglyph,
+                            );
+                        }
+                        // One raw shadow for every owner of the shared atlas.
+                        let source_levels =
+                            crate::atlas_transfer::share_atlas_shadow(&texture, source_levels);
+                        (texture, source_levels)
+                    });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let sampler = gpu.device.create_sampler(&crack_sampler_descriptor());
                 let bgl = gpu
@@ -968,9 +976,6 @@ impl BlockOverlayPhase {
                         multiview_mask: None,
                         cache: None,
                     });
-                // One raw shadow for every owner of the shared atlas.
-                let source_levels =
-                    crate::atlas_transfer::share_atlas_shadow(&texture, source_levels);
                 (
                     Some(pipeline),
                     Some(bind_group),
@@ -1081,24 +1086,10 @@ impl BlockOverlayPhase {
         ) {
             return false;
         }
-        let (level_width, _) = atlas_mip_dimensions(
-            self.crack_atlas_width,
-            self.crack_atlas_height,
-            upload.mip_level,
-        );
-        {
-            let mut source_levels = source_levels.borrow_mut();
-            let Some(source) = source_levels.get_mut(upload.mip_level as usize) else {
-                return false;
-            };
-            for row in 0..upload.height {
-                let src_start = (row * upload.width * 4) as usize;
-                let dst_start = (((upload.y + row) * level_width + upload.x) * 4) as usize;
-                let count = (upload.width * 4) as usize;
-                source[dst_start..dst_start + count]
-                    .copy_from_slice(&upload.rgba[src_start..src_start + count]);
-            }
+        if upload.mip_level as usize >= source_levels.level_count() {
+            return false;
         }
+        source_levels.note(upload);
         sink(texture, self.anaglyph);
         true
     }
@@ -2463,7 +2454,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: vec![0xAB; 8],
+            rgba: vec![0xAB; 8].into(),
         };
         assert!(atlas_animation_rect_valid(&valid, 4, 4, 2));
 
@@ -2474,7 +2465,7 @@ mod tests {
         wrong_level.mip_level = 2;
         assert!(!atlas_animation_rect_valid(&wrong_level, 4, 4, 2));
         let mut wrong_payload = valid;
-        wrong_payload.rgba.pop();
+        std::sync::Arc::make_mut(&mut wrong_payload.rgba).pop();
         assert!(!atlas_animation_rect_valid(&wrong_payload, 4, 4, 2));
     }
 
@@ -2499,7 +2490,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: [0u8, 255, 0, 23].repeat(2),
+            rgba: [0u8, 255, 0, 23].repeat(2).into(),
         };
         assert!(phase.upload_atlas_animation(&gpu, &animated));
 
@@ -2818,7 +2809,8 @@ mod atlas_batch_owner_contract_tests {
             height: 2,
             rgba: vec![
                 151, 13, 79, 23, 2, 173, 61, 37, 83, 7, 199, 47, 113, 157, 11, 59,
-            ],
+            ]
+            .into(),
         };
         let mip = mc_assets::AtlasAnimationUpload {
             mip_level: 1,
@@ -2826,7 +2818,7 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71],
+            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71].into(),
         };
         let tail = mc_assets::AtlasAnimationUpload {
             mip_level: 2,
@@ -2834,28 +2826,28 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![251, 101, 5, 83],
+            rgba: vec![251, 101, 5, 83].into(),
         };
         let mut short = base.clone();
-        short.rgba.pop();
+        std::sync::Arc::make_mut(&mut short.rgba).pop();
         let mut right = mip.clone();
         right.x = 2;
         let mut zero_width = base.clone();
         zero_width.width = 0;
-        zero_width.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_width.rgba).clear();
         let mut level = tail.clone();
         level.mip_level = 3;
         let mut overflow = tail.clone();
         overflow.x = u32::MAX;
         let mut overlap = base.clone();
-        overlap.rgba.reverse();
+        std::sync::Arc::make_mut(&mut overlap.rgba).reverse();
         let mut bottom = mip.clone();
         bottom.y = 1;
         let mut zero_height = base.clone();
         zero_height.height = 0;
-        zero_height.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_height.rgba).clear();
         let mut long = tail.clone();
-        long.rgba.push(1);
+        std::sync::Arc::make_mut(&mut long.rgba).push(1);
         vec![
             base,
             short,

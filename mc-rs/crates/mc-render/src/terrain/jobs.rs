@@ -315,6 +315,7 @@ fn terrain_pool_builder(threads: usize) -> rayon::ThreadPoolBuilder {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("Terrain Batcher {index}"))
+        .start_handler(|_index| crate::priority::below_the_game())
         .panic_handler(|_payload| {
             MESH_WORKER_PANICS.fetch_add(1, AtomicOrdering::Relaxed);
             tracing::error!("a terrain mesh worker panicked; the section was not meshed");
@@ -465,6 +466,8 @@ pub struct MeshQueue {
     /// `pending`: a frame may hand work to the workers and return while those tasks are still
     /// compiling, exactly as `ChunkRenderDispatcher.updateChunkLater` does.
     in_flight: mc_core::FastMap<ChunkSectionPos, InFlightMeshTask>,
+    /// See [`Self::is_ahead`].
+    ahead: bool,
     /// Blank results for dirty sections that had no block storage when they were admitted (an
     /// unloaded column, or a section the server never sent). They never take a `pending` or
     /// `in_flight` slot, a snapshot or a worker; the next poll or drain hands them over, still
@@ -478,6 +481,30 @@ pub struct MeshQueue {
     next_order: u64,
     slow_mesh_deadline: Duration,
     diagnostics: Option<MeshQueueDiagnosticsState>,
+    /// Every section offered since [`Self::record_offers`], for a second queue that meshes the
+    /// same world with other packs.
+    offers: Option<Vec<ChunkSectionPos>>,
+    look: Option<MeshLook>,
+}
+
+/// Models and colormaps that are not published yet, for a queue that meshes ahead of a change of
+/// the resource packs ([`MeshQueue::set_look`]).
+#[derive(Clone, Copy, Debug)]
+pub struct MeshLook {
+    /// The models and the atlas's sprites.
+    pub bake: mc_assets::model::HeldBake,
+    /// Grass and foliage; `None` for the installed ones.
+    pub colormaps: Option<&'static super::tint::Colormaps>,
+}
+
+impl MeshLook {
+    /// Do something on this thread with these models and colours in place of the installed ones.
+    pub fn with<R>(self, mesh: impl FnOnce() -> R) -> R {
+        mc_assets::model::with_thread_registry(self.bake.assets(), || match self.colormaps {
+            Some(maps) => super::tint::with_thread_colormaps(maps, mesh),
+            None => mesh(),
+        })
+    }
 }
 
 /// A blank result waiting in [`MeshQueue::absent_ready`]: the section, its
@@ -490,6 +517,15 @@ struct AbsentReady {
     pos: ChunkSectionPos,
     revision: MeshRevision,
     order: u64,
+}
+
+/// A section without blocks that needs no mesh ([`MeshQueue::take_blank_sections`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlankSection {
+    /// The section.
+    pub pos: ChunkSectionPos,
+    /// The revision its mesh would have.
+    pub revision: MeshRevision,
 }
 
 /// The smallest [`MeshQueue::absent_ready`] compaction threshold, more than a
@@ -514,6 +550,7 @@ impl Default for MeshQueue {
             allow_block_alternatives: true,
             revisions: mc_core::FastMap::default(),
             in_flight: mc_core::FastMap::default(),
+            ahead: false,
             absent_ready: Vec::new(),
             absent_compact_at: ABSENT_COMPACT_MIN,
             result_rx,
@@ -521,6 +558,8 @@ impl Default for MeshQueue {
             next_order: 0,
             slow_mesh_deadline: DEFAULT_SLOW_MESH_DEADLINE,
             diagnostics: None,
+            offers: None,
+            look: None,
         }
     }
 }
@@ -664,15 +703,15 @@ impl MeshQueue {
         }
     }
 
-    fn diagnostic_completed(&mut self, result: &MeshTaskResult) {
+    fn diagnostic_completed(&mut self, pos: ChunkSectionPos, slow: bool) {
         let Some(diagnostics) = self.diagnostics.as_mut() else {
             return;
         };
         diagnostics.completed += 1;
-        if result.is_slow() {
+        if slow {
             diagnostics.slow_completed += 1;
         }
-        diagnostics.age_start.remove(&result.pos());
+        diagnostics.age_start.remove(&pos);
     }
 
     fn diagnostic_stale_result(&mut self) {
@@ -733,10 +772,49 @@ impl MeshQueue {
         self.slow_mesh_deadline
     }
 
+    /// Mesh with these models instead of the installed ones; `None` for the installed ones again,
+    /// once they are the same.
+    pub fn set_look(&mut self, look: Option<MeshLook>) {
+        self.look = look;
+    }
+
+    /// Start (or stop) keeping a list of every section offered to this queue.
+    pub fn record_offers(&mut self, on: bool) {
+        self.offers = on.then(Vec::new);
+    }
+
+    /// The sections offered since the last call, in order, some of them more than once.
+    pub fn take_offers(&mut self) -> Vec<ChunkSectionPos> {
+        self.offers.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Every section this queue still owes a mesh.
+    #[must_use]
+    pub fn owed(&self) -> Vec<ChunkSectionPos> {
+        let mut owed: Vec<_> = self.pending.clone();
+        owed.extend_from_slice(&self.deferred);
+        owed.extend(self.in_flight.keys());
+        owed.extend(self.absent_ready.iter().map(|ready| ready.pos));
+        owed
+    }
+
     /// Latest revision known for `pos`, if it has ever been queued or cancelled.
     #[must_use]
     pub fn revision(&self, pos: ChunkSectionPos) -> Option<MeshRevision> {
         self.revisions.get(&pos).copied()
+    }
+
+    /// Whether a mesh was asked for since the last [`Self::enqueue_dirty`] from a world with
+    /// changes that it had not been told of. That mesh may show them before the sections beside
+    /// it, which are not even queued yet.
+    #[must_use]
+    pub(super) fn is_ahead(&self) -> bool {
+        self.ahead
+    }
+
+    /// Notes that meshes are about to be built from `world`.
+    fn note_built_from(&mut self, world: &World) {
+        self.ahead |= world.dirty_sections().next().is_some();
     }
 
     /// Number of section rebuilds currently running on the terrain workers, plus blank
@@ -817,6 +895,7 @@ impl MeshQueue {
         self.deferred_set = mc_core::FastSet::default();
         self.revisions = mc_core::FastMap::default();
         self.in_flight = mc_core::FastMap::default();
+        self.ahead = false;
         self.absent_ready = Vec::new();
         self.absent_compact_at = ABSENT_COMPACT_MIN;
         self.result_rx = result_rx;
@@ -841,13 +920,26 @@ impl MeshQueue {
     /// java: `RenderGlobal.markBlocksForUpdate` feeding `chunksToUpdate`.
     pub fn enqueue_dirty(&mut self, world: &mut World) -> usize {
         mc_core::profile_scope!("terrain.enqueue_dirty");
-        self.retry_deferred();
-        let mut retained = 0;
         let dirty = {
             mc_core::profile_scope!("terrain.drain_dirty");
             world.drain_dirty_sections_sorted()
         };
-        for pos in dirty {
+        self.enqueue_all(world, dirty)
+    }
+
+    /// [`Self::enqueue_dirty`] for these sections.
+    pub fn enqueue_all(
+        &mut self,
+        world: &World,
+        positions: impl IntoIterator<Item = ChunkSectionPos>,
+    ) -> usize {
+        self.retry_deferred();
+        self.ahead &= world.dirty_sections().next().is_some();
+        let mut retained = 0;
+        for pos in positions {
+            if let Some(offers) = &mut self.offers {
+                offers.push(pos);
+            }
             if self.queued.contains(&pos) || self.deferred_set.contains(&pos) {
                 continue;
             }
@@ -902,6 +994,9 @@ impl MeshQueue {
     /// the deferred retry set and the caller may retry/requeue it after a later drain. Retaining
     /// it here also protects older Rust callers that ignored the former unit return value.
     pub fn enqueue(&mut self, pos: ChunkSectionPos) -> bool {
+        if let Some(offers) = &mut self.offers {
+            offers.push(pos);
+        }
         if self.queued.contains(&pos) {
             return true;
         }
@@ -1029,20 +1124,39 @@ impl MeshQueue {
     /// Hand over the blank absent-section results that are still current, in admission order.
     fn take_absent_ready(&mut self) -> Vec<MeshTaskResult> {
         mc_core::profile_scope!("terrain.absent_results");
+        let deadline = self.slow_mesh_deadline;
+        self.take_current_absent(|waiting| {
+            // Exactly the result admission used to build and store.
+            MeshTaskResult::new(
+                ChunkMesh::empty(waiting.pos),
+                waiting.revision,
+                Duration::ZERO,
+                deadline,
+                waiting.order,
+            )
+        })
+    }
+
+    /// Hand over the sections without blocks as what they are, in admission order, instead of as
+    /// finished meshes among the results of [`Self::poll_completed`]. A row of new columns brings
+    /// hundreds of them in one frame, and an empty mesh is as large as any other to move around.
+    /// A caller that asks right before [`Self::dispatch_for_frame_with_elapsed`] gets every such
+    /// section here, for [`TerrainRenderer::install_blank`](super::TerrainRenderer::install_blank).
+    pub fn take_blank_sections(&mut self) -> Vec<BlankSection> {
+        mc_core::profile_scope!("terrain.absent_results");
+        self.take_current_absent(|waiting| BlankSection {
+            pos: waiting.pos,
+            revision: waiting.revision,
+        })
+    }
+
+    fn take_current_absent<T>(&mut self, hand_over: impl Fn(AbsentReady) -> T) -> Vec<T> {
         let mut ready = std::mem::take(&mut self.absent_ready);
         let mut current = Vec::with_capacity(ready.len());
         for waiting in ready.drain(..) {
             if self.revisions.get(&waiting.pos).copied() == Some(waiting.revision) {
-                // Exactly the result admission used to build and store.
-                let result = MeshTaskResult::new(
-                    ChunkMesh::empty(waiting.pos),
-                    waiting.revision,
-                    Duration::ZERO,
-                    self.slow_mesh_deadline,
-                    waiting.order,
-                );
-                self.diagnostic_completed(&result);
-                current.push(result);
+                self.diagnostic_completed(waiting.pos, false);
+                current.push(hand_over(waiting));
             } else {
                 self.diagnostic_stale_result();
             }
@@ -1072,6 +1186,7 @@ impl MeshQueue {
             return done;
         }
         self.diagnostic_synchronous_built(batch.iter().copied());
+        self.note_built_from(world);
         done.extend(self.mesh_batch(world, batch));
         done
     }
@@ -1116,6 +1231,10 @@ impl MeshQueue {
         let deadline = frame_start + Duration::from_nanos(budget.remaining_nanos());
         let settings = self.settings;
         let allow_block_alternatives = self.allow_block_alternatives;
+
+        if !(self.pending.is_empty() && self.deferred.is_empty()) {
+            self.note_built_from(world);
+        }
 
         // Java's setupTerrain does this before updateChunks and deliberately does not charge the
         // near-camera compile to `finishTimeNano`. Keep it separate from the budgeted batches.
@@ -1190,6 +1309,7 @@ impl MeshQueue {
         let Some(snapshot) = snapshot else {
             return done;
         };
+        self.note_built_from(world);
 
         // Java has no snapshot step to pay for, so the budget starts after it. Counting it would
         // let a slow snapshot spend the whole slice and leave one batch per frame.
@@ -1241,7 +1361,7 @@ impl MeshQueue {
                 && self.revisions.get(&result.pos()).copied() == Some(result.revision)
             {
                 self.in_flight.remove(&result.pos());
-                self.diagnostic_completed(&result);
+                self.diagnostic_completed(result.pos(), result.is_slow());
                 completed.push(result);
             } else {
                 self.diagnostic_stale_result();
@@ -1292,6 +1412,7 @@ impl MeshQueue {
         let settings = self.settings;
         let allow_block_alternatives = self.allow_block_alternatives;
         let slow_mesh_deadline = self.slow_mesh_deadline;
+        let look = self.look;
         self.next_order = self.next_order.wrapping_add(1);
         let order = self.next_order;
         self.in_flight.insert(
@@ -1320,8 +1441,10 @@ impl MeshQueue {
                 return;
             }
             let started = Instant::now();
-            let mesh =
-                mesh_section_with_alternatives(&snapshot, pos, settings, allow_block_alternatives);
+            let mesh = || {
+                mesh_section_with_alternatives(&snapshot, pos, settings, allow_block_alternatives)
+            };
+            let mesh = look.map_or_else(mesh, |look| look.with(mesh));
             if worker_cancelled.load(AtomicOrdering::Relaxed) {
                 return;
             }
@@ -1411,6 +1534,7 @@ impl MeshQueue {
     pub fn mesh_now(&mut self, world: &World, pos: ChunkSectionPos) -> ChunkMesh {
         self.cancel(pos);
         self.diagnostic_synchronous_built([pos]);
+        self.note_built_from(world);
         mesh_section_with_alternatives(world, pos, self.settings, self.allow_block_alternatives)
     }
 
@@ -2184,6 +2308,39 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_of_a_world_with_changes_not_queued_yet_is_ahead() {
+        let camera = DVec3::new(8.0, 8.0, 8.0);
+        let mut world = fixture::blank_world(0);
+        let mut queue = MeshQueue::new();
+        let frame = |queue: &mut MeshQueue, world: &World| {
+            queue.dispatch_for_frame_with_elapsed(world, camera, 0, 260, 0);
+            queue.is_ahead()
+        };
+        queue.enqueue_dirty(&mut world);
+        assert!(!frame(&mut queue, &world), "every change is queued");
+        while !queue.is_empty() || queue.in_flight_len() > 0 {
+            assert!(!frame(&mut queue, &world));
+        }
+        // A change that nobody queued matters once a mesh is built that may show it.
+        fixture::place(&mut world, BlockPos::new(8, 8, 8), "minecraft:stone");
+        assert!(!frame(&mut queue, &world), "no mesh is built");
+        assert!(queue.enqueue(ChunkSectionPos::new(0, 1, 0)));
+        assert!(frame(&mut queue, &world));
+        assert!(frame(&mut queue, &world), "until it is queued");
+        queue.enqueue_dirty(&mut world);
+        assert!(!queue.is_ahead());
+        assert!(!frame(&mut queue, &world));
+        // The same for meshes that are built at once.
+        fixture::place(&mut world, BlockPos::new(8, 8, 8), "minecraft:air");
+        assert!(!queue.is_ahead());
+        let _ = queue.mesh_now(&world, ChunkSectionPos::new(0, 0, 0));
+        assert!(queue.is_ahead());
+        queue.enqueue_dirty(&mut world);
+        queue.drain(&world, camera, 4);
+        assert!(!queue.is_ahead());
+    }
+
+    #[test]
     fn the_dirty_set_drives_the_queue() {
         let mut w = fixture::blank_world(0);
         // Loading a chunk marks all sixteen of its sections dirty — and, The
@@ -2263,6 +2420,21 @@ mod tests {
         assert!(q.poll_completed().is_empty());
         q.cancel_all();
         assert!(q.is_empty());
+
+        // Taken as what they are, they are the same ones with the same revisions, once.
+        let mut w = fixture::blank_world(0);
+        let mut q = MeshQueue::new();
+        q.enqueue_dirty(&mut w);
+        let waiting = q.absent_ready.clone();
+        q.cancel(west);
+        let blank = q.take_blank_sections();
+        assert_eq!(blank.len(), 8 * 16 - 1);
+        assert!(waiting
+            .iter()
+            .filter(|section| section.pos != west)
+            .map(|&AbsentReady { pos, revision, .. }| BlankSection { pos, revision })
+            .eq(blank));
+        assert!(q.take_blank_sections().is_empty() && q.poll_completed().is_empty());
 
         // The synchronous seam hands the same blank results over outside the mesh budget.
         let mut w2 = fixture::blank_world(0);

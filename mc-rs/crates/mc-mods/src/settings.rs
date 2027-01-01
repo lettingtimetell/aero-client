@@ -65,6 +65,10 @@
 //! * `pinned`: a top-level list of mod ids pinned to the menu's My setup, e.g.
 //!   `"pinned": ["zoom", "fps"]`. Written only when something is pinned;
 //!   older files lack it and load with no pins. See [`ModSettings::pinned_at`].
+//! * A group ([`crate::groups`]: Shaders, Image Quality...) has an entry of its own with its switch.
+//!   Its parts keep their entries, whose `enabled` is what is in force; what a group that is off
+//!   had picked is in the group's `parts`, e.g. `"parts": { "anti_aliasing": true }`. A file from
+//!   before the groups has no such entry: the group is on when one of its parts does something.
 //! * `game_version`: the Minecraft version the next connection plays, as picked on the title
 //!   screen, e.g. `"game_version": "1.7.10"`. Written only when it is not 1.8.9, so a 1.8.9
 //!   player's file is exactly what it would be without the choice. Never part of a whole-setup
@@ -84,6 +88,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::catalog;
 use crate::descriptor::{ModDescriptor, OptionKind, OptionValue};
+use crate::groups::{self, GroupKind, ModGroup};
 use crate::hud::{HudAnchor, HudPlacement};
 // The shared HUD style and whole-setup
 // profiles.
@@ -219,14 +224,76 @@ pub fn is_runtime_state(mod_id: &str, option_id: &str) -> bool {
         .any(|(m, o)| *m == mod_id && *o == option_id)
 }
 
+/// Settings that only the player decides, as `(mod id, option id)`: when the microphone is open
+/// and who hears it, which sounds and typed texts a replay keeps, and how much of the disk
+/// replays may use (past that the oldest ones are deleted). Players share setup profiles, so one
+/// neither saves nor loads them, like [`RUNTIME_STATE`]: loading somebody's profile never opens a
+/// microphone and never costs a replay. Everywhere else they are settings like any other.
+pub const OWN_CHOICES: &[(&str, &str)] = &[
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::ACTIVATION,
+    ),
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::THRESHOLD,
+    ),
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::TALK_TO,
+    ),
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::KEY_TALK,
+    ),
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::KEY_GROUP,
+    ),
+    (
+        crate::mods::aero_voice::ID,
+        crate::mods::aero_voice::KEY_WHISPER,
+    ),
+    ("replay", crate::mods::replay::ids::MIC),
+    ("replay", crate::mods::replay::ids::DESKTOP_AUDIO),
+    ("replay", crate::mods::replay::ids::DESKTOP_SOURCE),
+    ("replay", crate::mods::replay::ids::CHAT_TEXT),
+    ("replay", crate::mods::replay::ids::MAX_STORAGE_GB),
+];
+
+/// Every option a setup profile leaves alone: [`RUNTIME_STATE`] and [`OWN_CHOICES`].
+fn left_alone_by_setups() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    RUNTIME_STATE.iter().chain(OWN_CHOICES)
+}
+
+/// Whether a setup profile leaves option `option_id` of `mod_id` alone.
+fn is_left_alone_by_setups(mod_id: &str, option_id: &str) -> bool {
+    left_alone_by_setups().any(|(m, o)| *m == mod_id && *o == option_id)
+}
+
 /// Mods the player cannot switch off, by id. The mod menu draws no switch for them, no setter
 /// turns one off ([`ModSettings::set_enabled_at`]), and a settings file or a whole-setup profile
 /// that says one is off (saved by an older build, or edited by hand) loads it on. Their options
 /// work as any mod's.
 ///
-/// The Aero title screen is the one (the user, 2026-11-25: "remove the option of switching off
-/// the title screen"); its version slider is where the game version is picked.
-pub const ALWAYS_ON: &[&str] = &["aero_title"];
+/// The Aero title screen, whose version slider is where the game version is picked, and the
+/// behaviours of [`groups::BUILT_IN`], which the menu does not list.
+pub const ALWAYS_ON: &[&str] = &[
+    "aero_title",
+    "aim_delay_fix",
+    "xp_orb_fix",
+    "slim_arm_fix",
+    "modern_keybinds",
+    "safe_chat_links",
+    "discord_presence",
+];
+
+/// The key in a group's entry with what its parts were set to while the group is off.
+const GROUP_PARTS_KEY: &str = "parts";
+
+/// Mods whose settings moved into another mod, as `(old id, the mod that has them now)`: a pin on
+/// the old one is a pin on the new one.
+const MOVED: &[(&str, &str)] = &[("toggle_chat", "chat")];
 
 /// Whether `mod_id` is in [`ALWAYS_ON`].
 #[must_use]
@@ -277,11 +344,43 @@ fn default_values(descriptor: &ModDescriptor) -> Vec<OptionValue> {
         .collect()
 }
 
+/// A group of the catalog, by catalog index.
+#[derive(Debug, Clone)]
+struct GroupSlot {
+    group: &'static ModGroup,
+    host: usize,
+    /// Each part's catalog index and [`groups::GroupPart::rest`], in the group's order.
+    parts: Vec<(usize, bool)>,
+}
+
+/// The groups `catalog` holds, with the parts it holds.
+fn group_slots(catalog: &[&'static ModDescriptor]) -> Vec<GroupSlot> {
+    let index_of = |id: &str| catalog.iter().position(|descriptor| descriptor.id == id);
+    groups::GROUPS
+        .iter()
+        .filter_map(|group| {
+            Some(GroupSlot {
+                group,
+                host: index_of(group.id)?,
+                parts: group
+                    .parts
+                    .iter()
+                    .filter_map(|part| Some((index_of(part.id)?, part.rest)))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 /// Every mod's settings. One instance lives on the client (`Client::mods.settings`).
 #[derive(Debug, Clone)]
 pub struct ModSettings {
     catalog: &'static [&'static ModDescriptor],
     mods: Vec<ModState>,
+    groups: Vec<GroupSlot>,
+    /// Per catalog index: the group the mod is a part of, as `(its group's index in the catalog,
+    /// whether it is at work while the group is off)`.
+    part_of: Vec<Option<(usize, bool)>>,
     generation: u64,
     unknown_mods: Map<String, Value>,
     /// The mod menu's open/close key (LWJGL code, never 0).
@@ -317,9 +416,18 @@ impl ModSettings {
     /// Defaults for an explicit catalog (tests use small fake catalogs).
     #[must_use]
     pub fn with_catalog(catalog: &'static [&'static ModDescriptor]) -> ModSettings {
+        let groups = group_slots(catalog);
+        let mut part_of = vec![None; catalog.len()];
+        for slot in &groups {
+            for &(part, rest) in &slot.parts {
+                part_of[part] = Some((slot.host, rest));
+            }
+        }
         ModSettings {
             catalog,
             mods: catalog.iter().map(|d| ModState::defaults(d)).collect(),
+            groups,
+            part_of,
             generation: 1,
             unknown_mods: Map::new(),
             menu_key: DEFAULT_MENU_KEY,
@@ -364,17 +472,36 @@ impl ModSettings {
 
     // ---- enabled flags -------------------------------------------------------------------
 
-    /// Whether the mod is on. An unknown id is off.
+    /// Whether the mod is on. An unknown id is off. A part of a group ([`crate::groups`]) answers
+    /// what is in force: its own switch while the group is on, what it does out of the box while
+    /// the group is off.
     #[must_use]
     pub fn enabled(&self, mod_id: &str) -> bool {
         self.index_of(mod_id)
-            .is_some_and(|index| self.mods[index].enabled)
+            .is_some_and(|index| self.enabled_at(index))
     }
 
     /// [`ModSettings::enabled`] by catalog index.
     #[must_use]
     pub fn enabled_at(&self, index: usize) -> bool {
+        match self.resting(index) {
+            Some(rest) => rest,
+            None => self.switch_at(index),
+        }
+    }
+
+    /// The mod's own switch: [`ModSettings::enabled_at`], except for a part of a group that is off,
+    /// whose switch stays where the player left it for the next time the group is on.
+    #[must_use]
+    pub fn switch_at(&self, index: usize) -> bool {
         self.mods.get(index).is_some_and(|state| state.enabled)
+    }
+
+    /// For a part of a group that is off: whether the part is at work anyway. `None` for any other
+    /// mod, whose own switch counts.
+    fn resting(&self, index: usize) -> Option<bool> {
+        let (host, rest) = self.part_of.get(index).copied().flatten()?;
+        (!self.mods[host].enabled).then_some(rest)
     }
 
     /// Turn a mod on or off. Returns whether anything changed. A mod in [`ALWAYS_ON`] stays on.
@@ -390,14 +517,150 @@ impl ModSettings {
         if !on && self.always_on_at(index) {
             return false;
         }
-        match self.mods.get_mut(index) {
-            Some(state) if state.enabled != on => {
-                state.enabled = on;
-                self.bump();
-                true
-            }
-            _ => false,
+        if index >= self.mods.len() || self.enabled_at(index) == on {
+            return false;
         }
+        if let Some(slot) = self.groups.iter().position(|slot| slot.host == index) {
+            self.switch_group(slot, on);
+        } else if let Some((host, _)) = self.part_of[index] {
+            self.switch_part(index, host, on);
+        } else {
+            self.mods[index].enabled = on;
+        }
+        self.bump();
+        true
+    }
+
+    /// Turn a group on or off. On with nothing picked yet, its first parts turn on with it.
+    fn switch_group(&mut self, slot: usize, on: bool) {
+        if on && !self.group_does_something(slot) {
+            let first = self.groups[slot].group.first;
+            for part in 0..self.groups[slot].parts.len() {
+                let (index, _) = self.groups[slot].parts[part];
+                if first.contains(&self.catalog[index].id) {
+                    self.mods[index].enabled = true;
+                }
+            }
+        }
+        let host = self.groups[slot].host;
+        self.mods[host].enabled = on;
+    }
+
+    /// Turn part `index` of the group at `host` on or off, and the group with it: a part that is
+    /// switched while the group is off is the only one the group then changes, and the group goes
+    /// off when nothing in it differs from what it does out of the box any more.
+    fn switch_part(&mut self, index: usize, host: usize, on: bool) {
+        let Some(slot) = self.groups.iter().position(|slot| slot.host == host) else {
+            return;
+        };
+        let one_of = self.groups[slot].group.kind == GroupKind::OneOf;
+        if one_of && !on {
+            // The pick stays, for the next time the group is on.
+            self.mods[host].enabled = false;
+            return;
+        }
+        if one_of || !self.mods[host].enabled {
+            for part in 0..self.groups[slot].parts.len() {
+                let (other, rest) = self.groups[slot].parts[part];
+                self.mods[other].enabled = rest;
+            }
+        }
+        self.mods[index].enabled = on;
+        self.mods[host].enabled = one_of || self.group_does_something(slot);
+    }
+
+    /// Whether any part of the group is set to something other than what it does out of the box.
+    fn group_does_something(&self, slot: usize) -> bool {
+        self.groups[slot].parts.iter().any(|&(index, rest)| {
+            self.mods[index].enabled != rest || (rest && !self.options_are_default_at(index))
+        })
+    }
+
+    /// After a setting of part `index` changed: a part that is at work while its group is off (the
+    /// vanilla sky) turns the group on when its settings now differ from the game's, and the group
+    /// goes off once nothing in it differs any more.
+    fn settle_group_of(&mut self, index: usize) {
+        let Some(&Some((host, true))) = self.part_of.get(index) else {
+            return;
+        };
+        let Some(slot) = self.groups.iter().position(|slot| slot.host == host) else {
+            return;
+        };
+        if self.mods[index].enabled && !self.options_are_default_at(index) {
+            self.mods[host].enabled = true;
+        } else if !self.group_does_something(slot) {
+            self.mods[host].enabled = false;
+        }
+    }
+
+    /// Switch a behaviour of [`groups::BUILT_IN`] off (or on again), for the tests that compare the
+    /// client with the unmodified game. The client itself never calls this, and it is not kept:
+    /// every load has them on.
+    #[doc(hidden)]
+    pub fn set_built_in(&mut self, mod_id: &str, on: bool) {
+        if let Some(index) = self
+            .index_of(mod_id)
+            .filter(|_| groups::is_built_in(mod_id))
+        {
+            self.mods[index].enabled = on;
+            self.bump();
+        }
+    }
+
+    // ---- groups ----------------------------------------------------------------------------
+
+    /// The group whose own entry sits at catalog `index`.
+    #[must_use]
+    pub fn group_at(&self, index: usize) -> Option<&'static ModGroup> {
+        self.groups
+            .iter()
+            .find(|slot| slot.host == index)
+            .map(|slot| slot.group)
+    }
+
+    /// The catalog indices of the parts of the group at `index`, in its order; empty for any other
+    /// mod.
+    pub fn parts_at(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .iter()
+            .filter(move |slot| slot.host == index)
+            .flat_map(|slot| slot.parts.iter().map(|&(part, _)| part))
+    }
+
+    /// Where the menu lists the mod at `index`: its group's index for a part, else `index`.
+    #[must_use]
+    pub fn home_at(&self, index: usize) -> usize {
+        match self.part_of.get(index) {
+            Some(Some((host, _))) => *host,
+            _ => index,
+        }
+    }
+
+    /// Whether the menu lists the mod at `index` as a mod: it is neither a part of a group nor
+    /// built in.
+    #[must_use]
+    pub fn listed_at(&self, index: usize) -> bool {
+        self.catalog
+            .get(index)
+            .is_some_and(|descriptor| !groups::is_built_in(descriptor.id))
+            && self.part_of[index].is_none()
+    }
+
+    /// The part a [`GroupKind::OneOf`] group at `index` has picked, on or off, by catalog index.
+    #[must_use]
+    pub fn picked_at(&self, index: usize) -> Option<usize> {
+        self.group_at(index)
+            .filter(|group| group.kind == GroupKind::OneOf)?;
+        self.parts_at(index).find(|&part| self.switch_at(part))
+    }
+
+    /// Whether the mod at `index` differs from a fresh install, as My setup counts it: its switch
+    /// or any of its settings (a group: any of its parts'). Never for a mod the menu does not list.
+    #[must_use]
+    pub fn changed_at(&self, index: usize) -> bool {
+        self.listed_at(index)
+            && (self.switch_at(index) != self.catalog[index].default_enabled
+                || !self.options_are_default_at(index))
     }
 
     /// Flip a mod. Returns its new state (a mod in [`ALWAYS_ON`] stays on).
@@ -452,8 +715,16 @@ impl ModSettings {
         hud_style::slot(self.catalog.get(m)?.options.get(o)?.id)
     }
 
+    /// What the typed getters below read: the value in force. That is the stored one, except for a
+    /// part that is at work while its group is off (the vanilla sky), which then has its defaults.
     fn typed(&self, mod_id: &str, option_id: &str) -> Option<&OptionValue> {
-        let value = self.value(mod_id, option_id);
+        let value = match self.locate(mod_id, option_id) {
+            Some((m, o)) if self.resting(m) == Some(true) => {
+                Some(&self.catalog[m].options[o].default)
+            }
+            Some((m, o)) => self.value_at(m, o),
+            None => None,
+        };
         debug_assert!(
             value.is_some(),
             "mc-mods: no option {mod_id}/{option_id} in the catalog"
@@ -568,6 +839,7 @@ impl ModSettings {
             return false;
         }
         *slot = value;
+        self.settle_group_of(mod_index);
         self.bump();
         true
     }
@@ -615,9 +887,18 @@ impl ModSettings {
     }
 
     /// [`ModSettings::reset_options`] by catalog index: the menu's "Reset to defaults". Hidden
-    /// options (state a mod keeps for its dynamic rows, e.g. the particle table) reset too.
-    /// Returns whether anything changed.
+    /// options (state a mod keeps for its dynamic rows, e.g. the particle table) reset too. A
+    /// group resets the settings of every part. Returns whether anything changed.
     pub fn reset_options_at(&mut self, index: usize) -> bool {
+        let parts: Vec<usize> = self.parts_at(index).collect();
+        if !parts.is_empty() {
+            // Every part, not only up to the first that changes.
+            let mut changed = false;
+            for part in parts {
+                changed |= self.reset_options_at(part);
+            }
+            return changed;
+        }
         let Some(descriptor) = self.catalog.get(index) else {
             return false;
         };
@@ -630,14 +911,22 @@ impl ModSettings {
         }
         state.values = defaults;
         state.hud_style = style;
+        self.settle_group_of(index);
         self.bump();
         true
     }
 
     /// Whether every option of the mod at `index` holds its default (the menu greys "Reset to
-    /// defaults" out then). Buttons hold nothing and always count as default.
+    /// defaults" out then). Buttons hold nothing and always count as default. For a group: whether
+    /// every part's do.
     #[must_use]
     pub fn options_are_default_at(&self, index: usize) -> bool {
+        if !self
+            .parts_at(index)
+            .all(|part| self.options_are_default_at(part))
+        {
+            return false;
+        }
         match (self.catalog.get(index), self.mods.get(index)) {
             (Some(descriptor), Some(state)) => {
                 // A readout's choice of style counts as a setting.
@@ -733,6 +1022,18 @@ impl ModSettings {
         &self.pinned
     }
 
+    /// The mod a pin on `id` pins today: the group of a part, or the mod that took `id`'s settings
+    /// over ([`MOVED`]), when this build has it; else `id` itself.
+    fn pin_home(&self, id: String) -> String {
+        let moved = MOVED.iter().find(|(old, _)| *old == id);
+        let home = moved.map_or_else(|| groups::home_id(&id), |(_, now)| now);
+        if home != id && self.index_of(home).is_some() {
+            home.to_owned()
+        } else {
+            id
+        }
+    }
+
     /// Replace the pinned list (loading a whole-setup profile). Empty, over-long and repeated
     /// ids are dropped, as on load. Returns whether anything changed.
     pub fn set_pinned_ids<I, S>(&mut self, ids: I) -> bool
@@ -742,7 +1043,7 @@ impl ModSettings {
     {
         let mut clean: Vec<String> = Vec::new();
         for id in ids {
-            if let Some(id) = clean_pin_id(id.as_ref()) {
+            if let Some(id) = clean_pin_id(id.as_ref()).map(|id| self.pin_home(id)) {
                 if !clean.contains(&id) {
                     clean.push(id);
                 }
@@ -842,8 +1143,9 @@ impl ModSettings {
 
     /// The whole mod setup as JSON, the form a setup profile saves: [`ModSettings::to_json`]
     /// without the menu key (`"menu"`), each mod's own saved profiles (Color Grading's looks),
-    /// [`RUNTIME_STATE`] and root keys this build does not know. Every mod is written, defaults
-    /// included, so loading it later reproduces this setup whatever the store holds then.
+    /// [`RUNTIME_STATE`], [`OWN_CHOICES`] and root keys this build does not know. Every mod is
+    /// written, defaults included, so loading it later reproduces this setup whatever the store
+    /// holds then.
     #[must_use]
     pub fn setup_json(&self) -> Value {
         let mut root = Map::new();
@@ -858,7 +1160,7 @@ impl ModSettings {
                                 // carries it.
                                 if let Some(Value::Object(options)) = entry.get_mut("options") {
                                     for (_, option_id) in
-                                        RUNTIME_STATE.iter().filter(|(m, _)| m == mod_id)
+                                        left_alone_by_setups().filter(|(m, _)| m == mod_id)
                                     {
                                         options.remove(*option_id);
                                     }
@@ -880,9 +1182,9 @@ impl ModSettings {
     /// Load a whole setup (a profile parsed with [`ModSettings::from_json_str`], or a fresh
     /// store): every mod's switch, settings, HUD positions and choice of HUD style, the pins and
     /// the shared HUD style, all in one step (one generation, so the client saves it once). The
-    /// menu key, each mod's own saved profiles, [`RUNTIME_STATE`] and root keys this build does
-    /// not know stay as they are. Returns whether anything changed; does nothing for a store over
-    /// another catalog.
+    /// menu key, each mod's own saved profiles, [`RUNTIME_STATE`], [`OWN_CHOICES`] and root keys
+    /// this build does not know stay as they are. Returns whether anything changed; does nothing
+    /// for a store over another catalog.
     pub fn apply_setup(&mut self, setup: &ModSettings) -> bool {
         if !self.same_catalog(setup) || self.setup_eq(setup) {
             return false;
@@ -893,11 +1195,11 @@ impl ModSettings {
             .zip(self.mods.iter_mut().zip(&setup.mods))
         {
             state.enabled = from.enabled;
-            // What the mod is doing stays as it is (an older profile
-            // file may still hold it).
+            // What the mod is doing and what only the player decides
+            // stay as they are (an older profile file, or a copy of a settings file, holds them).
             let mut values = from.values.clone();
             for (o, option) in descriptor.options.iter().enumerate() {
-                if is_runtime_state(descriptor.id, option.id) {
+                if is_left_alone_by_setups(descriptor.id, option.id) {
                     if let (Some(slot), Some(now)) = (values.get_mut(o), state.values.get(o)) {
                         slot.clone_from(now);
                     }
@@ -933,28 +1235,46 @@ impl ModSettings {
             return diff;
         }
         for (m, (now, then)) in self.mods.iter().zip(&setup.mods).enumerate() {
+            // A part counts as its group, its switch as one of the group's settings; what is
+            // always on and has nothing to set never differs.
+            if groups::is_built_in(self.catalog[m].id) {
+                continue;
+            }
+            let part = self.part_of[m].is_some();
+            let home = self.home_at(m);
             match (now.enabled, then.enabled) {
+                (a, b) if part => {
+                    if a != b {
+                        diff.settings.push(home);
+                    }
+                }
                 (false, true) => diff.turns_on.push(m),
                 (true, false) => diff.turns_off.push(m),
                 _ => {}
             }
-            // What the mod is doing is not a setting.
+            // A setup has nothing to say about these.
             let descriptor = self.catalog[m];
             let values_differ = descriptor
                 .options
                 .iter()
                 .zip(now.values.iter().zip(&then.values))
-                .any(|(option, (a, b))| a != b && !is_runtime_state(descriptor.id, option.id));
+                .any(|(option, (a, b))| {
+                    a != b && !is_left_alone_by_setups(descriptor.id, option.id)
+                });
             if values_differ
                 || now.hud_style != then.hud_style
                 || now.unknown_options != then.unknown_options
                 || now.unknown_entry != then.unknown_entry
             {
-                diff.settings.push(m);
+                diff.settings.push(home);
             }
             if now.placements != then.placements || now.unknown_hud != then.unknown_hud {
-                diff.moved.push(m);
+                diff.moved.push(home);
             }
+        }
+        for list in [&mut diff.settings, &mut diff.moved] {
+            list.sort_unstable();
+            list.dedup();
         }
         diff.pins = self.pinned != setup.pinned;
         diff.hud_style =
@@ -1165,9 +1485,21 @@ impl ModSettings {
     #[must_use]
     pub fn to_json(&self) -> Value {
         let mut mods = self.unknown_mods.clone();
-        for (descriptor, state) in self.catalog.iter().zip(&self.mods) {
+        for (m, (descriptor, state)) in self.catalog.iter().zip(&self.mods).enumerate() {
             let mut entry = state.unknown_entry.clone();
-            entry.insert("enabled".into(), Value::Bool(state.enabled));
+            entry.insert("enabled".into(), Value::Bool(self.enabled_at(m)));
+            // What a group that is off goes back to when it is turned on again.
+            let kept: Map<String, Value> = self
+                .parts_at(m)
+                .filter(|&part| self.switch_at(part) != self.enabled_at(part))
+                .map(|part| {
+                    let id = self.catalog[part].id.to_owned();
+                    (id, Value::Bool(self.switch_at(part)))
+                })
+                .collect();
+            if !kept.is_empty() {
+                entry.insert(GROUP_PARTS_KEY.into(), Value::Object(kept));
+            }
             if !descriptor.options.is_empty() || !state.unknown_options.is_empty() {
                 let options = options_to_json(descriptor, &state.values, &state.unknown_options);
                 entry.insert("options".into(), Value::Object(options));
@@ -1360,6 +1692,7 @@ impl ModSettings {
                 for (i, json) in list.iter().enumerate() {
                     match json.as_str().and_then(clean_pin_id) {
                         Some(id) => {
+                            let id = self.pin_home(id);
                             if !self.pinned.contains(&id) {
                                 self.pinned.push(id);
                             }
@@ -1411,9 +1744,11 @@ impl ModSettings {
             let descriptor = self.catalog[index];
             let state = &mut self.mods[index];
             let readout = hud_style::is_readout(descriptor.id);
+            let group = groups::group(descriptor.id).is_some();
             for (key, value) in entry {
                 if !matches!(key.as_str(), "enabled" | "options" | "hud" | "profiles")
                     && !(readout && key == hud_style::ENTRY_KEY)
+                    && !(group && key == GROUP_PARTS_KEY)
                 {
                     state.unknown_entry.insert(key.clone(), value.clone());
                 }
@@ -1547,6 +1882,103 @@ impl ModSettings {
         // The Particles mod's list and particle physics work with the mod off now: what a file
         // saved them as while they waited for the switch never showed.
         self.reset_particle_list_saved_off(mods, report);
+        // Toggle Chat became Chat's "Hide/show key".
+        self.carry_over_toggle_chat(mods, report);
+        // The groups, whose parts' entries have been read by now.
+        self.load_groups(mods, report);
+    }
+
+    /// The groups' half of [`Self::apply_json`]: a group is on when one of its parts, as saved,
+    /// does something, whatever its own entry says (a build that does not know the groups may have
+    /// changed the parts since). While it is off, its entry says what the parts go back to.
+    fn load_groups(&mut self, mods: &Map<String, Value>, report: &mut LoadReport) {
+        for slot in 0..self.groups.len() {
+            let GroupSlot { group, host, .. } = self.groups[slot];
+            let parts = self.groups[slot].parts.clone();
+            let entry = mods.get(group.id).and_then(Value::as_object);
+            let one_of = group.kind == GroupKind::OneOf;
+            if one_of {
+                // One at a time: the first that is on, as the game picked one of several before.
+                let mut picked = false;
+                for &(part, _) in &parts {
+                    let on = &mut self.mods[part].enabled;
+                    *on &= !picked;
+                    picked |= *on;
+                }
+            }
+            let switched_off = entry
+                .and_then(|entry| entry.get("enabled"))
+                .and_then(json_bool)
+                == Some(false);
+            let on = if switched_off {
+                // Changed settings of a part at rest wait with it.
+                let differs = |&(part, rest): &(usize, bool)| self.mods[part].enabled != rest;
+                parts.iter().any(differs)
+            } else {
+                self.group_does_something(slot)
+            };
+            self.mods[host].enabled = on;
+            if on {
+                if entry.is_none() {
+                    report.migrated.push(format!(
+                        "{}: on, as one of the mods it is made of was on or changed",
+                        group.id
+                    ));
+                }
+                continue;
+            }
+            let kept = entry
+                .and_then(|entry| entry.get(GROUP_PARTS_KEY))
+                .and_then(Value::as_object);
+            let mut picked = false;
+            for &(part, _) in &parts {
+                let saved = kept
+                    .and_then(|kept| kept.get(self.catalog[part].id))
+                    .and_then(json_bool);
+                if let Some(saved) = saved {
+                    self.mods[part].enabled = saved && !(one_of && picked);
+                    picked |= saved;
+                }
+            }
+        }
+    }
+
+    /// The Toggle Chat half of [`Self::apply_json`]'s carry-overs: its key is Chat's now
+    /// ([`crate::mods::chat::HIDE_KEY`]) and works while Chat is off. A key saved with Toggle Chat
+    /// on carries over while Chat's has never been saved; a key saved with it off did nothing, and
+    /// does nothing now. The old entry stays an unknown mod.
+    fn carry_over_toggle_chat(&mut self, mods: &Map<String, Value>, report: &mut LoadReport) {
+        use crate::mods::chat::{DESCRIPTOR, HIDE_KEY};
+        const OLD: &str = "toggle_chat";
+        let options = |id: &str| {
+            mods.get(id)
+                .and_then(|entry| entry.get("options"))
+                .and_then(Value::as_object)
+        };
+        if options(DESCRIPTOR.id).is_some_and(|options| options.contains_key(HIDE_KEY)) {
+            return;
+        }
+        let on = mods.get(OLD).and_then(|entry| entry.get("enabled"));
+        let key = options(OLD).and_then(|options| options.get("key"));
+        let (Some(true), Some(key), Some((m, o))) = (
+            on.and_then(json_bool),
+            key,
+            self.locate(DESCRIPTOR.id, HIDE_KEY),
+        ) else {
+            return;
+        };
+        let option = &DESCRIPTOR.options[o];
+        let Some(key) = value_from_json(&option.kind, key) else {
+            return;
+        };
+        let key = option.kind.sanitize(key, &option.default);
+        if key != option.default {
+            self.mods[m].values[o] = key;
+            report.migrated.push(format!(
+                "{OLD}: on with a key, so {}.{HIDE_KEY} has it",
+                DESCRIPTOR.id
+            ));
+        }
     }
 
     /// The Particles half of [`Self::apply_json`]'s carry-overs. The mod's list (every group's
@@ -2388,7 +2820,7 @@ mod tests {
     static ACTION_MOD: ModDescriptor = ModDescriptor {
         id: "voice",
         name: "Voice",
-        category: Category::Players,
+        category: Category::Visuals,
         description: "",
         default_enabled: false,
         options: &ACTION_OPTIONS,
@@ -2800,6 +3232,54 @@ mod tests {
         let (restarted, _) = ModSettings::from_json_str(&s.to_json_string());
         assert_eq!(restarted.text(ID, TOGGLED), "on");
         assert!(is_runtime_state(ID, TOGGLED) && !is_runtime_state(ID, "show_text"));
+    }
+
+    /// A setup profile somebody else made does not decide what this computer's microphone does,
+    /// who hears it, which sounds and texts a replay keeps, or when replays are deleted.
+    #[test]
+    fn a_profile_does_not_open_the_microphone() {
+        use crate::mods::{aero_voice as voice, replay::ids as replay};
+        let mut theirs = ModSettings::new();
+        theirs.set_choice(voice::ID, voice::ACTIVATION, voice::VOICE_ACTIVATION);
+        theirs.set_f32(voice::ID, voice::THRESHOLD, -60.0);
+        theirs.set_choice(voice::ID, voice::TALK_TO, voice::TALK_TO_NEARBY);
+        theirs.set_key(voice::ID, voice::KEY_TALK, 17);
+        theirs.set_bool("replay", replay::MIC, true);
+        theirs.set_bool("replay", replay::DESKTOP_AUDIO, true);
+        theirs.set_f32("replay", replay::MAX_STORAGE_GB, 1.0);
+        theirs.set_f32(voice::ID, voice::VOLUME, 50.0);
+        // The settings file itself, which a profile file may be a copy of, holds everything.
+        let (profile, _) = ModSettings::from_json_str(&theirs.to_json_string());
+        assert_eq!(
+            profile.choice(voice::ID, voice::ACTIVATION),
+            voice::VOICE_ACTIVATION
+        );
+
+        let mut mine = ModSettings::new();
+        mine.set_choice("replay", replay::CHAT_TEXT, 2);
+        mine.set_f32("replay", replay::MAX_STORAGE_GB, 100.0);
+        assert!(mine.apply_setup(&profile));
+        assert_eq!(mine.f32(voice::ID, voice::VOLUME), 50.0, "a setting");
+        assert_eq!(mine.choice(voice::ID, voice::ACTIVATION), voice::MUTED);
+        assert_eq!(mine.f32(voice::ID, voice::THRESHOLD), -45.0);
+        assert_eq!(mine.choice(voice::ID, voice::TALK_TO), voice::TALK_TO_BOTH);
+        assert_eq!(
+            mine.key(voice::ID, voice::KEY_TALK),
+            voice::DEFAULT_KEY_TALK
+        );
+        assert!(!mine.bool("replay", replay::MIC));
+        assert!(!mine.bool("replay", replay::DESKTOP_AUDIO));
+        assert_eq!(mine.choice("replay", replay::CHAT_TEXT), 2);
+        assert_eq!(mine.f32("replay", replay::MAX_STORAGE_GB), 100.0);
+        assert!(mine.setup_eq(&profile), "the loaded profile is current");
+        // Nor does a saved profile tell others how it is set here.
+        let saved = theirs.setup_json();
+        let options = &saved["mods"][voice::ID]["options"];
+        assert!(options.get(voice::ACTIVATION).is_none());
+        assert!(options.get(voice::VOLUME).is_some());
+        // They are settings all the same.
+        let index = theirs.index_of("replay").expect("replay");
+        assert!(!theirs.options_are_default_at(index));
     }
 
     /// Keys this build does not know, at the root and inside a mod's entry, are written back.

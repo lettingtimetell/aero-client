@@ -18,13 +18,16 @@ use mc_mods::{
 
 use super::keybinds::key_name;
 use super::layout::{draw_title, Area, TITLE_H};
+use super::lens::{GlassElement, GlassKind};
 use super::paint::{self, black, css, white, Fill, Painter, Rect};
+use super::parts::draw_chevron;
 use super::state::{NavRow, Pane, Target, View};
 use super::text::{TextStyle, Weight};
 use super::widgets::{
-    argb_to_hsva, badge_arrow_zones, draw_badge, draw_checker, draw_focus_ring, draw_icon,
-    draw_pin, draw_slider_track, draw_switch, draw_wrapped, fit_ellipsis, hsva_to_argb, ms_since,
-    shadowed, still_armed,
+    argb_to_hsva, badge_arrow_zones, draw_badge, draw_checker, draw_chip, draw_focus_ring,
+    draw_icon, draw_pin, draw_slider_track, draw_switch, draw_well, draw_wrapped, fit_ellipsis,
+    hsva_to_argb, ms_since, section_style, shadowed, still_armed, ARMED_TINT, CHIP_TINT, LIT_TINT,
+    OFF_TINT,
 };
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 
@@ -181,7 +184,7 @@ impl ModMenuScreen {
                 area.y,
                 area.w,
                 TextStyle::new(12.0 * s),
-                white(0.6),
+                white(0.72),
                 s,
             );
             self.end_body(painter, Pane::Details, area, y, None);
@@ -233,6 +236,7 @@ impl ModMenuScreen {
         let mut y = self.draw_header(painter, env, m, &area, area.y);
         // Live warnings and other notes.
         y = self.draw_mod_warnings(painter, env, m, &area, y);
+        y = self.draw_parts(painter, env, m, &area, y, &mut reveal);
         if PROFILE_MODS.contains(&descriptor.id) {
             y = self.draw_profiles(
                 painter,
@@ -318,7 +322,7 @@ impl ModMenuScreen {
                 y,
                 area.w,
                 note_style,
-                white(0.52),
+                white(0.62),
                 s,
             );
         }
@@ -349,7 +353,12 @@ impl ModMenuScreen {
         let mut x = area.x;
         // "Move on screen" (returns the x after its button).
         x = self.draw_move_on_screen(painter, env, m, area, (x, y));
-        if descriptor.options.iter().any(|o| o.kind.is_persisted()) {
+        // A mod made of parts resets the settings of all of them.
+        let persisted = |m: usize| {
+            let options = settings.catalog()[m].options;
+            options.iter().any(|o| o.kind.is_persisted())
+        };
+        if persisted(m) || settings.parts_at(m).any(persisted) {
             let can = !settings.options_are_default_at(m);
             let armed = can
                 && self
@@ -436,24 +445,16 @@ impl ModMenuScreen {
         let lit = pin == Some(true);
         // Greyed out, but still legible over a bright scene: a fainter rim and a dimmer label
         // than an enabled button's, not a hidden one.
-        let fill = if armed {
-            css(255, 110, 90, if hover { 0.42 } else { 0.30 })
+        let tint = if armed {
+            ARMED_TINT
         } else if !enabled {
-            white(0.05)
+            OFF_TINT
         } else if lit {
-            white(if hover { 0.30 } else { 0.22 })
+            LIT_TINT
         } else {
-            white(if hover { 0.18 } else { 0.09 })
+            CHIP_TINT
         };
-        painter.round_rect(r, 8.0 * s, Fill::Solid(fill));
-        let border = if armed {
-            css(255, 150, 130, 0.8)
-        } else if lit {
-            white(0.62)
-        } else {
-            white(if enabled { 0.30 } else { 0.22 })
-        };
-        painter.round_rect_stroke(r, 8.0 * s, 1.0, 0.5, border);
+        draw_chip(painter, r, r.h * 0.5, tint, hover, s);
         if let Some(on) = pin {
             draw_pin(
                 painter,
@@ -476,9 +477,9 @@ impl ModMenuScreen {
         r
     }
 
-    /// The selected mod's settings, block by block (the `menu_rules::settings_layout`,
-    /// worked out once per selected mod). Returns the y below them.
-    fn draw_settings(
+    /// Mod `m`'s settings, block by block (`menu_rules::settings_layout`, worked out once per
+    /// mod). Returns the y below them.
+    pub(super) fn draw_settings(
         &mut self,
         painter: &mut Painter<'_>,
         env: &mut MenuEnv<'_>,
@@ -490,9 +491,10 @@ impl ModMenuScreen {
         let s = area.s;
         let settings = env.settings;
         let descriptor = settings.catalog()[m];
-        let layout = match self.settings_layout.take() {
-            Some((cached, layout)) if cached == m => layout,
-            _ => menu_rules::settings_layout(descriptor),
+        let cached = self.settings_layouts.iter().position(|(of, _)| *of == m);
+        let layout = match cached {
+            Some(at) => self.settings_layouts.swap_remove(at).1,
+            None => menu_rules::settings_layout(descriptor),
         };
         let mut y = y;
         let mut shown: Vec<(usize, Why)> = Vec::new();
@@ -511,7 +513,7 @@ impl ModMenuScreen {
                 let flashed = block
                     .rows
                     .iter()
-                    .any(|row| row.options().any(|o| self.flash_options.contains(&o)));
+                    .any(|row| row.options().any(|o| self.flash_options.contains(&(m, o))));
                 let collapsed = !flashed
                     && toggle
                         .is_some_and(|key| block.collapsed != self.toggled_groups.contains(&key));
@@ -546,7 +548,7 @@ impl ModMenuScreen {
             }
             y += 4.0 * s;
         }
-        self.settings_layout = Some((m, layout));
+        self.settings_layouts.push((m, layout));
         y
     }
 
@@ -555,7 +557,7 @@ impl ModMenuScreen {
     /// (now, or the result that opened it) is never hidden: it shows dimmed instead.
     pub(super) fn option_shown(&self, settings: &ModSettings, m: usize, o: usize) -> Option<Why> {
         let mut state = menu_rules::option_state(settings, m, o);
-        if self.flash_options.contains(&o) || self.found.option_hit(m, o) {
+        if self.flash_options.contains(&(m, o)) || self.found.option_hit(m, o) {
             state = state.for_search_hit();
         }
         match state {
@@ -581,7 +583,7 @@ impl ModMenuScreen {
         let s = area.s;
         let h = HEADING_H * s;
         let rect = Rect::new(area.x, y, area.w, h);
-        let caps = TextStyle::new(10.0 * s).weight(Weight::Bold).caps(0.16);
+        let caps = section_style(s);
         let (_, ch) = env.text.metrics(caps);
         let ty = y + h - ch - 6.0 * s;
         let mut x = area.x + 2.0 * s;
@@ -590,41 +592,7 @@ impl ModMenuScreen {
             let hover = hit.is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
             let (cx, cy) = (x + 4.0 * s, ty + ch * 0.5);
             let a = if hover { 0.95 } else { 0.6 };
-            if collapsed {
-                painter.line(
-                    cx - 1.5 * s,
-                    cy - 3.5 * s,
-                    cx + 2.0 * s,
-                    cy,
-                    1.3 * s,
-                    white(a),
-                );
-                painter.line(
-                    cx + 2.0 * s,
-                    cy,
-                    cx - 1.5 * s,
-                    cy + 3.5 * s,
-                    1.3 * s,
-                    white(a),
-                );
-            } else {
-                painter.line(
-                    cx - 3.5 * s,
-                    cy - 1.5 * s,
-                    cx,
-                    cy + 2.0 * s,
-                    1.3 * s,
-                    white(a),
-                );
-                painter.line(
-                    cx,
-                    cy + 2.0 * s,
-                    cx + 3.5 * s,
-                    cy - 1.5 * s,
-                    1.3 * s,
-                    white(a),
-                );
-            }
+            draw_chevron(painter, (cx, cy), !collapsed, s, white(a));
             x += 14.0 * s;
             if let Some(r) = hit {
                 self.hits.push((r, Target::Group(m, g)));
@@ -658,12 +626,18 @@ impl ModMenuScreen {
     }
 
     /// The glow on settings a search result opened (fading over [`FLASH_MS`]).
-    fn draw_flash(&self, painter: &mut Painter<'_>, env: &MenuEnv<'_>, o: usize, rect: Rect) {
+    fn draw_flash(
+        &self,
+        painter: &mut Painter<'_>,
+        env: &MenuEnv<'_>,
+        option: (usize, usize),
+        rect: Rect,
+    ) {
         let Some(since) = self.flash_since else {
             return;
         };
         let t = ms_since(since, env.now);
-        if t < FLASH_MS && self.flash_options.contains(&o) {
+        if t < FLASH_MS && self.flash_options.contains(&option) {
             let a = 0.30 * (1.0 - t / FLASH_MS);
             painter.round_rect(rect, rect.h.min(16.0), Fill::Solid(css(150, 200, 255, a)));
         }
@@ -755,7 +729,7 @@ impl ModMenuScreen {
         let pane = area.pane.index();
         let index = self.nav[pane].len();
         let focused = self.keyboard && self.pane == area.pane && self.cursors[pane] == Some(index);
-        self.draw_flash(painter, env, o, full);
+        self.draw_flash(painter, env, (m, o), full);
         if focused {
             draw_focus_ring(painter, full, 8.0 * s, s);
         }
@@ -862,7 +836,7 @@ impl ModMenuScreen {
                     false,
                 );
                 if capturing {
-                    painter.round_rect_stroke(badge, 8.0 * s, 1.0, 0.5, white(0.85));
+                    painter.round_rect_stroke(badge, badge.h * 0.5, 1.0, 0.5, white(0.85));
                 }
                 if let Some(hit) = area.hit(painter, badge.inset(-3.0 * s)) {
                     self.hits.push((hit, Target::Key(m, o)));
@@ -885,12 +859,7 @@ impl ModMenuScreen {
                 let hover = area
                     .hit(painter, button)
                     .is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
-                painter.round_rect(
-                    button,
-                    10.0 * s,
-                    Fill::Solid(white(if hover { 0.20 } else { 0.12 })),
-                );
-                painter.round_rect_stroke(button, 10.0 * s, 1.0, 0.5, white(0.32));
+                draw_chip(painter, button, button.h * 0.5, CHIP_TINT, hover, s);
                 let (_, lh) = env.text.metrics(style);
                 shadowed(
                     painter,
@@ -1007,7 +976,7 @@ impl ModMenuScreen {
                 } else {
                     0.0
                 };
-                draw_slider_track(painter, track, t, Fill::Solid(white(0.78)), s);
+                draw_slider_track(painter, track, t, None, s);
                 let grab = Rect::new(
                     track.x - 6.0 * s,
                     track.y - 10.0 * s,
@@ -1032,7 +1001,8 @@ impl ModMenuScreen {
             space: matches!(option.kind, OptionKind::Toggle).then_some(primary),
             span,
         });
-        if self.reveal_option == Some(o) || (focused && self.reveal_nav == Some(Pane::Details)) {
+        if self.reveal_option == Some((m, o)) || (focused && self.reveal_nav == Some(Pane::Details))
+        {
             *reveal = Some(span);
         }
         if self.device_list == Some((m, o)) {
@@ -1060,14 +1030,7 @@ impl ModMenuScreen {
             _ => "",
         };
         let focused = self.text_focus == Some((m, o));
-        painter.round_rect(field, 7.0 * s, Fill::Solid(black(0.25)));
-        painter.round_rect_stroke(
-            field,
-            7.0 * s,
-            1.0,
-            0.5,
-            white(if focused { 0.7 } else { 0.22 }),
-        );
+        draw_well(painter, field, 8.0 * s, focused, s);
         let style = TextStyle::new(11.5 * s);
         let (_, lh) = env.text.metrics(style);
         // A text longer than the field (a chat macro) scrolls so its end, where the caret is,
@@ -1145,8 +1108,8 @@ impl ModMenuScreen {
         let focused = self.keyboard
             && self.pane == Pane::Details
             && self.cursors[details].is_some_and(|c| c == first || c == first + 1);
-        self.draw_flash(painter, env, left, full);
-        self.draw_flash(painter, env, right, full);
+        self.draw_flash(painter, env, (m, left), full);
+        self.draw_flash(painter, env, (m, right), full);
         if focused {
             draw_focus_ring(painter, full, 8.0 * s, s);
         }
@@ -1208,7 +1171,7 @@ impl ModMenuScreen {
             false,
         );
         if capturing {
-            painter.round_rect_stroke(badge, 8.0 * s, 1.0, 0.5, white(0.85));
+            painter.round_rect_stroke(badge, badge.h * 0.5, 1.0, 0.5, white(0.85));
         }
         if let Some(hit) = area.hit(painter, badge.inset(-3.0 * s)) {
             self.hits.push((hit, Target::Key(m, left)));
@@ -1230,7 +1193,7 @@ impl ModMenuScreen {
                 span,
             });
         }
-        if [Some(left), Some(right)].contains(&self.reveal_option)
+        if [Some((m, left)), Some((m, right))].contains(&self.reveal_option)
             || (focused && self.reveal_nav == Some(Pane::Details))
         {
             *reveal = Some(span);
@@ -1304,15 +1267,8 @@ impl ModMenuScreen {
             let hit = area.hit(painter, r);
             let hover = hit.is_some_and(|hit| hit.contains(self.cursor.0, self.cursor.1));
             let on = i == current;
-            let (fill, stroke) = if on {
-                (white(0.26), white(0.62))
-            } else if hover {
-                (white(0.14), white(0.30))
-            } else {
-                (black(0.18), white(0.16))
-            };
-            painter.round_rect(r, tab_h * 0.5, Fill::Solid(fill));
-            painter.round_rect_stroke(r, tab_h * 0.5, 1.0, 0.5, stroke);
+            let tint = if on { LIT_TINT } else { CHIP_TINT };
+            draw_chip(painter, r, tab_h * 0.5, tint, hover, s);
             shadowed(
                 painter,
                 env,
@@ -1348,7 +1304,8 @@ impl ModMenuScreen {
             space: None,
             span,
         });
-        if self.reveal_option == Some(picker) || (focused && self.reveal_nav == Some(Pane::Details))
+        if self.reveal_option == Some((m, picker))
+            || (focused && self.reveal_nav == Some(Pane::Details))
         {
             *reveal = Some(span);
         }
@@ -1367,8 +1324,7 @@ impl ModMenuScreen {
                 .sum::<f32>()
                 + 10.0 * s;
             let panel = Rect::new(area.x + 6.0 * s, cy, area.w - 6.0 * s, panel_h);
-            painter.round_rect(panel, 10.0 * s, Fill::Solid(black(0.14)));
-            painter.round_rect_stroke(panel, 10.0 * s, 1.0, 0.5, white(0.08));
+            draw_well(painter, panel, 12.0 * s, false, s);
             let inner = Area {
                 x: area.x + 10.0 * s,
                 w: area.w - 16.0 * s,
@@ -1410,20 +1366,14 @@ impl ModMenuScreen {
             && r.offset(painter.offset.0, painter.offset.1)
                 .contains(self.cursor.0, self.cursor.1);
         // Greyed out but legible, as `draw_button`'s.
-        let fill = if armed {
-            css(255, 110, 90, if hover { 0.42 } else { 0.30 })
+        let tint = if armed {
+            ARMED_TINT
         } else if !enabled {
-            white(0.05)
+            OFF_TINT
         } else {
-            white(if hover { 0.20 } else { 0.10 })
+            CHIP_TINT
         };
-        painter.round_rect(r, 7.0 * s, Fill::Solid(fill));
-        let border = if armed {
-            css(255, 150, 130, 0.8)
-        } else {
-            white(if enabled { 0.30 } else { 0.22 })
-        };
-        painter.round_rect_stroke(r, 7.0 * s, 1.0, 0.5, border);
+        draw_chip(painter, r, r.h * 0.5, tint, hover, s);
         shadowed(
             painter,
             env,
@@ -1500,7 +1450,7 @@ impl ModMenuScreen {
         let mut cy = y;
         // The label and how many slots are used, like a small section title; the reset on the
         // right.
-        let caps = TextStyle::new(9.5 * s).weight(Weight::Bold).caps(0.14);
+        let caps = section_style(s);
         let (_, caps_h) = env.text.metrics(caps);
         let label_y = cy + (PROFILE_HEAD_H * s - caps_h) * 0.5;
         shadowed(painter, env, "Profiles", x, label_y, caps, white(0.62), s);
@@ -1533,14 +1483,7 @@ impl ModMenuScreen {
         }
         let field = Rect::new(x, cy + 5.0 * s, save.x - x - 8.0 * s, OPT_H * s - 10.0 * s);
         let focused = self.name_focus == Some(m);
-        painter.round_rect(field, 7.0 * s, Fill::Solid(black(0.25)));
-        painter.round_rect_stroke(
-            field,
-            7.0 * s,
-            1.0,
-            0.5,
-            white(if focused { 0.7 } else { 0.22 }),
-        );
+        draw_well(painter, field, 8.0 * s, focused, s);
         let style = TextStyle::new(11.5 * s);
         let (_, lh) = env.text.metrics(style);
         // Long names scroll so the caret stays in view, like a text option.
@@ -1624,12 +1567,7 @@ impl ModMenuScreen {
                 let hover = interactive
                     && r.offset(off.0, off.1)
                         .contains(self.cursor.0, self.cursor.1);
-                painter.round_rect(
-                    r,
-                    7.0 * s,
-                    Fill::Solid(white(if hover { 0.18 } else { 0.08 })),
-                );
-                painter.round_rect_stroke(r, 7.0 * s, 1.0, 0.5, white(0.22));
+                draw_chip(painter, r, r.h * 0.5, CHIP_TINT, hover, s);
                 draw_icon(painter, RowIcon::Delete, r, s);
                 r
             };
@@ -1811,23 +1749,15 @@ impl ModMenuScreen {
                 }
             }
             let t = [h, sat, v, a][usize::from(channel)];
-            painter.circle(
-                track.x + track.w * t,
-                track.y + track.h * 0.5,
-                6.0 * s,
-                white(0.96),
-            );
-            painter.round_rect_stroke(
-                Rect::new(
-                    track.x + track.w * t - 6.0 * s,
-                    track.y + track.h * 0.5 - 6.0 * s,
-                    12.0 * s,
-                    12.0 * s,
-                ),
-                6.0 * s,
-                1.0,
-                0.5,
-                black(0.35),
+            painter.glass(
+                GlassElement::disc(
+                    GlassKind::Bead,
+                    track.x + track.w * t,
+                    track.y + track.h * 0.5,
+                    7.0 * s,
+                )
+                .bevel(4.0 * s)
+                .shadow(6.0 * s),
             );
             if interactive {
                 let grab = Rect::new(
@@ -1885,12 +1815,7 @@ impl ModMenuScreen {
             let hover = interactive
                 && r.offset(off.0, off.1)
                     .contains(self.cursor.0, self.cursor.1);
-            painter.round_rect(
-                r,
-                7.0 * s,
-                Fill::Solid(white(if hover { 0.18 } else { 0.08 })),
-            );
-            painter.round_rect_stroke(r, 7.0 * s, 1.0, 0.5, white(0.22));
+            draw_chip(painter, r, r.h * 0.5, CHIP_TINT, hover, s);
             match button {
                 RowButton::Icon(icon) => draw_icon(painter, *icon, r, s),
                 RowButton::Text(label) => {
@@ -1963,12 +1888,7 @@ impl ModMenuScreen {
                 painter,
                 track,
                 level.clamp(0.0, 1.0),
-                Fill::Linear {
-                    from: (track.x, track.y),
-                    to: (track.right(), track.y),
-                    c0: css(120, 255, 170, 0.9),
-                    c1: css(255, 110, 90, 0.95),
-                },
+                Some(css(92, 224, 140, 0.90)),
                 s,
             );
         }

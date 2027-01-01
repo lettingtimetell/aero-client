@@ -75,7 +75,7 @@ static OPTIONS: [OptionDescriptor; SLOTS * 2] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "chat_macros",
     name: "Chat Macros",
-    category: Category::Interface,
+    category: Category::Chat,
     description: "Send a chat message or /command with one key, in game, once per press.",
     default_enabled: false,
     options: &OPTIONS,

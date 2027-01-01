@@ -20,7 +20,7 @@ use glam::{Mat4, Vec3};
 use mc_math::{cos, sin};
 
 use crate::entity::anim::{model_radians, AnimParams, EntityModel};
-use crate::entity::model::{Model, PartId};
+use crate::entity::model::{Model, PartId, PartSink};
 use crate::entity::EntityVertex;
 
 use core::f32::consts::PI;
@@ -348,6 +348,11 @@ impl BipedModel {
     ///
     /// java: `ModelBiped.render`
     pub fn draw(&self, p: &AnimParams, base: Mat4, out: &mut Vec<EntityVertex>) {
+        self.draw_into(p, base, out);
+    }
+
+    /// [`Self::draw`] into vertices or into boxes for the graphics card.
+    pub(crate) fn draw_into<S: PartSink>(&self, p: &AnimParams, base: Mat4, out: &mut S) {
         let q = self.parts;
         let scale = p.scale;
         if self.model.is_child {
@@ -355,11 +360,11 @@ impl BipedModel {
             let head_m = base
                 * Mat4::from_scale(Vec3::splat(0.75))
                 * Mat4::from_translation(Vec3::new(0.0, 16.0 * scale, 0.0));
-            self.model.emit_part(q.head, scale, head_m, out);
+            self.model.walk_some(&[q.head], scale, head_m, out);
             let body_m = base
                 * Mat4::from_scale(Vec3::splat(0.5))
                 * Mat4::from_translation(Vec3::new(0.0, 24.0 * scale, 0.0));
-            self.model.emit_some(
+            self.model.walk_some(
                 &[
                     q.body,
                     q.right_arm,
@@ -378,7 +383,7 @@ impl BipedModel {
             } else {
                 base
             };
-            self.model.emit_some(
+            self.model.walk_some(
                 &[
                     q.head,
                     q.body,
@@ -797,6 +802,23 @@ impl PlayerModel {
             small_arms,
         }
     }
+
+    /// The body and its wear parts, into vertices or into boxes for the graphics card.
+    ///
+    /// java: `ModelPlayer.render`
+    pub(crate) fn draw_into<S: PartSink>(&self, p: &AnimParams, base: Mat4, out: &mut S) {
+        self.biped.draw_into(p, base, out);
+        let w = self.wear;
+        let order = [w.left_leg, w.right_leg, w.left_arm, w.right_arm, w.body];
+        let m = if self.biped.model.is_child {
+            BipedModel::child_body_matrix(base, p.scale)
+        } else if p.entity.sneaking {
+            base * Mat4::from_translation(Vec3::new(0.0, 0.2, 0.0))
+        } else {
+            base
+        };
+        self.biped.model.walk_some(&order, p.scale, m, out);
+    }
 }
 
 impl EntityModel for PlayerModel {
@@ -830,20 +852,7 @@ impl EntityModel for PlayerModel {
         m.get_mut(w.cape).rotation_point[1] = if p.entity.sneaking { 2.0 } else { 0.0 };
     }
     fn render(&self, p: &AnimParams, base: Mat4, out: &mut Vec<EntityVertex>) {
-        self.biped.draw(p, base, out);
-        let w = self.wear;
-        let order = [w.left_leg, w.right_leg, w.left_arm, w.right_arm, w.body];
-        if self.biped.model.is_child {
-            let m = BipedModel::child_body_matrix(base, p.scale);
-            self.biped.model.emit_some(&order, p.scale, m, out);
-        } else {
-            let m = if p.entity.sneaking {
-                base * Mat4::from_translation(Vec3::new(0.0, 0.2, 0.0))
-            } else {
-                base
-            };
-            self.biped.model.emit_some(&order, p.scale, m, out);
-        }
+        self.draw_into(p, base, out);
     }
 }
 

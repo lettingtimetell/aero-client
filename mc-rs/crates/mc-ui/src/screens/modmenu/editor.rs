@@ -5,10 +5,13 @@ use std::time::Instant;
 use mc_mods::HudRect;
 
 use super::extras::ExtrasTarget;
+use super::lens::{GlassElement, GlassKind};
 use super::paint::{black, css, white, Fill, Painter, Rect, Rgba};
 use super::state::{Drag, Mode, NavRow, Pane, Target};
 use super::text::{TextStyle, Weight};
-use super::widgets::{draw_pill, ms_since, PILL_H};
+use super::widgets::{
+    draw_chip, draw_pill, ms_since, CHIP_TINT, PANEL_BEVEL, PANEL_SHADOW, PILL_H,
+};
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 use crate::modhud::ModHud;
 
@@ -507,9 +510,12 @@ impl ModMenuScreen {
         let x =
             (anchor.center().0 - w * 0.5).clamp(10.0 * s, (env.screen.0 - w - 10.0 * s).max(0.0));
         let panel = Rect::new(x, (bottom - h - 12.0 * s).max(8.0 * s), w, h);
-        painter.round_rect_shadow(panel, 16.0 * s, [16.0 * s; 4], black(0.35));
-        painter.round_rect(panel, 16.0 * s, Fill::Solid(black(0.82)));
-        painter.round_rect_stroke(panel, 16.0 * s, 1.0, 0.5, white(0.28));
+        painter.glass(
+            GlassElement::new(GlassKind::Panel, panel, 20.0 * s)
+                .tint(css(16, 32, 58, 0.55))
+                .bevel(PANEL_BEVEL * s)
+                .shadow(PANEL_SHADOW * s),
+        );
         // The panel swallows clicks: nothing under it starts a drag.
         self.hits
             .push((panel, Target::Extras(ExtrasTarget::TrayPanel)));
@@ -539,18 +545,7 @@ impl ModMenuScreen {
             for (m, cw) in row {
                 let chip = Rect::new(cx, y, cw, chip_h);
                 let hover = chip.contains(self.cursor.0, self.cursor.1);
-                painter.round_rect(
-                    chip,
-                    chip_h * 0.5,
-                    Fill::Solid(white(if hover { 0.22 } else { 0.10 })),
-                );
-                painter.round_rect_stroke(
-                    chip,
-                    chip_h * 0.5,
-                    1.0,
-                    0.5,
-                    white(if hover { 0.6 } else { 0.3 }),
-                );
+                draw_chip(painter, chip, chip_h * 0.5, CHIP_TINT, hover, s);
                 // A plus, then the name.
                 let (px, py) = (chip.x + 13.0 * s, chip.y + chip_h * 0.5);
                 painter.line(px - 4.0 * s, py, px + 4.0 * s, py, 1.4 * s, white(0.9));

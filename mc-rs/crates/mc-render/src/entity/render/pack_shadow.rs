@@ -226,7 +226,7 @@ impl EntityPhase {
         let (mut min, mut max) = (glam::Vec3::INFINITY, glam::Vec3::NEG_INFINITY);
         let mut bounded = true;
         for batch in &self.batches {
-            if !casts(batch.blend) {
+            if !casts(batch.blend) || batch.limbs {
                 continue;
             }
             let Some(entry) = self

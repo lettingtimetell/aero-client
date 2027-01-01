@@ -46,7 +46,7 @@ static ELEMENTS: [HudElementDescriptor; 1] = [HudElementDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "action_bar",
     name: "Action Bar",
-    category: Category::Hud,
+    category: Category::Interface,
     description: "Hide the action bar text, add a shadow, or drag and scale it in Edit HUD.",
     default_enabled: false,
     options: &OPTIONS,

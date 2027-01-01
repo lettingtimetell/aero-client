@@ -9,13 +9,13 @@ use mc_math::DVec3;
 use mc_physics::state::MoveInput;
 use mc_protocol::play::S2CPlay;
 use mc_protocol::PacketBuffer;
-use mc_replay::{Record, ReplayMeta, ReplayTime, StreamId};
+use mc_replay::{Record, RecordStore, ReplayMeta, ReplayTime, StreamId};
 use mc_ui::modhud::elements::toggle_sprint::SprintStatus;
 use mc_ui::modhud::HudData;
 
 use super::super::super::{Client, Ui};
 use super::codec::{FrameRecord, KeyRecord, TickRecord, KIND_FRAME, KIND_SESSION, KIND_TICK};
-use super::mhud::HudRecord;
+use super::mhud::{HudRecord, ReplayHud};
 use crate::app::config::{ClientConfig, LoginMode};
 
 /// The HUD records' kind (`mhud::KIND_HUD`), spelled out: the replays here are written byte by
@@ -323,6 +323,27 @@ fn a_click_record_past_the_end_of_time_never_counts_or_panics() {
         "the press past the end never counts; the sound one does"
     );
     client.replay_close();
+}
+
+/// A key counts once in each tick record, and the presses that are kept have a limit far above what
+/// a day of clicking gives.
+#[test]
+fn presses_that_nobody_made_do_not_fill_the_memory() {
+    let mut payload = tick(1, 0, 0);
+    let claims = TickRecord {
+        keys: KeyRecord {
+            presses: vec![(0, 255); 17],
+            ..KeyRecord::default()
+        },
+        ..TickRecord::decode(&payload).expect("a tick")
+    };
+    payload = claims.encode();
+    let index = |ticks: usize| {
+        let records = vec![client_record(0, KIND_TICK, payload.clone()); ticks];
+        ReplayHud::index(&RecordStore::from_records(records))
+    };
+    assert_eq!(index(1).pressed(), [255, 0]);
+    assert_eq!(index(20_000).pressed(), [4 << 20, 0]);
 }
 
 /// A replay recorded before the click records: the counter falls back to the presses its tick

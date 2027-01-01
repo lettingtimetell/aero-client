@@ -35,7 +35,7 @@ static OPTIONS: [OptionDescriptor; 2] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "auto_gg",
     name: "Auto GG",
-    category: Category::Interface,
+    category: Category::Chat,
     description: "Sends your message when a match ends, recognized from the server's end-of-match \
                   messages or titles.",
     default_enabled: false,

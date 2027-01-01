@@ -1024,7 +1024,7 @@ pub(super) fn texture_location(resolved: &str) -> Option<ResourceLocation> {
         .map(|l| l.with_prefix("textures/"))
 }
 
-struct InstalledItemModels {
+pub(super) struct InstalledItemModels {
     models: HashMap<u32, BakedModel>,
     missing: BakedModel,
 }
@@ -1054,6 +1054,20 @@ pub(super) fn reinstall_item_models_keyed(
     key: Option<String>,
 ) {
     ITEM_MODELS.reinstall_keyed(key, InstalledItemModels { models, missing });
+}
+
+/// Keep the item models of a bake that is not published yet ([`super::hold_keyed`]).
+pub(super) fn hold_item_models(
+    models: HashMap<u32, BakedModel>,
+    missing: BakedModel,
+    key: Option<String>,
+) -> &'static InstalledItemModels {
+    ITEM_MODELS.hold(key, InstalledItemModels { models, missing })
+}
+
+/// Publish item models kept by [`hold_item_models`].
+pub(super) fn show_item_models(models: &'static InstalledItemModels) {
+    ITEM_MODELS.show(models);
 }
 
 /// Publish again the item models published under `key` (see [`super::reinstall_published`]).

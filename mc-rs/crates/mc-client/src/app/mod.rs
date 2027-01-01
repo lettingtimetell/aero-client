@@ -41,7 +41,10 @@ pub mod entrender;
 mod external_links;
 // ItemRenderer.updateEquippedItem's object-identity stack comparison.
 pub mod first_person_equip;
+// The lighter first settings of a new player on built-in graphics.
+mod first_settings;
 pub(crate) mod frame_scratch;
+pub(crate) mod hidden;
 pub mod input;
 pub mod interact;
 pub mod loading;
@@ -49,6 +52,10 @@ pub mod loading;
 pub(crate) mod own_profile_v5;
 // The Resource Packs screen's rows and icons, read off the game thread.
 pub(crate) mod pack_list;
+// Changing the resource packs while the game goes on.
+pub(crate) mod pack_swap;
+// The way back from selected packs that end every start.
+pub(crate) mod pack_start_check;
 pub mod particles;
 // 1.7.10 sessions: the particle range gate (origin and exemptions).
 mod particles_v5;

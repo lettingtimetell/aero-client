@@ -472,9 +472,10 @@ pub(crate) fn should_render_tracked(
     }
 }
 
-/// Opt-in, **non-vanilla** entity render-distance caps: `playerRenderDistance` and
-/// `entityRenderDistance` in `options.txt`, in blocks, `0` = off. Both default off, so unless the
-/// player asks, only vanilla's own gate ([`should_render_tracked`]) decides.
+/// Opt-in, **non-vanilla** entity render-distance caps, in blocks: Entity Distance's
+/// (`app/mods/entity_distance.rs`) and `playerRenderDistance`/`entityRenderDistance` in `options.txt`
+/// (`0` = off). All default off, so unless the player asks, only vanilla's own gate
+/// ([`should_render_tracked`]) decides.
 ///
 /// A cap is applied *after* the vanilla gate (leash retention included) and only ever removes
 /// entities, so it is a hard visual limit and never draws something vanilla would not. It is
@@ -489,13 +490,13 @@ pub(crate) struct EntityRenderCaps {
 }
 
 impl EntityRenderCaps {
-    /// Read both caps from the settings; non-positive values are "off".
+    /// Caps at these distances in blocks; `None` is "off".
     #[must_use]
-    pub(crate) fn from_settings(settings: &mc_render::settings::GameSettings) -> Self {
-        let squared = |blocks: i32| (blocks > 0).then(|| f64::from(blocks) * f64::from(blocks));
+    pub(crate) fn new(players: Option<i32>, others: Option<i32>) -> Self {
+        let squared = |blocks: i32| f64::from(blocks) * f64::from(blocks);
         Self {
-            player_sq: squared(settings.player_render_distance),
-            other_sq: squared(settings.entity_render_distance),
+            player_sq: players.map(squared),
+            other_sq: others.map(squared),
         }
     }
 
@@ -865,6 +866,7 @@ pub fn upload_objects(
             full_gate_walk: true,
             ..ObjectScratch::default()
         },
+        None,
     );
     // Preserve the standalone helper existing contract. Client::frame uses the append-only
     // entry point below and owns the final finish after every producer has appended.
@@ -954,6 +956,12 @@ pub(crate) fn upload_objects_unfinalized(
     // `Minecraft.isAmbientOcclusionEnabled()` and the fancy-graphics leaves opacity.
     block_mesh: mc_render::terrain::MeshSettings,
     scratch: &mut ObjectScratch,
+    // Leaves out the dropped items that solid blocks hide wholly, with the queue of the
+    // sections that wait for a new mesh (`app/hidden.rs`).
+    mut hidden: Option<(
+        &mut super::hidden::HiddenEntities,
+        &mc_render::terrain::MeshQueue,
+    )>,
 ) -> bool {
     mc_core::profile_scope!("client.upload_objects");
     // java: `RenderManager.cacheActiveRenderInfo` (`:258-267`). RenderSnowball/RenderPotion,
@@ -1025,6 +1033,9 @@ pub(crate) fn upload_objects_unfinalized(
     // With F3+B off, an entity this pass has no renderer for (every
     // player and living mob) can only run the gates below and `continue`: skip it first.
     let prefilter = nw_f1_object_prefilter() && !debug_bounding_box && !scratch.full_gate_walk;
+    // What this frame's terrain covers, looked up when the first item needs it.
+    let drawn_terrain = render.terrain.borrow();
+    let cover = std::cell::OnceCell::new();
     for (network_id, tracked) in state.entities.iter() {
         verts.clear();
         painting_verts.clear();
@@ -1115,6 +1126,29 @@ pub(crate) fn upload_objects_unfinalized(
             render
                 .entities
                 .with(|phase| phase.push_debug_vertices(&debug_vertices, false));
+        }
+        if let (Some(EntityType::Item), Some((hidden, mesh_queue))) = (kind, hidden.as_mut()) {
+            let mesh_queue: &mc_render::terrain::MeshQueue = mesh_queue;
+            if hidden.item(
+                network_id,
+                tracked,
+                tracked.render_position(&state.world, partial_ticks),
+                || dropped_item_stack(&state.world, tracked),
+                || {
+                    cover
+                        .get_or_init(|| {
+                            mc_render::terrain::CoverView::new(
+                                &drawn_terrain,
+                                mesh_queue,
+                                state.world.dirty_sections(),
+                                camera,
+                            )
+                        })
+                        .as_ref()
+                },
+            ) {
+                continue;
+            }
         }
         let texture = if tracked.kind == TrackedKind::FishingBobber {
             // `RenderFish` is a direct-construction renderer, not an `EntityList` arm. Its
@@ -3518,7 +3552,7 @@ fn for_each_painting_cell(
 ///
 /// Fixed chest/skull sheets use the ordinary resource-pack loader.  Banners are different: their
 /// `LayeredColorMaskTexture` is a CPU composite, and the tile phase's texture cache cannot bind an
-/// `EntityVertex` batch.  Reusing [`mc_render::entity::tilepass::banner_texture_pixels`] keeps the
+/// `EntityVertex` batch.  Reusing [`mc_render::entity::EntityPhase::load_banner_texture`] keeps the
 /// source/mask decoding, dye arithmetic and sixteen-pattern cap identical across world and GUI
 /// callers while retaining the entity pass's ordering and glint pipeline.
 // This upload adapter forwards the already-separated Java texture/state inputs to EntityPhase;
@@ -3535,50 +3569,42 @@ fn push_builtin_geometry(
     verts: &[EntityVertex],
 ) {
     render.entities.with(|phase| {
-        let resident = if phase.has_texture(texture) {
-            true
-        } else {
-            match item {
-                BuiltinTileItem::Banner { state } => {
-                    match mc_render::entity::tilepass::banner_texture_pixels(
-                        &assets.resources,
-                        state,
-                    ) {
-                        Some((key, pixels, width, height)) if key == texture => {
-                            phase.upload_texture(gpu, &key, &pixels, width, height);
+        let resident =
+            if phase.has_texture(texture) && !matches!(item, BuiltinTileItem::Banner { .. }) {
+                true
+            } else {
+                match item {
+                    BuiltinTileItem::Banner { state } => {
+                        phase.load_banner_texture(gpu, &assets.resources, texture, state)
+                    }
+                    BuiltinTileItem::Chest { .. }
+                    | BuiltinTileItem::EnderChest
+                    | BuiltinTileItem::Skull { .. } => {
+                        phase.load_texture(gpu, &assets.resources, texture)
+                    }
+                    BuiltinTileItem::PlayerSkull { owner, .. } if texture == owner.cache_key => {
+                        // A completed item-profile request is published by the ordinary
+                        // AppearanceState cache.  Keep the dropped-item phase on the same normalized
+                        // pixels; before completion emit_builtin_item selected the UUID-derived
+                        // Steve/Alex resource path and reaches the fixed loader above instead.
+                        if let Some(skin) = mc_render::entity::skin::shared_skin(&owner.cache_key) {
+                            phase.upload_texture(
+                                gpu,
+                                texture,
+                                &skin.rgba,
+                                mc_render::entity::SkinTexture::WIDTH,
+                                mc_render::entity::SkinTexture::HEIGHT,
+                            );
                             true
+                        } else {
+                            false
                         }
-                        _ => false,
+                    }
+                    BuiltinTileItem::PlayerSkull { .. } => {
+                        phase.load_texture(gpu, &assets.resources, texture)
                     }
                 }
-                BuiltinTileItem::Chest { .. }
-                | BuiltinTileItem::EnderChest
-                | BuiltinTileItem::Skull { .. } => {
-                    phase.load_texture(gpu, &assets.resources, texture)
-                }
-                BuiltinTileItem::PlayerSkull { owner, .. } if texture == owner.cache_key => {
-                    // A completed item-profile request is published by the ordinary
-                    // AppearanceState cache.  Keep the dropped-item phase on the same normalized
-                    // pixels; before completion emit_builtin_item selected the UUID-derived
-                    // Steve/Alex resource path and reaches the fixed loader above instead.
-                    if let Some(skin) = mc_render::entity::skin::shared_skin(&owner.cache_key) {
-                        phase.upload_texture(
-                            gpu,
-                            texture,
-                            &skin.rgba,
-                            mc_render::entity::SkinTexture::WIDTH,
-                            mc_render::entity::SkinTexture::HEIGHT,
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                }
-                BuiltinTileItem::PlayerSkull { .. } => {
-                    phase.load_texture(gpu, &assets.resources, texture)
-                }
-            }
-        };
+            };
         let key = if resident {
             texture
         } else {
@@ -3683,6 +3709,18 @@ mod tests {
     use super::*;
     use mc_nbt::{Nbt, NbtCompound};
     use mc_world::entity::{Metadata, MetadataValue};
+
+    impl EntityRenderCaps {
+        /// Read both caps from the settings; non-positive values are "off".
+        #[must_use]
+        pub(crate) fn from_settings(settings: &mc_render::settings::GameSettings) -> Self {
+            let on = |blocks: i32| (blocks > 0).then_some(blocks);
+            Self::new(
+                on(settings.player_render_distance),
+                on(settings.entity_render_distance),
+            )
+        }
+    }
 
     // These watcher indices belong to the metadata fixtures below. Production reads them through
     // the typed `Watched` accessors, which intentionally own the Java slot mapping.

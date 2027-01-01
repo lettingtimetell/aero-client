@@ -63,7 +63,7 @@ static OPTIONS: [OptionDescriptor; 4] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "cape_physics",
     name: "Cape Physics",
-    category: Category::Players,
+    category: Category::Visuals,
     description: "Capes that flow with movement and settle at rest. Off uses vanilla capes.",
     default_enabled: false,
     options: &OPTIONS,

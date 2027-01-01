@@ -5,7 +5,8 @@ use mc_mods::mods::aero_voice as options;
 use mc_mods::{OptionDescriptor, OptionKind};
 
 use super::super::layout::Area;
-use super::super::paint::{black, white, Fill, Painter, Rect};
+use super::super::paint::{white, Fill, Painter, Rect};
+use super::super::widgets::draw_well;
 use super::super::{MenuEnv, ModMenuScreen};
 use super::draw::{Body, Can, BAD, BUTTON_H, GOOD};
 use super::{mod_index, VoiceSlider, VoiceTarget, VoiceTest, VoiceView};
@@ -137,7 +138,7 @@ impl ModMenuScreen {
             let missing = (chosen, "not connected");
             y = self.voice_choice(body, y, missing, true, VoiceTarget::Nothing);
         }
-        let at = (body.area.x + 4.0 * s, y + 4.0 * s);
+        let at = (body.area.x, y + 4.0 * s);
         self.voice_button(
             body,
             at,
@@ -173,7 +174,7 @@ impl ModMenuScreen {
             ("Your microphone is closed.", white(0.6))
         };
         y = body.paragraph(text, y, 11.0, color) + 8.0 * s;
-        let left = body.area.x + 4.0 * s;
+        let left = body.area.x;
         let (first, second) = match microphone.test {
             VoiceTest::Off => (("Test it", VoiceTest::Level), true),
             VoiceTest::Level => (("Stop the test", VoiceTest::Off), true),
@@ -208,14 +209,13 @@ impl ModMenuScreen {
         let radius = 6.0 * s;
         let level = view.microphone.level.clamp(0.0, 1.0);
         let painter = &mut *body.painter;
-        painter.round_rect(track, radius, Fill::Solid(black(0.30)));
+        draw_well(painter, track, radius, false, s);
         if view.microphone.open && level > 0.0 {
             let heard = view.microphone.sending || (by_voice && level >= threshold);
             let fill = if heard { GOOD } else { white(0.62) };
             let w = (track.w * level).max(track.h);
             painter.round_rect(Rect { w, ..track }, radius, Fill::Solid(fill));
         }
-        painter.round_rect_stroke(track, radius, 1.0, 0.5, white(0.28));
         if by_voice {
             let x = track.x + track.w * threshold;
             let line = Rect::new(x - 1.0 * s, track.y - 5.0 * s, 2.0 * s, track.h + 10.0 * s);

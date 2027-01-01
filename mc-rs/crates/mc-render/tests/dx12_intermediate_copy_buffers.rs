@@ -267,7 +267,8 @@ fn record(mip: u32, x: u32, y: u32, width: u32, height: u32, seed: u8) -> AtlasA
         height,
         rgba: (0..width * height * 4)
             .map(|index| seed.wrapping_add((index as u8).wrapping_mul(59)))
-            .collect(),
+            .collect::<Vec<u8>>()
+            .into(),
     }
 }
 
@@ -325,7 +326,7 @@ fn atlas_batches_need_no_intermediate_buffer_and_land_the_same_texels() {
         );
         write(&gpu, &batched, &initial);
         write(&gpu, &written, &initial);
-        expected.push(initial.rgba);
+        expected.push(initial.rgba.to_vec());
     }
     gpu.queue.submit([]);
     gpu.device

@@ -32,7 +32,9 @@ use mc_data::{item_by_name, item_props, ItemId};
 use mc_nbt::{parse_snbt_compound, Nbt, NbtCompound};
 use mc_protocol::item::ItemStack;
 
-use crate::font::component::{ChatComponent, ClickAction, HoverAction, ResolvedStyle, Span};
+use crate::font::component::{
+    ChatComponent, ClickAction, HoverAction, PendingSpans, ResolvedStyle,
+};
 use crate::font::{strip_formatting, FontRenderer};
 use crate::screen_stack::ScreenCtx;
 use crate::screens::Action;
@@ -212,33 +214,27 @@ fn split_component(
     lang: &Language,
     chat_colors: bool,
 ) -> Vec<Vec<LineSpan>> {
-    let mut pending = component.spans(lang);
+    split_first_lines(component, wrap_width, font, lang, chat_colors, usize::MAX)
+}
+
+/// The first `most` lines of [`split_component`]'s.
+fn split_first_lines(
+    component: &ChatComponent,
+    wrap_width: i32,
+    font: &FontRenderer,
+    lang: &Language,
+    chat_colors: bool,
+    most: usize,
+) -> Vec<Vec<LineSpan>> {
+    let mut pending = PendingSpans::new(component.spans(lang));
     let mut out = Vec::new();
     let mut line = Vec::new();
     let mut line_width = 0;
-    let mut index = 0;
 
-    while index < pending.len() {
-        let source = pending[index].clone();
-        let mut raw = source.text;
-        let mut line_break = false;
-
-        // java: split only the first newline and put its remainder immediately after this span.
-        if let Some(newline) = raw.find('\n') {
-            let remainder = raw[newline + 1..].to_owned();
-            raw.truncate(newline + 1);
-            pending.insert(
-                index + 1,
-                Span {
-                    text: remainder,
-                    style: source.style.clone(),
-                },
-            );
-            line_break = true;
-        }
-
+    // java: split only the first newline and put its remainder immediately after this span.
+    while let Some((source, mut line_break)) = pending.next_part() {
         let mut rendered = source.style.formatting_code();
-        rendered.push_str(&raw);
+        rendered.push_str(&source.text);
         if !chat_colors {
             rendered = strip_formatting(&rendered);
         }
@@ -280,13 +276,7 @@ fn split_component(
                     *rest = rendered.clone();
                 }
 
-                pending.insert(
-                    index + 1,
-                    Span {
-                        text: rest.clone(),
-                        style: source.style.clone(),
-                    },
-                );
+                pending.put_back(rest, source.style.clone());
             }
 
             piece_width = font.string_width(&piece);
@@ -306,8 +296,10 @@ fn split_component(
         if line_break {
             out.push(std::mem::take(&mut line));
             line_width = 0;
+            if out.len() == most {
+                return out;
+            }
         }
-        index += 1;
     }
 
     // java always appends the accumulator, including an empty final component.
@@ -362,7 +354,7 @@ pub fn sign_row_text(
     font: &FontRenderer,
     lang: &Language,
 ) -> String {
-    let lines = split_component(component, width, font, lang, true);
+    let lines = split_first_lines(component, width, font, lang, true, 1);
     lines
         .first()
         .map_or_else(String::new, |line| formatted_line_text(line))
@@ -390,6 +382,9 @@ pub struct ChatLog {
     stamp_clock: Option<i64>,
     /// Toggle Chat's key hid the lines drawn over the game ([`ChatLog::set_hidden`]).
     hidden: bool,
+    /// The parts of the huge messages added since the history was last cut for them
+    /// ([`ChatLog::note_huge_message`]).
+    huge_parts: usize,
 }
 
 impl Default for ChatLog {
@@ -405,6 +400,7 @@ impl Default for ChatLog {
             max_lines: MAX_LINES,
             stamp_clock: None,
             hidden: false,
+            huge_parts: 0,
         }
     }
 }
@@ -533,6 +529,7 @@ impl ChatLog {
         lang: &Language,
         chat_open: bool,
     ) {
+        self.note_huge_message(&component);
         // The `chat` mod's stacking/timestamps (id 0 only). Off: one test, and the
         // stack is closed so a later repeat cannot reach past this message.
         if id == 0 && self.mods.rewrites_messages() {
@@ -552,6 +549,28 @@ impl ChatLog {
         self.push_drawn(&component, id, tick, layout, font, lang, chat_open);
         self.received.push_front((tick, component, id));
         self.received.truncate(self.max_lines);
+    }
+
+    /// Keeps huge messages out of a long history.
+    ///
+    /// Vanilla keeps a hundred messages, and so does this once the huge ones since the last cut add
+    /// up to about 100 MB; no message a player reads has a hundredth of a huge one's parts.
+    fn note_huge_message(&mut self, component: &ChatComponent) {
+        const HUGE: usize = 1_024;
+        const PARTS_KEPT: usize = 1 << 18;
+        let parts = component.part_count();
+        if parts < HUGE {
+            return;
+        }
+        self.huge_parts += parts;
+        if self.huge_parts > PARTS_KEPT {
+            self.huge_parts = 0;
+            if self.received.len() > MAX_LINES || self.drawn.len() > MAX_LINES {
+                self.received.truncate(MAX_LINES);
+                self.drawn.truncate(MAX_LINES);
+                self.reset_scroll();
+            }
+        }
     }
 
     /// Wrap and insert one message's display lines; returns how many it produced.
@@ -1872,6 +1891,62 @@ mod tests {
         }
     }
 
+    /// Only the first ninety pixels of a sign's row are drawn: the rest costs no layout.
+    #[test]
+    fn a_sign_row_of_any_length_is_cut_quickly() {
+        let font = uniform_font();
+        let started = std::time::Instant::now();
+        for text in [
+            "a".repeat(32_767),
+            "\u{a7}lab ".repeat(6_000),
+            "i\n".repeat(16_000),
+        ] {
+            let row = sign_row_text(&ChatComponent::text(text.clone()), 90, &font, &lang());
+            let short: String = text.chars().take(120).collect();
+            assert_eq!(
+                row,
+                sign_row_text(&ChatComponent::text(short), 90, &font, &lang())
+            );
+        }
+        let elapsed = started.elapsed();
+        println!("three sign rows: {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+    }
+
+    /// Huge messages fill no memory, however long a history the player chose. The newest hundred
+    /// stay, as in vanilla, and ordinary messages stay as many as were asked for.
+    #[test]
+    fn a_history_of_huge_messages_stays_bounded() {
+        let (font, layout) = (uniform_font(), ChatLayout::default());
+        let mut log = ChatLog::new();
+        log.set_max_lines(5_000);
+        let add = |log: &mut ChatLog, component: &ChatComponent, times: i32| {
+            for tick in 0..times {
+                log.add_message(component.clone(), 0, tick, &layout, &font, &lang(), false);
+            }
+        };
+        let ordinary = ChatComponent::from_json(
+            r#"{"text":"<","extra":["a",{"text":"b","color":"red"},"> ","hello"]}"#,
+        )
+        .expect("valid JSON");
+        add(&mut log, &ordinary, 6_000);
+        assert_eq!((log.received_count(), log.lines().len()), (5_000, 5_000));
+
+        let huge = format!(r#"[""{}]"#, r#","""#.repeat(10_000));
+        let huge = ChatComponent::from_json(&huge).expect("valid JSON");
+        add(&mut log, &huge, 200);
+        let kept = (log.received_count(), log.lines().len());
+        println!("{kept:?} huge messages and lines kept");
+        assert!(kept.0 >= MAX_LINES && kept.1 >= MAX_LINES, "{kept:?}");
+        assert!(kept.0 <= 150 && kept.1 <= 150, "{kept:?}");
+
+        add(&mut log, &ordinary, 6_000);
+        assert_eq!((log.received_count(), log.lines().len()), (5_000, 5_000));
+    }
+
     /// Only the visible rows are drawn: with chat closed, a 5000-line history draws exactly what
     /// a log holding just its newest lines draws; open, only the scrollbar's place differs.
     #[test]
@@ -3087,6 +3162,24 @@ mod tests {
         }
     }
 
+    /// A message of line breaks costs time linear in them.
+    #[test]
+    fn many_line_breaks_split_in_linear_time() {
+        let font = uniform_font();
+        let json = format!(
+            r#"{{"translate":"{}","with":["{}"]}}"#,
+            "%1$s".repeat(300),
+            "\\n".repeat(5_000)
+        );
+        let component = ChatComponent::from_json(&json).expect("valid JSON");
+        let started = std::time::Instant::now();
+        let lines = split_component(&component, 320, &font, &lang(), true);
+        let elapsed = started.elapsed();
+        println!("chat: {} lines, {elapsed:?}", lines.len());
+        assert!(lines.len() > 100_000, "{} lines", lines.len());
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
     /// A wrap width below one glyph (a negative or NaN `chatScale` or
     /// `chatWidth` in options.txt) used to queue the same text again forever: the client's memory
     /// grew by gigabytes a minute in game. Now every width ends, one glyph per line, and no
@@ -3152,17 +3245,23 @@ mod tests {
     fn component_split_preserves_sibling_boundaries_and_styles() {
         let font = uniform_font();
         let first = ChatComponent::text("aaaa").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/first".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/first".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let second = ChatComponent::text("bbbbbbbbbb").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/second".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/second".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let lines = split_component(&first.with_extra(second), 40, &font, &lang(), true);
@@ -3218,17 +3317,23 @@ mod tests {
     fn styled_hit_test_returns_the_exact_component_under_x() {
         let font = uniform_font();
         let first = ChatComponent::text("left").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/left".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/left".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let second = ChatComponent::text("right").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::SuggestCommand,
-                value: "/right".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::SuggestCommand,
+                    value: "/right".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let layout = ChatLayout::default();
@@ -3260,17 +3365,23 @@ mod tests {
     fn gui_space_hover_lookup_resolves_the_exact_styled_span_without_raw_reconstruction() {
         let font = uniform_font();
         let first = ChatComponent::text("left").with_style(ChatStyle {
-            hover_event: Some(HoverEvent {
-                action: HoverAction::ShowText,
-                value: Box::new(ChatComponent::text("left tip")),
-            }),
+            hover_event: Some(
+                HoverEvent {
+                    action: HoverAction::ShowText,
+                    value: Box::new(ChatComponent::text("left tip")),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let second = ChatComponent::text("right").with_style(ChatStyle {
-            hover_event: Some(HoverEvent {
-                action: HoverAction::ShowText,
-                value: Box::new(ChatComponent::text("right tip")),
-            }),
+            hover_event: Some(
+                HoverEvent {
+                    action: HoverAction::ShowText,
+                    value: Box::new(ChatComponent::text("right tip")),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let c = ScreenCtx::new(ScaledResolution::new(1280, 601, 2, false), 0.0);
@@ -3333,17 +3444,23 @@ mod tests {
     fn raw_window_hit_test_uses_integer_scale_before_span_width() {
         let font = uniform_font();
         let first = ChatComponent::text("aa").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/left".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/left".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         let second = ChatComponent::text("bb").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/right".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/right".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         // Height 601 is deliberately not divisible by the selected factor 2. This is the band
@@ -3383,10 +3500,13 @@ mod tests {
         let mut screen = ChatScreen::new(">", 0, &font);
         let insertion = ResolvedStyle {
             insertion: Some("name".into()),
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/must_not_run".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/must_not_run".into(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert_eq!(
@@ -3396,10 +3516,13 @@ mod tests {
         assert_eq!(screen.input.text(), ">name");
 
         let run = ResolvedStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/help".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/help".into(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert_eq!(
@@ -3408,10 +3531,13 @@ mod tests {
         );
 
         let page = ResolvedStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::ChangePage,
-                value: "2".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::ChangePage,
+                    value: "2".into(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert_eq!(
@@ -3421,10 +3547,13 @@ mod tests {
         );
 
         let url = ResolvedStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::OpenUrl,
-                value: "https://example.invalid".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::OpenUrl,
+                    value: "https://example.invalid".into(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert_eq!(
@@ -3438,10 +3567,13 @@ mod tests {
     fn hover_payloads_keep_formatted_text_and_advanced_entity_gate() {
         let font = uniform_font();
         let style = |action, value: &str| ResolvedStyle {
-            hover_event: Some(HoverEvent {
-                action,
-                value: Box::new(ChatComponent::text(value)),
-            }),
+            hover_event: Some(
+                HoverEvent {
+                    action,
+                    value: Box::new(ChatComponent::text(value)),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
 
@@ -3519,10 +3651,13 @@ mod tests {
     fn item_and_entity_hover_snbt_failures_draw_their_vanilla_red_fallbacks() {
         let font = uniform_font();
         let style = |action, value: &str| ResolvedStyle {
-            hover_event: Some(HoverEvent {
-                action,
-                value: Box::new(ChatComponent::text(value)),
-            }),
+            hover_event: Some(
+                HoverEvent {
+                    action,
+                    value: Box::new(ChatComponent::text(value)),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
 
@@ -3603,7 +3738,7 @@ mod tests {
                 value: Box::new(ChatComponent::text(
                     r#"{name:"Steve",type:"minecraft:player",id:"00000000-0000-0000-0000-000000000000"}"#,
                 )),
-            }),
+            }.into()),
             ..ResolvedStyle::default()
         };
         assert_eq!(
@@ -3618,12 +3753,15 @@ mod tests {
         );
 
         let known = ResolvedStyle {
-            hover_event: Some(HoverEvent {
-                action: HoverAction::ShowEntity,
-                value: Box::new(ChatComponent::text(
-                    r#"{name:"Zombie",type:"Zombie",id:"z"}"#,
-                )),
-            }),
+            hover_event: Some(
+                HoverEvent {
+                    action: HoverAction::ShowEntity,
+                    value: Box::new(ChatComponent::text(
+                        r#"{name:"Zombie",type:"Zombie",id:"z"}"#,
+                    )),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert_eq!(
@@ -3653,10 +3791,13 @@ mod tests {
              stats.tooltip.type.achievement=Achievement\n",
         );
         let style = |id: &str| ResolvedStyle {
-            hover_event: Some(HoverEvent {
-                action: HoverAction::ShowAchievement,
-                value: Box::new(ChatComponent::text(id)),
-            }),
+            hover_event: Some(
+                HoverEvent {
+                    action: HoverAction::ShowAchievement,
+                    value: Box::new(ChatComponent::text(id)),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         let resolve = |id| hover_content(&style(id), false, "Button 3", &font, &language);

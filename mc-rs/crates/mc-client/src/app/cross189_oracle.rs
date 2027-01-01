@@ -146,7 +146,7 @@ fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"aim_delay_fix":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"old_animations":{"enabled":false},"quick_respawn":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {
@@ -159,7 +159,11 @@ fn vanilla_client() -> Option<(Client, tempfile::TempDir)> {
         eprintln!("skip: no vanilla jar in this checkout (set MC_JARS_DIR)");
         return None;
     }
-    let client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+    let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+    // Always on for players; only a comparison with the unmodified game switches them off.
+    for id in ["modern_keybinds", "aim_delay_fix", "xp_orb_fix"] {
+        client.mods.settings.set_built_in(id, false);
+    }
     Some((client, dir))
 }
 

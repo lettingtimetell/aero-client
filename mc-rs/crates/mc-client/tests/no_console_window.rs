@@ -168,6 +168,38 @@ fn no_shipped_code_starts_a_console_program_with_a_window() {
     );
 }
 
+/// Windows' own "open" gets links and files with an extension only. Folders go through
+/// `open_external_folder` to Explorer itself.
+#[test]
+fn windows_open_gets_links_and_files_never_a_folder() {
+    const OPEN: &str = "open_external_target(";
+    let mut files = Vec::new();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    rust_files(&sources, &mut files);
+    let mut opened = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("a source file");
+        let code = code_of(&text);
+        for (at, _) in code.match_indices(OPEN) {
+            if code[..at].ends_with("fn ") || !shipped_on_windows(&text, &code, at) {
+                continue;
+            }
+            let open = at + OPEN.len() - 1;
+            let close = closing(&code, open).expect("the call's end");
+            opened.push(code[open + 1..close].to_owned());
+        }
+    }
+    opened.sort();
+    assert_eq!(
+        opened,
+        [
+            "&file",                        // a screenshot, checked to be a PNG
+            "std::path::Path::new(&*link)", // a web link, in `open_external_link`
+        ],
+        "a new use of `open_external_target`: give a folder to `open_external_folder` instead"
+    );
+}
+
 /// The check on small sources: the address lookup's old `nslookup` start is found and passes with
 /// the flag, and windowed programs, tests, other systems' code, comments and strings are told
 /// apart from code that ships.

@@ -52,7 +52,7 @@ static OPTIONS: [OptionDescriptor; 4] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "block_overlay",
     name: "Block Overlay",
-    category: Category::World,
+    category: Category::Visuals,
     description: "Restyles the outline of the block you are looking at.",
     default_enabled: false,
     options: &OPTIONS,

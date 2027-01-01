@@ -1419,16 +1419,9 @@ impl Client {
             .replay_meta()
             .and_then(|meta| meta.desktop_format.as_ref())
             .map_or(mc_replay::desktop::SAMPLE_RATE, |format| format.sample_rate);
-        let frames = self
-            .replay_desktop_in(start.saturating_sub(1_000_000), end)
-            .into_iter()
-            .filter_map(|(time, payload)| {
-                let mut pcm = Vec::new();
-                mc_replay::desktop::decode_record(payload, &mut pcm)
-                    .ok()
-                    .map(|lead| (time.saturating_sub(u64::from(lead)), pcm))
-            })
-            .collect();
+        let from = start.saturating_sub(1_000_000);
+        let records = self.replay_desktop_in(from, end);
+        let frames = decoded_frames(records, from..end, mc_replay::desktop::decode_record);
         (rate, frames)
     }
 
@@ -1443,18 +1436,9 @@ impl Client {
             .replay_meta()
             .and_then(|meta| meta.mic_format.as_ref())
             .map_or(24_000, |format| format.sample_rate);
-        let frames = self
-            .replay_mic_in(start.saturating_sub(1_000_000), end)
-            .into_iter()
-            .filter_map(|(time, payload)| {
-                let mut pcm = Vec::new();
-                // a record is a 4-byte lead plus the ADPCM frame; the frame's first
-                // sample is at `time - lead` (see `mc_replay::mic`).
-                mc_replay::mic::decode_record(payload, &mut pcm)
-                    .ok()
-                    .map(|lead| (time.saturating_sub(u64::from(lead)), pcm))
-            })
-            .collect();
+        let from = start.saturating_sub(1_000_000);
+        let records = self.replay_mic_in(from, end);
+        let frames = decoded_frames(records, from..end, mc_replay::mic::decode_record);
         (rate, frames)
     }
 
@@ -2617,6 +2601,31 @@ fn deliver(
     }
 }
 
+/// `records`, all that one stream (the microphone or desktop audio) recorded in `range`, decoded:
+/// the time of each frame's first sample (`decode` says how long before its record that was) and
+/// its samples.
+///
+/// A recorder writes a frame every [`FRAME_MICROS`](mc_replay::mic::FRAME_MICROS), and all of a
+/// range are in memory at once: more than twice as many as fit in it are left out.
+fn decoded_frames(
+    records: Vec<(ReplayTime, &[u8])>,
+    range: std::ops::Range<ReplayTime>,
+    decode: impl Fn(&[u8], &mut Vec<i16>) -> Result<u32, mc_replay::ReplayError>,
+) -> Vec<(ReplayTime, Vec<i16>)> {
+    let fitting = range.end.saturating_sub(range.start) / mc_replay::mic::FRAME_MICROS;
+    let most = usize::try_from(fitting.saturating_mul(2)).unwrap_or(usize::MAX);
+    records
+        .into_iter()
+        .take(most)
+        .filter_map(|(time, payload)| {
+            let mut pcm = Vec::new();
+            decode(payload, &mut pcm)
+                .ok()
+                .map(|lead| (time.saturating_sub(u64::from(lead)), pcm))
+        })
+        .collect()
+}
+
 /// A listener at `eye` looking along `yaw`/`pitch` (degrees), as `SoundManager.setListener`
 /// builds it.
 fn listener_from(eye: mc_math::DVec3, yaw: f32, pitch: f32) -> mc_audio::Listener {
@@ -2725,6 +2734,18 @@ mod tests {
             pace.frame(done, start + Duration::from_millis(done * 5));
             assert_eq!(pace.time_for(100 - done), None);
         }
+    }
+
+    /// A second of sound has fifty frames. What a file has beyond twice that is not decoded.
+    #[test]
+    fn a_crowded_stream_is_not_decoded_whole() {
+        let record = vec![0; mc_replay::mic::RECORD_BYTES];
+        let decoded = |count: u64, apart: u64| {
+            let records = (0..count).map(|n| (n * apart, &record[..])).collect();
+            decoded_frames(records, 0..1_000_000, mc_replay::mic::decode_record).len()
+        };
+        assert_eq!(decoded(50, 20_000), 50);
+        assert_eq!(decoded(100_000, 0), 100);
     }
 
     #[test]

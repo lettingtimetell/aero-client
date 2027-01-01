@@ -331,7 +331,7 @@ fn show_in_folder(path: &Path) {
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(parent) = path.parent() {
-            let _ = super::super::open_external_target(parent);
+            let _ = super::super::open_external_folder(parent);
         }
     }
 }
@@ -339,7 +339,7 @@ fn show_in_folder(path: &Path) {
 /// Open a folder (created first, so a new library opens too).
 fn open_folder(path: &Path) {
     let _ = std::fs::create_dir_all(path);
-    if let Err(error) = super::super::open_external_target(path) {
+    if let Err(error) = super::super::open_external_folder(path) {
         tracing::warn!(%error, "the folder could not be opened");
     }
 }
@@ -759,7 +759,7 @@ impl Client {
             self.replay_browser_message("That folder can't be opened from here".to_owned(), true);
             return;
         }
-        if let Err(error) = super::super::open_external_target(&path) {
+        if let Err(error) = super::super::open_external_folder(&path) {
             tracing::warn!(%error, "the folder could not be opened");
         }
     }

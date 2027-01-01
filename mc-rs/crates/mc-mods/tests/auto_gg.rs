@@ -18,7 +18,7 @@ fn auto_gg_stays_opt_in_when_loading_existing_settings() {
     assert!(settings.enabled("fps"));
 
     let descriptor = catalog::find("auto_gg").expect("Auto GG must be available in the menu");
-    assert_eq!(descriptor.category, Category::Interface);
+    assert_eq!(descriptor.category, Category::Chat);
     assert_eq!(descriptor.name, "Auto GG");
     assert!(descriptor.hud_elements.is_empty());
     let (loaded, _) = ModSettings::from_json_str(&settings.to_json_string());

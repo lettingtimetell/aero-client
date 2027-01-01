@@ -36,6 +36,9 @@ use super::codec::{
 /// The most sub-tick records followed back to a full one: two full intervals, so a reference
 /// is found even past one damaged full record's stretch, and a damaged file costs little.
 const CHAIN_WALK_LIMIT: usize = 2 * (SUB_TICK_FULL_EVERY as usize + 1) * SUB_TICKS as usize;
+/// The most records of any kind looked at on the way: those sub-ticks take two seconds, in which a
+/// crowded server and a thousand frames a second write some ten thousand.
+const RECORD_WALK_LIMIT: usize = 1 << 17;
 
 /// The world ticks a replay ran at 60 Hz (those with sub-tick records), as ranges in order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,9 +80,7 @@ fn chain_before(
     index: usize,
 ) -> Option<(Vec<usize>, Option<SubTickRecord>)> {
     let mut chain = Vec::new();
-    let mut at = index;
-    loop {
-        at = at.checked_sub(1)?;
+    for at in (index.saturating_sub(RECORD_WALK_LIMIT)..index).rev() {
         let record = records.get(at)?;
         match record.stream {
             StreamId::Client(KIND_SUB_TICK) => {
@@ -100,6 +101,7 @@ fn chain_before(
             _ => {}
         }
     }
+    None
 }
 
 /// The record a delta at `index` is coded against: the sub-tick record before it, decoded from
@@ -151,6 +153,28 @@ pub(crate) fn position_at(records: &RecordStore, index: usize) -> Option<TickPos
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sub-tick's place is read from the full record before it, past what else was recorded in
+    /// between, but not from one that lies further back than any recorder leaves it.
+    #[test]
+    fn a_chain_is_followed_back_only_so_far() {
+        let after = |others: usize| {
+            let record = |stream, payload| mc_replay::Record {
+                time: 0,
+                stream,
+                payload,
+            };
+            // A full record of world tick 7's first sub-tick, and the second one against it.
+            let mut records = vec![record(StreamId::Client(KIND_SUB_TICK), vec![1, 4, 7])];
+            records.resize(1 + others, record(StreamId::Packet, vec![1]));
+            records.push(record(StreamId::Client(KIND_SUB_TICK), vec![1, 1, 7]));
+            position_at(&RecordStore::from_records(records), 1 + others)
+        };
+        let second = Some(TickPos { tick: 7, sub: 1 });
+        assert_eq!(after(0), second);
+        assert_eq!(after(60_000), second);
+        assert_eq!(after(200_000), None);
+    }
 
     #[test]
     fn fast_ticks_are_ranges_of_world_ticks() {

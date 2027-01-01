@@ -94,7 +94,10 @@ pub(super) enum Target {
     Window(usize),
     /// A window-1 entry.
     Nav(View),
-    /// A mod's row in window 2: a click selects it, a right click pins or unpins it.
+    /// The wheel: the slice under the pointer ([`WheelHit::slice_at`]) opens.
+    Wheel,
+    /// A mod's row in window 2 (a search result: maybe a part of one): a click selects it, a right
+    /// click pins or unpins it.
     ModRow(usize),
     /// A search result's settings under one mod: a click opens the mod at those settings.
     Found(usize),
@@ -110,6 +113,11 @@ pub(super) enum Target {
     Tab(usize, usize, usize),
     /// A named group's heading (collapse or expand): (mod, group index).
     Group(usize, u8),
+    /// The heading of a part of a mod made of parts ([`mc_mods::groups`]): opens or closes it.
+    Part(usize),
+    /// One segment of a mod that has one part at a time (Shaders' packs): (mod, part; `None`:
+    /// off).
+    Pick(usize, Option<usize>),
     Toggle(usize, usize),
     Choice(usize, usize),
     /// One of a selector badge's arrows: `true` is the right one, which steps forward.
@@ -158,6 +166,47 @@ pub(super) enum Target {
     Extras(ExtrasTarget),
     /// The Voice screen's own targets.
     Voice(VoiceTarget),
+}
+
+/// Where the wheel was drawn last frame, in physical pixels, so a click can find its slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WheelHit {
+    pub(super) cx: f32,
+    pub(super) cy: f32,
+    /// The hub's radius: inside it is no slice.
+    pub(super) r_in: f32,
+    pub(super) r_out: f32,
+    /// How many slices (the categories).
+    pub(super) slices: usize,
+}
+
+impl WheelHit {
+    /// The slice at `(x, y)`: slice 0 is centred straight up, the rest follow clockwise.
+    pub(super) fn slice_at(&self, x: f32, y: f32) -> Option<usize> {
+        let (dx, dy) = (x - self.cx, y - self.cy);
+        let d = dx.hypot(dy);
+        if self.slices == 0 || !(self.r_in..=self.r_out).contains(&d) {
+            return None;
+        }
+        let step = std::f32::consts::TAU / self.slices as f32;
+        // Up is -90 degrees; y points down, so the angle grows clockwise.
+        let turned = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let slice = ((turned / step).round() as usize) % self.slices;
+        Some(slice)
+    }
+
+    /// A small square in the middle of slice `i`: a click there opens it.
+    pub(super) fn middle_of(&self, i: usize) -> Option<Rect> {
+        if i >= self.slices {
+            return None;
+        }
+        let a = std::f32::consts::TAU * i as f32 / self.slices as f32 - std::f32::consts::FRAC_PI_2;
+        let r = (self.r_in + self.r_out) * 0.5;
+        let half = (self.r_out - self.r_in) * 0.15;
+        let (x, y) = (self.cx + a.cos() * r, self.cy + a.sin() * r);
+        Some(Rect::new(x - half, y - half, half * 2.0, half * 2.0))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -211,14 +260,13 @@ pub struct ModMenuScreen {
     pub(super) reveal: Option<usize>,
     /// The arrow keys just moved this window's row: it scrolls the row into view once.
     pub(super) reveal_nav: Option<Pane>,
-    /// Window 3's blocks for the selected mod (the `menu_rules::settings_layout`, worked
-    /// out when the selection changes).
-    pub(super) settings_layout: Option<(usize, SettingsLayout)>,
-    /// Window 3 scrolls this setting of the selected mod into view once.
-    pub(super) reveal_option: Option<usize>,
-    /// Settings of the selected mod found by a search: shown even when a rule would hide them,
-    /// and flashed from `flash_since`.
-    pub(super) flash_options: Vec<usize>,
+    /// The blocks of each mod window 3 has shown (`menu_rules::settings_layout`, worked out once).
+    pub(super) settings_layouts: Vec<(usize, SettingsLayout)>,
+    /// Window 3 scrolls this setting (mod, option) into view once.
+    pub(super) reveal_option: Option<(usize, usize)>,
+    /// Settings (mod, option) found by a search: shown even when a rule would hide them, and
+    /// flashed from `flash_since`.
+    pub(super) flash_options: Vec<(usize, usize)>,
     pub(super) flash_since: Option<Instant>,
     /// Changed-from-a-fresh-install per catalog index, refreshed when the settings generation
     /// moves (`changed_gen`).
@@ -226,6 +274,13 @@ pub struct ModMenuScreen {
     pub(super) changed_gen: u64,
     /// Named groups the user opened or closed against their default: (mod, group index).
     pub(super) toggled_groups: Vec<(usize, u8)>,
+    /// Parts the player opened or closed; any other is open while it is on.
+    pub(super) parts_open: Vec<(usize, bool)>,
+    /// The part a search or a link led to, in the mod window 3 shows: scrolled into view once, and
+    /// the one whose settings show where there is one at a time.
+    pub(super) shown_part: Option<usize>,
+    /// Window 3 scrolls `shown_part` into view with the next frame.
+    pub(super) reveal_part: bool,
     /// This menu's search and its results.
     pub(super) found: Found,
     /// The search's best result in window 2 this frame (what Enter opens), `None` when not
@@ -255,7 +310,7 @@ pub struct ModMenuScreen {
     pub(super) text_focus: Option<(usize, usize)>,
     pub(super) hud_hover: Option<usize>,
     pub(super) hud_last: Option<usize>,
-    /// Opened settings from the HUD editor: Esc or the taskbar returns there.
+    /// Opened settings from the HUD editor: Esc or Edit HUD returns there.
     pub(super) return_to_hud: bool,
     /// The HUD element the wheel keeps resizing (the last one hovered, pressed or scrolled) and
     /// the GUI point where the pointer last worked on it. See `ModMenuScreen::scroll_target`.
@@ -298,6 +353,67 @@ pub struct ModMenuScreen {
     pub(super) extras: ExtrasState,
     /// The Voice screen's state.
     pub(super) voice: VoiceState,
+    /// Where the wheel was drawn last frame (`None` while window 1 shows something else).
+    pub(super) wheel: Option<WheelHit>,
+    /// The highlights and the light that follow the pointer and the picks.
+    pub(super) motion: Motion,
+}
+
+/// What moves while the menu is open. Nothing here changes what a click does.
+#[derive(Debug, Default)]
+pub(super) struct Motion {
+    /// How much of its way everything here covers this frame ([`anim::approach`]).
+    pub(super) k: f32,
+    /// Where the glass's light gathers, following the pointer (physical pixels).
+    pub(super) light: Option<(f32, f32)>,
+    /// The wheel's lit slice, by its direction.
+    pub(super) slice: anim::Glide,
+    /// The dock's lit button, by its left edge in physical pixels.
+    pub(super) dock: anim::Glide,
+    /// Window 2's picked row, by its top and height in design pixels from the content's top.
+    pub(super) row: anim::Glide,
+    /// Where the picked row was in the last frame that drew it.
+    pub(super) row_at: Option<[f32; 4]>,
+    /// The picked row's glass was already drawn this frame, under all rows.
+    pub(super) row_drawn: bool,
+    /// What windows 2 and 3 show, and how far that has faded in.
+    pub(super) shows: [(Option<Shown>, f32); 2],
+    /// How strongly each thing the pointer is on, or just left, glows; and whether it was drawn
+    /// this frame.
+    pub(super) glows: Vec<(Target, f32, bool)>,
+}
+
+/// What a window shows: when it changes, the new content fades in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// Window 2's list, and whether it is a search.
+    List(Option<View>, bool),
+    /// Window 3's page or mod.
+    Details(Option<View>, Option<usize>),
+}
+
+impl Motion {
+    /// How strongly `target` glows under the pointer (`hover`) or just after it left, 0 to 1.
+    pub(super) fn glow(&mut self, target: Target, hover: bool) -> f32 {
+        let k = self.k;
+        match self.glows.iter_mut().find(|(t, _, _)| *t == target) {
+            Some((_, glow, seen)) => {
+                *seen = true;
+                *glow += (if hover { 1.0 } else { 0.0 } - *glow) * k;
+                if hover {
+                    *glow = glow.max(anim::FIRST_GLOW);
+                } else if *glow < 0.02 {
+                    *glow = 0.0;
+                }
+                *glow
+            }
+            None if hover => {
+                self.glows.push((target, anim::FIRST_GLOW, true));
+                anim::FIRST_GLOW
+            }
+            None => 0.0,
+        }
+    }
 }
 
 impl ModMenuScreen {
@@ -320,13 +436,16 @@ impl ModMenuScreen {
             nav: [Vec::new(), Vec::new(), Vec::new()],
             reveal: None,
             reveal_nav: None,
-            settings_layout: None,
+            settings_layouts: Vec::new(),
             reveal_option: None,
             flash_options: Vec::new(),
             flash_since: None,
             changed: Vec::new(),
             changed_gen: 0,
             toggled_groups: Vec::new(),
+            parts_open: Vec::new(),
+            shown_part: None,
+            reveal_part: false,
             found: Found::default(),
             best: None,
             no_world: false,
@@ -368,6 +487,8 @@ impl ModMenuScreen {
             profiles: ProfilesState::default(),
             extras: ExtrasState::default(),
             voice: VoiceState::default(),
+            wheel: None,
+            motion: Motion::default(),
         }
     }
 
@@ -381,7 +502,10 @@ impl ModMenuScreen {
     ) -> ModMenuScreen {
         let mut screen = ModMenuScreen::new(catalog, now);
         screen.view = Some(place.view);
-        screen.selected = place.selected.filter(|&m| m < catalog.len());
+        screen.selected = place
+            .selected
+            .filter(|&m| m < catalog.len())
+            .map(|m| screen.order.host_of(m));
         screen.reveal = screen.selected;
         screen
     }
@@ -508,9 +632,15 @@ impl ModMenuScreen {
         self.hit_rect(|target| *target == Target::ModRow(mod_index))
     }
 
-    /// Where a window-1 entry was drawn last frame.
+    /// Where a window-1 entry was drawn last frame (a category: the middle of its slice).
     #[must_use]
     pub fn nav_rect(&self, view: View) -> Option<Rect> {
+        if let View::Category(c) = view {
+            return self
+                .hit_rect(|target| *target == Target::Wheel)
+                .and(self.wheel)
+                .and_then(|wheel| wheel.middle_of(usize::from(c)));
+        }
         self.hit_rect(|target| *target == Target::Nav(view))
     }
 
@@ -540,9 +670,17 @@ impl ModMenuScreen {
             .map(|(_, target)| *target)
     }
 
-    /// Show mod `m` in window 3 (window 2 scrolls its row into view). Picking another mod drops
-    /// the old one's editors, captures and armed buttons, and window 3 starts at its top.
+    /// Show mod `m` in window 3 (window 2 scrolls its row into view); for a part of a mod, that mod
+    /// with the part open. Picking another mod drops the old one's editors, captures and armed
+    /// buttons, and window 3 starts at its top.
     pub(super) fn select(&mut self, m: usize) {
+        let part = m;
+        let m = self.order.host_of(part);
+        self.shown_part = (part != m).then_some(part);
+        self.reveal_part = part != m;
+        if part != m {
+            self.set_part_open(part, true);
+        }
         if self.selected != Some(m) {
             self.selected = Some(m);
             let details = Pane::Details.index();
@@ -561,6 +699,14 @@ impl ModMenuScreen {
             self.reveal_option = None;
         }
         self.reveal = Some(m);
+    }
+
+    /// Open or close part `m` in window 3, whatever its switch says.
+    pub(super) fn set_part_open(&mut self, m: usize, open: bool) {
+        match self.parts_open.iter_mut().find(|(part, _)| *part == m) {
+            Some((_, was)) => *was = open,
+            None => self.parts_open.push((m, open)),
+        }
     }
 
     /// Switch window 2 to `view` (the list starts at its top).

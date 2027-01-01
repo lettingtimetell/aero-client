@@ -1,14 +1,7 @@
-//! The mod menu: three Aero glass windows read left to right: **Where** (search, My setup, Keybinds, Profiles, the categories, All
-//! mods), **What** (the mods in what you picked, with a summary line and a switch each) and
-//! **How** (the selected mod's settings at full width), plus a taskbar ("Edit HUD") and the HUD
-//! editor.
-//!
-//! The paragraphs below describe the seven-window menu this replaced, where they still apply:
-//! the search moved from the taskbar to window 1, the menu key to the Keybinds view, and a mod's
-//! options from its row to window 3 ([`View`] and [`MenuPlace`] are the new state).
-//!
-//! Former summary: seven vertical Aero glass windows, one per [`Category`], with a row per mod,
-//! inline options, a taskbar row (search, "Edit HUD", the menu key) and the HUD editor.
+//! The mod menu, all of it on screen from the moment it opens: on the left the search field, the
+//! **wheel** of categories (My setup in its middle) and the dock (Keybinds, Profiles, All mods,
+//! Voice, Edit HUD); in the middle a window with the **mods** of what you picked, a switch each;
+//! on the right a window with the **settings** of the selected mod. Edit HUD opens the HUD editor.
 //!
 //! Plain state plus arithmetic, like every screen in this crate: [`ModMenuScreen::build`]
 //! draws one frame into a [`DrawList`] in **physical pixels** and returns the [`GlassFrame`]
@@ -16,17 +9,15 @@
 //! [`ModEvent`]s. Hit regions are recorded while drawing and used by the next input event
 //! (immediate-mode), so layout lives in exactly one place.
 //!
-//! Design source: `Aero/aero-webgl-desktop/index.html` (window, title bar, section labels, nav
-//! rows, badges, the white outline pill, the taskbar pill). Sizes below are its CSS pixels
-//! ("dip"), scaled by [`px_per_dip`] so seven [`WINDOW_W`]-dip windows, their gaps and a side
-//! margin fit the screen width (at 16:9 the width decides, so 1280x720, 1920x1080 and 2560x1440
-//! show the same layout at 0.66, 0.98 and 1.31 px per dip).
+//! Sizes are design pixels, scaled by [`px_per_dip`] so the three columns, their gaps and a side
+//! margin fit the screen. The glass itself is [`lens`]: every pane, row, button and slice is a
+//! piece of it, drawn by one shader from its rounded shape.
 //!
-//! # Features
+//! # How it works
 //!
 //! * **Menu key** ([`ModSettings::menu_key`], Right Shift by default): the client opens the menu
-//!   with it in game; here it closes the menu (and Esc does). The taskbar's key pill rebinds it.
-//! * **Search**: typing goes to the taskbar's search field unless a text field or a key capture
+//!   with it in game; here it closes the menu (and Esc does). The Keybinds view rebinds it.
+//! * **Search**: typing goes to the search field unless a text field or a key capture
 //!   has focus. Terms (split on spaces, all must match, ASCII case-insensitive) are looked up in
 //!   each mod's name, description, option labels, choice labels and dynamic-row labels. Rows that
 //!   do not match are hidden; a window with none dims and says so; a mod whose options match
@@ -44,8 +35,9 @@
 //! | Module | What it holds | Owner |
 //! |---|---|---|
 //! | `state` | the screen's fields, [`View`], [`MenuPlace`], hit targets, the accessors | MA |
-//! | `layout` | the scale, the three window frames, `build` (animation, glass), the taskbar | MA |
-//! | `sidebar` | window 1: the search field and the entries | MA |
+//! | `layout` | the scale, the three window frames, `build` (animation, glass), the hints | MA |
+//! | `sidebar` | window 1: the search field, the wheel's place and the dock | MA |
+//! | `wheel` | the wheel of categories: its slices, icons and centre | |
 //! | `list` | window 2: sections of mod rows, search results | MA |
 //! | `details` | window 3: the header and a mod's settings, colour editor, dynamic rows | MA |
 //! | `input` | mouse, wheel, keys, clipboard, what each click does | MA |
@@ -55,6 +47,8 @@
 //! | `profiles` | the Profiles view (whole-setup profiles) | MC |
 //! | `editor` | the HUD editor, "Move on screen" | MC |
 //! | [`voice`] | the Voice screen: people, groups, sound, the microphone | |
+//! | [`lens`] | the pieces of glass and the shader that draws them | |
+//! | [`pace`] | which frames lay the open menu out again | |
 //! | `anim`, `glass`, `paint`, `text` | animation clock, glass pass, painter, Segoe UI text | |
 
 pub mod anim;
@@ -65,8 +59,11 @@ pub mod glass;
 mod input;
 mod keybinds;
 mod layout;
+pub mod lens;
 mod list;
+pub mod pace;
 pub mod paint;
+mod parts;
 mod profiles;
 mod search;
 mod sidebar;
@@ -77,6 +74,7 @@ mod state;
 mod system_font;
 pub mod text;
 pub mod voice;
+mod wheel;
 mod widgets;
 // Declare new modmenu modules here.
 #[cfg(test)]

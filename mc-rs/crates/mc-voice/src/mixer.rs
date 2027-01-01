@@ -1087,6 +1087,112 @@ mod tests {
         assert!(level_db(&left(&heard)) > -30.0);
     }
 
+    /// Damaged packets, places that are nowhere and settings that change all the time: whatever
+    /// comes in, nothing that goes out is louder than the limit.
+    #[test]
+    fn whatever_comes_in_nothing_goes_out_too_loud() {
+        const WILD: [f32; 9] = [
+            0.0,
+            1.0,
+            2.0,
+            -7.0,
+            40.0,
+            1e30,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut noise = Noise::new(77);
+        let mut pick = move |most: usize| (noise.share() * most as f32) as usize % most;
+        let scream: Vec<f32> = {
+            let mut noise = Noise::new(5);
+            (0..2 * RATE).map(|_| noise.sample().signum()).collect()
+        };
+        let packets = [
+            pack(&scream),
+            pack(&chord(RATE)),
+            pack(&vec![0.0; RATE / 2]),
+        ];
+        let mut mixer = Mixer::new();
+        let mut sequence = [0u16; 12];
+        let mut heard = 0;
+        for block in 0..3000 {
+            let now = f64::from(block) * 0.01;
+            if block % 9 == 0 {
+                mixer.set_settings(SoundSettings {
+                    volume: WILD[pick(9)],
+                    nearby: WILD[pick(9)],
+                    groups: WILD[pick(9)],
+                    announcements: WILD[pick(9)],
+                    even_out: pick(2) == 0,
+                    echo: WILD[pick(9)],
+                    muffling: pick(2) == 0,
+                    direction: pick(2) == 0,
+                    ..SoundSettings::default()
+                });
+                mixer.set_people((1..=12).map(|id| (id, volume_gain(WILD[pick(9)]))));
+                mixer.set_groups((0..3).map(|id| (id, volume_gain(WILD[pick(9)]))));
+                mixer.set_falloff([Falloff::Natural, Falloff::Linear][pick(2)]);
+            }
+            if block % 5 == 0 {
+                let mut place = || std::array::from_fn(|_| f64::from(WILD[pick(9)]));
+                let ears = Listener {
+                    position: place(),
+                    ..Listener::default()
+                };
+                let places: Vec<[f64; 3]> = (0..12).map(|_| place()).collect();
+                let speakers = (1..=12).zip(places).map(|(id, position)| SpeakerScene {
+                    room: CAVE,
+                    walls: Walls {
+                        gain: position.map(|value| value as f32),
+                    },
+                    ..at(id, position)
+                });
+                let scene = Scene {
+                    listener: ears,
+                    room: CAVE,
+                    speakers: speakers.collect(),
+                };
+                mixer.set_scene(&scene, now);
+            }
+            for (key, sequence) in (1..).zip(&mut sequence).filter(|_| block % 2 == 0) {
+                let packets = &packets[pick(3)];
+                let mut opus = packets[pick(packets.len())].clone();
+                if pick(4) == 0 {
+                    for _ in 0..3 {
+                        let which = pick(opus.len());
+                        opus[which] = pick(256) as u8;
+                    }
+                    opus.truncate(1 + pick(opus.len()));
+                }
+                *sequence = sequence.wrapping_add([1, 1, 1, 1, 1, 1, 1, 0, 3, 30_000][pick(10)]);
+                let frame = Heard {
+                    sequence: *sequence,
+                    about: About {
+                        kind: [Kind::Nearby, Kind::Group, Kind::Announcement][pick(3)],
+                        group: pick(3) as u16,
+                        whisper: pick(5) == 0,
+                        range: [0, 1, 32, 255][pick(4)],
+                        position: (pick(3) == 0).then(|| [(); 3].map(|()| WILD[pick(9)])),
+                    },
+                    last: pick(40) == 0,
+                    opus: &opus,
+                };
+                mixer.push(key, &frame, now, 0.0);
+            }
+            let mut out = [[9.0; 2]; BLOCK];
+            mixer.mix(&mut out, now, None);
+            for sample in out.iter().flatten() {
+                assert!(
+                    sample.is_finite() && sample.abs() <= CEILING + 1e-6,
+                    "{sample} in block {block}"
+                );
+            }
+            heard += usize::from(peak(out.as_flattened()) > 0.5 * CEILING);
+        }
+        assert!(heard > 300, "too quiet to mean anything: {heard} blocks");
+    }
+
     #[test]
     fn every_voice_alone_adds_up_to_the_mix() {
         let speakers = [

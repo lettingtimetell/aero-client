@@ -123,7 +123,7 @@ fn client_v17() -> Option<(
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(mc_mods::SETTINGS_FILE_NAME),
-        r#"{"format":1,"mods":{"modern_keybinds":{"enabled":false},"old_animations":{"enabled":false},"quick_respawn":{"enabled":false},"xp_orb_fix":{"enabled":false},"hitfix":{"enabled":false}}}"#,
+        r#"{"format":1,"mods":{"old_animations":{"enabled":false},"quick_respawn":{"enabled":false},"hitfix":{"enabled":false}}}"#,
     )
     .expect("write the temp mod settings");
     let config = ClientConfig {
@@ -137,6 +137,10 @@ fn client_v17() -> Option<(
         return None;
     }
     let mut client = Client::new(config, &mut |_, _| {}).expect("the real assets must load");
+    // Always on for players; only a comparison with the unmodified game switches them off.
+    for id in ["modern_keybinds", "xp_orb_fix"] {
+        client.mods.settings.set_built_in(id, false);
+    }
     let (handle, to_game, to_net) = NetHandle::new_pair();
     let join = client.join_settings();
     client.session = Some(Session::with_version(handle, join, GameVersion::V1_7_10));

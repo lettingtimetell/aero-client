@@ -24,8 +24,16 @@ use mc_protocol::play::{s2c, C2SPlay, S2CPlay};
 use mc_protocol::{Angle, Packet, PacketBuffer};
 use proptest::prelude::*;
 
+/// How many cases each property tries: 300, or `PROPTEST_CASES` for a longer run by hand.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|cases| cases.parse().ok())
+        .unwrap_or(300)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(300))]
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     /// Every clientbound Play id, fed random bytes, must never panic.
     #[test]

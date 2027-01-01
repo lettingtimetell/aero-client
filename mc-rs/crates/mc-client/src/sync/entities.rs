@@ -5256,8 +5256,13 @@ impl EntityTracker {
         if !tracked.kind.is_living() {
             return false;
         }
+        let mut rejected = false;
         for property in &properties.properties {
             if let Err(error) = tracked.attributes.apply(property) {
+                // One line a packet, as vanilla's failing handler leaves.
+                if std::mem::replace(&mut rejected, true) {
+                    continue;
+                }
                 // Java's UUID-keyed `applyModifier` rejects duplicate identities. Keep the
                 // previous complete snapshot for that name rather than leaving a half-applied
                 // value visible to movement, health, or horse consumers.
@@ -31973,6 +31978,28 @@ mod tests {
         );
     }
 
+    /// What a test's own log subscriber wrote.
+    #[derive(Clone, Default)]
+    struct LogBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogBytes {
+        fn lines(&self) -> usize {
+            let bytes = self.0.lock().unwrap();
+            bytes.iter().filter(|&&byte| byte == b'\n').count()
+        }
+    }
+
+    impl std::io::Write for LogBytes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn malformed_s20_modifier_does_not_destroy_the_previous_remote_snapshot() {
         use mc_protocol::play::s2c::{
@@ -32027,6 +32054,21 @@ mod tests {
             }],
         };
         assert!(tracker.apply_attributes(8, &malformed));
+
+        // A packet with bad properties leaves one log line.
+        let crowded = EntityProperties {
+            entity_id: 8,
+            properties: vec![malformed.properties[0].clone(); 5000],
+        };
+        let log = LogBytes::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracker.apply_attributes(8, &crowded));
+        });
+        assert_eq!(log.lines(), 1);
         assert_eq!(
             tracker
                 .get(8)

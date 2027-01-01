@@ -83,7 +83,7 @@ use glam::{Mat4, Vec3};
 
 use crate::context::{Gpu, DEPTH_FORMAT};
 use crate::frame::Camera;
-use crate::pipeline::{PassTarget, RenderPhase};
+use crate::pipeline::{world_scale::ScreenArea, PassTarget, RenderPhase};
 
 #[cfg(test)]
 use super::EntityVertex;
@@ -707,6 +707,8 @@ pub struct NameplatePhase {
     glyph_batches_shadows: Vec<GlyphBatch>,
     glyph_batches_sign_text: Vec<GlyphBatch>,
     enabled: bool,
+    /// See [`Self::set_sharp`].
+    sharp: bool,
     /// The Nametags mod's style; [`NameplateStyle::VANILLA`] unless the mod is on.
     style: NameplateStyle,
     /// Depth-tested, non-depth-writing drop shadows, built on first use (see
@@ -741,6 +743,14 @@ struct FontTextureEntry {
 fn font_upload_rgba(source_rgba: &[u8], anaglyph: bool) -> Vec<u8> {
     mc_assets::sprite::anaglyph_rgba(source_rgba, anaglyph)
 }
+
+/// The most letter vertices one pass takes in a frame, 150 MB of them: 700,000 letters, or the
+/// names of 7,000 mobs with a hundred letters each. Labels past it go undrawn.
+const MAX_GLYPH_VERTICES: usize = 1 << 22;
+
+/// The most vertices [`NameplatePhase::sharp_area`] looks at, 1,000 letters. With more of them it
+/// would take longer than the depth it saves.
+const MAX_AREA_VERTICES: usize = 6 * 1000;
 
 /// CPU accumulation plus a lazily grown GPU vertex buffer, one per pass and material.
 struct VertexStream<V> {
@@ -1049,6 +1059,7 @@ impl NameplatePhase {
             glyph_batches_shadows: Vec::new(),
             glyph_batches_sign_text: Vec::new(),
             enabled: true,
+            sharp: false,
             style: NameplateStyle::VANILLA,
             glyph_pipeline_in_front_shadowed: None,
         };
@@ -1261,6 +1272,9 @@ impl NameplatePhase {
                 &mut self.glyph_batches_sign_text,
             ),
         };
+        if stream.len() + verts.len() > MAX_GLYPH_VERTICES {
+            return;
+        }
         let start = stream.len() as u32;
         stream.extend(verts);
         let end = stream.len() as u32;
@@ -1274,10 +1288,48 @@ impl NameplatePhase {
         }
     }
 
+    /// [`Self::push`] for geometry that is kept without its place: `at` is added to every corner.
+    pub fn push_at(&mut self, pass: NameplatePass, verts: &[NameplateVertex], at: Vec3) {
+        let stream = match pass {
+            NameplatePass::ThroughWalls => &mut self.through_walls,
+            NameplatePass::InFront => &mut self.in_front,
+            NameplatePass::SignText => &mut self.sign_bars_text,
+        };
+        let start = stream.len();
+        stream.extend(verts);
+        for vert in &mut stream.verts[start..] {
+            vert.pos = (Vec3::from(vert.pos) + at).into();
+        }
+    }
+
+    /// [`Self::push_glyphs`] for glyphs that are kept without their place: `at` is added to every
+    /// corner.
+    pub fn push_glyphs_at(
+        &mut self,
+        pass: NameplatePass,
+        texture: &'static str,
+        verts: &[NameplateGlyphVertex],
+        at: Vec3,
+    ) {
+        let start = self.glyph_stream(pass).len();
+        self.push_glyphs(pass, texture, verts);
+        for vert in &mut self.glyph_stream(pass).verts[start..] {
+            vert.pos = (Vec3::from(vert.pos) + at).into();
+        }
+    }
+
+    fn glyph_stream(&mut self, pass: NameplatePass) -> &mut VertexStream<NameplateGlyphVertex> {
+        match pass {
+            NameplatePass::ThroughWalls => &mut self.glyphs_through_walls,
+            NameplatePass::InFront => &mut self.glyphs_in_front,
+            NameplatePass::SignText => &mut self.glyphs_sign_text,
+        }
+    }
+
     /// Queue the in-front drop-shadow glyphs separately from depth-writing foreground ink.
     /// Consecutive sheets still batch across labels; the shadow stream is drawn first.
     pub fn push_shadow_glyphs(&mut self, texture: &'static str, verts: &[NameplateGlyphVertex]) {
-        if verts.is_empty() {
+        if verts.is_empty() || self.glyphs_shadows.len() + verts.len() > MAX_GLYPH_VERTICES {
             return;
         }
         let start = self.glyphs_shadows.len() as u32;
@@ -1380,6 +1432,13 @@ impl NameplatePhase {
         self.enabled = on;
     }
 
+    /// Whether labels and sign text are drawn at the window's size over a world drawn smaller
+    /// ([`RenderPhase::stays_sharp`]). They then cover the fog, so not while it hides nearby
+    /// things.
+    pub fn set_sharp(&mut self, sharp: bool) {
+        self.sharp = sharp;
+    }
+
     fn draw_glyphs(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1433,22 +1492,53 @@ impl RenderPhase for NameplatePhase {
         true
     }
 
+    fn stays_sharp(&self) -> bool {
+        self.sharp && !self.is_empty()
+    }
+
+    fn sharp_area(&self, cam: &Camera, area: &mut ScreenArea) {
+        // Only what tests its depth. Both vertex kinds come in sixes, one letter or bar each.
+        let plain = [&self.in_front, &self.sign_bars_text];
+        let letters = [
+            &self.glyphs_in_front,
+            &self.glyphs_shadows,
+            &self.glyphs_sign_text,
+        ];
+        let count = plain.iter().map(|s| s.len()).sum::<usize>()
+            + letters.iter().map(|s| s.len()).sum::<usize>();
+        if count > MAX_AREA_VERTICES {
+            area.add_all();
+            return;
+        }
+        let view_proj = cam.view_proj();
+        for shape in plain.iter().flat_map(|s| s.verts.chunks(6)) {
+            area.add_shape(&view_proj, shape.iter().map(|v| v.pos));
+        }
+        for shape in letters.iter().flat_map(|s| s.verts.chunks(6)) {
+            area.add_shape(&view_proj, shape.iter().map(|v| v.pos));
+        }
+    }
+
     fn record_into_pass(&mut self, gpu: &Gpu, pass: &mut wgpu::RenderPass<'static>, _cam: &Camera) {
         self.record_to(gpu, PassTarget::Shared(pass));
     }
 }
 
 impl NameplatePhase {
-    /// The phase's draws, into a pass of its own or the shared world pass.
-    fn record_to(&self, gpu: &Gpu, target: PassTarget<'_>) {
-        if self.through_walls.uploaded == 0
+    /// Whether the uploaded frame has nothing to draw.
+    fn is_empty(&self) -> bool {
+        self.through_walls.uploaded == 0
             && self.in_front.uploaded == 0
             && self.glyphs_through_walls.uploaded == 0
             && self.glyphs_in_front.uploaded == 0
             && self.glyphs_shadows.uploaded == 0
             && self.glyphs_sign_text.uploaded == 0
             && self.sign_bars_text.uploaded == 0
-        {
+    }
+
+    /// The phase's draws, into a pass of its own or the shared world pass.
+    fn record_to(&self, gpu: &Gpu, target: PassTarget<'_>) {
+        if self.is_empty() {
             return;
         }
         let mut own = None;
@@ -1880,6 +1970,29 @@ mod tests {
         );
     }
 
+    /// The letters of all names together have a limit.
+    #[test]
+    fn letters_of_all_names_in_a_frame_stay_bounded() {
+        let Some(gpu) = headless(16, 16) else {
+            return;
+        };
+        let mut phase = NameplatePhase::new(&gpu);
+        phase.begin();
+        let name = vec![NameplateGlyphVertex::default(); 32_767 * 6];
+        for _ in 0..30 {
+            phase.push_glyphs(NameplatePass::InFront, "font", &name);
+            phase.push_shadow_glyphs("font", &name);
+        }
+        let kept = phase.glyphs_in_front.len();
+        assert!(kept >= 20 * name.len(), "{kept} vertices");
+        assert!(kept <= 1 << 22, "{kept} vertices");
+        assert!(phase.glyphs_shadows.len() <= 1 << 22);
+        // One more frame starts from nothing.
+        phase.begin();
+        phase.push_glyphs(NameplatePass::InFront, "font", &name[..6]);
+        assert_eq!(phase.glyphs_in_front.len(), 6);
+    }
+
     #[test]
     fn live_anaglyph_toggle_replays_nameplate_sheets_from_raw_source() {
         let Some(gpu) = headless(16, 16) else {
@@ -2023,6 +2136,59 @@ mod tests {
                 "{pass_kind:?} drew nothing at the centre: {centre:?}"
             );
         }
+    }
+
+    /// Where a label finds the world's depth covers every pixel it draws, and little of the rest.
+    #[test]
+    fn a_labels_area_covers_its_pixels() {
+        const SIZE: u32 = 256;
+        let Some(mut gpu) = headless(SIZE, SIZE) else {
+            return;
+        };
+        let mut cam = Camera::default();
+        cam.set_viewport(SIZE, SIZE);
+        cam.update();
+        let mut phase = NameplatePhase::new(&gpu);
+        let mut verts = plate("Steve").backdrop_vertices(0.0, 0.0, 40);
+        for v in &mut verts {
+            v.color = [1.0; 4];
+        }
+        phase.begin();
+        phase.push(NameplatePass::InFront, &verts);
+        phase.finish(&gpu);
+        assert!(!phase.stays_sharp(), "only when asked for");
+        phase.set_sharp(true);
+        assert!(phase.stays_sharp());
+        let mut area = ScreenArea::NOTHING;
+        phase.sharp_area(&cam, &mut area);
+        let mut covered = vec![false; (SIZE * SIZE) as usize];
+        for [x, y, w, h] in area.rectangles(SIZE, SIZE) {
+            for y in y..y + h {
+                let row = (y * SIZE + x) as usize;
+                covered[row..row + w as usize].fill(true);
+            }
+        }
+
+        let mut phases = crate::pipeline::PhaseList::new();
+        phases.clear_color = wgpu::Color::BLACK;
+        phases.insert(crate::pipeline::PhaseOrder::UI, Box::new(phase));
+        let frame = gpu.acquire().expect("acquire offscreen frame");
+        phases.render(&gpu, frame.view(), &cam, 0.0);
+        frame.present(&gpu.queue);
+        let pixels = gpu.read_pixels().expect("read back");
+        let mut drawn = 0;
+        for (i, there) in covered.iter().enumerate() {
+            if pixels[i * 4] > 0 {
+                drawn += 1;
+                assert!(there, "pixel {i} is not in {area:?}");
+            }
+        }
+        let covered = covered.iter().filter(|there| **there).count();
+        assert!(drawn > 0);
+        assert!(
+            covered < (SIZE * SIZE / 2) as usize,
+            "{covered} for {drawn}"
+        );
     }
 
     /// The load-bearing behaviour: `ThroughWalls` shows through an occluder written into the

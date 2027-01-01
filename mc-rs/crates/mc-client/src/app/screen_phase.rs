@@ -1316,10 +1316,13 @@ pub(super) mod tests {
                 .set_value("chat", "copy", mc_mods::OptionValue::Bool(true));
             client.m2_sync();
             let name = ChatComponent::text("Steve").with_style(ChatStyle {
-                click_event: Some(ClickEvent {
-                    action: ClickAction::RunCommand,
-                    value: "/spawn".to_owned(),
-                }),
+                click_event: Some(
+                    ClickEvent {
+                        action: ClickAction::RunCommand,
+                        value: "/spawn".to_owned(),
+                    }
+                    .into(),
+                ),
                 ..ChatStyle::default()
             });
             let layout = ChatLayout::from_settings(&client.settings);

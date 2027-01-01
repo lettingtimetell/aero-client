@@ -5,13 +5,17 @@
 //! * The scrim darkens the left of the frame, where the title's logo and buttons sit, and leaves
 //!   the right untouched.
 //! * Giving the screen-sized GPU memory back and drawing again gives the same picture.
+//! * A scene made on its own thread (`SceneBuild`) draws what one made on the spot draws.
 //!
 //! Headless GPU (skips without one); the vanilla jar is optional (the scenes draw stand-ins
 //! without it; set `MC_JARS_DIR`).
 
 use std::path::{Path, PathBuf};
 
-use mc_render::loading_scene::{BackdropStyle, JarTextures, LoadingCurtain, SceneFrame, SceneKind};
+use mc_render::loading_scene::{
+    BackdropStyle, GlassLook, JarPrefetch, JarTextures, LoadingCurtain, SceneBuild, SceneFrame,
+    SceneKind,
+};
 use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
 
 const SIZE: (u32, u32) = (320, 180);
@@ -178,4 +182,67 @@ fn the_mirror_flips_exactly_the_scrim_darkens_only_the_left_and_a_release_redraw
             "{kind:?}: the same picture after a release"
         );
     }
+}
+
+/// A scene made on its thread, as in the game, draws the very picture of one made on the spot,
+/// and its first frame has nothing left to wait for but its screen-sized targets.
+#[test]
+fn a_scene_made_on_its_thread_is_the_same_scene() {
+    let Some(mut gpu) = gpu() else {
+        eprintln!("skip: no GPU");
+        return;
+    };
+    for kind in SceneKind::ALL {
+        let mut pictures = Vec::new();
+        for beside in [false, true] {
+            let mut curtain = if beside {
+                let textures = JarPrefetch::start(jar(), kind.jar_textures());
+                let build = SceneBuild::start(&gpu, kind, textures, 7, GlassLook::default());
+                assert_eq!(build.kind(), kind);
+                let (curtain, took) = build.take().expect("a scene");
+                eprintln!("{kind:?}: made in {took:?}");
+                curtain
+            } else {
+                let textures = jar()
+                    .map(|jar| JarTextures::load(&jar, kind.jar_textures()))
+                    .unwrap_or_default();
+                LoadingCurtain::new(&gpu, kind, &textures, 7)
+            };
+            let mut phases = PhaseList::new();
+            phases.insert(PhaseOrder(PhaseOrder::UI.0 - 10), curtain.phase());
+            for time in [0.0, 2.5] {
+                let started = std::time::Instant::now();
+                let picture = shoot(&mut gpu, &mut phases, &mut curtain, time);
+                eprintln!(
+                    "{kind:?}: beside {beside}, {time} s: a frame in {:?}",
+                    started.elapsed()
+                );
+                pictures.push(picture);
+            }
+        }
+        assert!(pictures[0] == pictures[2], "{kind:?}: the first picture");
+        assert!(pictures[1] == pictures[3], "{kind:?}: a later one");
+    }
+}
+
+/// Nobody has to wait for the scenes that are not wanted any more, whatever they were doing.
+#[test]
+fn a_scene_given_up_while_it_is_made_leaves_nothing_behind() {
+    let Some(mut gpu) = gpu() else {
+        eprintln!("skip: no GPU");
+        return;
+    };
+    for (n, kind) in SceneKind::ALL.into_iter().enumerate() {
+        let textures = JarPrefetch::start(jar(), kind.jar_textures());
+        let build = SceneBuild::start(&gpu, kind, textures, 7, GlassLook::default());
+        std::thread::sleep(std::time::Duration::from_millis(15 * n as u64));
+        build.stop();
+        drop(build);
+    }
+    let textures = JarTextures::default();
+    let mut curtain = LoadingCurtain::new(&gpu, SceneKind::Glass, &textures, 7);
+    let mut phases = PhaseList::new();
+    phases.insert(PhaseOrder(PhaseOrder::UI.0 - 10), curtain.phase());
+    let picture = shoot(&mut gpu, &mut phases, &mut curtain, 1.0);
+    assert!(picture.iter().any(|&v| v > 60), "the graphics still work");
 }

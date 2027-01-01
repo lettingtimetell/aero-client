@@ -59,6 +59,9 @@ pub mod profile;
 /// Atomic, flushed replacement of small files such as settings ([`durable::write_atomic`]).
 pub mod durable;
 
+/// What the game thread is doing, for the log line about a slow frame ([`frame_parts::within`]).
+pub mod frame_parts;
+
 /// Panics the code recovers from, which the crash hook must ignore ([`panic_scope::contain`]).
 pub mod panic_scope;
 

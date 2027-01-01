@@ -45,8 +45,23 @@ const MIN_INCOMPLETE_INTEGER: i64 = i64::MIN / 10;
 /// module docs). When neither accepts the text, the strict parser's error is returned.
 pub fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     match serde_json::from_slice(bytes) {
-        Ok(value) => Ok(value),
+        Ok(mut value) => {
+            if bytes.windows(2).any(|pair| pair == b"-0") {
+                read_minus_zero_as_zero(&mut value);
+            }
+            Ok(value)
+        }
         Err(strict) => parse_lenient(bytes).map_err(|_| strict),
+    }
+}
+
+/// Gson reads a whole number as a `long`, which has no negative zero; serde keeps the text `-0`.
+fn read_minus_zero_as_zero(value: &mut Value) {
+    match value {
+        Value::Number(number) if number.as_str() == "-0" => *number = Number::from(0),
+        Value::Array(items) => items.iter_mut().for_each(read_minus_zero_as_zero),
+        Value::Object(members) => members.values_mut().for_each(read_minus_zero_as_zero),
+        _ => {}
     }
 }
 
@@ -609,6 +624,8 @@ mod tests {
     fn numbers_follow_peek_number() {
         let number = |text: &str| accepts(&format!("[{text}]"))[0].clone();
         assert_eq!(number("-0"), serde_json::json!(0));
+        let strict = parse(br#"{"a":[-0,-0.0,-1],"b":{"c":-0}}"#).expect("strict JSON");
+        assert_eq!(strict.to_string(), r#"{"a":[0,-0.0,-1],"b":{"c":0}}"#);
         assert_eq!(number("10"), serde_json::json!(10));
         assert_eq!(number("1.0000001").to_string(), "1.0000001");
         // serde writes an exponent's `E` as `e`; the value is the same.

@@ -72,9 +72,101 @@ pub fn approach(dt_s: f32, rate: f32) -> f32 {
     1.0 - (-dt_s * rate).exp()
 }
 
+/// A highlight that glides from what was picked to what is, instead of jumping there. `at` is up to
+/// four numbers of the owner's choice (a row's top and height, a slice's direction).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Glide {
+    at: [f32; 4],
+    shown: f32,
+}
+
+impl Glide {
+    /// A highlight resting at `at`.
+    #[must_use]
+    pub fn resting(at: [f32; 4]) -> Glide {
+        Glide { at, shown: 1.0 }
+    }
+
+    /// Cover `k` ([`approach`]) of the way to `to` (`None`: fade out in place). One that is not shown
+    /// fades in at `to`. Returns where it is and how much of it shows, 0 to 1.
+    pub fn step(&mut self, to: Option<[f32; 4]>, k: f32) -> ([f32; 4], f32) {
+        let Some(to) = to else {
+            self.shown *= 1.0 - k;
+            if self.shown < 0.02 {
+                self.shown = 0.0;
+            }
+            return (self.at, self.shown);
+        };
+        if self.shown <= 0.0 {
+            self.at = to;
+        }
+        for (at, to) in self.at.iter_mut().zip(to) {
+            *at += (to - *at) * k;
+            if (to - *at).abs() < 0.001 {
+                *at = to;
+            }
+        }
+        // Something shows at once, so a pick is answered in the very next frame.
+        self.shown = self.shown.max(FIRST_GLOW);
+        self.shown += (1.0 - self.shown) * k;
+        if self.shown > 0.995 {
+            self.shown = 1.0;
+        }
+        (self.at, self.shown)
+    }
+
+    /// The same around a circle: `to` is a direction in radians, reached the short way round.
+    pub fn step_round(&mut self, to: Option<f32>, k: f32) -> (f32, f32) {
+        use std::f32::consts::{PI, TAU};
+        if let Some(to) = to {
+            self.at[0] = to + (self.at[0] - to + PI).rem_euclid(TAU) - PI;
+        }
+        let (at, shown) = self.step(to.map(|to| [to, 0.0, 0.0, 0.0]), k);
+        (at[0], shown)
+    }
+}
+
+/// How much of a highlight shows in the first frame it is wanted.
+pub const FIRST_GLOW: f32 = 0.35;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glide_moves_to_what_is_picked_and_fades_when_nothing_is() {
+        let mut glide = Glide::default();
+        assert_eq!(glide.step(None, 0.5).1, 0.0, "nothing was ever picked");
+        // It appears where it is wanted, without travelling there.
+        let (at, shown) = glide.step(Some([10.0, 2.0, 0.0, 0.0]), 0.0);
+        assert_eq!((at[0], shown), (10.0, FIRST_GLOW));
+        for _ in 0..60 {
+            glide.step(Some([10.0, 2.0, 0.0, 0.0]), 0.3);
+        }
+        assert_eq!(glide, Glide::resting([10.0, 2.0, 0.0, 0.0]));
+        // Then it travels, always closer, and arrives.
+        let (halfway, _) = glide.step(Some([30.0, 2.0, 0.0, 0.0]), 0.5);
+        assert_eq!(halfway[0], 20.0);
+        for _ in 0..60 {
+            glide.step(Some([30.0, 2.0, 0.0, 0.0]), 0.3);
+        }
+        assert_eq!(glide, Glide::resting([30.0, 2.0, 0.0, 0.0]));
+        for _ in 0..60 {
+            glide.step(None, 0.3);
+        }
+        assert_eq!(glide.shown, 0.0);
+    }
+
+    #[test]
+    fn a_glide_goes_the_short_way_round_a_wheel() {
+        let step = std::f32::consts::TAU / 8.0;
+        // From the last slice to the first: one slice on, not seven back.
+        let mut glide = Glide::resting([7.0 * step, 0.0, 0.0, 0.0]);
+        let (at, _) = glide.step_round(Some(0.0), 0.5);
+        assert!((at + 0.5 * step).abs() < 1e-4, "{at}");
+        let (at, _) = glide.step_round(Some(0.0), 1.0);
+        assert!(at.abs() < 1e-4, "{at}");
+    }
 
     #[test]
     fn opening_is_staggered_eased_and_complete_after_the_last_window() {

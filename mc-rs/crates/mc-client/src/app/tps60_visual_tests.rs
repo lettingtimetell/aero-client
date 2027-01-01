@@ -704,3 +704,7 @@ fn a_leash_holder_taken_at_a_partial_draws_there_at_any_partial() {
 /// Step-ups drawn over a world tick, frame by frame at both rates.
 #[path = "tps60_step_view_tests.rs"]
 mod step_view;
+
+/// The view between an S08 and the next tick, frame by frame at both rates.
+#[path = "s08_view_tests.rs"]
+mod s08_view;

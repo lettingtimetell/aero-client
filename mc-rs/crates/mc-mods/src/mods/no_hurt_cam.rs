@@ -29,7 +29,7 @@ static OPTIONS: [OptionDescriptor; 1] = [OptionDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "no_hurt_cam",
     name: "No Hurt Cam",
-    category: Category::Pvp,
+    category: Category::Controls,
     description: "Stops the camera shaking when you take damage.",
     default_enabled: false,
     options: &OPTIONS,

@@ -58,6 +58,7 @@ fn glass() -> GlassFrame {
         frost: 1.5,
         px_per_dip: 1.0,
         time: 0.0,
+        ..GlassFrame::default()
     }
 }
 

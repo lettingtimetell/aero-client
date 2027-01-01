@@ -1354,6 +1354,8 @@ pub static ALWAYS_APPLY: &[(&str, &str)] = &[
     ("chat", crate::mods::chat::SYMBOL_SHADOWS),
     // So does the unicode font for symbols.
     ("chat", crate::mods::chat::UNICODE_SYMBOLS),
+    // So does the key that hides the chat.
+    ("chat", crate::mods::chat::HIDE_KEY),
     // Fog's "Clear water and lava" is read with Fog on or off (its own text
     // says so; `w4_fog_vignette.rs`). Without it, the settings window told a player with Fog off
     // that it would "apply when you turn it on". (The Aero title screen's Accounts button was
@@ -1392,7 +1394,22 @@ pub static OFF_NOTES: &[(&str, &str)] = &[
         "Off: the amounts, sizes and particle physics still apply. Turning it on adds the PvP \
          extras below, and crits and sharpness above 100% on hits you land.",
     ),
+    ("shaders", "Off: pick a pack to turn it on."),
+    ("image_quality", GROUP_OFF),
+    (
+        "skies",
+        "Off: the vanilla sky. Changing something below turns it on.",
+    ),
+    (
+        "vanilla_hud",
+        "Off: the vanilla HUD. Turning something on below turns this on too.",
+    ),
+    ("bed_wars", GROUP_OFF),
+    ("chat_messages", GROUP_OFF),
 ];
+
+/// [`OFF_NOTES`] of a mod made of parts ([`crate::groups`]) that all do nothing while it is off.
+const GROUP_OFF: &str = "Off: turning something on below turns this on too.";
 
 /// The note under a switched-off mod's description in the settings window, about which of its
 /// settings wait for the switch: its own from [`OFF_NOTES`], or one worked out from

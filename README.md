@@ -45,28 +45,33 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   version for the next server you join (1.8.9 is the default); in 1.7.10 mode movement, hits,
   block placement, screens and packets follow the original 1.7.10 client, checked against
   recordings of it
-- A mod menu on Right Shift (rebindable) with search, profiles and pins: PvP and HUD mods (FPS,
-  keystrokes, zoom, crosshair, hitboxes, nametags, markers and more)
-- 60 TPS PvP Mode (mod menu, PvP > Feel; on by default): on a server that offers it, the players
+- A mod menu on Right Shift (rebindable): a wheel of categories, with the mods and their settings
+  side by side in clear glass, profiles, pins, and a search that knows what people call things. It
+  lists 63 mods: FPS, keystrokes, zoom, crosshair, hitboxes, nametags, markers and more
+- 60 TPS PvP Mode (mod menu, PvP; on by default): on a server that offers it, the players
   of a fight can play in a 60 TPS group, where their movement, clicks, swings and item use run 60
   times a second instead of 20 and they see each other move 60 times a second; the rest of the
   world stays at 20 ticks a second. Movement and knockback were measured against the original
   game: what has to match comes out within 1%. On other servers nothing changes, in 1.7.10 mode
   the game always runs at 20 ticks a second, F3 shows the mode, and replays record a 60 TPS fight
   at 60 ticks a second
-- Four small fixes, on by default, each with its own switch in the mod menu: Slim Arm Fix (slim
-  arms hang from the shoulder like classic arms, and a held item sits in the middle of the hand),
-  Quick Respawn (Respawn works the moment you die), XP Orb Fix (XP orbs fly to the middle of the
-  body instead of into the face; only what you see changes) and Safe Chat Links (pointing at a
-  link or command in chat shows what a click does)
-- HitFix (mod menu, PvP > Feel; on by default; 1.7.10 mode only): what the server sends is
+- Five small fixes that are always on: Slim Arm Fix (slim arms hang from the shoulder like classic
+  arms, and a held item sits in the middle of the hand), XP Orb Fix (XP orbs fly to the middle of
+  the body instead of into the face; only what you see changes), Safe Chat Links (pointing at a
+  link or command in chat or a book shows what a click does), Aim Delay Fix (in 1.8.9 mode, clicks
+  and the block outline go where the crosshair points; vanilla aims them where you looked on the
+  last game tick, a tick behind a fast turn) and Modern Keybinds (movement keys that you still hold
+  work again as soon as a screen closes, as in Minecraft 1.13 and later)
+- Quick Respawn (mod menu, Interface; on by default): Respawn works the moment you die
+- HitFix (mod menu, PvP; on by default; 1.7.10 mode only): what the server sends is
   applied every frame, as 1.8.9 does, instead of once a tick as in vanilla 1.7.10, so hits,
   health and blocks show sooner. A server can switch it off for its connection. Off is vanilla
   1.7.10's timing
-- Toggle Chat (Chat & Menus > Chat; a key, not set until you pick one, hides or shows the chat),
-  Saturation (HUD > Vanilla HUD; the hunger bar shows your saturation in yellow) and Pot Counter
-  (HUD > Gear; the Instant Health potions you carry), off until you switch them on
-- Bed Wars mods, off until you switch them on: Build Height shows how many blocks you can still
+- Saturation (a part of Interface > Vanilla HUD; the hunger bar shows your saturation in yellow)
+  and Pot Counter (HUD; the Instant Health potions you carry), off until you switch them on, and a
+  key that hides or shows the chat (Chat & Replay > Chat > Hide/show key), not set until you pick
+  one
+- Bed Wars (HUD), off until you switch it on: Build Height shows how many blocks you can still
   stack before the map's build limit and draws the top layer you can build on darker (the limits
   of 183 maps are built in; Custom height covers other maps and servers), and Bed Wars Resources
   adds up the iron, gold, diamonds and emeralds you carry
@@ -76,21 +81,27 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
 - Optional graphics, each zero-cost when off: TAA/FXAA anti-aliasing, screen-space ambient
   occlusion, anisotropic filtering, per-pixel motion blur, menu blur, volumetric clouds and
   built-in shader effects
-- Ray Traced Shaders (mod menu, Graphics > Shader packs; off until you switch it on): hardware
-  ray tracing. Torches, lamps and lava light the world in color with real shadows; wet streets,
-  puddles, metal and water mirror it; by day there is a warm sun, blue shade and light that falls
-  into rooms through the windows; rain, snow and lightning follow the biome. Five presets go from
-  Performance to Path traced, in replays and exported videos too. It shows the LabPBR normal and
-  specular maps of your resource packs, and works without any. It needs a graphics card with ray
-  tracing, Vulkan as the Graphics API and a restart after you switch it on, and costs a lot of
-  GPU time: for screenshots, replays and exploring more than for PvP
-- Voice Chat (mod menu, Chat & Menus > Voice; off until you switch it on): on servers that run
+- Two helpers for slow PCs, parts of Image Quality (mod menu, Graphics) and off until you switch
+  them on: Entity Distance sets how far players, and how far mobs and items, are shown, and 3D
+  Resolution draws the world smaller than the window (75%, 67% or 50% of its width and height) and
+  stretches it, while menus, the HUD, your hand and name tags stay sharp
+- Ray Traced Shaders (mod menu, Graphics > Shaders > Ray Traced; off until you switch it on):
+  hardware ray tracing. Torches, lamps and lava light the world in color with real shadows; wet
+  streets, puddles, metal and water mirror it; by day there is a warm sun, blue shade and light that
+  falls into rooms through the windows; rain, snow and lightning follow the biome. Five presets go
+  from Performance to Path traced, in replays and exported videos too. It shows the LabPBR normal
+  and specular maps of your resource packs, and works without any. It needs a graphics card with ray
+  tracing, Vulkan as the Graphics API and a restart after you switch it on, and costs a lot of GPU
+  time: for screenshots, replays and exploring more than for PvP
+- Voice Chat (mod menu, Chat & Replay; off until you switch it on): on servers that run
   the [AeroVoice plugin](https://github.com/lettingtimetell/aero-voice) you hear the players near
   you, quieter with distance and from the right direction, with the echo of the room and muffled by
   walls, and groups hear each other from anywhere. At first you only listen and your microphone
   stays off; to talk, set "Talk with" (Muted by default) to push to talk, a toggle key or voice
   activation. There is a volume for every player, your choice of microphone and output, and, if
-  you like, the same echo and walls for the game's own sounds. The server decides who may hear whom
+  you like, the same echo and walls for the game's own sounds. The server decides who may hear whom.
+  That you agreed to be heard is kept for your Windows user, beside your accounts and never in the
+  game folder, so nobody else's game folder can agree for you
 - Particle settings: every kind of particle can be switched off or scaled (Video Settings >
   Particle Settings..., or the mod menu's Particles), and a kind that is off is never created
 - Replays: record a session, with your voice and the voices you hear in Voice Chat (or only yours,
@@ -99,20 +110,30 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   by date, name, server, length, size and more; a replay shows the recorded player's CPS,
   keystrokes, FPS, reach and Toggle Sprint; a clip of a 1.8.9 game starts from a saved state of
   the world, and a full replay of a 1.8.9 game saves a state about once a minute, so a jump far
-  into it starts close by
-- Animated title screens, and a now-playing widget for the music playing on your PC
+  into it starts close by. A replay file also holds the address of the server you played on: keep
+  that in mind when you share one
+- Seven animated title scenes (mod menu, Interface > Aero Title Screen > Menu scene), and a
+  now-playing widget for the music playing on your PC
+- Resource packs change while you play: the game goes on while a new pack loads, then everything
+  changes at once. Packs that keep the game from starting are switched off, and it starts without
+  them
 - Sound on the output device you choose (Options > Music & Sounds > Device): it moves there at
   once, and while that device is unplugged the game plays on the default one and goes back when
   it returns (on Linux, where PipeWire or PulseAudio runs, the desktop's sound settings choose)
-- Discord Rich Presence, off until you switch it on: through the Discord app on your PC, your
-  profile shows that you play Aero Client, whether you are in the menus, in game or watching a
-  replay (never the server or your player name), and for how long
-- A lower frame rate while the game window is in the background or minimized, to save CPU
+- Discord Rich Presence, always on: while the Discord app runs on your PC, your profile shows that
+  you play Aero Client, whether you are in the menus, in game or watching a replay (never the
+  server or your player name), for how long, and a button to aero-client.com. The client tells this
+  to that app only. It has no switch in the client: your activity settings in that app decide who
+  sees it, or whether anybody does
+- A lower frame rate while the game window is in the background or minimized, to save CPU, and on
+  Windows a priority one step above that of ordinary programs while it is in front
 - Memory Limit (Video Settings; on Auto unless you pick a size or Off): if a fault ever makes
   the game's memory grow without end, the game says so, leaves the world as Disconnect does (a
   replay being recorded is kept) and tells you why, and on Windows a cap that the system
   enforces keeps it from filling up the PC. Auto goes by the PC's memory and stays well above
   the largest worlds measured
+- Limits on what a server, a resource pack, a shared replay or profile, or another player's item
+  can take up, so that broken or hostile data doesn't freeze or crash the game or fill its memory
 - Its own Microsoft sign-in (see [Signing in](#signing-in))
 - Tells servers that it is Aero Client: when it joins a server it sends the client brand `Aero`
   where vanilla sends `vanilla`
@@ -147,11 +168,8 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   the client is meant to behave exactly like vanilla 1.8.9, or in 1.7.10 mode like vanilla 1.7.10
   (some looks and sounds stay 1.8.9's). A few client features are on by default and can each be
   switched off: a lower frame rate in the background, Borderless Fullscreen, the Memory Limit
-  (above; it leaves a world only when the game takes far more memory than it should), Modern
-  Keybinds (it changes how your input is read), Aim Delay Fix (in 1.8.9 mode, clicks and the block
-  outline go where the crosshair points; vanilla aims them where you looked on the last game tick,
-  a tick behind a fast turn), 60 TPS PvP Mode (it changes nothing on servers that don't offer it),
-  the four fixes above (Slim Arm Fix, Quick Respawn, XP Orb Fix, Safe Chat Links), HitFix (1.7.10
+  (above; it leaves a world only when the game takes far more memory than it should), 60 TPS PvP
+  Mode (it changes nothing on servers that don't offer it), Quick Respawn, HitFix (1.7.10
   mode only; off applies what the server sends once a tick, as vanilla 1.7.10), Centered Inventory
   (the inventory stays centred when potion effects are listed beside it), Item Renderer (the held
   item's sealed edges and resource packs' custom item textures), 1.7 Animations (1.7's block-hit,
@@ -160,8 +178,11 @@ Start version 1.8.9 once from the official Minecraft Launcher, so that its files
   player who does that by hand sends), a small "Aero Client" logo in the corner of inventory
   screens, and three chat settings (chat kept between servers, a 1,000-line history, shadows under
   chat symbols). A new player also starts with VSync off and Max Framerate at Unlimited, where
-  vanilla starts with VSync on and 120 FPS; a player with saved settings keeps their own choices,
-  1.7 Animations included. Twelve differences have no switch: the client brand above; the answer
+  vanilla starts with VSync on and 120 FPS, and on graphics built into the processor with a render
+  distance of 8 chunks and Fast clouds, where vanilla has 12 and Fancy; a player with saved
+  settings keeps their own choices, 1.7 Animations included. Eighteen differences have no switch:
+  the five small fixes above (Aim Delay Fix and Modern Keybinds change how your input is read, the
+  others only what you see); Discord Rich Presence (above); the client brand above; the answer
   to a server that offers 60 TPS PvP Mode (above), sent with the mode switched off too; in 1.7.10
   mode, the answer to a server's HitFix check (above), sent with HitFix off too; chat you type can
   be up to 256 characters (vanilla allows 100; a server that really runs 1.8 or 1.7.10 disconnects
@@ -241,6 +262,7 @@ Minecraft's services accept, compiled in from `AERO_MSA_CLIENT_ID` (CONTRIBUTING
 | `mc-rs/packaging/` | Templates for that zip, its licence-notice generator, the payload check, the Linux archive script, and the generic Windows/Linux/macOS packaging scripts |
 | `mc-rs/vendor/wgpu-hal/` | The graphics library's hardware layer, wgpu-hal 30.0.0, with four patches (`AERO-PATCH.md` there); cargo uses it in place of the crates.io copy |
 | `mc-rs/tools/texgen/` | A small program that makes a texture pack with normal and specular maps for the ray traced shader pack; its README says how |
+| `mc-rs/tools/title-scenes/` | The programs (Python, Blender and one shader) that made the models and the baked light of four title scenes; the comment at the top of the main ones says how they run |
 | `mc-rs/optimization/` | The ms/frame benchmark tool (`quick_ab.py`), the PGO training inputs and the benchmark fixtures the tests replay |
 | `parity/wire/` | Packets as the real 1.8.9 client (serverbound) and the real 1.7.10 client write them, read by the wire tests of `mc-parity`, `mc-protocol` and `mc-client` |
 
@@ -290,7 +312,8 @@ A client that merely behaves unlike vanilla is an ordinary bug: open an issue fo
 
 Copyright (C) 2026 pvps and contributors.
 
-Ray Traced Shaders is based on work by [vandor-ui](https://github.com/vandor-ui).
+Ray Traced Shaders and the design of the mod menu are based on work by
+[vandor-ui](https://github.com/vandor-ui).
 
 Aero Client is free software: you can redistribute it and/or modify it under the terms of the
 GNU General Public License as published by the Free Software Foundation, either version 3 of the

@@ -15,6 +15,11 @@
 //!   A term may also match the setting's mod ("zoom key", "crosshair red"), but at least one term
 //!   must match the setting itself.
 //! * **Dynamic rows** (a waypoint's name) match on their label, like a setting.
+//! * **Parts** of a mod ([`crate::groups`]) match like mods: "ssao" finds Ambient Occlusion, in Image
+//!   Quality ([`ModHit::part`]). When the mod they are in matches at least as well, it stands for
+//!   them all.
+//! * **What is always on** ([`crate::groups::BUILT_IN`]) is never a result, as there is nothing to
+//!   show, but [`SearchResults::built_in`] names it, so the menu can say so.
 //!
 //! Every term must match. Text is compared lower case, in US spelling (colour = color, armour =
 //! armor, centre = center, grey = gray...), with spaces and punctuation ignored ("togglesprint",
@@ -33,6 +38,7 @@
 
 use crate::descriptor::{ModDescriptor, OptionKind};
 use crate::dynamic::DynamicRows;
+use crate::groups;
 use crate::menu_layout::{self, MenuCategory};
 
 /// UK spellings and their US forms, longest first where one contains another.
@@ -233,6 +239,10 @@ struct ModEntry {
     description: Text,
     /// Position in the menu's window order (equal results keep it).
     rank: u32,
+    /// The catalog index of the mod the menu lists this one under: its group's, or its own.
+    home: usize,
+    /// The menu does not list it at all ([`groups::BUILT_IN`]).
+    built_in: bool,
     options: Vec<OptionEntry>,
 }
 
@@ -246,8 +256,10 @@ pub struct SearchIndex {
 /// A mod that matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModHit {
-    /// Index into the catalog.
+    /// Index into the catalog of the mod the menu lists.
     pub mod_index: usize,
+    /// The part of it that matched (an index into the catalog), when that is not the mod itself.
+    pub part: Option<usize>,
     /// Higher is better.
     pub score: u32,
 }
@@ -264,7 +276,7 @@ pub enum HitTarget {
 /// A setting (or dynamic row) that matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingHit {
-    /// Index into the catalog of the mod the setting belongs to.
+    /// Index into the catalog of the mod the setting belongs to (a part of a group: the part's).
     pub mod_index: usize,
     /// The setting.
     pub target: HitTarget,
@@ -301,7 +313,11 @@ pub struct SearchResults {
     /// Matching settings, grouped by mod: the mods in order of their best setting, each mod's
     /// settings best first.
     pub settings: Vec<SettingHit>,
+    /// What is always on and not in the menu, but is what was searched for, best first.
+    pub built_in: Vec<ModHit>,
     catalog: &'static [&'static ModDescriptor],
+    /// The mod the menu lists each catalog mod under.
+    homes: Vec<usize>,
     terms: Vec<String>,
     joined: String,
     row_text: Text,
@@ -355,9 +371,10 @@ impl SearchIndex {
             .enumerate()
             .map(|(index, descriptor)| {
                 let meta = menu_layout::meta(descriptor.id);
+                let home_id = groups::home_id(descriptor.id);
                 let rank = order
                     .iter()
-                    .position(|id| *id == descriptor.id)
+                    .position(|id| *id == home_id)
                     .map_or(10_000 + index as u32, |at| at as u32);
                 ModEntry {
                     name: Text::new(descriptor.name),
@@ -369,6 +386,11 @@ impl SearchIndex {
                         .collect(),
                     description: Text::new(descriptor.description),
                     rank,
+                    home: catalog
+                        .iter()
+                        .position(|other| other.id == home_id)
+                        .unwrap_or(index),
+                    built_in: groups::is_built_in(descriptor.id),
                     options: descriptor
                         .options
                         .iter()
@@ -421,7 +443,10 @@ impl SearchIndex {
     pub fn search_into(&self, query: &str, rows: &[DynamicRows], out: &mut SearchResults) {
         out.mods.clear();
         out.settings.clear();
+        out.built_in.clear();
         out.catalog = self.catalog;
+        out.homes.clear();
+        out.homes.extend(self.mods.iter().map(|entry| entry.home));
         out.terms.clear();
         out.joined.clear();
         for raw in query.split_whitespace() {
@@ -460,23 +485,47 @@ impl SearchIndex {
                 }
             }
             if let Some(score) = mod_score(entry, terms, joined, false) {
-                out.mods.push(ModHit { mod_index, score });
-            }
-        }
-        // Last resort: when nothing else matched, the mods' descriptions (a word only they use).
-        if out.mods.is_empty() && out.settings.is_empty() {
-            for (mod_index, entry) in self.mods.iter().enumerate() {
-                if let Some(score) = mod_score(entry, terms, joined, true) {
-                    out.mods.push(ModHit { mod_index, score });
+                let hit = mod_hit(entry, mod_index, score);
+                if entry.built_in {
+                    out.built_in.push(hit);
+                } else {
+                    out.mods.push(hit);
                 }
             }
         }
+        // Last resort: when nothing else matched, the mods' descriptions (a word only they use).
+        if out.mods.is_empty() && out.settings.is_empty() && out.built_in.is_empty() {
+            for (mod_index, entry) in self.mods.iter().enumerate() {
+                if entry.built_in {
+                    continue;
+                }
+                if let Some(score) = mod_score(entry, terms, joined, true) {
+                    out.mods.push(mod_hit(entry, mod_index, score));
+                }
+            }
+        }
+        out.built_in.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+        // Best first; a mod before its own part, and the parts in the order they are shown.
         let mods = &self.mods;
         out.mods.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
                 .then(mods[a.mod_index].rank.cmp(&mods[b.mod_index].rank))
+                .then(a.part.cmp(&b.part))
         });
+        // The mod itself or its parts, whichever matched better.
+        let mut kept = 0;
+        for i in 0..out.mods.len() {
+            let hit = out.mods[i];
+            let better = |m: &ModHit| {
+                m.mod_index == hit.mod_index && (m.part.is_none() || hit.part.is_none())
+            };
+            if !out.mods[..kept].iter().any(better) {
+                out.mods[kept] = hit;
+                kept += 1;
+            }
+        }
+        out.mods.truncate(kept);
         // Group the settings by mod: mods by their best setting, then each mod's settings.
         out.best_of_mod.clear();
         out.best_of_mod.resize(mods.len(), (0, u32::MAX));
@@ -496,6 +545,15 @@ impl SearchIndex {
                 .then(b.score.cmp(&a.score))
                 .then(target_order(a.target).cmp(&target_order(b.target)))
         });
+    }
+}
+
+/// A match of catalog mod `index`, as the mod the menu lists it under.
+fn mod_hit(entry: &ModEntry, index: usize, score: u32) -> ModHit {
+    ModHit {
+        mod_index: entry.home,
+        part: (entry.home != index).then_some(index),
+        score,
     }
 }
 
@@ -689,14 +747,24 @@ impl SearchResults {
         }
     }
 
-    /// Whether mod `mod_index` has any result (as a mod or through a setting).
+    /// The mod the menu lists `mod_index` under: its group's, or its own.
     #[must_use]
-    pub fn shows_mod(&self, mod_index: usize) -> bool {
-        self.mods.iter().any(|hit| hit.mod_index == mod_index)
-            || self.settings.iter().any(|hit| hit.mod_index == mod_index)
+    pub fn home(&self, mod_index: usize) -> usize {
+        self.homes.get(mod_index).copied().unwrap_or(mod_index)
     }
 
-    /// Whether mod `mod_index` matched as a mod.
+    /// Whether the menu's mod `mod_index` has any result (as a mod, or through a setting of its
+    /// own or of a part).
+    #[must_use]
+    pub fn shows_mod(&self, mod_index: usize) -> bool {
+        self.is_mod_hit(mod_index)
+            || self
+                .settings
+                .iter()
+                .any(|hit| self.home(hit.mod_index) == mod_index)
+    }
+
+    /// Whether the menu's mod `mod_index` matched as a mod.
     #[must_use]
     pub fn is_mod_hit(&self, mod_index: usize) -> bool {
         self.mods.iter().any(|hit| hit.mod_index == mod_index)
@@ -735,28 +803,38 @@ impl SearchResults {
             .map(|(_, hit)| hit.mod_index)
     }
 
+    /// The menu's mods that have a result, each once: the ones that matched as mods, best first,
+    /// then the ones found only through settings.
+    pub fn found_mods(&self) -> impl Iterator<Item = usize> + '_ {
+        let through_settings = self.settings.iter().enumerate().filter_map(|(i, hit)| {
+            let home = self.home(hit.mod_index);
+            let seen = |earlier: &SettingHit| self.home(earlier.mod_index) == home;
+            (!self.is_mod_hit(home) && !self.settings[..i].iter().any(seen)).then_some(home)
+        });
+        let as_mods = self.mods.iter().enumerate().filter_map(|(i, hit)| {
+            let seen = |earlier: &ModHit| earlier.mod_index == hit.mod_index;
+            (!self.mods[..i].iter().any(seen)).then_some(hit.mod_index)
+        });
+        as_mods.chain(through_settings)
+    }
+
     /// How many different mods have a result ("All mods" while searching).
     #[must_use]
     pub fn mod_count(&self) -> usize {
-        let from_settings = self.setting_mods().filter(|&m| !self.is_mod_hit(m)).count();
-        self.mods.len() + from_settings
+        self.found_mods().count()
     }
 
     /// How many different mods with a result `category` lists (second listings included): the
     /// count beside each category in window 1 while searching.
     #[must_use]
     pub fn count_in(&self, category: &MenuCategory) -> usize {
-        let listed = |m: usize| {
-            self.catalog
-                .get(m)
-                .is_some_and(|descriptor| category.lists(descriptor.id))
-        };
-        let from_mods = self.mods.iter().filter(|hit| listed(hit.mod_index)).count();
-        let from_settings = self
-            .setting_mods()
-            .filter(|&m| listed(m) && !self.is_mod_hit(m))
-            .count();
-        from_mods + from_settings
+        self.found_mods()
+            .filter(|&m| {
+                self.catalog
+                    .get(m)
+                    .is_some_and(|descriptor| category.lists(descriptor.id))
+            })
+            .count()
     }
 }
 
@@ -781,7 +859,7 @@ mod tests {
     fn describe(hit: Option<Hit>) -> Option<Want> {
         let all = catalog::all();
         hit.map(|hit| match hit {
-            Hit::Mod(m) => Mod(all[m.mod_index].id),
+            Hit::Mod(m) => Mod(all[m.part.unwrap_or(m.mod_index)].id),
             Hit::Setting(s) => {
                 let d = all[s.mod_index];
                 match s.target {
@@ -796,7 +874,7 @@ mod tests {
         results
             .mods
             .iter()
-            .map(|hit| catalog::all()[hit.mod_index].id)
+            .map(|hit| catalog::all()[hit.part.unwrap_or(hit.mod_index)].id)
             .collect()
     }
 
@@ -826,8 +904,8 @@ mod tests {
             ("now playing", Mod("spotify")),
             ("blockhit", Mod("old_animations")),
             ("sidebar", Mod("scoreboard")),
-            ("shaders", Mod("shaders_classic")),
-            ("shader", Mod("shaders_classic")),
+            ("shaders", Mod("shaders")),
+            ("shader", Mod("shaders")),
             ("bossbar", Mod("boss_bar")),
             ("boss bar", Mod("boss_bar")),
             ("fps", Mod("fps")),
@@ -883,15 +961,8 @@ mod tests {
                 "see-through edges",
                 Setting("item_renderer", "sealed_edges"),
             ),
-            // The four fixes new in 1.2.0, by the words players use for what they fix.
-            ("alex", Mod("slim_arm_fix")),
-            ("slim arms", Mod("slim_arm_fix")),
             ("respawn", Mod("quick_respawn")),
             ("death screen", Mod("quick_respawn")),
-            ("xp", Mod("xp_orb_fix")),
-            ("experience orbs", Mod("xp_orb_fix")),
-            ("phishing", Mod("safe_chat_links")),
-            ("chat links", Mod("safe_chat_links")),
             // Saturation, by the bar it draws on.
             ("hunger", Mod("saturation")),
             ("drumstick", Mod("saturation")),
@@ -928,8 +999,340 @@ mod tests {
         assert!(results.option_hit(grading, option));
     }
 
-    /// Every mod is the best result for its own name, typed as shown or without spaces (so no
-    /// keyword or setting can hijack another mod's name).
+    /// The words players use instead of a mod's name. Each must lead straight to it: the first
+    /// result, or for a word that several mods share, one of the first three.
+    #[test]
+    fn the_words_players_use_find_the_mod() {
+        let words: &[(&str, &[&str])] = &[
+            ("bed_wars", &["bedwars", "bw"]),
+            ("skies", &["skybox"]),
+            ("fps", &["framerate", "fps counter", "frame rate", "frames"]),
+            (
+                "cps",
+                &["clicks per second", "click speed", "clicks", "cps counter"],
+            ),
+            ("ping", &["latency", "lag", "ms", "ping counter"]),
+            ("reach_display", &["reach", "hit range", "hit distance"]),
+            ("coordinates", &["coords", "xyz", "where am i", "position"]),
+            (
+                "armor_status",
+                &["armor hud", "armour", "durability", "gear"],
+            ),
+            (
+                "potion_status",
+                &["potion hud", "effects", "potion timer", "buffs"],
+            ),
+            ("item_info", &["enchants", "item info"]),
+            (
+                "pot_counter",
+                &["pots", "potion counter", "healing potions", "nodebuff"],
+            ),
+            ("keystrokes", &["wasd", "keys", "key overlay"]),
+            ("spotify", &["music", "song", "now playing", "artist"]),
+            (
+                "bedwars_resources",
+                &["iron", "emeralds", "resource counter"],
+            ),
+            (
+                "build_height",
+                &["height limit", "max build height", "build limit"],
+            ),
+            ("crosshair", &["reticle", "custom crosshair", "cross hair"]),
+            ("scoreboard", &["sidebar", "side bar", "score board"]),
+            ("boss_bar", &["bossbar", "dragon bar", "wither"]),
+            ("titles", &["subtitles", "big text", "title size"]),
+            ("action_bar", &["actionbar", "text above hotbar"]),
+            ("held_item_name", &["item name", "item tooltip"]),
+            ("saturation", &["hunger bar", "food", "hunger"]),
+            (
+                "old_animations",
+                &[
+                    "1.7",
+                    "1.7 animations",
+                    "blockhit",
+                    "block hitting",
+                    "legacy animations",
+                    "sword blocking",
+                ],
+            ),
+            (
+                "no_hurt_cam",
+                &["hurt cam", "hurtcam", "screen shake", "damage tilt"],
+            ),
+            ("tps60_pvp", &["60 tps", "60tps", "tick rate", "tickrate"]),
+            ("hitfix", &["hitreg", "hit reg", "hit delay", "ghost hits"]),
+            ("hitboxes", &["hitbox", "f3+b", "f3b", "entity outline"]),
+            (
+                "particles",
+                &[
+                    "crits",
+                    "particle effects",
+                    "crit multiplier",
+                    "damage particles",
+                ],
+            ),
+            ("fire_height", &["low fire", "fire", "burning"]),
+            ("stuck_arrows", &["arrows in body", "arrows"]),
+            (
+                "item_renderer",
+                &["glint", "cit", "shiny pots", "custom items"],
+            ),
+            (
+                "fullbright",
+                &[
+                    "gamma",
+                    "night vision",
+                    "brightness",
+                    "full bright",
+                    "always bright",
+                    "darkness",
+                ],
+            ),
+            (
+                "time_changer",
+                &["time", "night", "always day", "sunset", "lock time"],
+            ),
+            (
+                "weather_changer",
+                &["rain", "no rain", "snow", "clear weather", "thunder"],
+            ),
+            ("sky", &["sun", "moon", "stars"]),
+            ("custom_sky", &["custom sky", "sky box", "better sky"]),
+            (
+                "volumetric_clouds",
+                &["clouds", "3d clouds", "better clouds"],
+            ),
+            (
+                "fog",
+                &[
+                    "no fog",
+                    "clear water",
+                    "haze",
+                    "render distance",
+                    "see through water",
+                ],
+            ),
+            (
+                "block_overlay",
+                &["block outline", "selection box", "block highlight"],
+            ),
+            (
+                "connected_textures",
+                &["ctm", "connected glass", "clear glass"],
+            ),
+            ("tall_grass", &["grass", "no grass", "long grass", "ferns"]),
+            (
+                "shaders_classic",
+                &["god rays", "water reflections", "waving leaves"],
+            ),
+            ("shaders_dreamy", &["aesthetic", "cozy", "vaporwave"]),
+            ("shaders_underwater", &["ocean", "caustics", "aquarium"]),
+            (
+                "shaders_raytraced",
+                &[
+                    "rtx",
+                    "ray tracing",
+                    "raytracing",
+                    "ray traced",
+                    "rt",
+                    "path tracing",
+                    "pbr",
+                    "neon",
+                    "rtx on",
+                ],
+            ),
+            (
+                "anti_aliasing",
+                &[
+                    "aa",
+                    "taa",
+                    "fxaa",
+                    "msaa",
+                    "jaggies",
+                    "smooth edges",
+                    "antialiasing",
+                ],
+            ),
+            (
+                "anisotropic_filtering",
+                &["af", "16x", "aniso", "blurry floor", "sharp textures"],
+            ),
+            ("ambient_occlusion", &["ao", "ssao", "corner shadows"]),
+            (
+                "render_scale",
+                &["render scale", "resolution", "laptop", "upscaling"],
+            ),
+            (
+                "entity_distance",
+                &["entity distance", "hide players", "dropped items", "crowd"],
+            ),
+            ("motion_blur", &["blur", "motionblur", "smear", "trails"]),
+            (
+                "color_grading",
+                &["vibrance", "contrast", "color", "colour", "filter", "vivid"],
+            ),
+            ("vignette", &["dark corners", "dark edges"]),
+            (
+                "super_secret_settings",
+                &["secret settings", "creeper", "post processing"],
+            ),
+            (
+                "menu_blur",
+                &["background blur", "inventory blur", "blurred background"],
+            ),
+            (
+                "chat",
+                &[
+                    "timestamps",
+                    "chat history",
+                    "compact chat",
+                    "copy chat",
+                    "anti spam",
+                    "stack messages",
+                ],
+            ),
+            (
+                "aero_voice",
+                &[
+                    "vc",
+                    "voip",
+                    "mic",
+                    "microphone",
+                    "proximity chat",
+                    "push to talk",
+                    "walkie talkie",
+                ],
+            ),
+            (
+                "chat_macros",
+                &["macro", "hotkeys", "auto text", "command key", "play again"],
+            ),
+            ("auto_gg", &["gg", "good game", "autogg"]),
+            ("tab_list", &["tab", "player list", "playerlist", "tablist"]),
+            ("scrollable_tooltips", &["lore", "scroll", "long lore"]),
+            (
+                "centered_inventory",
+                &["inventory shift", "center inventory", "inventory fix"],
+            ),
+            (
+                "independent_gui",
+                &["gui scale", "hotbar size", "ui scale", "inventory size"],
+            ),
+            (
+                "aero_title",
+                &[
+                    "main menu",
+                    "title screen",
+                    "background",
+                    "panorama",
+                    "accounts",
+                    "loading screen",
+                ],
+            ),
+            (
+                "smart_disconnect",
+                &["confirm disconnect", "leave server", "quit", "misclick"],
+            ),
+            ("quick_respawn", &["death screen", "instant respawn", "die"]),
+            (
+                "toggle_sprint",
+                &["auto sprint", "togglesprint", "togglesneak", "sneak", "run"],
+            ),
+            ("zoom", &["spyglass", "binoculars", "telescope", "magnify"]),
+            (
+                "dynamic_fov",
+                &["fov", "field of view", "speed fov", "static fov"],
+            ),
+            (
+                "view_bobbing",
+                &["view bob", "head bob", "bobbing", "camera sway"],
+            ),
+            (
+                "raw_input",
+                &[
+                    "raw mouse",
+                    "mouse acceleration",
+                    "mouse sensitivity",
+                    "dpi",
+                    "mouse fix",
+                ],
+            ),
+            (
+                "borderless_fullscreen",
+                &[
+                    "fullscreen",
+                    "borderless",
+                    "f11",
+                    "alt tab",
+                    "second monitor",
+                ],
+            ),
+            (
+                "background_fps",
+                &["fps limit", "afk", "battery", "limit fps", "unfocused"],
+            ),
+            ("nametags", &["names", "name tag", "player names", "f5"]),
+            ("skins_3d", &["3d skins", "skin layers", "hat", "3d skin"]),
+            ("cape_physics", &["cape", "wavy capes", "cloak"]),
+            (
+                "waypoints",
+                &[
+                    "waypoint",
+                    "minimap",
+                    "death point",
+                    "save location",
+                    "beacon",
+                ],
+            ),
+            ("markers", &["ping system", "mark", "point out", "callout"]),
+            (
+                "replay",
+                &[
+                    "record",
+                    "clip",
+                    "clips",
+                    "recording",
+                    "video",
+                    "freecam",
+                    "replay mod",
+                    "export",
+                ],
+            ),
+        ];
+        let index = index();
+        let mut missed = Vec::new();
+        let mut asked = 0;
+        for (id, phrases) in words {
+            for phrase in *phrases {
+                asked += 1;
+                let results = index.search(phrase, &[]);
+                let found = mod_ids(&results);
+                if !found.iter().take(3).any(|hit| hit == id) {
+                    missed.push(format!("{phrase:?}: want {id}, got {found:?}"));
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{} of {asked} missed:\n{}",
+            missed.len(),
+            missed.join("\n")
+        );
+        // Every mod the menu lists has some, or the parts it is made of do.
+        for descriptor in catalog::all() {
+            if groups::group(descriptor.id).is_some() || groups::is_built_in(descriptor.id) {
+                continue;
+            }
+            assert!(
+                words.iter().any(|(id, _)| *id == descriptor.id),
+                "{}: no words",
+                descriptor.id
+            );
+        }
+    }
+
+    /// Every mod, and every part of one, is the best result for its own name, typed as shown or
+    /// without spaces (so no keyword or setting can hijack another mod's name).
     #[test]
     fn every_mod_is_found_by_its_name() {
         let index = index();
@@ -937,15 +1340,77 @@ mod tests {
             let squashed: String = descriptor.name.split_whitespace().collect();
             for query in [descriptor.name, squashed.as_str()] {
                 let results = index.search(query, &[]);
+                if groups::is_built_in(descriptor.id) {
+                    assert_eq!(
+                        results.built_in.first().map(|hit| hit.mod_index),
+                        Some(m),
+                        "{query:?} is always on"
+                    );
+                    assert!(!results.shows_mod(m), "{query:?} is not in the menu");
+                    continue;
+                }
+                let Some(Hit::Mod(best)) = results.best() else {
+                    panic!("{query:?} → {:?}", describe(results.best()));
+                };
                 assert_eq!(
-                    results.best().map(Hit::mod_index),
-                    Some(m),
+                    best.part.unwrap_or(best.mod_index),
+                    m,
                     "{query:?} → {:?}",
                     describe(results.best())
                 );
-                assert!(matches!(results.best(), Some(Hit::Mod(_))), "{query:?}");
+                assert_eq!(results.home(m), best.mod_index);
             }
         }
+    }
+
+    /// A part's result names the part and the mod it is in; the mod itself stands for its parts
+    /// when it matches at least as well.
+    #[test]
+    fn parts_are_found_as_the_mod_that_has_them() {
+        let index = index();
+        let shaders = catalog::index_of("shaders").unwrap();
+        let ray_traced = catalog::index_of("shaders_raytraced").unwrap();
+        let results = index.search("rtx", &[]);
+        let best = results.mods[0];
+        assert_eq!((best.mod_index, best.part), (shaders, Some(ray_traced)));
+        let results = index.search("shaders", &[]);
+        let mut listed = results.mods.iter().filter(|hit| hit.mod_index == shaders);
+        assert_eq!(listed.next().map(|hit| hit.part), Some(None));
+        assert!(listed.next().is_none(), "not its packs too");
+        // Two packs have water: both are results, of one mod.
+        let results = index.search("water", &[]);
+        let packs = results.mods.iter().filter(|hit| hit.mod_index == shaders);
+        assert_eq!(packs.count(), 2, "{:?}", mod_ids(&results));
+        assert_eq!(results.found_mods().filter(|&m| m == shaders).count(), 1);
+        // A setting stays its part's, and counts for the mod.
+        let results = index.search("neon", &[]);
+        assert!(results.shows_mod(shaders));
+        let graphics = menu_layout::category("graphics").unwrap();
+        assert!(results.count_in(graphics) >= 1);
+        for m in index.search("color", &[]).found_mods() {
+            assert!(groups::is_listed(catalog::all()[m].id), "{m}");
+        }
+    }
+
+    /// Looking for something that is always on finds no mod for it, but says what it is.
+    #[test]
+    fn what_is_always_on_is_named_and_never_listed() {
+        let index = index();
+        for (query, id) in [
+            ("rpc", "discord_presence"),
+            ("discord", "discord_presence"),
+            ("aim delay", "aim_delay_fix"),
+            ("experience orbs", "xp_orb_fix"),
+            ("slim arms", "slim_arm_fix"),
+            ("phishing", "safe_chat_links"),
+            ("held keys", "modern_keybinds"),
+        ] {
+            let results = index.search(query, &[]);
+            let found = results.built_in.first().map(|hit| hit.mod_index);
+            assert_eq!(found, catalog::index_of(id), "{query}");
+            assert!(!results.mods.iter().any(|hit| Some(hit.mod_index) == found));
+        }
+        assert!(index.search("zoom", &[]).built_in.is_empty());
     }
 
     /// "color" and "colour" both put Color Grading first, then the colour settings.
@@ -983,10 +1448,7 @@ mod tests {
             assert!(potion.contains(&id), "potion → {id}: {potion:?}");
         }
         let shaders = mod_ids(&index.search("shaders", &[]));
-        assert_eq!(
-            &shaders[..3],
-            ["shaders_classic", "shaders_dreamy", "shaders_underwater"]
-        );
+        assert_eq!(shaders[0], "shaders");
         assert!(shaders.contains(&"super_secret_settings"));
     }
 
@@ -1117,10 +1579,10 @@ mod tests {
     fn counts_per_category_and_in_all() {
         let index = index();
         let results = index.search("crosshair", &[]);
-        let hud = menu_layout::category("hud").unwrap();
+        let home = menu_layout::category("interface").unwrap();
         let pvp = menu_layout::category("pvp").unwrap();
         let world = menu_layout::category("world").unwrap();
-        assert_eq!(results.count_in(hud), 1);
+        assert_eq!(results.count_in(home), 1);
         assert_eq!(results.count_in(pvp), 1, "Also here");
         assert_eq!(results.count_in(world), 0);
         assert_eq!(results.mod_count(), 1);

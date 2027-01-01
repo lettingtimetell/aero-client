@@ -9,7 +9,7 @@
 //!
 //! Outside the glass panes the frame must be:
 //! * with Color Grading's settings open: the graded colour itself (`CdlParams::apply`);
-//! * with another mod's settings open: that graded colour dimmed by the menu's 0.35.
+//! * with another mod's settings open: that graded colour dimmed by the menu's 0.14.
 //!
 //! So the glass samples the frame *after* the grade, and the undim shows the grade as it is.
 //! Everything runs under a wgpu validation error scope.
@@ -23,6 +23,7 @@ use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
 use mc_ui::font::{FontData, FontRenderer, FontTexture};
 use mc_ui::modhud::ModHud;
 use mc_ui::screens::modmenu::glass::{GlassFrame, ModMenuPhase};
+use mc_ui::screens::modmenu::lens::{GlassElement, GlassKind};
 use mc_ui::screens::modmenu::text::MenuText;
 use mc_ui::screens::modmenu::{MenuEnv, MenuInput, ModMenuScreen};
 use mc_ui::widget::{DrawList, UiPhase};
@@ -34,8 +35,8 @@ const WORLD: u32 = 0xFFDC_B43C;
 const WORLD_RGB: [f32; 3] = [220.0, 180.0, 60.0];
 /// A pixel outside every glass pane: at 1280x720 the windows start about 125 px down.
 const PROBE: (u32, u32) = (12, 12);
-/// glass.js `uDim`, the menu's dim.
-const MENU_DIM: f32 = 0.35;
+/// The menu's dim.
+const MENU_DIM: f32 = 0.14;
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless(
@@ -203,10 +204,11 @@ fn glass_with_open(mod_id: &str) -> GlassFrame {
     for ms in (1032..=1400).step_by(16) {
         frame = menu.build(ms);
     }
+    let panes = |e: &&GlassElement| e.kind == GlassKind::Panel;
     assert_eq!(
-        frame.rects.len(),
-        4,
-        "three windows and the taskbar's Edit HUD pane"
+        frame.elements.iter().filter(panes).count(),
+        5,
+        "the search field, the wheel, the dock and two windows"
     );
     frame
 }

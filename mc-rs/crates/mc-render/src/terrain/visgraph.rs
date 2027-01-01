@@ -141,15 +141,34 @@ impl CameraReach {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SectionOcclusion {
     opaque: [u64; 64],
+    /// Whether some opaque cell is not drawn as a whole cube (see [`Self::with_gaps`]).
+    gaps: bool,
 }
 
 impl Default for SectionOcclusion {
     fn default() -> Self {
-        Self { opaque: [0; 64] }
+        Self {
+            opaque: [0; 64],
+            gaps: false,
+        }
     }
 }
 
 impl SectionOcclusion {
+    /// The same cells, with a note whether the section draws one of them with gaps: a resource
+    /// pack's model that leaves a part of the cell open, or a texture with holes. What stands
+    /// behind such a cell can show ([`super::cover`]).
+    #[must_use]
+    pub fn with_gaps(self, gaps: bool) -> Self {
+        Self { gaps, ..self }
+    }
+
+    /// Whether some opaque cell of the section is not drawn as a whole cube.
+    #[must_use]
+    pub fn has_gaps(&self) -> bool {
+        self.gaps
+    }
+
     /// Whether the section-local cell is opaque according to the mesh-time `VisGraph` scan.
     #[must_use]
     pub fn is_opaque(&self, x: i32, y: i32, z: i32) -> bool {
@@ -277,7 +296,10 @@ impl VisGraph {
                 opaque[i / 64] |= 1u64 << (i % 64);
             }
         }
-        SectionOcclusion { opaque }
+        SectionOcclusion {
+            opaque,
+            gaps: false,
+        }
     }
 
     /// Flood-fill from every boundary cell and produce the face-connectivity matrix.

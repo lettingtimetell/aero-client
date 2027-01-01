@@ -1,4 +1,5 @@
-//! Custom Sky (id `custom_sky`): the resource pack's custom sky layers.
+//! Resource Pack Sky (id `custom_sky`), a part of the Sky group: the resource pack's custom sky
+//! layers.
 //!
 //! Keep the
 //! `id` stable (it is the settings-file key); the `category` line must name the mod's home in
@@ -24,7 +25,7 @@ static OPTIONS: [OptionDescriptor; 1] = [OptionDescriptor {
 /// The catalog entry.
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "custom_sky",
-    name: "Custom Sky",
+    name: "Resource Pack Sky",
     category: Category::World,
     description: "Your resource pack's custom sky: its stars, sunsets and skyboxes. \
                   Turning it on loads the sky once.",

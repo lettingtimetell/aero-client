@@ -43,6 +43,15 @@ pub enum ClientError {
     #[error("mc-client: invalid server favicon: {0}")]
     Favicon(String),
 
+    /// The server's resource pack was not loaded: it would take more memory than the pack stacks
+    /// of one run may keep together.
+    #[error("mc-client: the server's resource pack needs too much memory")]
+    ServerPackMemory,
+
+    /// A resource-pack reload beside the game that nobody waits for any more.
+    #[error("mc-client: the resource-pack reload was stopped")]
+    ReloadStopped,
+
     /// A chat component could not be parsed by `mc-ui`.
     #[error("mc-client: chat component error: {0}")]
     Chat(#[from] mc_ui::UiError),

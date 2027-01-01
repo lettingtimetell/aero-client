@@ -64,6 +64,9 @@ struct Drawn {
     feet: DVec3,
     /// The interpolation alone: the feet the frame drew before step-ups were spread.
     interpolated: DVec3,
+    /// The same from `lastTickPos`, which an S08 leaves: what the camera glides on until the next
+    /// sub-tick.
+    glide: DVec3,
     /// The physics' feet after the frame's ticks.
     physics: DVec3,
     /// The physics' eye height.
@@ -87,11 +90,17 @@ fn draw(rig: &mut Rig, index: u64, frame: Frame) -> Drawn {
         &predictor.state,
         client.tps_partial(frame.world),
     );
+    let glide = super::super::super::interpolated_feet(
+        client.camera_prev_pos,
+        &predictor.state,
+        client.tps_partial(frame.world),
+    );
     Drawn {
         index,
         eye: camera.pos,
         feet,
         interpolated,
+        glide,
         physics: predictor.state.pos,
         eye_height: predictor.state.eye_pos().y - predictor.state.pos.y,
     }
@@ -217,7 +226,7 @@ fn a_correction_in_the_middle_of_a_step_leaves_nothing_over() {
             }
             Some(at) if index > at => {
                 assert_eq!(d.feet, d.interpolated, "frame {index}");
-                assert_eq!(d.eye.y, d.interpolated.y + d.eye_height, "frame {index}");
+                assert_eq!(d.eye.y, d.glide.y + d.eye_height, "frame {index}");
             }
             _ => {}
         }

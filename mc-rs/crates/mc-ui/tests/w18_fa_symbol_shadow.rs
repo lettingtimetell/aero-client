@@ -565,9 +565,10 @@ impl Menu {
     /// Search the mod's name, click the result, Esc, then its home category in window 1.
     fn open_mod(&mut self, mod_id: &str, ms: u64) {
         let m = self.settings.index_of(mod_id).expect("mod");
+        let listed = mc_mods::groups::home_id(mod_id);
         let home = mc_mods::menu_layout::CATEGORIES
             .iter()
-            .position(|c| c.sections.iter().any(|s| s.mods.contains(&mod_id)))
+            .position(|c| c.sections.iter().any(|s| s.mods.contains(&listed)))
             .and_then(|c| u8::try_from(c).ok())
             .expect("placed in a category");
         let name = self.settings.catalog()[m].name;
@@ -589,7 +590,8 @@ impl Menu {
             .expect("window 1");
         self.click(nav.center(), ms);
         self.build(ms);
-        assert_eq!(self.screen.selected(), Some(m), "{mod_id} open");
+        let selected = self.settings.index_of(listed);
+        assert_eq!(self.screen.selected(), selected, "{mod_id} open");
     }
 
     fn settle(&mut self, from: u64, to: u64) -> (DrawList, GlassFrame) {

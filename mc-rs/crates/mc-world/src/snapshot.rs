@@ -119,6 +119,7 @@ impl World {
             overworld_biome_provider: self.overworld_biome_provider.clone(),
             tile_entities: self.tile_entities.clone(),
             light_update_block_list: Vec::new(),
+            light_grid: crate::light_grid::LightGridSlot::default(),
             light_tick_queue: self.light_tick_queue.clone(),
             previous_active_light_chunks: self.previous_active_light_chunks.clone(),
             active_light_chunks: self.active_light_chunks.clone(),

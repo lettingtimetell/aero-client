@@ -37,10 +37,14 @@ use std::collections::HashMap;
 
 use mc_assets::{AtlasAnimationUpload, ResourceLocation, ResourceManager, TextureMetadata};
 use mc_render::pipeline::PanoramaBlur;
+use mc_render::shared_parts::PipelineKey;
 use mc_render::{DepthAttachment, Gpu, RenderPhase};
 
 use crate::font::{FontData, FontTexture};
-use crate::widget::draw::{DrawBatch, DrawList, UiBlend, UiCull, UiDepth, UiTexture, UiVertex};
+use crate::widget::draw::{
+    bring_up_to_date, depths_differ, fill_depth_bytes, fill_vertex_bytes, vertices_differ,
+    DrawBatch, DrawList, UiBlend, UiCull, UiDepth, UiTexture, UiVertex,
+};
 use crate::widget::fractional::{FractionalParts, FractionalUi, TextureFacts};
 use crate::widget::scaled::{has_fractional_scales, ScaledResolution};
 use crate::UiError;
@@ -248,6 +252,24 @@ fn ui_ring_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MC_W18_OB_UI_RING").is_none_or(|value| value != "0"))
 }
 
+/// Whether vertices the interface's buffers hold already are left out of its uploads. Read once;
+/// `MC_UI_KEEP_UNCHANGED=0` uploads the whole list every frame. The buffers hold the same either
+/// way.
+fn keep_unchanged_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_UI_KEEP_UNCHANGED").is_none_or(|value| value != "0"))
+}
+
+/// What the interface's vertex and depth buffers are for; a test reads them back too.
+const VERTEX_BUFFER_USAGES: wgpu::BufferUsages = {
+    let usages = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::COPY_DST);
+    if cfg!(test) {
+        usages.union(wgpu::BufferUsages::COPY_SRC)
+    } else {
+        usages
+    }
+};
+
 pub(super) fn blend_state_for(kind: UiBlend) -> wgpu::BlendState {
     match kind {
         UiBlend::Alpha => wgpu::BlendState::ALPHA_BLENDING,
@@ -316,7 +338,6 @@ pub(super) fn write_mask_for(kind: UiBlend) -> wgpu::ColorWrites {
 #[allow(clippy::too_many_arguments)]
 fn make_pipeline(
     gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
     uniform_layout: &wgpu::BindGroupLayout,
     texture_layout: &wgpu::BindGroupLayout,
     label: &'static str,
@@ -327,7 +348,6 @@ fn make_pipeline(
 ) -> wgpu::RenderPipeline {
     make_pipeline_with_alpha_test(
         gpu,
-        shader,
         uniform_layout,
         texture_layout,
         label,
@@ -344,7 +364,6 @@ fn make_pipeline(
 #[allow(clippy::too_many_arguments)]
 fn make_pipeline_with_alpha_test(
     gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
     uniform_layout: &wgpu::BindGroupLayout,
     texture_layout: &wgpu::BindGroupLayout,
     label: &'static str,
@@ -356,7 +375,6 @@ fn make_pipeline_with_alpha_test(
 ) -> wgpu::RenderPipeline {
     make_pipeline_with_entry(
         gpu,
-        shader,
         uniform_layout,
         texture_layout,
         label,
@@ -373,7 +391,6 @@ fn make_pipeline_with_alpha_test(
 #[allow(clippy::too_many_arguments)]
 fn make_pipeline_with_entry(
     gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
     uniform_layout: &wgpu::BindGroupLayout,
     texture_layout: &wgpu::BindGroupLayout,
     label: &'static str,
@@ -383,90 +400,101 @@ fn make_pipeline_with_entry(
     attach_depth: bool,
     fragment_entry: &'static str,
 ) -> wgpu::RenderPipeline {
-    let pipeline_layout = gpu
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &[Some(uniform_layout), Some(texture_layout)],
-            immediate_size: 0,
-        });
-    gpu.device
-        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: UiVertex::SIZE as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x2,
+    let maker = gpu.pipeline_maker();
+    let key = PipelineKey {
+        label,
+        variant: 0,
+        format: maker.format,
+        samples: maker.samples,
+        depth: attach_depth,
+    };
+    maker.pipeline(key, || {
+        let shader = &maker.shader("mc-ui shader", SHADER);
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(uniform_layout), Some(texture_layout)],
+                immediate_size: 0,
+            });
+        gpu.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: UiVertex::SIZE as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x2,
+                                    offset: 0,
+                                    shader_location: 0,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x2,
+                                    offset: 8,
+                                    shader_location: 1,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 16,
+                                    shader_location: 2,
+                                },
+                            ],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: core::mem::size_of::<f32>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32,
                                 offset: 0,
-                                shader_location: 0,
-                            },
-                            wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x2,
-                                offset: 8,
-                                shader_location: 1,
-                            },
-                            wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x4,
-                                offset: 16,
-                                shader_location: 2,
-                            },
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: core::mem::size_of::<f32>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32,
-                            offset: 0,
-                            shader_location: 3,
-                        }],
-                    }),
-                ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(fragment_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: gpu.config.format,
-                    blend: Some(blend_state_for(kind)),
-                    write_mask: write_mask_for(kind),
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: match cull {
-                    UiCull::Back => Some(wgpu::Face::Back),
-                    UiCull::None => None,
+                                shader_location: 3,
+                            }],
+                        }),
+                    ],
                 },
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: attach_depth.then_some(wgpu::DepthStencilState {
-                format: mc_render::DEPTH_FORMAT,
-                depth_write_enabled: Some(matches!(depth, UiDepth::Item)),
-                depth_compare: Some(match depth {
-                    UiDepth::Overlay => wgpu::CompareFunction::Always,
-                    UiDepth::Item => wgpu::CompareFunction::LessEqual,
-                    UiDepth::Equal => wgpu::CompareFunction::Equal,
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some(fragment_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: gpu.config.format,
+                        blend: Some(blend_state_for(kind)),
+                        write_mask: write_mask_for(kind),
+                    })],
                 }),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: gpu.sample_count(),
-                ..wgpu::MultisampleState::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        })
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: match cull {
+                        UiCull::Back => Some(wgpu::Face::Back),
+                        UiCull::None => None,
+                    },
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: attach_depth.then_some(wgpu::DepthStencilState {
+                    format: mc_render::DEPTH_FORMAT,
+                    depth_write_enabled: Some(matches!(depth, UiDepth::Item)),
+                    depth_compare: Some(match depth {
+                        UiDepth::Overlay => wgpu::CompareFunction::Always,
+                        UiDepth::Item => wgpu::CompareFunction::LessEqual,
+                        UiDepth::Equal => wgpu::CompareFunction::Equal,
+                    }),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: gpu.sample_count(),
+                    ..wgpu::MultisampleState::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+    })
 }
 
 struct UiTextureEntry {
@@ -476,7 +504,7 @@ struct UiTextureEntry {
     height: u32,
     /// Raw decoded pixels retained for a live anaglyph toggle.  Keeping source bytes avoids
     /// applying Java's integer transform twice when a texture is rebuilt.
-    source_rgba: RefCell<Vec<u8>>,
+    source_rgba: mc_assets::RawAtlasLevels,
     /// Sampler flags parsed from the source sidecar, if any.
     options: TextureMetadata,
 }
@@ -563,6 +591,8 @@ pub struct UiRenderer {
     /// `TextureManager` keeps the missing-texture object bound under a failed location, so it is
     /// not looked up again every frame (GPURES-11 / HITCH-6).
     missing_textures: std::collections::HashSet<UiTexture>,
+    /// The banner items' designs among [`Self::textures`].
+    banner_designs: mc_render::entity::tilepass::BannerItemDesigns,
     /// Java's `GameSettings.anaglyph`, applied at every UI texture upload boundary.
     anaglyph: bool,
     vertex_buffer: wgpu::Buffer,
@@ -586,6 +616,10 @@ pub struct UiRenderer {
     /// R1-18: retained CPU staging for [`Self::upload_vertices`]; reused every frame.
     vertex_scratch: Vec<u8>,
     depth_scratch: Vec<u8>,
+    /// What [`Self::vertex_buffer`] and [`Self::depth_buffer`] hold from their start once the
+    /// uploads staged so far have run: most frames draw the interface of the frame before.
+    held_vertices: Vec<UiVertex>,
+    held_depths: Vec<f32>,
     diagnostics_enabled: bool,
     diagnostic_stats: UiFrameStats,
 }
@@ -628,16 +662,16 @@ impl UiRenderer {
         }
     }
 
-    fn record_vertex_upload(&mut self, count: usize) {
+    fn record_vertex_upload(&mut self, vertices: usize, depths: usize) {
         if self.diagnostics_enabled {
             self.diagnostic_stats.vertex_upload_bytes = self
                 .diagnostic_stats
                 .vertex_upload_bytes
-                .saturating_add((count * UiVertex::SIZE) as u64);
+                .saturating_add((vertices * UiVertex::SIZE) as u64);
             self.diagnostic_stats.depth_upload_bytes = self
                 .diagnostic_stats
                 .depth_upload_bytes
-                .saturating_add((count * core::mem::size_of::<f32>()) as u64);
+                .saturating_add((depths * core::mem::size_of::<f32>()) as u64);
         }
     }
 
@@ -673,11 +707,6 @@ impl UiRenderer {
         anaglyph: bool,
     ) -> Self {
         let device = &gpu.device;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mc-ui shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mc-ui projection layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -742,7 +771,6 @@ impl UiRenderer {
 
         let pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui",
@@ -753,7 +781,6 @@ impl UiRenderer {
         );
         let overlay_no_cull_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui two-sided overlay",
@@ -765,7 +792,6 @@ impl UiRenderer {
         // java: GuiIngame.java:181 — `tryBlendFuncSeparate(775, 769, 1, 0)`.
         let invert_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui crosshair invert",
@@ -780,7 +806,6 @@ impl UiRenderer {
         // first masked pass uses an opaque-white source and this subtractive blend equation.
         let xor_complement_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui text selection or-reverse complement",
@@ -793,7 +818,6 @@ impl UiRenderer {
         // blue source emitted by `DrawList::rect_xor_blue`.
         let xor_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui text selection or-reverse force-blue",
@@ -806,7 +830,6 @@ impl UiRenderer {
         // it as a dedicated pipeline preserves the batch's blend contract all the way to WGPU.
         let glint_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui item glint",
@@ -819,7 +842,6 @@ impl UiRenderer {
         // bottle to match, so it is drawn with the foil blend and no depth test.
         let glint_overlay_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui square glint",
@@ -831,7 +853,6 @@ impl UiRenderer {
 
         let item_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui item depth",
@@ -842,7 +863,6 @@ impl UiRenderer {
         );
         let player_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui player preview depth",
@@ -853,7 +873,6 @@ impl UiRenderer {
         );
         let player_glint_pipeline = make_pipeline(
             gpu,
-            &shader,
             &uniform_layout,
             &texture_layout,
             "mc-ui player preview glint",
@@ -916,7 +935,6 @@ impl UiRenderer {
             };
             make_pipeline_with_entry(
                 gpu,
-                &shader,
                 &uniform_layout,
                 &texture_layout,
                 label,
@@ -958,13 +976,13 @@ impl UiRenderer {
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mc-ui vertices"),
             size: (vertex_capacity * UiVertex::SIZE) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: VERTEX_BUFFER_USAGES,
             mapped_at_creation: false,
         });
         let depth_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mc-ui depths"),
             size: (vertex_capacity * core::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: VERTEX_BUFFER_USAGES,
             mapped_at_creation: false,
         });
 
@@ -988,6 +1006,7 @@ impl UiRenderer {
             sampler,
             textures: HashMap::new(),
             missing_textures: std::collections::HashSet::new(),
+            banner_designs: mc_render::entity::tilepass::BannerItemDesigns::default(),
             anaglyph,
             vertex_buffer,
             depth_buffer,
@@ -1002,6 +1021,8 @@ impl UiRenderer {
             fractional: None,
             vertex_scratch: Vec::new(),
             depth_scratch: Vec::new(),
+            held_vertices: Vec::new(),
+            held_depths: Vec::new(),
             diagnostics_enabled: false,
             diagnostic_stats: UiFrameStats::default(),
         };
@@ -1082,7 +1103,41 @@ impl UiRenderer {
             },
         );
         self.record_texture_upload(upload_rgba.len());
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.insert_texture(gpu, key, texture, source_rgba, (width, height), options);
+    }
+
+    /// Take over a texture that is filled already, in the place of [`Self::upload`]: `texture` is
+    /// a plain RGBA8 one whose base level holds `rgba`, converted for the current anaglyph setting.
+    pub fn adopt_texture(
+        &mut self,
+        gpu: &Gpu,
+        key: UiTexture,
+        texture: wgpu::Texture,
+        rgba: Vec<u8>,
+    ) {
+        let size = (texture.width(), texture.height());
+        self.insert_texture(gpu, key, texture, rgba, size, &TextureMetadata::default());
+    }
+
+    /// The keys of the textures that came from the packs and are resident now.
+    pub fn resident_textures(&self) -> impl Iterator<Item = &UiTexture> + '_ {
+        self.textures.keys()
+    }
+
+    fn insert_texture(
+        &mut self,
+        gpu: &Gpu,
+        key: UiTexture,
+        texture: wgpu::Texture,
+        source_rgba: Vec<u8>,
+        (width, height): (u32, u32),
+        options: &TextureMetadata,
+    ) {
+        // An adopted texture may have smaller levels, which are not for this renderer.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(1),
+            ..wgpu::TextureViewDescriptor::default()
+        });
         let option_sampler = if *options == TextureMetadata::default() {
             None
         } else {
@@ -1149,7 +1204,7 @@ impl UiRenderer {
                 bind_group,
                 width,
                 height,
-                source_rgba: RefCell::new(source_rgba),
+                source_rgba: mc_assets::RawAtlasLevels::new(vec![source_rgba], width),
                 options: options.clone(),
             },
         );
@@ -1177,7 +1232,7 @@ impl UiRenderer {
             .map(|(key, entry)| {
                 (
                     key.clone(),
-                    entry.source_rgba.borrow().clone(),
+                    entry.source_rgba.borrow()[0].clone(),
                     entry.width,
                     entry.height,
                     entry.options.clone(),
@@ -1224,7 +1279,7 @@ impl UiRenderer {
                 let unchanged = self
                     .textures
                     .get(&key)
-                    .is_some_and(|entry| entry.source_rgba.borrow().as_slice() == rgba);
+                    .is_some_and(|entry| entry.source_rgba.borrow()[0] == rgba);
                 if unchanged {
                     return true;
                 }
@@ -1234,7 +1289,7 @@ impl UiRenderer {
                     .textures
                     .get_mut(&key)
                     .expect("map texture entry was just observed");
-                entry.source_rgba.borrow_mut().copy_from_slice(rgba);
+                entry.source_rgba.borrow_mut()[0].copy_from_slice(rgba);
                 let texture = &entry.texture;
                 gpu.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -1386,13 +1441,7 @@ impl UiRenderer {
         }
         // Keep the source cache raw and current so a live setting toggle replays the latest atlas
         // frame rather than reverting this UI copy to its initial sheet frame.
-        for row in 0..upload.height {
-            let src_start = (row * upload.width * 4) as usize;
-            let dst_start = (((upload.y + row) * entry.width + upload.x) * 4) as usize;
-            let count = (upload.width * 4) as usize;
-            entry.source_rgba.borrow_mut()[dst_start..dst_start + count]
-                .copy_from_slice(&upload.rgba[src_start..src_start + count]);
-        }
+        entry.source_rgba.note(upload);
         sink(&entry.texture, anaglyph);
         // The anaglyph transform keeps the length, so this is the uploaded byte count.
         self.record_texture_upload(upload.rgba.len());
@@ -1412,6 +1461,7 @@ impl UiRenderer {
     pub fn clear_textures(&mut self, gpu: &Gpu) {
         self.textures.clear();
         self.missing_textures.clear();
+        self.banner_designs.clear();
         self.upload(gpu, UiTexture::Solid, &[255, 255, 255, 255], 1, 1);
     }
 
@@ -1469,6 +1519,10 @@ impl UiRenderer {
         }
         let loaded = self.load_texture_from_packs(gpu, assets, key, &location);
         if loaded.is_err() {
+            // Far more than all the textures of a pack; what is forgotten is looked up again.
+            if self.missing_textures.len() >= 4_096 {
+                self.missing_textures.clear();
+            }
             self.missing_textures.insert(key.clone());
         }
         loaded
@@ -1520,12 +1574,23 @@ impl UiRenderer {
             return;
         };
         let key = UiTexture::gui(&path);
-        if self.has_texture(&key) {
+        let banner = matches!(
+            item,
+            mc_render::entity::tilepass::BuiltinTileItem::Banner { .. }
+        );
+        // A banner's design is marked as drawn even when it is resident.
+        if (!banner || self.banner_designs.touch(&path)) && self.has_texture(&key) {
             return;
         }
 
         match item {
             mc_render::entity::tilepass::BuiltinTileItem::Banner { state } => {
+                let Some(gone) = self.banner_designs.make_room() else {
+                    return;
+                };
+                for old in gone {
+                    self.textures.remove(&UiTexture::gui(&old));
+                }
                 let Some((returned_key, rgba, width, height)) =
                     mc_render::entity::tilepass::banner_texture_pixels(assets, state)
                 else {
@@ -1535,6 +1600,7 @@ impl UiRenderer {
                 // also a negative control for accidentally binding the fixed banner base sheet.
                 debug_assert_eq!(returned_key, path);
                 self.upload(gpu, key, &rgba, width, height);
+                self.banner_designs.insert(returned_key, rgba.len());
             }
             mc_render::entity::tilepass::BuiltinTileItem::PlayerSkull { owner, .. }
                 if path == owner.cache_key =>
@@ -1713,39 +1779,57 @@ impl UiRenderer {
         if count == 0 {
             return;
         }
-        self.record_vertex_upload(count);
         if count > self.vertex_capacity {
             self.vertex_capacity = count.next_power_of_two();
             self.vertex_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mc-ui vertices"),
                 size: (self.vertex_capacity * UiVertex::SIZE) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: VERTEX_BUFFER_USAGES,
                 mapped_at_creation: false,
             });
             self.depth_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mc-ui depths"),
                 size: (self.vertex_capacity * core::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: VERTEX_BUFFER_USAGES,
                 mapped_at_creation: false,
             });
+            self.held_vertices.clear();
+            self.held_depths.clear();
         }
         // The same bytes, serialised straight into the upload ring's staging
         // memory instead of into `vertex_scratch`/`depth_scratch` and copied from there.
         if ui_ring_enabled() && !mc_render::w18_ob_ab::off(mc_render::w18_ob_ab::UI_RING) {
-            gpu.write_buffer_staged_with(
-                &self.vertex_buffer,
-                0,
-                (count * UiVertex::SIZE) as u64,
-                |out| list.fill_vertex_bytes(out),
-            );
-            gpu.write_buffer_staged_with(
-                &self.depth_buffer,
-                0,
-                (count * core::mem::size_of::<f32>()) as u64,
-                |out| list.fill_depth_bytes(out),
-            );
+            if !keep_unchanged_enabled() {
+                self.held_vertices.clear();
+                self.held_depths.clear();
+            }
+            // Only what the buffers don't hold yet is sent. Staged uploads all run, in their
+            // order, whatever becomes of the frame they were staged in.
+            let vertices =
+                bring_up_to_date(&mut self.held_vertices, list.vertices(), vertices_differ);
+            let depths = bring_up_to_date(&mut self.held_depths, list.depths(), depths_differ);
+            self.record_vertex_upload(vertices.len(), depths.len());
+            if !vertices.is_empty() {
+                gpu.write_buffer_staged_with(
+                    &self.vertex_buffer,
+                    (vertices.start * UiVertex::SIZE) as u64,
+                    (vertices.len() * UiVertex::SIZE) as u64,
+                    |out| fill_vertex_bytes(&list.vertices()[vertices], out),
+                );
+            }
+            if !depths.is_empty() {
+                gpu.write_buffer_staged_with(
+                    &self.depth_buffer,
+                    (depths.start * core::mem::size_of::<f32>()) as u64,
+                    (depths.len() * core::mem::size_of::<f32>()) as u64,
+                    |out| fill_depth_bytes(&list.depths()[depths], out),
+                );
+            }
             return;
         }
+        self.held_vertices.clear();
+        self.held_depths.clear();
+        self.record_vertex_upload(count, count);
         list.write_vertex_bytes(&mut self.vertex_scratch);
         list.write_depth_bytes(&mut self.depth_scratch);
         // Per-frame upload ring: the frame encoder is these buffers' only reader.
@@ -2448,6 +2532,26 @@ mod fractional_scale_tests {
         }
     }
 
+    /// The loading screen, the GUI, the title screen and the mod menu each have a renderer: the
+    /// pipelines are made for the first of a kind, and handed to the others.
+    #[test]
+    fn renderers_of_one_kind_share_their_pipelines() {
+        use crate::screens::modmenu::glass::{make_pipelines, ModMenuPhase};
+        let Some(gpu) = headless() else { return };
+        let _gui = UiPhase::new(&gpu, 64, 64, 1, false);
+        assert_eq!(gpu.shared_pipelines(), 16);
+        let _reloaded = UiPhase::new(&gpu, 64, 64, 1, false);
+        assert_eq!(gpu.shared_pipelines(), 16);
+        // The content of a glass phase has no depth. The glass has pipelines of its own.
+        let _loading = ModMenuPhase::new(&gpu);
+        assert_eq!(gpu.shared_pipelines(), 32);
+        make_pipelines(&gpu.pipeline_maker());
+        assert_eq!(gpu.shared_pipelines(), 39);
+        let _menu = ModMenuPhase::new(&gpu);
+        make_pipelines(&gpu.pipeline_maker());
+        assert_eq!(gpu.shared_pipelines(), 39);
+    }
+
     /// A whole scale never touches the fractional path: nothing of it exists until a fractional
     /// scale is drawn, and afterwards a whole one uploads and draws what it always did.
     #[test]
@@ -2459,6 +2563,9 @@ mod fractional_scale_tests {
         list.rect(1, 1, 5, 5, 0xFFFF_FFFF);
         list.rect(7, 1, 9, 5, 0xFFFF_FFFF);
         let mut uploaded = |lines: u32, mixed: bool| {
+            // As for a list the buffers hold nothing of.
+            phase.renderer.held_vertices.clear();
+            phase.renderer.held_depths.clear();
             let resolution = ScaledResolution::on_monitor(lines * 16 / 9, lines, 1, false, lines);
             phase.renderer.set_resolution(&gpu, &resolution);
             phase.set_mixed_scales(mixed);
@@ -2482,6 +2589,108 @@ mod fractional_scale_tests {
         assert_eq!(uploaded(1080, false), (true, plain, depths));
         assert_eq!(uploaded(1080, true), (true, 104, 0));
         assert_eq!(uploaded(1080, false), (true, plain, depths));
+    }
+
+    /// After every upload the buffers hold the list, however much of it was sent: the same list
+    /// again, one number of it changed, longer, shorter, longer than the buffers were, and with
+    /// frames in between that no command of theirs reached the graphics card.
+    #[test]
+    fn the_buffers_hold_the_newest_list_after_every_upload() {
+        let Some(gpu) = headless() else { return };
+        let mut renderer = UiRenderer::new(&gpu);
+        renderer.set_diagnostics_enabled(true);
+        let read = |buffer: &wgpu::Buffer, size: usize| -> Vec<u8> {
+            let size = size as u64;
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("interface readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size);
+            let _ = gpu.submit_frame(encoder.finish());
+            readback.map_async(wgpu::MapMode::Read, .., |result| result.expect("map"));
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            let view = readback.get_mapped_range(..).expect("view");
+            view.to_vec()
+        };
+        // Rows of four rectangles: `changed` moves one of them, `depth` all of them.
+        let list = |rows: i32, changed: Option<i32>, depth: f32| {
+            let mut list = DrawList::new();
+            list.with_render_state(UiDepth::Item, UiCull::Back, |list| {
+                list.with_item_depth(depth, |list| {
+                    for at in 0..rows * 4 {
+                        let x = at % 4 * 8 + i32::from(changed == Some(at));
+                        list.rect(x, at / 4 * 8, x + 4, at / 4 * 8 + 4, 0xFFFF_FFFF);
+                    }
+                });
+            });
+            list
+        };
+        let mut sent = Vec::new();
+        for (step, now) in [
+            list(40, None, 0.5),
+            list(40, None, 0.5),
+            list(40, Some(80), 0.5),
+            list(40, None, 0.5),
+            list(12, None, 0.5),
+            list(40, None, 0.5),
+            list(41, Some(3), 0.5),
+            list(41, None, 0.25),
+            DrawList::new(),
+            list(41, None, 0.25),
+            // More than the buffers were made for.
+            list(400, None, 0.25),
+            list(400, Some(1599), 0.25),
+            list(3, None, 0.25),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            renderer.diagnostic_stats = UiFrameStats::default();
+            renderer.upload_vertices(&gpu, &now);
+            let stats = renderer.diagnostic_stats();
+            sent.push((
+                stats.vertex_upload_bytes as usize / UiVertex::SIZE,
+                stats.depth_upload_bytes as usize / 4,
+            ));
+            // A frame that is given up leaves its uploads staged for the next.
+            if step % 3 == 1 || now.is_empty() {
+                continue;
+            }
+            let (vertices, depths) = (now.vertex_bytes(), now.depth_bytes());
+            assert!(
+                read(&renderer.vertex_buffer, vertices.len()) == vertices,
+                "vertices at step {step}"
+            );
+            assert!(
+                read(&renderer.depth_buffer, depths.len()) == depths,
+                "depths at step {step}"
+            );
+        }
+        assert_eq!(
+            sent,
+            [
+                (960, 960),
+                (0, 0),
+                (64, 0),
+                (64, 0),
+                (0, 0),
+                (0, 0),
+                (984, 24),
+                (64, 984),
+                (0, 0),
+                (0, 0),
+                (9600, 9600),
+                (64, 0),
+                (0, 0),
+            ]
+        );
     }
 
     /// A window that was too small for its monitor is on that monitor all the same: once it grows
@@ -2770,7 +2979,8 @@ mod atlas_animation_sink_tests {
             height,
             rgba: (0..width * height * 4)
                 .map(|i| seed.wrapping_add(i as u8))
-                .collect(),
+                .collect::<Vec<u8>>()
+                .into(),
         };
         // Accepted, a level this single-level copy lacks, out of bounds, accepted.
         let stream = [
@@ -2810,7 +3020,7 @@ mod atlas_animation_sink_tests {
                 );
                 for renderer in [&direct, &captured] {
                     assert_eq!(
-                        *renderer.textures[&key].source_rgba.borrow(),
+                        renderer.textures[&key].source_rgba.borrow()[0],
                         expected,
                         "record {index}"
                     );

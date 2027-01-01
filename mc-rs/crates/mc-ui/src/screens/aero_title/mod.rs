@@ -377,6 +377,7 @@ impl AeroTitleScreen {
             // and one for the Discord button, so none of
             // them reallocates per frame. One more for the version slider.
             rects: Vec::with_capacity(AeroButton::COUNT + 4),
+            ..GlassFrame::default()
         };
         let mut painter = Painter::new(list);
         let mut crisp = crisp.map(Painter::new);

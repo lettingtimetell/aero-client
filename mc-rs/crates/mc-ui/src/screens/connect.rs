@@ -612,7 +612,11 @@ impl DisconnectedScreen {
     fn relayout(&mut self, ctx: &ScreenCtx, font: &FontRenderer) {
         self.lines = font.wrap_to_lines(&self.formatted_message, ctx.width - 50);
         self.text_height = self.lines.len() as i32 * font.font_height();
-        let mut y = ctx.height / 2 + self.text_height / 2 + font.font_height();
+        let below_text = ctx.height / 2 + self.text_height / 2 + font.font_height();
+        // A server's message may be longer than the screen, and only the button leaves this
+        // screen: it stays on it, over the text.
+        let last = self.buttons.len().saturating_sub(1) as i32 * 24;
+        let mut y = below_text.min(ctx.height - 20 - last);
         for button in &mut self.buttons {
             button.rect.x = ctx.width / 2 - 100;
             button.rect.y = y;
@@ -943,6 +947,37 @@ mod tests {
             ScreenAction::None
         );
         assert!(s.opaque(), "there is no world left to draw behind it");
+    }
+
+    /// A message of any length leaves the button where it can be clicked.
+    #[test]
+    fn a_long_message_does_not_push_the_button_off_the_screen() {
+        let font = uniform_font();
+        for restart in [false, true] {
+            for lines in [1, 20, 60, 5_000] {
+                let mut s = DisconnectedScreen::new(
+                    "Connection Lost",
+                    ChatComponent::text("word\n".repeat(lines)),
+                );
+                if restart {
+                    s = s.with_restart();
+                }
+                s.init(&ctx(), &font, &lang());
+                let count = s.buttons.len() as i32;
+                for button in &s.buttons {
+                    assert!(
+                        button.rect.y > 0 && button.rect.y + 20 <= 480,
+                        "{lines} lines: {:?}",
+                        button.rect
+                    );
+                }
+                let below = 480 / 2 + s.lines().len() as i32 * font.font_height() / 2;
+                let below = below + font.font_height();
+                if below + 24 * count <= 480 {
+                    assert_eq!(s.buttons[0].rect.y, below, "as in vanilla where it fits");
+                }
+            }
+        }
     }
 
     #[test]

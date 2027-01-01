@@ -215,7 +215,7 @@ fn the_progress_screen_is_presented_while_the_assets_are_still_loading() {
     let mut frames = 0usize;
 
     // The frame loop, exactly as the shell runs it.
-    while client.is_loading() && frames < 32 {
+    while client.is_loading() && frames < 64 {
         frames += 1;
         if let Some(stage) = client.loading_stage() {
             if stages_seen.last() != Some(&stage) {

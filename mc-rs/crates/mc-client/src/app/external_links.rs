@@ -42,6 +42,27 @@ pub(crate) fn java_uri_characters_allowed(url: &str) -> bool {
     true
 }
 
+/// An accepted link in plain ASCII, as a browser sends it: every other character %-encoded as
+/// UTF-8. So the browser gets the address the player was shown and agreed to, whatever the system's
+/// code page can write, and a link with, say, a Japanese path opens its page.
+pub(crate) fn link_in_ascii(url: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    if url.is_ascii() {
+        return url.into();
+    }
+    let mut out = String::with_capacity(url.len() * 3);
+    for c in url.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out.into()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -234,5 +255,57 @@ mod tests {
             take_opened_external_targets(),
             vec![PathBuf::from("https://example.invalid/page")]
         );
+    }
+
+    /// A link reaches the system in plain ASCII, with and without the confirmation, so nothing on
+    /// the way to the browser can turn a character into another one. An ASCII link stays as it is.
+    #[test]
+    fn a_link_is_handed_over_in_plain_ascii() {
+        let Some((mut client, _dir)) = chat_with_links_unprompted() else {
+            return;
+        };
+        let cases = [
+            (
+                "https://other.example\u{2044}.example.invalid/",
+                "https://other.example%E2%81%84.example.invalid/",
+            ),
+            (
+                "https://example.invalid/caf\u{e9}/\u{65e5}?q=\u{1f600}#\u{e9}",
+                "https://example.invalid/caf%C3%A9/%E6%97%A5?q=%F0%9F%98%80#%C3%A9",
+            ),
+            (
+                "https://example.invalid/a%20b?x=[1]&y=2#top",
+                "https://example.invalid/a%20b?x=[1]&y=2#top",
+            ),
+        ];
+        for (link, handed_over) in cases {
+            client.handle_action(Action::OpenUrl(link.to_owned()));
+            assert_eq!(
+                take_opened_external_targets(),
+                vec![PathBuf::from(handed_over)]
+            );
+        }
+        // After the confirmation: the dialog keeps the link as sent (its Copy button too).
+        client.settings.chat_links_prompt = true;
+        for (link, handed_over) in cases {
+            client.open_chat("");
+            client.handle_action(Action::OpenUrl(link.to_owned()));
+            assert_eq!(take_opened_external_targets(), Vec::<PathBuf>::new());
+            let Ui::ConfirmOpenLink(dialog, _) = &mut client.ui else {
+                panic!("no confirmation: {}", client.ui.name());
+            };
+            assert_eq!(dialog.link(), link);
+            dialog.resize(400, 240);
+            // The Open button: 155 left of the middle, a sixth of the height and 96 down.
+            assert_eq!(
+                dialog.click(50, 140, 0).map(|(choice, _)| choice),
+                Some(mc_ui::screens::yes_no::OpenLinkChoice::Open)
+            );
+            client.drain_open_link_choice();
+            assert_eq!(
+                take_opened_external_targets(),
+                vec![PathBuf::from(handed_over)]
+            );
+        }
     }
 }

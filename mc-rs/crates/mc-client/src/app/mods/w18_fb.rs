@@ -199,8 +199,14 @@ impl Iterator for Visible<'_> {
 }
 
 /// Whether `haystack` shows `needle`'s visible text (formatting codes ignored on both sides).
-/// A needle that shows nothing is never contained. No allocation.
+/// A needle that shows nothing is never contained. No allocation for names of ordinary length.
 fn contains_visible(haystack: &str, needle: &str) -> bool {
+    // The loop below compares every letter of one with every letter of the other at worst.
+    if haystack.len().saturating_mul(needle.len()) > 1 << 16 {
+        let shown = |text: &str| Visible(text.chars()).collect::<String>();
+        let needle = shown(needle);
+        return !needle.is_empty() && shown(haystack).contains(&needle);
+    }
     let needle = Visible(needle.chars());
     if needle.clone().next().is_none() {
         return false;
@@ -323,6 +329,23 @@ mod tests {
 
     const ZOMBIE: f32 = 1.95;
     const STAND: f32 = 1.975;
+
+    /// Looking for one name in another costs time linear in both.
+    #[test]
+    fn long_names_are_looked_for_in_linear_time() {
+        let stand = "a".repeat(32_000);
+        let started = std::time::Instant::now();
+        for mob in ["a".repeat(16_000) + "b", "\u{a7}ca".repeat(8_000)] {
+            assert_eq!(contains_visible(&stand, &mob), !mob.ends_with('b'));
+        }
+        assert!(!contains_visible(&stand, &"\u{a7}c".repeat(8_000)));
+        let elapsed = started.elapsed();
+        println!("two pairs of long names: {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "{elapsed:?}"
+        );
+    }
 
     #[test]
     fn visible_text_ignores_formatting_codes() {

@@ -879,7 +879,58 @@ impl PartialEq for NbtCompound {
     }
 }
 
+/// What an allocation takes besides its contents.
+const ALLOCATION_BYTES: usize = 16;
+
+/// What `bytes` on the heap take, nothing for none.
+const fn allocation(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes + ALLOCATION_BYTES
+    }
+}
+
+impl Nbt {
+    /// About how much memory the value holds on the heap, besides the value itself: what a queue of
+    /// decoded packets counts.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Nbt::ByteArray(bytes) => allocation(bytes.capacity()),
+            Nbt::String(text) => allocation(text.capacity()),
+            Nbt::IntArray(values) => allocation(values.capacity() * std::mem::size_of::<i32>()),
+            Nbt::List(list) => {
+                allocation(list.items.capacity() * std::mem::size_of::<Nbt>())
+                    + list.items.iter().map(Nbt::heap_bytes).sum::<usize>()
+            }
+            Nbt::Compound(compound) => compound.heap_bytes(),
+            Nbt::End
+            | Nbt::Byte(_)
+            | Nbt::Short(_)
+            | Nbt::Int(_)
+            | Nbt::Long(_)
+            | Nbt::Float(_)
+            | Nbt::Double(_) => 0,
+        }
+    }
+}
+
 impl NbtCompound {
+    /// [`Nbt::heap_bytes`] for a compound: its entries, and their keys twice (once in the
+    /// index).
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let index = std::mem::size_of::<(String, usize)>() + 1;
+        allocation(self.entries.capacity() * std::mem::size_of::<(String, Nbt)>())
+            + allocation(self.index.capacity() * index)
+            + self
+                .entries
+                .iter()
+                .map(|(key, value)| 2 * allocation(key.capacity()) + value.heap_bytes())
+                .sum::<usize>()
+    }
+
     /// A compound with no entries.
     #[must_use]
     pub fn new() -> Self {

@@ -575,6 +575,32 @@ fn animated_textures_decode_multiple_frames() {
 
 // -------------------------------------------------------- the negative control
 
+/// With the game's own textures nothing shows behind any block that calls itself an opaque cube,
+/// and other blocks are not taken for one.
+#[test]
+fn opaque_cubes_are_drawn_as_whole_cubes_without_holes() {
+    let rm = require!(manager, "jars/versions/1.8.9/1.8.9.jar");
+    let (assets, report) = bake_all(&rm, 2048).unwrap();
+    assert!(report.is_clean());
+    mc_assets::install(assets);
+
+    let whole = mc_assets::model::whole_cubes().expect("a bake is installed");
+    let mut open = Vec::new();
+    for state in mc_data::legal_states() {
+        let props = mc_data::block_props(state);
+        if props.opaque_cube && !whole.contains(state) {
+            open.push(format!("{state:?}"));
+        }
+        assert!(props.opaque_cube || !whole.contains(state), "{state:?}");
+    }
+    assert_eq!(open, Vec::<String>::new());
+    // Leaves are opaque cubes with the fast graphics only, which fill their holes.
+    for name in ["glass", "oak_stairs", "stone_slab", "chest", "water", "air"] {
+        let block = block_by_name(name).unwrap();
+        assert!(!whole.contains(BlockState::new(block, 0)), "{name}");
+    }
+}
+
 /// The control on "these tests do not skip". See `vanilla_assets.rs`' twin for the reasoning.
 #[test]
 fn the_bake_suite_fails_loudly_when_the_jar_is_absent() {

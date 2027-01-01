@@ -26,7 +26,7 @@ fn log_with(event: ClickEvent, font: &FontRenderer) -> (ChatLog, ChatLayout) {
     let mut log = ChatLog::new();
     let name = ChatComponent::text("Steve").with_style(ChatStyle {
         color: Some(TextFormat::Red),
-        click_event: Some(event),
+        click_event: Some(event.into()),
         ..ChatStyle::default()
     });
     log.add_message(
@@ -81,7 +81,7 @@ fn with_chat_links_off_no_click_event_acts() {
     assert_eq!(screen.input.text(), "");
     // 1.8.9 (negative control): only `open_url` checks Chat Links.
     let style = ResolvedStyle {
-        click_event: Some(run.clone()),
+        click_event: Some(run.clone().into()),
         ..ResolvedStyle::default()
     };
     assert_eq!(
@@ -128,7 +128,7 @@ fn shift_inserts_the_pieces_text_and_consumes_the_click() {
     // 1.8.9 inserts the `insertion` only, and lets the click through.
     let mut screen = ChatScreen::new(">", 0, &font);
     let style = ResolvedStyle {
-        click_event: Some(event),
+        click_event: Some(event.into()),
         ..ResolvedStyle::default()
     };
     assert_eq!(screen.component_clicked(&style, true, true, &font), None);

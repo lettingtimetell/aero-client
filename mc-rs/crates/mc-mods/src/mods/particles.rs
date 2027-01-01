@@ -339,7 +339,7 @@ static OPTIONS: [OptionDescriptor; 9] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "particles",
     name: "Particles",
-    category: Category::Pvp,
+    category: Category::Visuals,
     description: "Switch off or scale every kind of particle: hits, potions, rain, smoke, \
                   explosions and more.",
     default_enabled: false,

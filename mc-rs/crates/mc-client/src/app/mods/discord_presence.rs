@@ -1,6 +1,6 @@
-//! Discord Rich Presence's client half (`mc_mods::mods::discord_presence`, off by default): one
-//! presence thread ([`mc_discord::Presence`]) for the run, started the first time the switch goes
-//! on, told where the player is whenever that changes.
+//! Discord Rich Presence's client half (`mc_mods::mods::discord_presence`, always on): one
+//! presence thread ([`mc_discord::Presence`]) for the run, started on the first frame, told where
+//! the player is whenever that changes. Discord's own settings decide who sees it.
 //!
 //! | hook | where | cost |
 //! |---|---|---|
@@ -10,7 +10,7 @@
 //! * **What Discord learns:** a [`Status`] and nothing else: in the menus, in game (a world is
 //!   loaded, whatever screen is over it: the pause menu, the inventory, chat), or watching a
 //!   replay. The type has no room for a server's address or name or a player's name.
-//! * **The switch:** on, the thread starts on the next frame (the first time) or connects again,
+//! * **The switch** (the client's own; players have none): on, the thread starts on the next frame (the first time) or connects again,
 //!   and finds Discord when it runs (now or later); off, it takes the activity down and closes
 //!   the pipe at once, and the thread waits with no connection and no timer. One thread serves
 //!   the whole run, so a quick off and on never leaves two of them talking to Discord. The game
@@ -204,15 +204,32 @@ mod tests {
     /// Settings with the switch on.
     fn switched_on() -> ModSettings {
         let mut settings = ModSettings::new();
-        settings.set_enabled(ID, true);
+        settings.set_built_in(ID, true);
         settings
     }
 
-    /// Off by default: a fresh client never starts anything, frame after frame.
+    /// Always on: a fresh client, and one whose settings file says off (an earlier build had a
+    /// switch for it), start the presence on their first frame.
     #[test]
-    fn off_by_default_a_fresh_client_starts_nothing() {
-        let settings = ModSettings::new();
-        assert!(!settings.enabled(ID), "off by default");
+    fn every_client_starts_one_on_its_first_frame() {
+        let (saved_off, _) = ModSettings::from_json_str(
+            r#"{"format":1,"mods":{"discord_presence":{"enabled":false}}}"#,
+        );
+        for settings in [ModSettings::new(), saved_off] {
+            let mut state = DiscordState::default();
+            let (factory, made, asked) = recording_factory(true);
+            state.factory = factory;
+            state.frame(&settings, Status::Menus, || None);
+            assert_eq!(*asked.borrow(), 1);
+            assert_eq!(made.borrow()[0].0, Status::Menus);
+        }
+    }
+
+    /// Switched off, it never starts anything, frame after frame.
+    #[test]
+    fn switched_off_it_starts_nothing() {
+        let mut settings = ModSettings::new();
+        settings.set_built_in(ID, false);
         let mut state = DiscordState::default();
         let (factory, _made, asked) = recording_factory(true);
         state.factory = factory;
@@ -272,7 +289,7 @@ mod tests {
         state.factory = factory;
         state.frame(&settings, Status::InGame, || None);
 
-        settings.set_enabled(ID, false);
+        settings.set_built_in(ID, false);
         state.frame(&settings, Status::InGame, || None);
         assert_eq!(commands(&made, 0), [Command::Hide], "off: hidden at once");
         for status in [Status::Menus, Status::Replay, Status::InGame] {
@@ -280,7 +297,7 @@ mod tests {
         }
         assert!(commands(&made, 0).is_empty(), "nothing while off");
 
-        settings.set_enabled(ID, true);
+        settings.set_built_in(ID, true);
         state.frame(&settings, Status::InGame, || None);
         assert_eq!(
             commands(&made, 0),
@@ -288,10 +305,10 @@ mod tests {
             "on again in the same status: shown again"
         );
         for _ in 0..5 {
-            settings.set_enabled(ID, false);
+            settings.set_built_in(ID, false);
             state.frame(&settings, Status::InGame, || None);
             assert_eq!(commands(&made, 0), [Command::Hide]);
-            settings.set_enabled(ID, true);
+            settings.set_built_in(ID, true);
             state.frame(&settings, Status::InGame, || None);
             assert_eq!(commands(&made, 0), [Command::Show(Status::InGame)]);
         }
@@ -316,9 +333,9 @@ mod tests {
             state.frame(&settings, status, || None);
         }
         assert_eq!(*asked.borrow(), 1);
-        settings.set_enabled(ID, false);
+        settings.set_built_in(ID, false);
         state.frame(&settings, Status::Menus, || None);
-        settings.set_enabled(ID, true);
+        settings.set_built_in(ID, true);
         state.frame(&settings, Status::Menus, || None);
         state.frame(&settings, Status::Menus, || None);
         assert_eq!(*asked.borrow(), 2);
@@ -333,7 +350,7 @@ mod tests {
         let (factory, made, _asked) = recording_factory(true);
         state.factory = factory;
         state.frame(&settings, Status::Menus, || None);
-        settings.set_enabled(ID, false);
+        settings.set_built_in(ID, false);
         state.frame(&settings, Status::Menus, || None);
         assert!(state.shutdown());
         assert_eq!(commands(&made, 0), [Command::Hide, Command::Stop]);
@@ -418,7 +435,7 @@ mod tests {
         let Some((mut client, _dir)) = offline_client() else {
             return;
         };
-        client.mods.settings.set_enabled(ID, true);
+        client.mods.settings.set_built_in(ID, true);
         let (factory, made, asked) = recording_factory(true);
         client.discord_presence.factory = factory;
         client.discord_frame();
@@ -484,7 +501,7 @@ mod tests {
         let Some((mut client, _dir)) = offline_client() else {
             return;
         };
-        client.mods.settings.set_enabled(ID, true);
+        client.mods.settings.set_built_in(ID, true);
         let (factory, made, asked) = recording_factory(true);
         client.discord_presence.factory = factory;
         let mut phases = mc_render::PhaseList::new();

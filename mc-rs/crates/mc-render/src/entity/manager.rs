@@ -24,6 +24,7 @@ use mc_world::EntityKind;
 
 use super::anim::{AnimParams, EntityModel};
 use super::layers::{emit_cape, ArmorSlot, CapeState, LayerKind};
+use super::limb::{LimbBox, LimbBoxes, LimbMatrices};
 use super::models::biped::{BipedModel, PlayerModel};
 use super::models::object::ArmorStandArmorModel;
 use super::models::passive::{HorseModel, HorseRenderState};
@@ -1346,6 +1347,8 @@ pub struct RenderManager {
     armor_models: mc_core::FastMap<(ArmorModelKind, u32), BipedModel>,
     /// `ArmorStandRenderer.initArmor`'s dedicated `ModelArmorStandArmor` pair.
     armor_stand_models: mc_core::FastMap<u32, ArmorStandArmorModel>,
+    /// The matrices of the limbs placed last, shared by one player's body and armour.
+    limb_matrices: LimbMatrices,
 }
 
 /// One `LayerArrow` sample after selecting a model part and cube with Java's seeded RNG.
@@ -1671,9 +1674,9 @@ impl RenderManager {
         posed: &mut ArmorPoses,
         out: &mut Vec<EntityVertex>,
     ) {
-        let inflation = slot.model_inflation();
-        let pose = posed.first_use(slot);
         if body_kind == ModelKind::ArmorStand {
+            let inflation = slot.model_inflation();
+            let pose = posed.first_use(slot);
             let model = self
                 .armor_stand_models
                 .entry(inflation.to_bits())
@@ -1685,6 +1688,45 @@ impl RenderManager {
             super::layers::emit_armor_stand_posed(model, slot, params, base, out);
             return;
         }
+        let model = self.posed_armor(body_kind, slot, params, posed);
+        super::layers::emit_armor_posed(model, slot, params, base, out);
+    }
+
+    /// [`Self::emit_armor_slot_for_entity`] as boxes for the graphics card. `false`, and nothing
+    /// done, for an armor stand, whose armour is drawn as vertices.
+    pub fn emit_armor_limbs(
+        &mut self,
+        body_kind: ModelKind,
+        slot: ArmorSlot,
+        params: &AnimParams,
+        base: Mat4,
+        posed: &mut ArmorPoses,
+        out: &mut Vec<LimbBox>,
+    ) -> bool {
+        if body_kind == ModelKind::ArmorStand {
+            return false;
+        }
+        let mut matrices = std::mem::take(&mut self.limb_matrices);
+        let model = self.posed_armor(body_kind, slot, params, posed);
+        let mut boxes = LimbBoxes {
+            out,
+            matrices: &mut matrices,
+        };
+        super::layers::emit_armor_posed(model, slot, params, base, &mut boxes);
+        self.limb_matrices = matrices;
+        true
+    }
+
+    /// The armour model `slot` is drawn from, posed like the body.
+    fn posed_armor(
+        &mut self,
+        body_kind: ModelKind,
+        slot: ArmorSlot,
+        params: &AnimParams,
+        posed: &mut ArmorPoses,
+    ) -> &mut BipedModel {
+        let inflation = slot.model_inflation();
+        let pose = posed.first_use(slot);
         let kind = ArmorModelKind::for_body(body_kind);
         let model = self
             .armor_models
@@ -1706,7 +1748,7 @@ impl RenderManager {
                 ArmorModelKind::Biped => model.pose(params),
             }
         }
-        super::layers::emit_armor_posed(model, slot, params, base, out);
+        model
     }
 
     /// How many distinct `ArmorSlot::model_inflation()` armour models have been built. At most
@@ -2110,6 +2152,30 @@ impl RenderManager {
         out: &mut Vec<EntityVertex>,
     ) {
         self.model_mut(kind).pose_and_render(params, base, out);
+    }
+
+    /// [`Self::emit_with`] for a player, as boxes for the graphics card. `false`, and nothing
+    /// done, for any other model.
+    pub fn emit_player_limbs(
+        &mut self,
+        kind: ModelKind,
+        base: Mat4,
+        params: &AnimParams,
+        out: &mut Vec<LimbBox>,
+    ) -> bool {
+        let mut matrices = std::mem::take(&mut self.limb_matrices);
+        let player = self.player_model_mut(kind);
+        let is_player = player.is_some();
+        if let Some(model) = player {
+            model.pose_only(params);
+            let mut boxes = LimbBoxes {
+                out,
+                matrices: &mut matrices,
+            };
+            model.draw_into(params, base, &mut boxes);
+        }
+        self.limb_matrices = matrices;
+        is_player
     }
 
     /// Emits the skull `LayerCustomHead` draws for an `Items.skull` helmet, under the matrix

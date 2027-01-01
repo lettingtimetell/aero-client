@@ -563,6 +563,14 @@ impl Predictor {
         }
     }
 
+    /// In the 60 TPS mode, takes the player out of a block the server put back or set them back
+    /// into, when they reach no further into it than the server lets a box
+    /// ([`crate::fast60`], "A block that comes back"). Returns whether they moved. Call it after a
+    /// correction and after a block update. Does nothing at the vanilla rate.
+    pub fn leave_overlap(&mut self, w: &World) -> bool {
+        self.tick_rate.is_fast() && crate::fast60::leave_overlap(w, &mut self.state)
+    }
+
     /// [`Predictor::apply_correction`], then re-simulates every tick the server had not yet
     /// seen when it sent the correction.
     ///

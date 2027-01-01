@@ -107,7 +107,7 @@ fn fluid_scene(startup: Startup, fluid: &'static str) -> Scene {
             // `Shell::draw`: every elapsed 20 Hz tick, then one frame, which steps the loader.
             // A model bake (or cache read) takes far longer than 50 ms, so in the real binary
             // ticks always run between the model stage and the end of the load.
-            while client.is_loading() && frames < 32 {
+            while client.is_loading() && frames < 64 {
                 frames += 1;
                 client.tick(&MoveInput::default());
                 client.step_loading(&gpu, &mut phases, WIDTH, HEIGHT, frames * 200);

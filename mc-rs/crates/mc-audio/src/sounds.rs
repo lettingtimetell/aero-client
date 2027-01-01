@@ -29,6 +29,9 @@ const MAX_INDIRECTION_STEPS: u32 = 4096;
 /// The largest `sounds.json` parsed: vanilla's is 37 KB.
 pub const MAX_SOUNDS_JSON_BYTES: usize = 4 << 20;
 
+/// Every `sounds.json` of one load together. Two hundred times vanilla's.
+const MAX_SOUNDS_JSON_TOTAL_BYTES: usize = 8 << 20;
+
 /// One file the event can play, or a reference to another event.
 #[derive(Debug, Clone, PartialEq)]
 enum VariantKind {
@@ -114,9 +117,15 @@ impl SoundRegistry {
     /// per-pack failure is now contained. See below.
     pub fn load(resources: &ResourceManager) -> Result<Self, AudioError> {
         let mut registry = Self::default();
+        let mut left = MAX_SOUNDS_JSON_TOTAL_BYTES;
         for namespace in resources.namespaces().clone() {
             let sounds_json = ResourceLocation::new(&namespace, "sounds.json");
-            for resource in resources.all_resources(&sounds_json) {
+            // Parsed, a file takes many times its size. A file over the cap,
+            // over a hundred times vanilla's, or over what is left of the total, is skipped like an
+            // invalid one.
+            for resource in
+                resources.all_resources_within(&sounds_json, MAX_SOUNDS_JSON_BYTES as u64)
+            {
                 // java: `SoundHandler.onResourceManagerReload:69-83` puts
                 // `catch (RuntimeException) { logger.warn("Invalid sounds.json", …) }` **inside**
                 // the per-`IResource` loop, so a bad category, a non-positive weight or a JSON
@@ -124,17 +133,15 @@ impl SoundRegistry {
                 // with `?`, and `GameAssets` turns any `Err` into `SoundRegistry::empty()` — so
                 // one typo in one installed resource pack silenced the whole game
                 // (`F-P2-client.audio-02-5`).
-                // Parsed, every one-letter sound name costs dozens of bytes:
-                // a pack's 60 MB file (a few dozen KB zipped) peaked at 1.5 GB. A file over the
-                // cap, over a hundred times vanilla's, is skipped like an invalid one.
-                if resource.data.len() > MAX_SOUNDS_JSON_BYTES {
+                if resource.data.len() > left {
                     tracing::warn!(
                         namespace = %namespace,
                         bytes = resource.data.len(),
-                        "sounds.json larger than any real one; skipped"
+                        "the packs' sounds.json files are too large together; skipped"
                     );
                     continue;
                 }
+                left -= resource.data.len();
                 let raw = match parse_sounds_json(&resource.data, &sounds_json.to_string()) {
                     Ok(raw) => raw,
                     Err(error) => {
@@ -878,6 +885,32 @@ mod tests {
         fn name(&self) -> &str {
             "all-oggs"
         }
+    }
+
+    /// Files under the cap in one namespace after another are read up to
+    /// [`MAX_SOUNDS_JSON_TOTAL_BYTES`] together.
+    #[test]
+    fn sounds_json_files_in_many_namespaces_share_one_total() {
+        let mut resources = ResourceManager::new();
+        resources.push_pack(Box::new(AllOggsPack));
+        let padding = " ".repeat(3 << 20);
+        for (namespace, padding) in [
+            ("a", &*padding),
+            ("b", &padding),
+            ("c", &padding),
+            ("d", ""),
+        ] {
+            let json = format!(r#"{{"e":{{"category":"hostile","sounds":["s"]}}{padding}}}"#);
+            resources.push_pack(MemPack::boxed(
+                namespace,
+                &[(&format!("assets/{namespace}/sounds.json"), &json)],
+            ));
+        }
+        let registry = SoundRegistry::load(&resources).unwrap();
+        let has = |namespace| registry.contains(&ResourceLocation::new(namespace, "e"));
+        assert!(has("a") && has("b"));
+        assert!(!has("c"), "past the total");
+        assert!(has("d"), "a small file still fits");
     }
 
     /// A pack with an index entry whose underlying reader is unavailable.  This is distinct from

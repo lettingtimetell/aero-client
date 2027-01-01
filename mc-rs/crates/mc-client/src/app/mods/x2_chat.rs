@@ -888,10 +888,13 @@ mod tests {
             ClickAction::CopyImage,
         ] {
             styles.push(Some(ResolvedStyle {
-                click_event: Some(ClickEvent {
-                    action,
-                    value: missing.display().to_string(),
-                }),
+                click_event: Some(
+                    ClickEvent {
+                        action,
+                        value: missing.display().to_string(),
+                    }
+                    .into(),
+                ),
                 ..ResolvedStyle::default()
             }));
         }

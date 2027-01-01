@@ -26,11 +26,14 @@ use mc_mods::profiles::{self as setup, Notice, ProfileEntry, ProfileLibrary, Set
 use mc_mods::ModSettings;
 
 use super::layout::{draw_title, Area};
-use super::paint::{black, css, white, Fill, Painter, Rect, Rgba};
+use super::paint::{css, white, Painter, Rect, Rgba};
 use super::sidebar::NavBadge;
 use super::state::{NavRow, Pane, Target};
 use super::text::{TextStyle, Weight};
-use super::widgets::{draw_focus_ring, draw_wrapped, ms_since, shadowed, still_armed};
+use super::widgets::{
+    draw_chip, draw_focus_ring, draw_row_pill, draw_well, draw_wrapped, ms_since, section_style,
+    shadowed, still_armed, RowLook, ARMED_TINT, CHIP_TINT, OFF_TINT,
+};
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 
 /// How long a notice ("Saved “Bedwars”") stays up.
@@ -365,9 +368,9 @@ impl ModMenuScreen {
             env,
             "A profile is your whole setup: every mod's switch and settings, where HUD \
              elements sit, and your pins.",
-            area.x + 4.0 * s,
+            area.x,
             area.y,
-            area.w - 8.0 * s,
+            area.w,
             TextStyle::new(11.5 * s),
             white(0.62),
             s,
@@ -382,9 +385,9 @@ impl ModMenuScreen {
                 painter,
                 env,
                 "Profiles are saved in the game folder, next to mc-rs-mods.json.",
-                area.x + 4.0 * s,
+                area.x,
                 y,
-                area.w - 8.0 * s,
+                area.w,
                 TextStyle::new(11.5 * s),
                 white(0.5),
                 s,
@@ -399,9 +402,9 @@ impl ModMenuScreen {
                 painter,
                 env,
                 text,
-                area.x + 4.0 * s,
+                area.x,
                 y,
-                area.w - 8.0 * s,
+                area.w,
                 TextStyle::new(11.5 * s),
                 white(0.5),
                 s,
@@ -588,16 +591,9 @@ impl ModMenuScreen {
         let focused = self.keyboard && self.pane == Pane::List && self.cursors[list] == Some(index);
         let radius = 13.0 * s;
         if picked {
-            painter.round_rect_shadow(row, radius, [10.0 * s; 4], white(0.06));
-            painter.round_rect(
-                row,
-                radius,
-                Fill::css_angle(row, 90.0, white(0.24), black(0.10)),
-            );
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.50));
+            draw_row_pill(painter, row, radius, RowLook::Selected, s);
         } else if hover {
-            painter.round_rect(row, radius, Fill::Solid(white(0.09)));
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.13));
+            draw_row_pill(painter, row, radius, RowLook::Hover, s);
         }
         if focused {
             draw_focus_ring(painter, row, radius, s);
@@ -613,8 +609,14 @@ impl ModMenuScreen {
                 tw + 14.0 * s,
                 lh + 6.0 * s,
             );
-            painter.round_rect(pill, pill.h * 0.5, Fill::Solid(css(140, 230, 160, 0.16)));
-            painter.round_rect_stroke(pill, pill.h * 0.5, 1.0, 0.5, css(140, 230, 160, 0.6));
+            draw_chip(
+                painter,
+                pill,
+                pill.h * 0.5,
+                css(64, 190, 104, 0.55),
+                false,
+                s,
+            );
             shadowed(
                 painter,
                 env,
@@ -682,24 +684,7 @@ impl ModMenuScreen {
             .hit(painter, field)
             .is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
         let radius = 10.0 * s;
-        painter.round_rect(
-            field,
-            radius,
-            Fill::Solid(black(if focused || hover { 0.30 } else { 0.22 })),
-        );
-        painter.round_rect_stroke(
-            field,
-            radius,
-            1.0,
-            0.5,
-            white(if focused {
-                0.70
-            } else if hover {
-                0.40
-            } else {
-                0.24
-            }),
-        );
+        draw_well(painter, field, radius, focused || hover, s);
         let style = TextStyle::new(12.0 * s);
         let (_, lh) = env.text.metrics(style);
         let room = field.w - 20.0 * s;
@@ -763,21 +748,14 @@ impl ModMenuScreen {
         let s = area.s;
         let hit = area.hit(painter, r);
         let hover = enabled && hit.is_some_and(|h| h.contains(self.cursor.0, self.cursor.1));
-        let fill = if armed {
-            css(255, 110, 90, if hover { 0.42 } else { 0.30 })
+        let tint = if armed {
+            ARMED_TINT
         } else if !enabled {
-            white(0.04)
+            OFF_TINT
         } else {
-            white(if hover { 0.18 } else { 0.10 })
+            CHIP_TINT
         };
-        let radius = 9.0 * s;
-        painter.round_rect(r, radius, Fill::Solid(fill));
-        let border = if armed {
-            css(255, 150, 130, 0.8)
-        } else {
-            white(if enabled { 0.32 } else { 0.12 })
-        };
-        painter.round_rect_stroke(r, radius, 1.0, 0.5, border);
+        draw_chip(painter, r, r.h * 0.5, tint, hover, s);
         let style = TextStyle::new(11.5 * s).weight(Weight::Semibold);
         let tw = env.text.measure(label, style, env.mc_font);
         let (_, lh) = env.text.metrics(style);
@@ -1082,9 +1060,9 @@ impl ModMenuScreen {
                     painter,
                     env,
                     &text,
-                    area.x + 4.0 * s,
+                    area.x,
                     y,
-                    area.w - 8.0 * s,
+                    area.w,
                     TextStyle::new(11.5 * s),
                     white(0.72),
                     s,
@@ -1408,9 +1386,9 @@ fn section(
         painter,
         env,
         title,
-        area.x + 4.0 * s,
+        area.x,
         y + 5.0 * s,
-        TextStyle::new(10.0 * s).weight(Weight::Bold).caps(0.16),
+        section_style(s),
         white(0.72),
         s,
     );
@@ -1451,21 +1429,12 @@ fn draw_diff(
     let text_style = TextStyle::new(11.5 * s);
     let label_w = 78.0 * s;
     for (label, text) in lines {
-        shadowed(
-            painter,
-            env,
-            label,
-            area.x + 4.0 * s,
-            y,
-            label_style,
-            white(0.86),
-            s,
-        );
+        shadowed(painter, env, label, area.x, y, label_style, white(0.86), s);
         let bottom = draw_wrapped(
             painter,
             env,
             &text,
-            area.x + 4.0 * s + label_w,
+            area.x + label_w,
             y,
             area.w - label_w - 8.0 * s,
             text_style,

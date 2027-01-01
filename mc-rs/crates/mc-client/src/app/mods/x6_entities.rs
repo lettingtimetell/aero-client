@@ -453,12 +453,7 @@ impl Client {
         // the sub-tick's partial as the body does, and its step-ups.
         let body_partial = self.tps_partial(partial_ticks);
         let feet = self.tps_view_point(
-            super::super::interpolated_feet(
-                self.camera_prev_pos
-                    .filter(|_| self.camera_prev_corrections == predictor.corrections),
-                &predictor.state,
-                body_partial,
-            ),
+            super::super::interpolated_feet(self.camera_prev_pos, &predictor.state, body_partial),
             body_partial,
         );
         Some((
@@ -582,9 +577,7 @@ impl Client {
                         let body_partial = self.tps_partial(partial_ticks);
                         let feet = self.tps_view_point(
                             super::super::interpolated_feet(
-                                self.camera_prev_pos.filter(|_| {
-                                    self.camera_prev_corrections == predictor.corrections
-                                }),
+                                self.camera_prev_pos,
                                 &predictor.state,
                                 body_partial,
                             ),

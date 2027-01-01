@@ -1387,6 +1387,7 @@ impl ReplayBrowserScreen {
             strength: open,
             frost: FROST,
             rects: Vec::with_capacity(1),
+            ..GlassFrame::default()
         };
         if open <= 0.0 {
             return glass;

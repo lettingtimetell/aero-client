@@ -15,6 +15,9 @@
 //! [`mc_assets::model::reinstall`] / [`mc_render::terrain::tint::reload_colormaps`] alongside the
 //! unchanged first-wins `install`.
 //!
+//! The same reload can run beside the game: [`PackOrder::prepare`] reads and bakes a stack on a
+//! thread without publishing anything, and [`GameAssets::adopt`] puts it in place at once.
+//!
 //! Two things still need the caller's help, and [`crate::app::driver::Client::reload_resource_packs`]
 //! does them:
 //!
@@ -34,19 +37,23 @@
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mc_assets::cache::{BakeInputs, BakedSnapshot, CacheRead};
+use mc_assets::model::HeldBake;
 use mc_assets::{
     BakeReport, FolderResourcePack, Language, ObjectStorePack, ResourceManager, ResourcePack,
     ZipLimits, ZipResourcePack,
 };
 use mc_render::settings::GameSettings;
-use mc_ui::font::glyphs::FontData;
+use mc_ui::font::glyphs::{FontData, STANDARD_GALACTIC_FONT};
 use mc_version::GameVersion;
 
+use super::driver::StackSource;
 use crate::app::config::ClientConfig;
 use crate::app::loading::{LoadingScreen, StageProgress};
+use crate::app::pack_start_check::clear_selection;
 use crate::error::ClientError;
 
 /// The maximum atlas dimension handed to [`mc_assets::bake_all`].
@@ -147,6 +154,9 @@ pub const SERVER_RESOURCE_PACK_DIR: &str = "server-resource-packs";
 pub const SERVER_RESOURCE_PACK_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// `deleteOldServerResourcesPacks` retains the ten newest files.
 pub const SERVER_RESOURCE_PACK_CACHE_LIMIT: usize = 10;
+/// What a 1.7.10 session, whose packs are files named after their URLs, lets the folder grow to:
+/// twenty packs of the largest size. An older one is downloaded again when its server sends it.
+const SERVER_RESOURCE_PACKS_V5_MAX_BYTES: u64 = 20 * SERVER_RESOURCE_PACK_MAX_BYTES;
 const SERVER_RESOURCE_PACK_ACTIVE_MARKER: &str = ".active";
 const SERVER_RESOURCE_PACK_PART_SUFFIX: &str = ".part";
 /// How long a download waits without progress: for the connection and the response head after
@@ -313,6 +323,16 @@ pub struct AssetLoader {
     /// ([`reinstall_published`]). A start (nothing published yet) keeps to the cache and the
     /// bake.
     reuse_published: bool,
+    /// A reload beside the game: the bake and the colormaps are kept here for
+    /// [`GameAssets::adopt`] instead of being published. `None` publishes each as it is made.
+    held: Option<HeldBack>,
+}
+
+/// What a reload beside the game has made and nobody reads yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct HeldBack {
+    bake: Option<HeldBake>,
+    colormaps: Option<&'static mc_render::terrain::tint::Colormaps>,
 }
 
 #[cfg(test)]
@@ -348,6 +368,55 @@ fn install_or_reinstall(baked: mc_assets::BakedAssets, key: Option<String>) {
     } else {
         mc_assets::model::reinstall_keyed(baked, key);
     }
+}
+
+/// What the bakes with a server's pack in them may take together in one run; past it a server's new
+/// pack is left out, but never the first one. Every bake stays in memory until the game closes
+/// (`mc_assets::model::HotSwap`): about 12 MB with the default textures, more with sharper ones.
+/// Bakes of the player's own packs are not counted.
+const MAX_SERVER_PACK_BAKES_BYTES: u64 = 3 << 30;
+
+/// What they take now.
+static SERVER_PACK_BAKES_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Stands for [`MAX_SERVER_PACK_BAKES_BYTES`] on this thread when set.
+    static BAKES_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn bakes_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = BAKES_LIMIT.get() {
+        return limit;
+    }
+    MAX_SERVER_PACK_BAKES_BYTES
+}
+
+/// Before `baked` is published: count it when a server's pack is part of the stack, and refuse it
+/// past [`MAX_SERVER_PACK_BAKES_BYTES`]. One published under `key` before takes nothing more.
+fn count_server_pack_bake(
+    config: &ClientConfig,
+    key: Option<&str>,
+    baked: &mc_assets::BakedAssets,
+) -> Result<(), ClientError> {
+    if active_server_resource_pack_path(config).is_none()
+        || key.is_some_and(|key| mc_assets::model::published_bake(key).is_some())
+    {
+        return Ok(());
+    }
+    let new = baked.held_bytes();
+    let kept = SERVER_PACK_BAKES_BYTES.load(Ordering::Relaxed);
+    if kept > 0 && kept.saturating_add(new) > bakes_limit() {
+        tracing::warn!(
+            kept,
+            new,
+            "the server's resource pack needs too much memory"
+        );
+        return Err(ClientError::ServerPackMemory);
+    }
+    SERVER_PACK_BAKES_BYTES.fetch_add(new, Ordering::Relaxed);
+    Ok(())
 }
 
 /// The bake an earlier install or reload of this run published under `key`, published again:
@@ -538,6 +607,40 @@ impl AssetLoader {
 }
 
 impl AssetLoader {
+    /// The loader of what is left of a reload once the packs, the language and the fonts are
+    /// read.
+    fn after_fonts(cache: Option<(PathBuf, BakeInputs)>, atlas_max_dimension: u32) -> Self {
+        let mut stages = stages();
+        for _ in 0..3 {
+            stages.finish_stage();
+        }
+        Self {
+            stages,
+            atlas_max_dimension,
+            cache,
+            save_in_background: true,
+            reuse_published: true,
+            held: None,
+        }
+    }
+
+    /// Publish a new bake, or keep it back for a reload beside the game.
+    fn publish(&mut self, baked: mc_assets::BakedAssets, key: Option<String>) {
+        match &mut self.held {
+            Some(held) => held.bake = Some(mc_assets::model::hold_keyed(baked, key)),
+            None => install_or_reinstall(baked, key),
+        }
+    }
+
+    /// The bake published under `key` earlier in this run, published again (or kept back).
+    fn publish_again(&mut self, key: &str) -> Option<&'static mc_assets::BakedAssets> {
+        let Some(held) = &mut self.held else {
+            return reinstall_published(key);
+        };
+        held.bake = mc_assets::model::held_published(key);
+        held.bake.map(|bake| bake.assets())
+    }
+
     /// The stage [`AssetLoader::step`] will run next, for the loading screen's second line.
     #[must_use]
     pub fn message(&self) -> &'static str {
@@ -571,6 +674,29 @@ impl AssetLoader {
         config: &ClientConfig,
         settings: &GameSettings,
     ) -> Result<(), ClientError> {
+        if settings.resource_packs.is_empty() && active_server_resource_pack_path(config).is_none()
+        {
+            return self.run_stage(assets, atlas_max_dimension, config, settings);
+        }
+        // java: `refreshResources`' `catch (RuntimeException)` covers whatever goes wrong with
+        // somebody else's files, not only the failures the loader reports.
+        mc_core::panic_scope::contain(|| {
+            self.run_stage(assets, atlas_max_dimension, config, settings)
+        })
+        .unwrap_or_else(|_| {
+            Err(ClientError::Io(std::io::Error::other(
+                "a loading stage panicked on the resource packs",
+            )))
+        })
+    }
+
+    fn run_stage(
+        &mut self,
+        assets: &mut GameAssets,
+        atlas_max_dimension: u32,
+        config: &ClientConfig,
+        settings: &GameSettings,
+    ) -> Result<(), ClientError> {
         if self.atlas_max_dimension != atlas_max_dimension {
             self.atlas_max_dimension = atlas_max_dimension;
             self.cache = bake_cache_slot(config, settings, atlas_max_dimension);
@@ -593,7 +719,7 @@ impl AssetLoader {
                 // its bake is still published, and `reinstall_keyed` would only drop a new one
                 // for it.
                 let published = if self.reuse_published {
-                    self.bake_key().as_deref().and_then(reinstall_published)
+                    self.bake_key().and_then(|key| self.publish_again(&key))
                 } else {
                     None
                 };
@@ -628,6 +754,7 @@ impl AssetLoader {
                     if assets.custom_items {
                         baked.attach_cit(&assets.resources);
                     }
+                    count_server_pack_bake(config, self.bake_key().as_deref(), &baked)?;
                     assets.atlas = baked.atlas.clone();
                     assets.bake = BakeReport {
                         failures: Vec::new(),
@@ -635,7 +762,8 @@ impl AssetLoader {
                         model_states_considered: model_states_considered(),
                     };
                     // Only clean bakes are ever cached, so a cache hit is keyable.
-                    install_or_reinstall(baked, self.bake_key());
+                    let key = self.bake_key();
+                    self.publish(baked, key);
                     assets.models_installed = true;
                     self.stages.finish_stage();
                     if self.stages.done() {
@@ -662,6 +790,8 @@ impl AssetLoader {
                     atlas = ?(baked.atlas.w, baked.atlas.h),
                     "block models baked"
                 );
+                let known = bake.is_clean().then(|| self.bake_key()).flatten();
+                count_server_pack_bake(config, known.as_deref(), &baked)?;
                 assets.atlas = baked.atlas.clone();
                 if !bake.is_clean() {
                     // java: `ModelBakery` logs each failure and substitutes the missing model.
@@ -687,7 +817,7 @@ impl AssetLoader {
                     None
                 };
                 assets.bake = bake;
-                install_or_reinstall(baked, key.clone());
+                self.publish(baked, key.clone());
                 // The game goes on while a writer thread stores what is now published under the
                 // key (the same bake, or an equal one published earlier).
                 if self.save_in_background {
@@ -700,7 +830,15 @@ impl AssetLoader {
                 assets.models_installed = true;
             }
             Some(STAGE_COLORMAPS) => {
-                if let Err(error) = mc_render::terrain::tint::reload_colormaps(&assets.resources) {
+                let failed = if let Some(held) = &mut self.held {
+                    let (maps, failed) =
+                        mc_render::terrain::tint::hold_colormaps(&assets.resources);
+                    held.colormaps = maps;
+                    failed
+                } else {
+                    mc_render::terrain::tint::reload_colormaps(&assets.resources).err()
+                };
+                if let Some(error) = failed {
                     // java: the grass and foliage reload listeners catch IOException
                     // independently. `reload_colormaps` likewise publishes a successful sibling;
                     // a failed map retains its previous buffer, or the zero-filled (black)
@@ -1055,6 +1193,12 @@ pub fn cached_server_resource_pack(
 
 /// Keep the ten most recent server-pack cache files, matching `deleteOldServerResourcesPacks`.
 pub fn prune_server_resource_pack_cache(config: &ClientConfig) {
+    delete_old_server_resource_packs(config, SERVER_RESOURCE_PACK_CACHE_LIMIT, u64::MAX);
+}
+
+/// Delete all server-pack cache files but the `limit` most recent, and the oldest of those while
+/// they are more than `max_bytes` together.
+fn delete_old_server_resource_packs(config: &ClientConfig, limit: usize, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(server_resource_pack_dir(config)) else {
         return;
     };
@@ -1068,16 +1212,27 @@ pub fn prune_server_resource_pack_cache(config: &ClientConfig) {
                 && name != SERVER_RESOURCE_PACK_ACTIVE_MARKER
                 && !name.ends_with(SERVER_RESOURCE_PACK_PART_SUFFIX))
             .then(|| {
-                let modified = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
+                let metadata = entry.metadata().ok();
+                let modified = metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.modified().ok())
                     .unwrap_or(std::time::UNIX_EPOCH);
-                (modified, path)
+                (
+                    modified,
+                    metadata.map_or(0, |metadata| metadata.len()),
+                    path,
+                )
             })
         })
         .collect::<Vec<_>>();
     files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    for (_, path) in files.into_iter().skip(SERVER_RESOURCE_PACK_CACHE_LIMIT) {
+    let mut bytes = 0u64;
+    let newest = files.iter().take(limit).take_while(|(_, len, _)| {
+        bytes = bytes.saturating_add(*len);
+        bytes <= max_bytes
+    });
+    let keep = newest.count();
+    for (_, _, path) in files.into_iter().skip(keep) {
         tracing::info!(path = %path.display(), "deleting old server resource-pack cache entry");
         let _ = std::fs::remove_file(path);
     }
@@ -1094,7 +1249,7 @@ enum PackFile<'a> {
     /// [`cached_server_resource_pack`] has used or deleted a 40-character hash's file.
     Hash(&'a str),
     /// A 1.7.10 session's file named after the URL ([`server_resource_pack_file_name_v5`]).
-    /// java17 never prunes the folder.
+    /// java17 never prunes the folder; here it is kept to [`SERVER_RESOURCE_PACKS_V5_MAX_BYTES`].
     NamedV5(&'a str),
 }
 
@@ -1157,7 +1312,8 @@ pub async fn download_server_resource_pack_with_proxy(
 /// A 1.7.10 session's download of the pack at `url` into the file `name`
 /// ([`server_resource_pack_file_name_v5`]), as java17 `HttpUtil.downloadResourcePack`
 /// (`util/HttpUtil.java:124-276`) downloads it: the 1.8.9 request, redirects, limits and
-/// outcomes of [`download_server_resource_pack_with_proxy`], without the prune before the request.
+/// outcomes of [`download_server_resource_pack_with_proxy`]. The folder is not kept to ten files
+/// before the request, only to [`SERVER_RESOURCE_PACKS_V5_MAX_BYTES`].
 pub async fn download_server_resource_pack_v5(
     config: &ClientConfig,
     url: &str,
@@ -1180,9 +1336,14 @@ async fn download_server_resource_pack_with_idle_limit(
     idle_limit: Duration,
 ) -> ServerPackDownload {
     // java18: `deleteOldServerResourcesPacks` runs before the request, whatever the download then
-    // does (`ResourcePackRepository.java:217`). java17 has no such step.
-    if let PackFile::Hash(_) = file {
-        prune_server_resource_pack_cache(config);
+    // does (`ResourcePackRepository.java:217`). java17 has no such step; here the oldest go once
+    // the folder is too large.
+    match file {
+        PackFile::Hash(_) => prune_server_resource_pack_cache(config),
+        PackFile::NamedV5(_) => {
+            let room = SERVER_RESOURCE_PACKS_V5_MAX_BYTES - SERVER_RESOURCE_PACK_MAX_BYTES;
+            delete_old_server_resource_packs(config, usize::MAX, room);
+        }
     }
     // java: `new URL` throws, or the URL opens no `HttpURLConnection`: there is no connection, so
     // the error handler logs nothing and the future succeeds.
@@ -2497,8 +2658,7 @@ impl GameAssets {
         if let Some(name) = stages.current() {
             progress(name, stages.percent());
         }
-        let font = FontData::load(&resources)
-            .map_err(|error| ClientError::Io(std::io::Error::other(format!("font: {error}"))))?;
+        let font = load_font(&resources)?;
         stages.finish_stage();
 
         let assets = GameAssets {
@@ -2525,8 +2685,63 @@ impl GameAssets {
                 cache: bake_cache_slot(config, settings, MAX_ATLAS_DIMENSION),
                 save_in_background: true,
                 reuse_published: false,
+                held: None,
             },
         ))
+    }
+
+    /// [`GameAssets::boot`], and with the default packs when the selected ones break it: the
+    /// selection is then cleared in `settings` and `true` returned, for the caller to save.
+    ///
+    /// java: `startGame` loads through `refreshResources`, whose recovery path this is.
+    ///
+    /// # Errors
+    ///
+    /// As [`GameAssets::boot`], for the default packs.
+    pub fn boot_reverting(
+        config: &ClientConfig,
+        settings: &mut GameSettings,
+        progress: &mut dyn FnMut(&str, i32),
+    ) -> Result<(GameAssets, AssetLoader, bool), ClientError> {
+        match Self::boot(config, settings, progress) {
+            Err(error) if !settings.resource_packs.is_empty() => {
+                tracing::warn!(%error, "resource pack broke the start; reverting to defaults");
+                clear_selection(settings);
+                Self::boot(config, settings, progress)
+                    .map(|(assets, loader)| (assets, loader, true))
+            }
+            booted => booted.map(|(assets, loader)| (assets, loader, false)),
+        }
+    }
+
+    /// java: `refreshResources`' `catch (RuntimeException)` arm: the selected packs are cleared
+    /// (in `settings`; the caller saves them) and the default packs loaded. Returns the loader
+    /// of the stages that are left.
+    ///
+    /// # Errors
+    ///
+    /// The default packs' fonts do not load.
+    pub(crate) fn revert_to_default_packs(
+        &mut self,
+        config: &ClientConfig,
+        settings: &mut GameSettings,
+        atlas_max_dimension: u32,
+    ) -> Result<AssetLoader, ClientError> {
+        clear_selection(settings);
+        self.resources.reload(default_pack_stack(config));
+        self.language = load_language(&self.resources, settings);
+        self.font = load_font(&self.resources)?;
+        // A reverted stack is the default packs alone, but the slot
+        // stamps the server's pack, which stays active (see `default_pack_stack`): the
+        // reverted bake would be saved under that stack's key and answered with the model
+        // set published for it, while the atlas uploaded is this bake's. Not cached then;
+        // without a server pack the slot describes the defaults exactly.
+        let cache = if active_server_resource_pack_path(config).is_some() {
+            None
+        } else {
+            bake_cache_slot(config, settings, atlas_max_dimension)
+        };
+        Ok(AssetLoader::after_fonts(cache, atlas_max_dimension))
     }
 
     /// Swap the resource-pack stack and re-derive **everything**, without a restart.
@@ -2567,6 +2782,29 @@ impl GameAssets {
         progress: &mut dyn FnMut(&str, i32),
     ) -> Result<ReloadOutcome, ClientError> {
         mc_core::profile_scope!("assets.reload_packs");
+        mc_core::frame_parts::expect_a_long_frame();
+        self.reload_stack(
+            config,
+            settings,
+            atlas_max_dimension,
+            None,
+            &|| true,
+            progress,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// The stages of a reload. With `held` the new models and colormaps come back unpublished,
+    /// and `go_on` can end it between two stages ([`ClientError::ReloadStopped`]).
+    fn reload_stack(
+        &mut self,
+        config: &ClientConfig,
+        settings: &mut GameSettings,
+        atlas_max_dimension: u32,
+        held: Option<HeldBack>,
+        go_on: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(&str, i32),
+    ) -> Result<(ReloadOutcome, Option<HeldBack>), ClientError> {
         let generation = self.resources.generation();
         let mut reverted = false;
         // What each stage cost, for the one log line a reload writes (a pack switch freezes the
@@ -2585,67 +2823,63 @@ impl GameAssets {
         record(STAGE_PACKS, &mut lap);
 
         progress(STAGE_LANGUAGE, 2);
-        let mut language = load_language(&self.resources, settings);
+        let language = load_language(&self.resources, settings);
         record(STAGE_LANGUAGE, &mut lap);
-
-        progress(STAGE_FONTS, 4);
-        let font = match FontData::load(&self.resources) {
-            Ok(font) => font,
-            Err(error) => {
-                // java: the `catch (RuntimeException)` arm — drop every user pack and retry.
-                tracing::warn!(%error, "resource pack broke the font; reverting to defaults");
-                settings.resource_packs.clear();
-                settings.incompatible_resource_packs.clear();
-                self.resources.reload(default_pack_stack(config));
-                reverted = true;
-                language = load_language(&self.resources, settings);
-                FontData::load(&self.resources).map_err(|error| {
-                    ClientError::Io(std::io::Error::other(format!("font: {error}")))
-                })?
-            }
-        };
-        self.language = language;
-        self.font = font;
-        record(STAGE_FONTS, &mut lap);
 
         // The remaining stages are exactly the ones a cold load runs, driven by the same code so
         // a reload and a restart cannot diverge. `ready`/`models_installed` end up true either
         // way, because after this the globals really do describe the new stack.
-        let reload_loader = |settings: &GameSettings, reverted: bool| AssetLoader {
-            stages: {
-                let mut stages = stages();
-                for _ in 0..3 {
-                    stages.finish_stage();
-                }
-                stages
-            },
-            // Recomputed against the *new* selection, which is the whole point: a reload that
-            // added a pack must not be answered from the cache the old stack wrote.
-            atlas_max_dimension,
-            // A reverted stack is the default packs alone, but the slot
-            // stamps the server's pack, which stays active (see `default_pack_stack`): the
-            // reverted bake would be saved under that stack's key and answered with the model
-            // set published for it, while the atlas uploaded is this bake's. Not cached then;
-            // without a server pack the slot describes the defaults exactly.
-            cache: if reverted && active_server_resource_pack_path(config).is_some() {
-                None
-            } else if reverted {
-                bake_cache_slot(config, settings, atlas_max_dimension)
-            } else {
-                // The stack loaded above: keyed without opening every pack a second time.
-                bake_cache_slot_for_sources(config, settings, &sources, atlas_max_dimension)
-            },
-            save_in_background: true,
-            reuse_published: true,
+        progress(STAGE_FONTS, 4);
+        let mut loader = match load_font(&self.resources) {
+            Ok(font) => {
+                self.language = language;
+                self.font = font;
+                record(STAGE_FONTS, &mut lap);
+                // Recomputed against the *new* selection, which is the whole point: a reload
+                // that added a pack must not be answered from the cache the old stack wrote. The
+                // stack loaded above is keyed without opening every pack a second time.
+                let cache =
+                    bake_cache_slot_for_sources(config, settings, &sources, atlas_max_dimension);
+                AssetLoader::after_fonts(cache, atlas_max_dimension)
+            }
+            Err(error) => {
+                // java: the `catch (RuntimeException)` arm — drop every user pack and retry.
+                tracing::warn!(%error, "resource pack broke the font; reverting to defaults");
+                reverted = true;
+                let loader = self.revert_to_default_packs(config, settings, atlas_max_dimension)?;
+                record(STAGE_FONTS, &mut lap);
+                loader
+            }
         };
-        let mut loader = reload_loader(settings, reverted);
+
         record("Identifying the packs for the bake cache", &mut lap);
+        loader.held = held;
         while !loader.is_done() {
+            if !go_on() {
+                return Err(ClientError::ReloadStopped);
+            }
             progress(loader.message(), loader.percent());
             let stage = loader.message();
             let stepped = loader.step(self, atlas_max_dimension, config, settings);
             record(stage, &mut lap);
             if let Err(error) = stepped {
+                // Only the server's pack is left out, for the rest of the visit. Beside the
+                // game that is the caller's to do: another pack may be the active one by now.
+                if matches!(error, ClientError::ServerPackMemory) {
+                    if held.is_some() {
+                        return Err(error);
+                    }
+                    if clear_active_server_resource_pack(config) {
+                        return self.reload_stack(
+                            config,
+                            settings,
+                            atlas_max_dimension,
+                            held,
+                            go_on,
+                            progress,
+                        );
+                    }
+                }
                 // java: the same `catch (RuntimeException)` covers the
                 // stitch (`StitcherException`): a pack with a texture larger than the device's
                 // atlas is dropped with every other user pack, instead of leaving the stack half
@@ -2654,15 +2888,9 @@ impl GameAssets {
                     return Err(error);
                 }
                 tracing::warn!(%error, "resource pack broke the block atlas; reverting to defaults");
-                settings.resource_packs.clear();
-                settings.incompatible_resource_packs.clear();
-                self.resources.reload(default_pack_stack(config));
                 reverted = true;
-                self.language = load_language(&self.resources, settings);
-                self.font = FontData::load(&self.resources).map_err(|error| {
-                    ClientError::Io(std::io::Error::other(format!("font: {error}")))
-                })?;
-                loader = reload_loader(settings, reverted);
+                loader = self.revert_to_default_packs(config, settings, atlas_max_dimension)?;
+                loader.held = held;
             }
         }
         progress("Done", 100);
@@ -2673,11 +2901,183 @@ impl GameAssets {
         );
 
         debug_assert_ne!(self.resources.generation(), generation);
-        Ok(ReloadOutcome {
+        let outcome = ReloadOutcome {
             reverted,
             generation: self.resources.generation(),
             packs: self.resources.pack_names().len(),
             model_generation: mc_assets::model::installed_generation(),
+        };
+        Ok((outcome, loader.held))
+    }
+
+    /// What a render stack is built from.
+    pub(crate) fn stack_source(&self) -> StackSource<'_> {
+        StackSource {
+            atlas: &self.atlas,
+            resources: &self.resources,
+            font: &self.font,
+            language: &self.language,
+        }
+    }
+
+    /// What a reload beside the game starts from, for [`PackOrder::prepare`].
+    pub(crate) fn order_packs(
+        &self,
+        config: &ClientConfig,
+        settings: &GameSettings,
+        atlas_max_dimension: u32,
+    ) -> PackOrder {
+        PackOrder {
+            config: config.clone(),
+            settings: settings.clone(),
+            atlas_max_dimension,
+            language: self.language.clone(),
+            font: self.font.clone(),
+            connected_textures: self.connected_textures,
+            custom_items: self.custom_items,
+        }
+    }
+
+    /// Put a stack prepared beside the game in place of the current one: everything
+    /// [`GameAssets::reload_packs`] changes, at once.
+    pub(crate) fn adopt(
+        &mut self,
+        prepared: PreparedPacks,
+        settings: &GameSettings,
+    ) -> ReloadOutcome {
+        #[cfg(test)]
+        let _generation_guard = installed_generation_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.resources.adopt(prepared.resources.into_packs());
+        // The player may have chosen another language since the stack was read.
+        self.language = if settings.language == prepared.language_asked {
+            prepared.language
+        } else {
+            load_language(&self.resources, settings)
+        };
+        self.font = prepared.font;
+        self.atlas = prepared.atlas;
+        self.bake = prepared.bake;
+        self.sounds = prepared.sounds;
+        if let Some(bake) = prepared.held.bake {
+            bake.publish();
+        }
+        if let Some(maps) = prepared.held.colormaps {
+            mc_render::terrain::tint::show_colormaps(maps);
+        }
+        self.models_installed = true;
+        self.ready = true;
+        ReloadOutcome {
+            reverted: prepared.reverted,
+            generation: self.resources.generation(),
+            packs: self.resources.pack_count(),
+            model_generation: mc_assets::model::installed_generation(),
+        }
+    }
+}
+
+/// A reload to be done beside the game: everything it depends on, as it was when it was asked
+/// for.
+pub(crate) struct PackOrder {
+    config: ClientConfig,
+    settings: GameSettings,
+    atlas_max_dimension: u32,
+    /// Only stand-ins until the stack's own are read.
+    language: Language,
+    font: FontData,
+    connected_textures: bool,
+    custom_items: bool,
+}
+
+impl PackOrder {
+    /// Read and bake the stack, on whatever thread this is called. The game goes on with the old
+    /// one until [`GameAssets::adopt`]. `go_on` is asked between two stages.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`GameAssets::reload_packs`], [`ClientError::ServerPackMemory`] (the caller
+    /// leaves the server's pack out and starts again) and [`ClientError::ReloadStopped`].
+    pub(crate) fn prepare(
+        self,
+        go_on: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(&str, i32),
+    ) -> Result<PreparedPacks, ClientError> {
+        let mut settings = self.settings;
+        let mut assets = GameAssets {
+            resources: ResourceManager::new(),
+            language: self.language,
+            font: self.font,
+            atlas: placeholder_atlas(),
+            bake: BakeReport {
+                failures: Vec::new(),
+                model_failures: Vec::new(),
+                model_states_considered: 0,
+            },
+            sounds: mc_audio::SoundRegistry::empty(),
+            models_installed: false,
+            ready: false,
+            connected_textures: self.connected_textures,
+            custom_items: self.custom_items,
+        };
+        let (outcome, held) = assets.reload_stack(
+            &self.config,
+            &mut settings,
+            self.atlas_max_dimension,
+            Some(HeldBack::default()),
+            go_on,
+            progress,
+        )?;
+        let held = held.unwrap_or_default();
+        Ok(PreparedPacks {
+            animator: held.bake.map(|bake| bake.assets().atlas_animator()),
+            resources: assets.resources,
+            language: assets.language,
+            language_asked: settings.language,
+            font: assets.font,
+            atlas: assets.atlas,
+            bake: assets.bake,
+            sounds: assets.sounds,
+            held,
+            reverted: outcome.reverted,
+        })
+    }
+}
+
+/// A pack stack that is read and baked, for [`GameAssets::adopt`].
+pub(crate) struct PreparedPacks {
+    resources: ResourceManager,
+    language: Language,
+    /// [`GameSettings::language`] as `language` was read with.
+    language_asked: String,
+    font: FontData,
+    atlas: mc_assets::Atlas,
+    bake: BakeReport,
+    sounds: mc_audio::SoundRegistry,
+    held: HeldBack,
+    /// Plays the atlas's animations. Its smaller levels take a while to work out in a sharp pack.
+    pub(crate) animator: Option<mc_assets::AtlasAnimator>,
+    /// The selected packs broke something and these are the default ones
+    /// ([`ReloadOutcome::reverted`]): the caller clears the selection.
+    pub(crate) reverted: bool,
+}
+
+impl PreparedPacks {
+    /// What a render stack is built from, before the packs are adopted.
+    pub(crate) fn stack_source(&self) -> StackSource<'_> {
+        StackSource {
+            atlas: &self.atlas,
+            resources: &self.resources,
+            font: &self.font,
+            language: &self.language,
+        }
+    }
+
+    /// The models and colormaps, for meshing before they are published.
+    pub(crate) fn mesh_look(&self) -> Option<mc_render::terrain::jobs::MeshLook> {
+        Some(mc_render::terrain::jobs::MeshLook {
+            bake: self.held.bake?,
+            colormaps: self.held.colormaps,
         })
     }
 }
@@ -2696,6 +3096,15 @@ pub struct ReloadOutcome {
     /// how a caller can assert the *block models* really were re-baked rather than just the
     /// language table.
     pub model_generation: u64,
+}
+
+/// Read the default font, and check the enchanting table's sheet: both font renderers are read from
+/// this stack right after, and packs they can't be read from must be dropped here, where the
+/// default packs can still take their place.
+fn load_font(resources: &ResourceManager) -> Result<FontData, ClientError> {
+    FontData::load_with_sheet(resources, STANDARD_GALACTIC_FONT)
+        .and_then(|_| FontData::load(resources))
+        .map_err(|error| ClientError::Io(std::io::Error::other(format!("font: {error}"))))
 }
 
 /// java: `LanguageManager.onResourceManagerReload` — `en_US` is always loaded first as the
@@ -2734,7 +3143,7 @@ pub fn report_to_screen(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mc_assets::ResourceLocation;
 
@@ -3129,6 +3538,107 @@ mod tests {
         assert_eq!(assets.atlas.texture, blue_atlas);
     }
 
+    /// A stack prepared beside the game is the one `reload_packs` makes, nothing of it shows
+    /// before it is adopted, and one that is not wanted any more stops between two stages.
+    #[test]
+    fn packs_prepared_beside_the_game_are_what_a_reload_makes() {
+        let Some(mut config) = config() else {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        config.game_dir = dir.path().to_path_buf();
+        config.resource_pack_dir = dir.path().join("resourcepacks");
+        config.resource_pack_fallback_dir = None;
+        let pack = config.resource_pack_dir.join("Green Stone");
+        let blocks = pack.join("assets/minecraft/textures/blocks");
+        let lang = pack.join("assets/minecraft/lang");
+        std::fs::create_dir_all(&blocks).expect("mkdir");
+        std::fs::create_dir_all(&lang).expect("mkdir");
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            br#"{"pack":{"pack_format":1,"description":"green"}}"#,
+        )
+        .expect("write mcmeta");
+        let mut stone = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 230, 40, 255]))
+            .write_to(&mut Cursor::new(&mut stone), image::ImageFormat::Png)
+            .expect("encode");
+        std::fs::write(blocks.join("stone.png"), stone).expect("write texture");
+        std::fs::write(lang.join("en_US.lang"), "menu.quit=Green quit\n").expect("write lang");
+        std::fs::write(lang.join("de_DE.lang"), "menu.quit=Grün\n").expect("write lang");
+
+        let mut settings = GameSettings::default();
+        let mut assets =
+            GameAssets::load(&config, &settings, &mut |_, _| {}).expect("initial load");
+        let vanilla_atlas = assets.atlas.texture.clone();
+        let vanilla_quit = assets.language.tr("menu.quit").to_owned();
+        let generation = assets.resources.generation();
+
+        settings.resource_packs.push("Green Stone".to_owned());
+        let order = assets.order_packs(&config, &settings, MAX_ATLAS_DIMENSION);
+        let mut stages = 0;
+        let prepared = std::thread::spawn(move || {
+            order
+                .prepare(&|| true, &mut |_, _| stages += 1)
+                .map(|prepared| (prepared, stages))
+        })
+        .join()
+        .expect("thread");
+        let (prepared, stages) = prepared.expect("prepare");
+        assert!(stages > 3);
+        assert!(!prepared.reverted);
+        assert_eq!(assets.atlas.texture, vanilla_atlas);
+        assert_eq!(assets.resources.generation(), generation);
+        assert_eq!(assets.language.tr("menu.quit"), vanilla_quit);
+
+        // Another language chosen in the meantime is read from the new stack.
+        settings.language = "de_DE".to_owned();
+        let outcome = assets.adopt(prepared, &settings);
+        assert!(!outcome.reverted);
+        assert_ne!(assets.resources.generation(), generation);
+        assert_eq!(outcome.packs, assets.resources.pack_names().len());
+        assert_eq!(assets.language.tr("menu.quit"), "Grün");
+        let (texture, mipmaps) = (assets.atlas.texture.clone(), assets.atlas.mipmaps.clone());
+        assert_ne!(texture, vanilla_atlas, "the pack's stone is in the atlas");
+        let names = assets.resources.pack_names().join(", ");
+        let sounds = assets.sounds.len();
+
+        assets
+            .reload_packs(&config, &mut settings, &mut |_, _| {})
+            .expect("reload");
+        assert_eq!(assets.atlas.texture, texture);
+        assert_eq!(assets.atlas.mipmaps, mipmaps);
+        assert_eq!(assets.resources.pack_names().join(", "), names);
+        assert_eq!(assets.sounds.len(), sounds);
+        assert_eq!(assets.language.tr("menu.quit"), "Grün");
+
+        // A broken font drops the packs, which the caller is told.
+        let fonts = pack.join("assets/minecraft/textures/font");
+        std::fs::create_dir_all(&fonts).expect("mkdir");
+        std::fs::write(fonts.join("ascii.png"), b"no picture").expect("write font");
+        let reverted = assets
+            .order_packs(&config, &settings, MAX_ATLAS_DIMENSION)
+            .prepare(&|| true, &mut |_, _| {})
+            .expect("the default packs");
+        assert!(reverted.reverted);
+        assert_eq!(reverted.atlas.texture, vanilla_atlas);
+
+        // Nobody waits for this one any more after its second stage.
+        let asked = std::cell::Cell::new(0);
+        let stopped = assets
+            .order_packs(&config, &settings, MAX_ATLAS_DIMENSION)
+            .prepare(
+                &|| {
+                    asked.set(asked.get() + 1);
+                    asked.get() < 3
+                },
+                &mut |_, _| {},
+            );
+        assert!(matches!(stopped, Err(ClientError::ReloadStopped)));
+        assert_eq!(asked.get(), 3);
+    }
+
     #[test]
     fn an_activated_server_pack_reaches_the_gpu_less_reload_stack() {
         const EMPTY_ZIP: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
@@ -3167,6 +3677,99 @@ mod tests {
             assets.resources.pack_names()
         );
         assert!(assets.models_installed && assets.ready);
+    }
+
+    /// What a server's packs may take in one run has a limit: past it the server's new pack is left
+    /// out, and only that one.
+    #[test]
+    fn a_server_pack_past_the_bakes_limit_is_left_out_alone() {
+        const EMPTY_ZIP: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let Some(mut config) = config() else {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        config.game_dir = dir.path().to_path_buf();
+        config.resource_pack_dir = dir.path().join("resourcepacks");
+        // A picture of its own, so that no other test has published this stack.
+        write_pack(
+            &config.resource_pack_dir.join("Mine"),
+            &[("textures/blocks/stone.png", &grey_png(32))],
+        );
+        let mut settings = GameSettings {
+            resource_packs: vec!["Mine".to_owned()],
+            ..GameSettings::default()
+        };
+        let mut assets =
+            GameAssets::load(&config, &settings, &mut |_, _| {}).expect("initial load");
+        let own_packs = assets.resources.pack_names().len();
+        let activate = |config: &ClientConfig, zip: &[u8]| {
+            let hash = sha1_hex(zip);
+            let cache_path = server_resource_pack_cache_path(config, &hash);
+            std::fs::create_dir_all(cache_path.parent().expect("cache parent")).expect("cache dir");
+            // Once: a file written again counts as a changed one.
+            if !cache_path.is_file() {
+                std::fs::write(&cache_path, zip).expect("server pack");
+            }
+            activate_server_resource_pack(config, &hash).expect("activate server pack");
+        };
+        let mut reload = |config: &ClientConfig, settings: &mut GameSettings| {
+            assets
+                .reload_packs(config, settings, &mut |_, _| {})
+                .expect("the packs load")
+        };
+
+        // The first server's pack is applied, and counted.
+        activate(&config, EMPTY_ZIP);
+        assert_eq!(reload(&config, &mut settings).packs, own_packs + 1);
+        assert!(SERVER_PACK_BAKES_BYTES.load(Ordering::Relaxed) > 1 << 20);
+
+        // The same empty archive with a comment: a pack of its own.
+        let mut other = EMPTY_ZIP.to_vec();
+        other[20] = 1;
+        other.push(b'x');
+        activate(&config, &other);
+        BAKES_LIMIT.set(Some(0));
+        let outcome = reload(&config, &mut settings);
+        assert_eq!(outcome.packs, own_packs, "the server's pack is left out");
+        assert!(!outcome.reverted);
+        assert_eq!(
+            settings.resource_packs,
+            ["Mine"],
+            "the player's selection is kept"
+        );
+        assert!(active_server_resource_pack_path(&config).is_none());
+
+        // One applied before needs nothing more.
+        activate(&config, EMPTY_ZIP);
+        let outcome = reload(&config, &mut settings);
+        BAKES_LIMIT.set(None);
+        assert_eq!(outcome.packs, own_packs + 1);
+        assert!(assets.models_installed && assets.ready);
+    }
+
+    /// A folder pack with `files` under `assets/minecraft`.
+    pub(crate) fn write_pack(pack: &Path, files: &[(&str, &[u8])]) {
+        std::fs::create_dir_all(pack).expect("mkdir");
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            br#"{"pack":{"pack_format":1,"description":"x"}}"#,
+        )
+        .expect("mcmeta");
+        for (name, bytes) in files {
+            let file = pack.join("assets/minecraft").join(name);
+            std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+            std::fs::write(file, bytes).expect("write");
+        }
+    }
+
+    /// A square grey PNG.
+    pub(crate) fn grey_png(side: u32) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(side, side, image::Rgba([90, 90, 90, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode");
+        png.into_inner()
     }
 
     /// java: `refreshResources`'s `catch (RuntimeException)` arm — a pack that breaks the font
@@ -3211,6 +3814,45 @@ mod tests {
         );
     }
 
+    /// The enchanting table's sheet is checked with the default font's, at a reload and at the
+    /// start.
+    #[test]
+    fn a_pack_that_breaks_the_enchanting_tables_font_is_reverted() {
+        let Some(mut config) = config() else {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pack(
+            &dir.path().join("Broken"),
+            &[("textures/font/ascii_sga.png", b"not a picture")],
+        );
+        config.resource_pack_dir = dir.path().to_path_buf();
+        let selected = GameSettings {
+            resource_packs: vec!["Broken".to_owned()],
+            ..GameSettings::default()
+        };
+
+        let mut settings = selected.clone();
+        let (mut assets, loader, reverted) =
+            GameAssets::boot_reverting(&config, &mut settings, &mut |_, _| {})
+                .expect("the start goes on with the default packs");
+        assert!(reverted && settings.resource_packs.is_empty());
+        assert!(!loader.is_done());
+
+        let mut settings = selected;
+        let outcome = assets
+            .reload_packs(&config, &mut settings, &mut |_, _| {})
+            .expect("the reload goes on with the default packs");
+        assert!(outcome.reverted && settings.resource_packs.is_empty());
+
+        // The control: without selected packs nothing is reverted.
+        let (_, _, reverted) =
+            GameAssets::boot_reverting(&config, &mut GameSettings::default(), &mut |_, _| {})
+                .expect("the default packs");
+        assert!(!reverted);
+    }
+
     /// java: the same recovery arm covers the stitch. A pack whose block
     /// texture is larger than the device's atlas (`StitcherException`) used to fail the reload
     /// half way and stay selected (and saved), so every later start failed in the same stitch.
@@ -3222,22 +3864,11 @@ mod tests {
         };
         const ATLAS: u32 = 1024;
         let dir = tempfile::tempdir().expect("tempdir");
-        let pack = dir.path().join("Huge");
-        let blocks = pack.join("assets/minecraft/textures/blocks");
-        std::fs::create_dir_all(&blocks).expect("mkdir");
-        std::fs::write(
-            pack.join("pack.mcmeta"),
-            br#"{"pack":{"pack_format":1,"description":"x"}}"#,
-        )
-        .expect("mcmeta");
         // Square (not an animation strip), and twice the side the atlas may have.
-        let side = ATLAS * 2;
-        let stone = image::RgbaImage::from_pixel(side, side, image::Rgba([90, 90, 90, 255]));
-        let mut png = std::io::Cursor::new(Vec::new());
-        stone
-            .write_to(&mut png, image::ImageFormat::Png)
-            .expect("encode");
-        std::fs::write(blocks.join("stone.png"), png.into_inner()).expect("write");
+        write_pack(
+            &dir.path().join("Huge"),
+            &[("textures/blocks/stone.png", &grey_png(ATLAS * 2))],
+        );
 
         let mut config = config;
         config.resource_pack_dir = dir.path().to_path_buf();
@@ -4033,6 +4664,35 @@ mod tests {
         // allowed to turn into a different active file.
         assert!(level_resource_pack_path(&config, "LEVEL://world/resources.zip").is_none());
         assert!(level_resource_pack_path(&config, "level://world/line\nfeed.zip").is_none());
+    }
+
+    /// A 1.7.10 session's packs are kept by size: the newest that fit, however many.
+    #[test]
+    fn old_server_packs_are_deleted_until_the_folder_is_small_enough() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            ..ClientConfig::default()
+        };
+        let cache = server_resource_pack_dir(&config);
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        let start = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for index in 0..12u32 {
+            let file = std::fs::File::create(cache.join(format!("pack{index}zip"))).expect("file");
+            file.set_len(100).expect("100 bytes");
+            file.set_modified(start + Duration::from_secs(u64::from(index)))
+                .expect("time");
+        }
+        let left = || -> Vec<bool> {
+            (0..12)
+                .map(|index| cache.join(format!("pack{index}zip")).is_file())
+                .collect()
+        };
+        delete_old_server_resource_packs(&config, usize::MAX, 1200);
+        assert_eq!(left(), [true; 12], "they fit");
+        delete_old_server_resource_packs(&config, usize::MAX, 350);
+        let newest_three = (0..12).map(|index| index >= 9).collect::<Vec<_>>();
+        assert_eq!(left(), newest_three);
     }
 
     #[test]

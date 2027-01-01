@@ -61,7 +61,7 @@ static OPTIONS: [OptionDescriptor; 4] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "menu_blur",
     name: "Menu Blur",
-    category: Category::Graphics,
+    category: Category::Interface,
     description: "Blurs the game behind the pause menu, the options and inventories (never \
                   chat). Costs nothing while no menu is open.",
     default_enabled: false,

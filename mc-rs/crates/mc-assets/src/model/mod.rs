@@ -12,8 +12,10 @@ pub mod blockstate;
 mod cit_bake;
 pub mod facebakery;
 mod item;
+mod limits;
 pub mod state_mapper;
 pub mod transforms;
+mod whole_cubes;
 
 pub use bake::{
     bake_all, bake_all_with_ctm, bake_all_with_mipmap_levels, ctm_table, install,
@@ -25,6 +27,8 @@ pub use bake::{
 pub use bake::{distinct_generations, install_keyed, reinstall_keyed};
 // A reload back to a stack baked earlier in the run publishes that bake again without baking.
 pub use bake::{published_bake, reinstall_published};
+// A bake made beside the game, published once everything around it is ready.
+pub use bake::{held_published, hold_keyed, HeldBake};
 // A private bake, read per thread.
 pub use bake::{bake_all_unpublished, thread_registry_overridden, with_thread_registry};
 // The Ray Traced pack's material atlases line up with this.
@@ -36,10 +40,13 @@ pub use item::{
 };
 // Custom item textures.
 pub use bake::{bake_all_with_extras, cit_table, BakeExtras};
+// The block states nothing shows behind.
+pub use bake::whole_cubes;
 pub use cit_bake::{
     armor_texture_for_stack, custom_items_table, item_model_for_stack,
     item_model_override_for_stack, show_custom_items, CitTable,
 };
+pub use whole_cubes::WholeCubes;
 // 1.7 Animations' "1.7 item edges".
 pub use item::{bake_generated_layer_17, OLD_ITEM_EMPTY_ALPHA};
 // The sealed held item (`mc_render::pipeline::sealed_item`).
@@ -250,6 +257,48 @@ impl<T: Send + Sync + 'static> HotSwap<T> {
             .iter()
             .find(|(earlier, _)| earlier.as_deref() == Some(key))
             .map(|&(_, earlier)| earlier)
+    }
+
+    /// Keep `value` without publishing it, for [`HotSwap::show`] to publish later: readers go on
+    /// with the current one. One already kept under the same `key` is returned instead, and
+    /// `value` is dropped, as in [`HotSwap::reinstall_keyed`].
+    pub fn hold(&self, key: Option<String>, value: T) -> &'static T {
+        let mut published = self.published();
+        let earlier = key.as_ref().and_then(|key| {
+            published
+                .iter()
+                .find(|(earlier, _)| earlier.as_ref() == Some(key))
+                .map(|&(_, earlier)| earlier)
+        });
+        if let Some(earlier) = earlier {
+            drop(published);
+            return earlier;
+        }
+        let leaked: &'static T = Box::leak(Box::new(value));
+        published.push((key, leaked));
+        leaked
+    }
+
+    /// [`HotSwap::hold`] for a value that is compared whole, as in [`HotSwap::reinstall_dedup`].
+    pub fn hold_dedup(&self, value: T, same: impl Fn(&T, &T) -> bool) -> &'static T {
+        let mut published = self.published();
+        if let Some(&(_, earlier)) = published.iter().find(|(_, kept)| same(&value, kept)) {
+            drop(published);
+            return earlier;
+        }
+        let leaked: &'static T = Box::leak(Box::new(value));
+        published.push((None, leaked));
+        leaked
+    }
+
+    /// Publish a value this slot keeps ([`HotSwap::hold`]). Returns the new generation.
+    pub fn show(&self, value: &'static T) -> u64 {
+        let mut guard = match self.current.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(value);
+        self.generation.fetch_add(1, Ordering::Release) + 1
     }
 
     /// Publish again the value this slot published under `key` and return it, or change nothing
@@ -482,6 +531,35 @@ mod hot_swap_tests {
             slot.generation(),
             generation + 1,
             "an unknown key changes nothing"
+        );
+    }
+
+    /// A value that is only kept changes nothing for the readers until it is shown, and one kept
+    /// under a known key, or equal to an earlier one, is that earlier one.
+    #[test]
+    fn a_held_value_is_not_read_before_it_is_shown() {
+        let slot: HotSwap<String> = HotSwap::new();
+        assert!(slot.install_keyed(Some("vanilla".to_owned()), "vanilla #1".to_owned()));
+        let first: &'static String = slot.load().expect("installed");
+        let held = slot.hold(Some("pack".to_owned()), "pack #1".to_owned());
+        assert!(std::ptr::eq(slot.load().expect("current"), first));
+        assert_eq!(slot.generation(), 1);
+
+        assert_eq!(slot.show(held), 2);
+        assert!(std::ptr::eq(slot.load().expect("current"), held));
+        assert_eq!(held, "pack #1");
+
+        let again = slot.hold(Some("vanilla".to_owned()), "vanilla #2".to_owned());
+        assert!(std::ptr::eq(again, first), "the one kept under the key");
+        let equal = slot.hold_dedup("pack #1".to_owned(), |new, kept| new == kept);
+        assert!(std::ptr::eq(equal, held), "an equal one");
+        assert_eq!(slot.distinct_published(), 2, "nothing new was kept");
+        assert_eq!(slot.generation(), 2);
+        slot.hold(None, "pack #1".to_owned());
+        assert_eq!(
+            slot.distinct_published(),
+            3,
+            "no key, so a value of its own"
         );
     }
 

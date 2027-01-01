@@ -38,8 +38,11 @@
 //! # Three scenes
 //! The background is one of three scenes ([`Backdrop`]): the greenhouse as described here, or the earlier Glass or Shore (`mc_render::loading_scene`), picked by the mod's "Menu scene"
 //! option (Random by default: decided once per launch). Glass and Shore fill the background slot
-//! only: they have no VHS finish, so the crisp layer is not used with them. Everything else above
-//! (the slots, parking, the release after a minute away, the frame cap) is the same for all three.
+//! only: they have no VHS finish, so the crisp layer is not used with them. They are made on a
+//! thread beside the game (`mc_render::loading_scene::SceneBuild`): until one is ready the loading
+//! screen stays up, or the scene before it, or else a plain dark backdrop into which it fades
+//! ([`DARK_FADE`]). Everything else above (the slots, parking, the release after a minute away,
+//! the frame cap) is the same for all three.
 //! The choice, the launch's pick and the Glass/Shore wrapper are in `nw_menu.rs`.
 //!
 //! # Cost
@@ -71,6 +74,7 @@ use mc_ui::widget::DrawList;
 
 use super::super::{Client, Shared, Ui};
 use super::nw_menu::{self, MenuKind, SceneBackdrop};
+use super::tw_loading::{BACKDROP_BOTTOM, BACKDROP_TOP};
 
 /// Where the greenhouse goes (the own constant): after every world phase the client still
 /// records on the title screen (the sky dome and clouds draw even without a world), so nothing
@@ -98,6 +102,9 @@ const INTRO_SKIP_S: f64 = menu_scene::INTRO_SECONDS * 1.25;
 /// returns). Quick trips (Options, the server list, a short game) keep it, so they rebuild
 /// nothing.
 const PARKED_RELEASE_AFTER: Duration = Duration::from_secs(60);
+/// How long a scene takes to fade in over the plain dark backdrop, on a title screen that was up
+/// before its scene.
+const DARK_FADE: Duration = Duration::from_millis(500);
 /// Vanilla's copyright line (`GuiMainMenu.drawScreen`).
 const COPYRIGHT: &str = "Copyright Mojang AB. Do not distribute!";
 
@@ -277,8 +284,13 @@ struct Live {
     crisp: Shared<AeroTitlePhase>,
     /// The scene this title screen was set up for (the "Menu scene" option, resolved).
     kind: MenuKind,
-    /// The scene behind it; `None` when it could not be built (the stand-in shows instead).
+    /// The scene behind it; `None` while it is still being made (a dark backdrop shows) and when
+    /// it could not be (the stand-in shows).
     scene: Option<Backdrop>,
+    /// Whether the title screen has shown without its scene.
+    was_dark: bool,
+    /// Since when the scene fades in over the dark backdrop; `None` when it does not.
+    fades_since: Option<Instant>,
     /// When the title screen first drew (the scene's clock).
     shown_at: Option<Instant>,
     /// Added to the scene's clock: 0 plays the intro, [`INTRO_SKIP_S`] skips it.
@@ -417,7 +429,7 @@ impl std::fmt::Debug for AeroTitleState {
 impl AeroTitleState {
     /// Whether the mod is on (always, unless a test asked for vanilla's title screen), re-read
     /// only when the settings changed.
-    fn enabled(&self, settings: &mc_mods::ModSettings) -> bool {
+    pub(super) fn enabled(&self, settings: &mc_mods::ModSettings) -> bool {
         let generation = settings.generation();
         if self.seen.get() != generation {
             self.seen.set(generation);
@@ -592,6 +604,10 @@ impl Client {
         if !matches!(self.ui, Ui::MainMenu(_)) {
             return false;
         }
+        // Nobody sees the buttons under the loading screen.
+        if self.tw_loading_holds_title() {
+            return true;
+        }
         let (x, y) = self.aero.cursor;
         // The update card (bottom left) takes clicks on itself first.
         if let Some(taken) = self.upd_title_mouse(button, pressed) {
@@ -710,6 +726,7 @@ impl Client {
         if let Some(parked) = self.aero.parked.as_mut() {
             parked.release_if_due();
         }
+        self.aero.menu.tidy();
         // (the replay browser over the title screen keeps the scene)
         // (so does the mod menu)
         if !matches!(self.ui, Ui::MainMenu(_))
@@ -718,6 +735,10 @@ impl Client {
         {
             if self.aero.live.is_some() {
                 self.aero_title_leave();
+            }
+            // A server was joined before the scene was there: the next title screen makes it.
+            if self.session.is_some() {
+                self.aero.menu.give_up_build();
             }
             return false;
         }
@@ -741,6 +762,7 @@ impl Client {
         if self.tw_loading_holds_title() {
             return true;
         }
+        self.aero_title_receive_scene();
         // After building whatever the title screen needed: its pop-in starts on this frame.
         self.aero_title_frame(gpu, list, ctx, Instant::now());
         true
@@ -774,9 +796,10 @@ impl Client {
     }
 
     /// Build `kind`'s scene for the title screen: the greenhouse (from the vanilla jar,
-    /// waiting for its bake if it is not done), or Glass or Shore from their vanilla textures (the
-    /// ones read at boot, or read now). Never the user's resource packs. `None` when it cannot be
-    /// built (the plain stand-in backdrop shows instead).
+    /// waiting for its bake if it is not done), or Glass or Shore from their vanilla textures, on a
+    /// thread. Never the player's resource packs. `None` when it cannot be built (the plain
+    /// stand-in backdrop shows instead), and while its thread works
+    /// ([`Client::aero_title_receive_scene`] picks it up).
     fn aero_title_build_backdrop(&mut self, gpu: &Gpu, kind: MenuKind) -> Option<Backdrop> {
         let jar = self.config.version_jar.clone();
         let backdrop = match kind.scene() {
@@ -788,10 +811,9 @@ impl Client {
                 }
                 None => None,
             },
-            Some(scene) => {
-                let textures = self.aero.menu.textures(scene, jar.as_deref());
-                let seed = self.aero.menu.seed();
-                SceneBackdrop::new(gpu, kind, &textures, seed).map(Backdrop::Scene)
+            Some(_) => {
+                self.aero.menu.start_build(gpu, kind, jar.as_deref());
+                self.aero.menu.built(kind).map(Backdrop::Scene)
             }
         };
         if backdrop.is_some() {
@@ -813,18 +835,47 @@ impl Client {
         }
     }
 
+    /// The scene of a title screen that was up before it is there now: put it in its slot. An
+    /// `Option` test per frame otherwise.
+    fn aero_title_receive_scene(&mut self) {
+        let Some(live) = self.aero.live.as_mut().filter(|live| live.scene.is_none()) else {
+            return;
+        };
+        let Some(scene) = self.aero.menu.built(live.kind).map(Backdrop::Scene) else {
+            return;
+        };
+        self.aero.scene_builds += 1;
+        if let Some(slots) = &self.aero.slots {
+            slots
+                .background
+                .with(|slot| slot.fill(scene.background_phase()));
+        }
+        // Not out of the dark when the loading screen has covered the wait.
+        live.fades_since = live.was_dark.then(Instant::now);
+        live.scene = Some(scene);
+    }
+
     /// The "Menu scene" option changed while the title screen is up: put the
-    /// new scene in the slots at once. The old one is parked (a switch back reuses it). Switching
-    /// to the greenhouse before its bake is done starts the bake on a background thread and keeps
-    /// the old scene up until it is (rather than freezing the menu on it). A `bool` and an enum
-    /// test per frame otherwise.
+    /// new scene in the slots as soon as it is made. Until then the old one stays up (rather than
+    /// freezing the menu on the new one); afterwards it is parked (a switch back reuses it). A
+    /// `bool` and an enum test per frame otherwise.
     fn aero_title_follow_choice(&mut self, gpu: &Gpu) {
         let kind = self.aero.menu.kind(&self.mods.settings);
         let Some(live) = self.aero.live.as_ref() else {
             return;
         };
         if live.kind == kind {
+            // Switched back before the other scene was there.
+            self.aero.menu.keep_only(kind);
             return;
+        }
+        let parked = self.aero.parked.as_ref();
+        if parked.is_none_or(|parked| parked.scene.kind() != kind) {
+            let jar = self.config.version_jar.as_deref();
+            self.aero.menu.start_build(gpu, kind, jar);
+            if self.aero.menu.is_building(kind) {
+                return;
+            }
         }
         if kind == MenuKind::Greenhouse && !menu_scene::is_prepared() {
             if let Some(jar) = self.config.version_jar.as_deref() {
@@ -854,6 +905,7 @@ impl Client {
         tracing::info!(scene = kind.name(), "title screen scene switched");
         if let Some(live) = self.aero.live.as_mut() {
             live.kind = kind;
+            live.fades_since = (live.was_dark && new.is_some()).then(Instant::now);
             live.scene = new;
             // A greenhouse switched to mid-visit skips its intro glow.
             live.scene_offset_s = INTRO_SKIP_S;
@@ -901,8 +953,9 @@ impl Client {
         // The session's first title screen opens with an intro: the greenhouse's glow (the UI
         // waits for it), or for Glass and Shore a short delay while the loading screen's fade
         // uncovers the scene.
-        let first = scene.is_some() && !self.aero.intro_played;
-        self.aero.intro_played |= scene.is_some();
+        let has_scene = scene.is_some() || self.aero.menu.expects(kind);
+        let first = has_scene && !self.aero.intro_played;
+        self.aero.intro_played |= has_scene;
         let glow = first && kind == MenuKind::Greenhouse;
         let ui_delay = match (first, kind) {
             (false, _) => Duration::ZERO,
@@ -915,6 +968,8 @@ impl Client {
             crisp,
             kind,
             scene,
+            was_dark: false,
+            fades_since: None,
             shown_at: None,
             scene_offset_s: if glow { 0.0 } else { INTRO_SKIP_S },
             ui_delay,
@@ -923,10 +978,8 @@ impl Client {
         self.aero.update.title_shown();
     }
 
-    /// One frame of the live title screen at `now`.
-    fn aero_title_frame(&mut self, gpu: &Gpu, list: &mut DrawList, ctx: &ScreenCtx, now: Instant) {
-        let (width, height) = (gpu.config.width, gpu.config.height);
-        // The labels, in the game's language (re-read when it changes).
+    /// The labels, in the game's language (re-read when it changes).
+    fn aero_title_read_labels(&mut self) {
         let code = self.assets.language.code();
         if self
             .aero
@@ -936,6 +989,51 @@ impl Client {
         {
             self.aero.labels = Some((code.to_owned(), aero_title::labels(&self.assets.language)));
         }
+    }
+
+    /// Behind the loading screen of a start that goes to the title screen: lay the title and the
+    /// buttons out once, out of sight, as they will stand. The title's picture and the letters of the
+    /// labels are made here, not in the frame the buttons first show in.
+    pub(crate) fn aero_title_prepare(&mut self, gpu: &Gpu) {
+        if !self.is_loading()
+            || !self.aero.enabled(&self.mods.settings)
+            || self.config.server.is_some()
+            || self.config.replay.is_some()
+            || self.diagnostic_progress.is_some()
+        {
+            return;
+        }
+        self.aero_title_read_labels();
+        let logo = self.aero.logo_style(&self.mods.settings);
+        let game_version = self.selected_game_version();
+        let menu = self.main_menu(String::new());
+        let text = self.aero.text.get_or_insert_with(MenuText::load);
+        let title_font = self.aero.title_font.get_or_insert_with(TitleFont::embedded);
+        title_font.set_style(logo);
+        let Some((_, labels)) = self.aero.labels.as_ref() else {
+            return;
+        };
+        let opened = Instant::now();
+        let mut env = AeroTitleEnv {
+            text,
+            title_font,
+            mc_font: &mut self.font,
+            labels,
+            version: &menu.version_line,
+            game_version,
+            copyright: COPYRIGHT,
+            screen: (gpu.config.width as f32, gpu.config.height as f32),
+            // Everything has popped in by then.
+            now: opened + Duration::from_secs(10),
+            time_s: 0.0,
+        };
+        AeroTitleScreen::new(opened).build(&mut env, &mut DrawList::new());
+    }
+
+    /// One frame of the live title screen at `now`.
+    fn aero_title_frame(&mut self, gpu: &Gpu, list: &mut DrawList, ctx: &ScreenCtx, now: Instant) {
+        let (width, height) = (gpu.config.width, gpu.config.height);
+        self.aero_title_read_labels();
         // Wrapped before the f32 conversion: no stutter after a long uptime.
         let time_s = crate::app::stability::cycle_seconds(
             now.saturating_duration_since(self.aero.epoch),
@@ -947,6 +1045,7 @@ impl Client {
         // The mod menu over the title screen steps the UI aside too.
         let menu_over = self.mod_menu_over_title();
         let browsing = self.replay_browser_over_title() || menu_over;
+        let chosen = self.aero.menu.kind(&self.mods.settings);
         let Some(live) = self.aero.live.as_mut() else {
             return;
         };
@@ -960,6 +1059,24 @@ impl Client {
             Some(Backdrop::Scene(scene)) => scene.advance(now, width, height),
             None => {}
         }
+        // Behind the UI: nothing but the scene, or what shows without it.
+        let on_its_way = live.kind != chosen || self.aero.menu.expects(chosen);
+        if live.scene.is_none() && on_its_way {
+            live.was_dark = true;
+            draw_dark_backdrop(list, ctx, 1.0);
+        } else if live.scene.is_none() {
+            // It could not be built (no jar, a failed bake): a bright plain backdrop.
+            aero_title::draw_stand_in_backdrop(list, ctx.width, ctx.height);
+        } else if let Some(since) = live.fades_since {
+            live.was_dark = false;
+            let shown = now.saturating_duration_since(since).as_secs_f32();
+            let dark = 1.0 - shown / DARK_FADE.as_secs_f32();
+            if dark > 0.0 {
+                draw_dark_backdrop(list, ctx, dark * dark * (3.0 - 2.0 * dark));
+            } else {
+                live.fades_since = None;
+            }
+        }
         // The replay browser is up over the title screen: the
         // greenhouse keeps running behind it; the title and the buttons step aside (and pop in
         // again when the browser closes).
@@ -968,12 +1085,8 @@ impl Client {
             if let Some(screen) = live.screen.as_mut() {
                 screen.restart(now);
             }
-            let has_scene = live.scene.is_some();
             phase.with(AeroTitlePhase::deactivate);
             crisp.with(AeroTitlePhase::deactivate);
-            if !has_scene {
-                aero_title::draw_stand_in_backdrop(list, ctx.width, ctx.height);
-            }
             // The VHS finish goes over everything under it, the mod
             // menu's glass included (`FINISH_ORDER` is above the menu's phase): take it out while
             // the menu is up, so the menu's small text stays crisp.
@@ -997,7 +1110,6 @@ impl Client {
             }
             self.aero.finish_off = false;
         }
-        let has_scene = live.scene.is_some();
         // Only the greenhouse lays a finish over the UI.
         let has_finish = live.scene.as_ref().is_some_and(Backdrop::has_finish);
         let ui_delay = live.ui_delay;
@@ -1107,12 +1219,19 @@ impl Client {
                 phase.submit(crisp_content, GlassFrame::default());
             }
         });
-        // Without the greenhouse (no jar, a failed bake): a bright plain backdrop under the glass.
-        if !has_scene {
-            aero_title::draw_stand_in_backdrop(list, ctx.width, ctx.height);
-        }
         self.aero_title_quiet_world();
     }
+}
+
+/// The loading screen's backdrop, `opacity` strong: what the title screen shows while its scene is
+/// still being made, so neither the end of the loading screen nor the start of the scene is a jump.
+fn draw_dark_backdrop(list: &mut DrawList, ctx: &ScreenCtx, opacity: f32) {
+    let argb = |[r, g, b, _]: [f32; 4]| {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        u32::from_be_bytes([byte(opacity), byte(r), byte(g), byte(b)])
+    };
+    let (top, bottom) = (argb(BACKDROP_TOP), argb(BACKDROP_BOTTOM));
+    list.gradient_rect(0, 0, ctx.width, ctx.height, top, bottom);
 }
 
 #[cfg(test)]
@@ -2114,6 +2233,106 @@ mod client_tests {
             "the glass draws again"
         );
         assert_eq!(client.aero_title_scene_builds(), 3);
+    }
+
+    /// A scene picked in the options while the title screen is up is made beside it: the old one
+    /// stays up until the new one is there, and a switch back in between leaves everything as it
+    /// was.
+    #[test]
+    fn the_old_scene_stays_up_until_the_picked_one_is_made() {
+        let Some(mut gpu) = gpu(SIZE) else { return };
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let mut phases = PhaseList::new();
+        client.install(&gpu, &mut phases, SIZE.0, SIZE.1);
+        let pick = |client: &mut Client, scene: usize| {
+            let settings = &mut client.mods.settings;
+            settings.set_choice("aero_title", OPT_MENU_SCENE, scene);
+        };
+        pick(&mut client, 2);
+        let _ = render(&mut client, &mut gpu, &mut phases);
+        assert_eq!(backdrop_kind(&client), Some(MenuKind::Glass));
+
+        client.aero.menu.slow = true;
+        pick(&mut client, 3);
+        for _ in 0..3 {
+            let _ = render(&mut client, &mut gpu, &mut phases);
+            assert_eq!(backdrop_kind(&client), Some(MenuKind::Glass));
+            assert!(background_filled(&client), "the glass still draws");
+            assert!(client.aero.menu.expects(MenuKind::Shore));
+        }
+        pick(&mut client, 2);
+        let _ = render(&mut client, &mut gpu, &mut phases);
+        assert!(!client.aero.menu.expects(MenuKind::Shore), "given up");
+        assert_eq!(client.aero_title_scene_builds(), 1);
+
+        pick(&mut client, 3);
+        let _ = render(&mut client, &mut gpu, &mut phases);
+        assert_eq!(backdrop_kind(&client), Some(MenuKind::Glass));
+        client.aero.menu.slow = false;
+        let _ = render(&mut client, &mut gpu, &mut phases);
+        assert_eq!(backdrop_kind(&client), Some(MenuKind::Shore));
+        assert_eq!(client.aero_title_scene_builds(), 2);
+        let live = client.aero.live.as_ref().expect("live");
+        assert!(live.fades_since.is_none(), "from one scene to the next");
+    }
+
+    /// A title screen that is up before its scene: a plain dark backdrop, never the bright
+    /// stand-in, then the scene fades in out of the dark.
+    #[test]
+    fn a_late_scene_fades_in_over_a_dark_backdrop() {
+        let Some(mut gpu) = gpu(SIZE) else { return };
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let mut phases = PhaseList::new();
+        client.install(&gpu, &mut phases, SIZE.0, SIZE.1);
+        let settings = &mut client.mods.settings;
+        settings.set_choice("aero_title", OPT_MENU_SCENE, 2);
+        client.aero.menu.slow = true;
+        // The right half, where no button is: the backdrop alone.
+        let brightness = |pixels: &[u8]| {
+            let (mut sum, mut count) = (0_u64, 0_u64);
+            for y in SIZE.1 / 8..SIZE.1 * 3 / 4 {
+                for x in SIZE.0 * 5 / 8..SIZE.0 * 7 / 8 {
+                    let at = ((y * SIZE.0 + x) * 4) as usize;
+                    sum += pixels[at..at + 3]
+                        .iter()
+                        .map(|&v| u64::from(v))
+                        .sum::<u64>();
+                    count += 3;
+                }
+            }
+            sum as f64 / count as f64
+        };
+        for _ in 0..2 {
+            let dark = render(&mut client, &mut gpu, &mut phases);
+            assert_eq!(live_kind(&client), Some(MenuKind::Glass));
+            assert_eq!(backdrop_kind(&client), None);
+            let value = brightness(&dark);
+            assert!(value > 5.0 && value < 40.0, "a dark backdrop: {value}");
+        }
+        // Another scene picked meanwhile: still dark.
+        let settings = &mut client.mods.settings;
+        settings.set_choice("aero_title", OPT_MENU_SCENE, 3);
+        let dark = brightness(&render(&mut client, &mut gpu, &mut phases));
+        assert!(dark < 40.0, "a dark backdrop: {dark}");
+        assert!(client.aero.menu.expects(MenuKind::Shore));
+
+        client.aero.menu.slow = false;
+        let first = brightness(&render(&mut client, &mut gpu, &mut phases));
+        assert_eq!(backdrop_kind(&client), Some(MenuKind::Shore));
+        assert!(background_filled(&client));
+        assert!(first < 60.0, "it starts from the dark: {first}");
+        let live = client.aero.live.as_mut().expect("live");
+        let since = live.fades_since.as_mut().expect("fading in");
+        *since -= super::DARK_FADE;
+        let whole = brightness(&render(&mut client, &mut gpu, &mut phases));
+        assert!(whole > first + 40.0, "the whole scene: {first} -> {whole}");
+        let live = client.aero.live.as_ref().expect("live");
+        assert!(live.fades_since.is_none(), "over");
+        assert_eq!(client.aero_title_scene_builds(), 1);
     }
 
     /// The pictures for the user: the three title-screen scenes with the logo and the buttons, at

@@ -444,6 +444,10 @@ fn run(
     // and no ray tracing ended the game.
     client.graphics_api_start_confirmed();
     client.ray_tracing_ended_normally();
+    // A game its memory limit closed while loading counts against the resource packs.
+    if !client.memory_limit_closing() {
+        client.resource_packs_start_confirmed();
+    }
     let closed_itself = client.memory_limit_ended(shows_messages);
     // java: `Minecraft.run`'s `finally { shutdownMinecraftApplet(); }`. The error branches above
     // do this after enriching their report; the successful path has no report to preserve.

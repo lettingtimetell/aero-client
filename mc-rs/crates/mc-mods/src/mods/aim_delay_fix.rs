@@ -4,7 +4,8 @@
 //! must name the mod's home in `crate::menu_layout`, which decides where the menu lists it (a
 //! test keeps the two in step).
 //!
-//! **ON by default**, an exception to "a mod starts off". Vanilla 1.8.9
+//! **Always on** ([`crate::groups::BUILT_IN`]); the tests that compare the client with vanilla
+//! switch it off. Vanilla 1.8.9
 //! aims every click (`EntityRenderer.getMouseOver(1.0F)` at the top of `Minecraft.runTick`) and
 //! the block outline (`getMouseOver(partialTicks)`) with `EntityLivingBase.getLook`, whose yaw is
 //! `rotationYawHead`. The player's tick copies that from `rotationYaw` once per tick
@@ -19,9 +20,7 @@
 //! click. 1.7.10 mode is not affected: its `getLook` reads `rotationYaw`, so its clicks and its
 //! outline always aim with the camera's yaw. The client side is
 //! `Client::m3_local_aim_yaw` (`mc-client`'s `m3_controls.rs`), read by the tick pick
-//! (`Session::tick_pick_ray`) and the outline (`update_render_hit_result`). A saved settings
-//! file keeps its switch; one without this entry, as every earlier build wrote, takes ON
-//! (`tests/aim_delay_fix_default.rs`).
+//! (`Session::tick_pick_ray`) and the outline (`update_render_hit_result`).
 
 use crate::category::Category;
 use crate::descriptor::ModDescriptor;
@@ -37,7 +36,7 @@ const DESCRIPTION: &str = "On: clicks and the block outline go exactly where you
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "aim_delay_fix",
     name: "Aim Delay Fix",
-    category: Category::Controls,
+    category: Category::Pvp,
     description: DESCRIPTION,
     default_enabled: true,
     options: &[],

@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
 use mc_assets::custom_sky::{CustomSkyFiles, SkyBlend, SkyLayer, SkyWeather, TICKS_PER_DAY};
@@ -282,6 +282,28 @@ pub fn layer_cover(blend: SkyBlend, brightness: f32) -> f32 {
     }
 }
 
+/// Whether a layer drawn at `brightness` leaves nothing of what lies behind it, with a texture
+/// that is solid everywhere (`opaque`): the layers under it need not be drawn at all. Only where
+/// the result is exactly the layer's own colour, so nearly full brightness does not count.
+#[must_use]
+pub fn hides_what_is_behind(blend: SkyBlend, brightness: f32, opaque: bool) -> bool {
+    opaque
+        && match blend {
+            SkyBlend::Alpha => brightness >= 1.0,
+            // It has no blending: what passes the alpha test is drawn as it is. The margin keeps
+            // clear of the test's own rounding.
+            SkyBlend::Replace => brightness > 2.0 * REPLACE_ALPHA_CUTOFF,
+            _ => false,
+        }
+}
+
+/// `MC_SKY_HIDDEN_LAYERS=0` draws the layers that [`hides_what_is_behind`] would leave out, for
+/// measurements. Read once.
+fn hidden_layers_left_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::w14_cpu::switch_on("MC_SKY_HIDDEN_LAYERS"))
+}
+
 /// How far a rotating layer has turned, in turns (only the fraction matters).
 ///
 /// `celestial_angle * speed` alone would jump at the daily wrap of the celestial angle (noon)
@@ -331,6 +353,8 @@ struct LayerTexture {
     linear: wgpu::BindGroup,
     /// Its `.mcmeta` asks for linear filtering (`SimpleTexture`'s `blur`).
     blur: bool,
+    /// No texel lets anything through.
+    opaque: bool,
     /// Half a texel in UV units.
     half_texel: [f32; 2],
 }
@@ -419,6 +443,65 @@ fn decode(bytes: &[u8], blur: bool, max_dimension: u32, anaglyph: bool) -> Resul
     })
 }
 
+/// What one pack stack's sky textures may take.
+#[derive(Clone, Copy)]
+struct SkyLimits {
+    /// All of them, decoded: a texture past it is left out like an unreadable one. Fifteen
+    /// textures with faces of 2048x2048, far larger than real packs' skies, are 1.5 GiB.
+    total: u64,
+    /// Read and decoded at once (always at least one texture). Real packs' skies are one batch.
+    batch: u64,
+}
+
+impl SkyLimits {
+    const DEFAULT: Self = Self {
+        total: 2 << 30,
+        batch: 512 << 20,
+    };
+}
+
+/// Read the textures of `sources` in batches within `limits`, and hand each batch (index, file,
+/// whatever `read` said about it) to `run`, with whether it is the last. The decoded sizes come
+/// from the files' headers, so nothing is decoded to find out that it is too much.
+fn for_each_batch<T>(
+    sources: &[ResourceLocation],
+    limits: SkyLimits,
+    mut read: impl FnMut(&ResourceLocation) -> Option<(Vec<u8>, T)>,
+    mut run: impl FnMut(Vec<(usize, Vec<u8>, T)>, bool),
+) {
+    let mut left = limits.total;
+    let (mut batch, mut held) = (Vec::new(), 0u64);
+    for (index, location) in sources.iter().enumerate() {
+        let Some((bytes, extra)) = read(location) else {
+            continue;
+        };
+        let header = image::ImageReader::with_format(
+            std::io::Cursor::new(bytes.as_slice()),
+            image::ImageFormat::Png,
+        );
+        let decoded = match header.into_dimensions() {
+            Ok((width, height)) => u64::from(width) * u64::from(height) * 4,
+            Err(error) => {
+                tracing::warn!(%location, %error, "custom sky: texture not decodable");
+                continue;
+            }
+        };
+        if decoded > left {
+            tracing::warn!(%location, decoded, "custom sky: the packs' sky textures are too large together");
+            continue;
+        }
+        left -= decoded;
+        let size = decoded + bytes.len() as u64;
+        if !batch.is_empty() && held + size > limits.batch {
+            run(std::mem::take(&mut batch), false);
+            held = 0;
+        }
+        held += size;
+        batch.push((index, bytes, extra));
+    }
+    run(batch, true);
+}
+
 fn world_slot(world: i32) -> Option<usize> {
     match world {
         0 => Some(0),
@@ -471,40 +554,6 @@ impl CustomSkyAssets {
                 sources.len() - 1
             });
         }
-        let raw: Vec<Option<(Vec<u8>, bool)>> = sources
-            .iter()
-            .map(|location| match rm.resource(location) {
-                Ok(resource) => {
-                    let blur =
-                        mc_assets::parse_texture_metadata(location, resource.metadata.as_deref())
-                            .is_ok_and(|meta| meta.blur);
-                    Some((resource.data, blur))
-                }
-                Err(error) => {
-                    tracing::warn!(%location, %error, "custom sky: texture unreadable");
-                    None
-                }
-            })
-            .collect();
-        let read_ms = started.elapsed().as_secs_f32() * 1000.0;
-
-        let decode_started = Instant::now();
-        let max_dimension = gpu.device.limits().max_texture_dimension_2d;
-        let decoded: Vec<Option<Decoded>> = raw
-            .into_par_iter()
-            .zip(sources.par_iter())
-            .map(|(raw, location)| {
-                let (bytes, blur) = raw?;
-                decode(&bytes, blur, max_dimension, anaglyph)
-                    .map_err(|error| {
-                        tracing::warn!(%location, %error, "custom sky: texture not decodable");
-                    })
-                    .ok()
-            })
-            .collect();
-        let decode_ms = decode_started.elapsed().as_secs_f32() * 1000.0;
-
-        let upload_started = Instant::now();
         let texture_layout =
             gpu.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -546,55 +595,107 @@ impl CustomSkyAssets {
         let mut texture_slot: Vec<Option<usize>> = vec![None; sources.len()];
         let mut textures = Vec::new();
         let mut texture_bytes = 0u64;
-        for (source, decoded) in decoded.into_iter().enumerate() {
-            let Some(decoded) = decoded else { continue };
-            let texture = gpu.device.create_texture_with_data(
-                &gpu.queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("custom sky layer"),
-                    size: wgpu::Extent3d {
-                        width: decoded.width,
-                        height: decoded.height,
-                        depth_or_array_layers: 1,
+        let (mut decode_time, mut upload_time) = (Duration::ZERO, Duration::ZERO);
+        let max_dimension = gpu.device.limits().max_texture_dimension_2d;
+        let mut upload = |decoded: Vec<Option<(usize, Decoded)>>| {
+            for (source, decoded) in decoded.into_iter().flatten() {
+                let texture = gpu.device.create_texture_with_data(
+                    &gpu.queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("custom sky layer"),
+                        size: wgpu::Extent3d {
+                            width: decoded.width,
+                            height: decoded.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        // java: `GL_RGBA`, plain normalised storage (see `sky::textures`).
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    // java: `GL_RGBA`, plain normalised storage (see `sky::textures`).
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &decoded.rgba,
-            );
-            texture_bytes += decoded.rgba.len() as u64;
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let group = |sampler: &wgpu::Sampler| {
-                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("custom sky texture"),
-                    layout: &texture_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                    ],
-                })
-            };
-            texture_slot[source] = Some(textures.len());
-            textures.push(LayerTexture {
-                nearest: group(&nearest),
-                linear: group(&linear),
-                _texture: texture,
-                blur: decoded.blur,
-                half_texel: [0.5 / decoded.width as f32, 0.5 / decoded.height as f32],
-            });
-        }
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &decoded.rgba,
+                );
+                texture_bytes += decoded.rgba.len() as u64;
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let group = |sampler: &wgpu::Sampler| {
+                    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("custom sky texture"),
+                        layout: &texture_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                        ],
+                    })
+                };
+                texture_slot[source] = Some(textures.len());
+                textures.push(LayerTexture {
+                    nearest: group(&nearest),
+                    linear: group(&linear),
+                    _texture: texture,
+                    blur: decoded.blur,
+                    opaque: decoded
+                        .rgba
+                        .iter()
+                        .skip(3)
+                        .step_by(4)
+                        .all(|&a| a == u8::MAX),
+                    half_texel: [0.5 / decoded.width as f32, 0.5 / decoded.height as f32],
+                });
+            }
+        };
+        for_each_batch(
+            &sources,
+            SkyLimits::DEFAULT,
+            |location| {
+                let resource = match rm.resource(location) {
+                    Ok(resource) => resource,
+                    Err(error) => {
+                        tracing::warn!(%location, %error, "custom sky: texture unreadable");
+                        return None;
+                    }
+                };
+                let blur =
+                    mc_assets::parse_texture_metadata(location, resource.metadata.as_deref())
+                        .is_ok_and(|meta| meta.blur);
+                Some((resource.data, blur))
+            },
+            |batch, last| {
+                let started = Instant::now();
+                let decoded: Vec<Option<(usize, Decoded)>> = batch
+                    .into_par_iter()
+                    .map(|(source, bytes, blur)| {
+                        decode(&bytes, blur, max_dimension, anaglyph)
+                            .map(|decoded| (source, decoded))
+                            .map_err(|error| {
+                                let location = &sources[source];
+                                tracing::warn!(%location, %error, "custom sky: texture not decodable");
+                            })
+                            .ok()
+                    })
+                    .collect();
+                decode_time += started.elapsed();
+                let started = Instant::now();
+                upload(decoded);
+                if !last {
+                    // The queue keeps its own copy of every upload until it has run.
+                    gpu.queue.submit([]);
+                    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                }
+                upload_time += started.elapsed();
+            },
+        );
+        let read_time = started.elapsed().saturating_sub(decode_time + upload_time);
+        let upload_started = Instant::now();
 
         let mut layers = Vec::new();
         for def in files.layers {
@@ -650,9 +751,9 @@ impl CustomSkyAssets {
             skipped,
             textures: textures.len(),
             texture_bytes,
-            read_ms,
-            decode_ms,
-            upload_ms: upload_started.elapsed().as_secs_f32() * 1000.0,
+            read_ms: read_time.as_secs_f32() * 1000.0,
+            decode_ms: decode_time.as_secs_f32() * 1000.0,
+            upload_ms: (upload_time + upload_started.elapsed()).as_secs_f32() * 1000.0,
         };
         tracing::info!(
             layers = stats.layers,
@@ -939,6 +1040,12 @@ impl CustomSkyRenderer {
                 params: [cutoff, 0.0, texture.half_texel[0], texture.half_texel[1]],
             };
             let offset = self.staging.len();
+            if hides_what_is_behind(layer.def.blend, brightness, texture.opaque)
+                && hidden_layers_left_out()
+            {
+                // Packs often stack a sky per time of day: the ones under this can't be seen.
+                self.draws.clear();
+            }
             self.staging.extend_from_slice(bytemuck::bytes_of(&uniform));
             self.staging.resize(offset + self.stride, 0);
             self.draws.push((index, offset as u32));
@@ -986,7 +1093,8 @@ impl CustomSkyRenderer {
         self.draw(gpu, &mut pass, env, partial_ticks, view_proj);
     }
 
-    /// How many layers the last [`CustomSkyRenderer::draw`] drew.
+    /// How many layers the last [`CustomSkyRenderer::draw`] drew: the visible ones, without those
+    /// that a solid layer above them hides.
     #[must_use]
     pub fn last_draw_count(&self) -> usize {
         self.draws.len()
@@ -1027,6 +1135,67 @@ mod tests {
         )
         .validate(&module)
         .expect("custom_sky.wgsl validates");
+    }
+
+    /// Flat pictures of 64x64 (16 KiB decoded): only as many as the total allows are handed on,
+    /// never more at once than a batch holds, and a picture that alone is larger than a batch still
+    /// loads.
+    #[test]
+    fn sky_textures_are_decoded_in_bounded_batches() {
+        const SIZE: u64 = 64 * 64 * 4;
+        let png = |side: u32| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(side, side)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .expect("encode");
+            png.into_inner()
+        };
+        let sources: Vec<ResourceLocation> = (0..40)
+            .map(|n| ResourceLocation::minecraft(format!("sky{n}.png")))
+            .collect();
+        let batches = |limits: SkyLimits| {
+            let mut out: Vec<(Vec<usize>, bool)> = Vec::new();
+            for_each_batch(
+                &sources,
+                limits,
+                |location| match location.path.as_str() {
+                    "sky1.png" => None,
+                    "sky2.png" => Some((b"not a picture".to_vec(), ())),
+                    "sky3.png" => Some((png(256), ())),
+                    _ => Some((png(64), ())),
+                },
+                |batch, last| {
+                    out.push((batch.iter().map(|(index, ..)| *index).collect(), last));
+                },
+            );
+            out
+        };
+        let indices = |batches: &[(Vec<usize>, bool)]| -> Vec<usize> {
+            batches
+                .iter()
+                .flat_map(|(batch, _)| batch.clone())
+                .collect()
+        };
+        // Everything fits: one batch, in order.
+        let all: Vec<usize> = std::iter::once(0).chain(3..40).collect();
+        assert_eq!(batches(SkyLimits::DEFAULT), [(all.clone(), true)]);
+
+        let limits = SkyLimits {
+            total: u64::MAX,
+            batch: 4 * (SIZE + 1024),
+        };
+        let small = batches(limits);
+        assert!(small.iter().all(|(batch, _)| batch.len() <= 4), "{small:?}");
+        assert!(small.contains(&(vec![3], false)), "{small:?}");
+        assert_eq!(small.iter().filter(|(_, last)| *last).count(), 1);
+        assert_eq!(indices(&small), all);
+
+        // The large one no longer fits; the ones after it still do, up to the total.
+        let few = batches(SkyLimits {
+            total: 10 * SIZE,
+            ..limits
+        });
+        assert_eq!(indices(&few), [0, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     /// Every face is a unit square on its own side of the cube, its image "up" and "right"

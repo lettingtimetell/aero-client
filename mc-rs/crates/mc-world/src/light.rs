@@ -534,7 +534,7 @@ fn origin_is_noop(src: &impl ColumnRead, has_sky: bool, kind: SkyBlock, p: Block
 
 /// `World::mark_dirty_block_range`'s body over an explicit set, so [`FillView`] can mark while
 /// it holds the column borrows.
-fn mark_dirty_block_range_into(
+pub(crate) fn mark_dirty_block_range_into(
     dirty: &mut mc_core::FastSet<ChunkSectionPos>,
     x1: i32,
     y1: i32,
@@ -776,7 +776,8 @@ impl<'w> FillView<'w> {
     }
 
     /// [`World::check_light_for`]'s body after the `isAreaLoaded` guard — line for line.
-    fn check_light_for(&mut self, kind: SkyBlock, p: BlockPos, list: &mut [i32]) {
+    /// Returns how many cells the last pass had queued.
+    fn check_light_for(&mut self, kind: SkyBlock, p: BlockPos, list: &mut [i32]) -> usize {
         let fast = light_fast_enabled();
         let has_sky = self.has_sky;
         let mut i = 0usize;
@@ -895,6 +896,7 @@ impl<'w> FillView<'w> {
                 }
             }
         }
+        j
     }
 }
 
@@ -1264,7 +1266,7 @@ impl World {
     /// DEBUG_WORLD must: its `getBlockState` ignores chunk storage, which the resolved views
     /// read directly.
     #[inline]
-    fn uses_reference_light_engine(&self) -> bool {
+    pub(crate) fn uses_reference_light_engine(&self) -> bool {
         self.reference_light_engine || self.is_debug_world()
     }
 
@@ -1300,9 +1302,10 @@ impl World {
             list.resize(LIGHT_UPDATE_LIST_LEN, 0);
         }
         let mut view = FillView::new(&mut self.chunks, &mut self.dirty, has_sky, p);
-        view.check_light_for(kind, p, &mut list);
+        let queued = view.check_light_for(kind, p, &mut list);
         view.flush_dirty();
         self.light_update_block_list = list;
+        self.light_grid.note_fill(queued);
     }
 
     /// `checkLightFor(SKY, (x, y, z))` for every `y` in `lo..=hi`, ascending — the loop body of
@@ -1677,6 +1680,7 @@ impl World {
     /// already clear. Keeping this pass separate from [`Self::tick_chunk_relight`] is load-bearing:
     /// the relight budget belongs to the other vanilla loop and must not throttle this sweep.
     pub fn tick_chunk_gap_light(&mut self) -> usize {
+        self.rest_light_grid();
         let loaded = self.chunks.len();
         // java: `Chunk.func_150804_b` guards `recheckGaps` with both this flag and
         // `!worldObj.provider.getHasNoSky()`.

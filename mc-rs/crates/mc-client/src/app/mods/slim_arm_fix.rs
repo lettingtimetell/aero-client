@@ -54,7 +54,7 @@ mod tests {
         Some((client, dir))
     }
 
-    /// On by default; the switch reaches the thread's player models on the next frame, and only
+    /// Always on; the switch reaches the thread's player models on the next frame, and only
     /// when the settings change.
     #[test]
     fn the_frame_hook_hands_the_switch_to_the_player_models() {
@@ -63,9 +63,9 @@ mod tests {
         };
         biped::set_slim_arm_fix(false);
         client.slim_arm_fix_frame();
-        assert!(biped::slim_arm_fix(), "on by default");
+        assert!(biped::slim_arm_fix(), "always on");
 
-        client.mods.settings.set_enabled(DESCRIPTOR.id, false);
+        client.mods.settings.set_built_in(DESCRIPTOR.id, false);
         client.slim_arm_fix_frame();
         assert!(!biped::slim_arm_fix());
 

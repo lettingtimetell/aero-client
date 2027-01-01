@@ -10,7 +10,8 @@
 //! entity, a game state change). Each recording's packets and then the seeds are applied in order
 //! to a fresh state (its join, chunks, spawns, windows), then mutated copies follow: bytes, and
 //! four-byte windows, of a packet's body replaced with boundary values (zero, -1, the extremes,
-//! the local player's entity id). Each copy is drawn kind first, then a packet of that kind, so
+//! the local player's entity id), one in four after its end was swapped for that of another packet
+//! of its kind. Each copy is drawn kind first, then a packet of that kind, so
 //! rare kinds are tried as often as common ones; S00, S08 and S40 are not drawn (`apply_v5` does
 //! nothing with the first two and only reports the third). Only a copy the real decoder reads in
 //! full reaches a handler, so a failure here is a crash a server can trigger. An `Err` is fine:
@@ -31,8 +32,16 @@ const RECORDINGS: &str = concat!(
     "/tests/fixtures/v17_oracle/java17"
 );
 
-/// Mutated copies tried per recording.
+/// Mutated copies tried per recording, times `V5_FUZZ_ROUNDS` when it is set (a longer run by
+/// hand).
 const MUTATIONS: usize = 300;
+
+fn mutations() -> usize {
+    let rounds = std::env::var("V5_FUZZ_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
+    MUTATIONS * rounds.unwrap_or(1)
+}
 
 /// Packet ids never drawn for mutation: S00 and S08 change nothing in `apply_v5` (the network
 /// task answers the keep-alive, the session applies the position), S40 only reports.
@@ -68,6 +77,14 @@ fn decode(wire: &[u8]) -> Option<(i32, usize, S2CPlay5)> {
     let id_len = wire.len() - buf.remaining();
     let packet = S2CPlay5::read(id, &mut buf).ok()?;
     (buf.remaining() == 0).then_some((id, id_len, packet))
+}
+
+/// The start of `wire` with the end of `other`, a packet of the same kind; the packet id stays.
+fn splice(stream: &mut Stream, wire: &[u8], other: &[u8], id_len: usize) -> Vec<u8> {
+    let cut = |stream: &mut Stream, bytes: &[u8]| id_len + stream.below(bytes.len() - id_len + 1);
+    let mut out = wire[..cut(stream, wire)].to_vec();
+    out.extend_from_slice(&other[cut(stream, other)..]);
+    out
 }
 
 /// One to three replacements in `wire`'s body; the packet id stays.
@@ -283,6 +300,87 @@ fn replayed(packets: &[Vec<u8>]) -> (ClientState, i32) {
     (state, local)
 }
 
+/// One recording's packets and the seeds, then an endless run of mutated copies: what the test
+/// that also ticks and draws takes its 1.7.10 packets from.
+pub(crate) struct MutatedRecordings {
+    recorded: Vec<Vec<u8>>,
+    /// The packets to draw from by kind, each with the length of its id.
+    kinds: Vec<Vec<(usize, Vec<u8>)>>,
+    stream: Stream,
+    local: i32,
+}
+
+impl MutatedRecordings {
+    /// `None` without recordings in this checkout.
+    pub(crate) fn new(seed: u64) -> Option<Self> {
+        let recordings = corpus();
+        if recordings.is_empty() {
+            eprintln!("skip: no 1.7.10 recordings at {RECORDINGS}");
+            return None;
+        }
+        let mut stream = Stream(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let recorded = recordings[stream.below(recordings.len())].1.clone();
+        let local = replayed(&recorded).1;
+        let mut packets = recorded.clone();
+        packets.extend(seeds(local).iter().map(on_the_wire));
+        let mut kinds: BTreeMap<i32, Vec<(usize, Vec<u8>)>> = BTreeMap::new();
+        for wire in &packets {
+            if let Some((id, id_len, _)) = decode(wire) {
+                kinds.entry(id).or_default().push((id_len, wire.clone()));
+            }
+        }
+        Some(Self {
+            recorded,
+            kinds: kinds.into_values().collect(),
+            stream,
+            local,
+        })
+    }
+
+    /// The recording as it was, in order.
+    pub(crate) fn recorded(&self) -> Vec<S2CPlay5> {
+        self.recorded
+            .iter()
+            .filter_map(|wire| decode(wire).map(|(_, _, packet)| packet))
+            .collect()
+    }
+
+    /// The next copy the real decoder reads in full; one in four is unchanged. No disconnect, and
+    /// no speed the local player's movement would sweep half the world with, as in vanilla.
+    pub(crate) fn packet(&mut self) -> S2CPlay5 {
+        loop {
+            let kind = self.stream.below(self.kinds.len());
+            let entry = self.stream.below(self.kinds[kind].len());
+            let (id_len, wire) = &self.kinds[kind][entry];
+            let bytes = if self.stream.below(4) == 0 {
+                wire.clone()
+            } else {
+                mutate(&mut self.stream, wire, *id_len, self.local)
+            };
+            let Some((_, _, packet)) = decode(&bytes) else {
+                continue;
+            };
+            let calm = |value: f32| !value.is_finite() || value.abs() < 16.0;
+            let usable = match &packet {
+                S2CPlay5::Disconnect(_) => false,
+                S2CPlay5::Explosion(e) => calm(e.motion_x) && calm(e.motion_y) && calm(e.motion_z),
+                S2CPlay5::PlayerAbilities(a) => calm(a.fly_speed) && calm(a.walk_speed),
+                S2CPlay5::ChangeGameState(c) => calm(c.value),
+                S2CPlay5::PlayerPosLook(p) => [p.x, p.y, p.z]
+                    .iter()
+                    .all(|v| v.is_nan() || v.abs() < 3.0e7),
+                S2CPlay5::EntityProperties(p) => {
+                    p.properties.iter().all(|p| p.base_value.abs() < 16.0)
+                }
+                _ => true,
+            };
+            if usable {
+                return packet;
+            }
+        }
+    }
+}
+
 /// Mutated packets from every recording through `apply_v5`: no panic but the pinned ones
 /// ([`KNOWN_PANICS`]), every seed decodes, and enough copies reach the handlers. Prints how many
 /// reached them, per packet id.
@@ -317,11 +415,17 @@ fn mutated_recorded_packets_never_panic_the_1_7_10_handlers() {
         let kinds: Vec<Vec<(usize, &[u8])>> = kinds.into_values().collect();
         let mut state = replayed(&packets).0;
         let mut stream = Stream(0x9E37_79B9_7F4A_7C15 ^ (index as u64 + 1));
-        for step in 0..MUTATIONS {
+        for step in 0..mutations() {
             let kind = &kinds[stream.below(kinds.len())];
             let (id_len, wire) = kind[stream.below(kind.len())];
             tries += 1;
-            let mutated = mutate(&mut stream, wire, id_len, local);
+            let mutated = if stream.below(4) == 0 {
+                let other = kind[stream.below(kind.len())].1;
+                let spliced = splice(&mut stream, wire, other, id_len);
+                mutate(&mut stream, &spliced, id_len, local)
+            } else {
+                mutate(&mut stream, wire, id_len, local)
+            };
             let Some((id, _, packet)) = decode(&mutated) else {
                 continue;
             };

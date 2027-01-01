@@ -21,8 +21,16 @@ fn sample_tag() -> NbtCompound {
     tag
 }
 
+/// How many cases each property tries: 300, or `PROPTEST_CASES` for a longer run by hand.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|cases| cases.parse().ok())
+        .unwrap_or(300)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(300))]
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     #[test]
     fn s2c_read_never_panics(id in 0x00i32..=0x49, bytes in proptest::collection::vec(any::<u8>(), 0..400)) {

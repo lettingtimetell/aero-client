@@ -359,9 +359,13 @@ impl ModMenuScreen {
             }
             KEY_LEFT | KEY_RIGHT => {
                 self.search_selected = false;
-                let steps = if input.shift { 10 } else { 1 };
+                let steps: i32 = if input.shift { 10 } else { 1 };
                 let steps = if lwjgl == KEY_LEFT { -steps } else { steps };
-                if !self.step_focused(steps, input) {
+                // Around the wheel (and along the dock) as Up and Down do.
+                let on_wheel = self.keyboard && self.pane == Pane::Sidebar;
+                if on_wheel && self.cursors[Pane::Sidebar.index()].is_some() {
+                    self.move_cursor(steps.signum(), input);
+                } else if !self.step_focused(steps, input) {
                     self.step_slider(steps, input.settings);
                 }
                 KeyOutcome::Handled
@@ -549,7 +553,7 @@ impl ModMenuScreen {
             }
             Pane::List => rows.iter().position(|row| {
                 matches!(row.enter, Target::ModRow(m) | Target::Found(m)
-                    if Some(m) == self.selected)
+                    if Some(self.order.host_of(m)) == self.selected)
             }),
             Pane::Details => None,
         };
@@ -702,6 +706,22 @@ impl ModMenuScreen {
             Target::Switch(m) => {
                 settings.set_enabled_at(m, steps > 0);
             }
+            Target::Pick(m, _) => {
+                // Along the segments, "Off" first.
+                let parts: Vec<usize> = settings.parts_at(m).collect();
+                let on = parts.iter().position(|&part| settings.enabled_at(part));
+                let at = on.map_or(0, |i| i + 1);
+                let to = if steps > 0 {
+                    (at + 1).min(parts.len())
+                } else {
+                    at.saturating_sub(1)
+                };
+                match to.checked_sub(1) {
+                    Some(i) => settings.set_enabled_at(parts[i], true),
+                    None => settings.set_enabled_at(m, false),
+                };
+                self.shown_part = None;
+            }
             Target::Toggle(m, o) => {
                 settings.set_value_at(m, o, OptionValue::Bool(steps > 0));
             }
@@ -836,6 +856,16 @@ impl ModMenuScreen {
         }
     }
 
+    /// A window-1 entry was clicked: open its view; the keyboard stays on the entry.
+    fn open_entry(&mut self, view: View, settings: &ModSettings) {
+        self.open_view(view, settings);
+        self.pane = Pane::Sidebar;
+        let sidebar = Pane::Sidebar.index();
+        self.cursors[sidebar] = self.nav[sidebar]
+            .iter()
+            .position(|row| row.enter == Target::Nav(view));
+    }
+
     /// Open a search result's mod in window 3, its matching settings flashed and the first of
     /// them scrolled into view.
     fn open_found(&mut self, m: usize, input: &MenuInput<'_>) {
@@ -878,15 +908,20 @@ impl ModMenuScreen {
         match target {
             Target::Nav(view) => {
                 if left {
-                    self.open_view(view, input.settings);
-                    self.pane = Pane::Sidebar;
-                    let sidebar = Pane::Sidebar.index();
-                    self.cursors[sidebar] = self.nav[sidebar]
-                        .iter()
-                        .position(|row| row.enter == Target::Nav(view));
+                    self.open_entry(view, input.settings);
+                }
+            }
+            Target::Wheel => {
+                let slice = self
+                    .wheel
+                    .and_then(|wheel| wheel.slice_at(self.cursor.0, self.cursor.1))
+                    .and_then(|slice| u8::try_from(slice).ok());
+                if let (true, Some(slice)) = (left, slice) {
+                    self.open_entry(View::Category(slice), input.settings);
                 }
             }
             Target::ModRow(m) if right => {
+                let m = self.order.host_of(m);
                 let on = !input.settings.pinned_at(m);
                 input.settings.set_pinned_at(m, on);
             }
@@ -910,6 +945,26 @@ impl ModMenuScreen {
                 if left {
                     let on = !input.settings.enabled_at(m);
                     input.settings.set_enabled_at(m, on);
+                    // A part opens as it is turned on, and turning it off closes nothing under
+                    // the pointer.
+                    if self.order.host_of(m) != m {
+                        self.set_part_open(m, true);
+                    }
+                }
+            }
+            Target::Part(m) => {
+                if left {
+                    let open = self.part_is_open(input.settings, m);
+                    self.set_part_open(m, !open);
+                }
+            }
+            Target::Pick(m, part) => {
+                if left {
+                    self.shown_part = None;
+                    match part {
+                        Some(part) => input.settings.set_enabled_at(part, true),
+                        None => input.settings.set_enabled_at(m, false),
+                    };
                 }
             }
             Target::Pin(m) => {

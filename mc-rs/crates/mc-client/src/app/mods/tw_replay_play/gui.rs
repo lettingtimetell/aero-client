@@ -159,6 +159,10 @@ pub(crate) enum ScreenState {
     Other { name: String },
 }
 
+/// The longest typed text that is shown, in characters: the chat box takes 256 at most, and its
+/// text is laid out in every frame.
+const MOST_TYPED: usize = 1024;
+
 impl ScreenState {
     fn encode(&self, w: &mut Writer<'_>) {
         match self {
@@ -184,7 +188,13 @@ impl ScreenState {
 
     fn decode(r: &mut Reader<'_>) -> Self {
         match r.u8() {
-            1 => ScreenState::Chat { text: r.str() },
+            1 => {
+                let mut text = r.str();
+                if let Some((end, _)) = text.char_indices().nth(MOST_TYPED) {
+                    text.truncate(end);
+                }
+                ScreenState::Chat { text }
+            }
             2 => ScreenState::Inventory,
             3 => ScreenState::Container { window_id: r.u8() },
             4 => ScreenState::Creative,
@@ -365,15 +375,18 @@ impl ChatText {
             ChatText::Everything => typed.to_owned(),
             ChatText::Nothing => String::new(),
             ChatText::HideCommands => {
-                if !typed.starts_with('/') {
+                // Spaces in front are cut when the message is sent: ` /login` is a command too.
+                let command = typed.trim_start();
+                if !command.starts_with('/') {
                     return typed.to_owned();
                 }
                 // The command word (and the space after it) stays readable; every character of
                 // its arguments, spaces included (so not even the number of words shows),
                 // becomes a star.
-                let Some(space) = typed.find(' ') else {
+                let Some(space) = command.find(' ') else {
                     return typed.to_owned();
                 };
+                let space = typed.len() - command.len() + space;
                 let mut out = String::with_capacity(typed.len());
                 out.push_str(&typed[..=space]);
                 out.extend(typed[space + 1..].chars().map(|_| '*'));
@@ -1231,6 +1244,10 @@ mod tests {
         assert_eq!(ChatText::from_choice(2).apply("hello"), "");
         // Multi-byte text is starred per character, never split inside one.
         assert_eq!(hide.apply("/r héllo"), "/r *****");
+        // Spaces in front do not reach the server, so this still logs in.
+        assert_eq!(hide.apply("  /login hunter2"), "  /login *******");
+        assert_eq!(hide.apply("  /l"), "  /l");
+        assert_eq!(hide.apply("  gg all"), "  gg all");
     }
 
     /// A record whose item stack claims 2^62 bytes, in a few
@@ -1261,5 +1278,25 @@ mod tests {
         let mut encoded = Vec::new();
         ordinary.encode_into(&mut encoded);
         assert_eq!(InventoryRecord::decode(&encoded), Some(ordinary));
+    }
+
+    /// Chat is laid out in every frame it is shown in: a line that nobody could type is cut.
+    #[test]
+    fn typed_text_is_no_longer_than_a_line_of_chat() {
+        let shown = |text: String| {
+            let record = ScreenRecord {
+                state: Some(ScreenState::Chat { text }),
+                ..ScreenRecord::default()
+            };
+            let mut bytes = Vec::new();
+            record.encode_into(&mut bytes);
+            match ScreenRecord::decode(&bytes).and_then(|record| record.state) {
+                Some(ScreenState::Chat { text }) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        let line = "\u{e9}".repeat(256);
+        assert_eq!(shown(line.clone()), line);
+        assert_eq!(shown("\u{e9}".repeat(1 << 20)).chars().count(), 1024);
     }
 }

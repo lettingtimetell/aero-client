@@ -4,7 +4,9 @@
 //! upload is downstream (S11/S12); this module's job stops at "one correctly-packed RGBA8
 //! buffer, and every sprite knows where in it it landed."
 
-use std::collections::HashMap;
+use std::cell::{Ref, RefCell, RefMut};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::sprite::{
     anaglyph_rgba, apply_anaglyph_rgba, load_sprite_with_atlas_frame, LoadedSprite, Sprite, UvRect,
@@ -86,8 +88,9 @@ pub struct AtlasAnimationUpload {
     pub width: u32,
     /// Rectangle height in texels at [`Self::mip_level`].
     pub height: u32,
-    /// Tightly packed RGBA8 rectangle pixels.
-    pub rgba: Vec<u8>,
+    /// Tightly packed RGBA8 rectangle pixels. Shared: a stepped animation's record names the
+    /// animator's own frame, and every keeper of the record ([`RawAtlasLevels`]) the same bytes.
+    pub rgba: Arc<Vec<u8>>,
 }
 
 impl AtlasAnimationUpload {
@@ -100,7 +103,7 @@ impl AtlasAnimationUpload {
             y: self.y,
             width: self.width,
             height: self.height,
-            rgba: anaglyph_rgba(&self.rgba, anaglyph),
+            rgba: Arc::new(anaglyph_rgba(&self.rgba, anaglyph)),
         }
     }
 
@@ -137,6 +140,111 @@ pub fn coalesce_animation_uploads(
             queue.remove(index);
         }
         queue.push(upload);
+    }
+}
+
+/// Whether a changed sprite's pixels are shared instead of copied at every step. Read once;
+/// `MC_ATLAS_SHARE_PIXELS=0` copies them for the record and into every raw copy at once, and
+/// weighs blended frames channel by channel. The pixels are the same either way.
+#[must_use]
+pub fn shares_animation_pixels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_ATLAS_SHARE_PIXELS").is_none_or(|value| value != "0"))
+}
+
+/// A texture owner's raw copy of an atlas: every level's bytes before any anaglyph transform, for
+/// the day the owner uploads the whole texture again.
+///
+/// An animation record is only noted here ([`Self::note`]) and written when somebody reads the
+/// levels, which is rare. A noted record shares its pixels, so noting one costs the same for any
+/// picture size, where writing it copies up to a megabyte per sprite in a high-resolution pack,
+/// up to twenty times a second. Reading writes the noted records first, in their order, so the
+/// bytes read are those that writing each record at once would have left.
+#[derive(Debug)]
+pub struct RawAtlasLevels {
+    levels: RefCell<Vec<Vec<u8>>>,
+    /// Level zero's width in texels.
+    width: u32,
+    /// Records not written yet, oldest first, at most one for the same texels.
+    noted: RefCell<VecDeque<AtlasAnimationUpload>>,
+}
+
+impl RawAtlasLevels {
+    /// Keep `levels`, whose level zero is `width` texels wide.
+    #[must_use]
+    pub fn new(levels: Vec<Vec<u8>>, width: u32) -> Self {
+        Self {
+            levels: RefCell::new(levels),
+            width,
+            noted: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    /// Keep one record for the next reader. The caller has checked that the rectangle lies inside
+    /// its level and that `rgba` fills it.
+    ///
+    /// A record for the texels of an earlier one replaces it, as in
+    /// [`coalesce_animation_uploads`]. Owners sharing one copy note the same record one after
+    /// another, which changes nothing.
+    pub fn note(&self, upload: &AtlasAnimationUpload) {
+        let mut noted = self.noted.borrow_mut();
+        if noted
+            .back()
+            .is_some_and(|last| last.same_rect(upload) && Arc::ptr_eq(&last.rgba, &upload.rgba))
+        {
+            return;
+        }
+        // Sprites take turns, so the record to replace is usually near the front.
+        if let Some(index) = noted.iter().position(|earlier| earlier.same_rect(upload)) {
+            noted.remove(index);
+        }
+        noted.push_back(upload.clone());
+        drop(noted);
+        if !shares_animation_pixels() {
+            self.settle();
+        }
+    }
+
+    /// Write the noted records and let go of their pixels.
+    pub fn settle(&self) {
+        let mut noted = self.noted.borrow_mut();
+        if noted.is_empty() {
+            return;
+        }
+        let mut levels = self.levels.borrow_mut();
+        for upload in noted.drain(..) {
+            let level_width = self.width.checked_shr(upload.mip_level).unwrap_or(0).max(1);
+            blit(
+                &mut levels[upload.mip_level as usize],
+                level_width,
+                &upload.rgba,
+                upload.width,
+                upload.height,
+                upload.x,
+                upload.y,
+                false,
+            );
+        }
+    }
+
+    /// Every level as it is now.
+    #[must_use]
+    pub fn borrow(&self) -> Ref<'_, Vec<Vec<u8>>> {
+        self.settle();
+        self.levels.borrow()
+    }
+
+    /// Every level as it is now, to change.
+    #[must_use]
+    pub fn borrow_mut(&self) -> RefMut<'_, Vec<Vec<u8>>> {
+        self.settle();
+        self.levels.borrow_mut()
+    }
+
+    /// How many levels there are; writes nothing.
+    #[must_use]
+    pub fn level_count(&self) -> usize {
+        self.levels.borrow().len()
     }
 }
 
@@ -208,7 +316,7 @@ struct AnimatedSprite {
     width: u32,
     height: u32,
     /// `[playback frame][mip level]`, including base level zero.
-    frames: Vec<Vec<Vec<u8>>>,
+    frames: Vec<Vec<Arc<Vec<u8>>>>,
     durations: Vec<u32>,
     interpolate: bool,
     kind: AnimationKind,
@@ -382,7 +490,10 @@ impl AtlasAnimator {
                     y,
                     width: sprite.width,
                     height: sprite.height,
-                    frames,
+                    frames: frames
+                        .into_iter()
+                        .map(|chain| chain.into_iter().map(Arc::new).collect())
+                        .collect(),
                     durations: sprite
                         .frames
                         .iter()
@@ -582,7 +693,12 @@ impl AnimatedSprite {
         uploads: &mut Vec<AtlasAnimationUpload>,
     ) {
         for (level, pixels) in self.frames[frame].iter().enumerate() {
-            self.write_level(atlas, level as u32, pixels.clone(), uploads);
+            let pixels = if shares_animation_pixels() {
+                Arc::clone(pixels)
+            } else {
+                Arc::new(pixels.to_vec())
+            };
+            self.write_level(atlas, level as u32, pixels, uploads);
         }
     }
 
@@ -599,17 +715,18 @@ impl AnimatedSprite {
             1.0 - f64::from(self.tick_in_frame) / f64::from(self.durations[self.frame]);
         let next_weight = 1.0 - current_weight;
         for (level, current) in self.frames[self.frame].iter().enumerate() {
-            let blended = current
-                .chunks_exact(4)
-                .zip(self.frames[next][level].chunks_exact(4))
-                .flat_map(|(a, b)| {
-                    let mix = |c: usize| {
-                        (f64::from(a[c]) * current_weight + f64::from(b[c]) * next_weight) as u8
-                    };
-                    [mix(0), mix(1), mix(2), a[3]]
-                })
-                .collect();
-            self.write_level(atlas, level as u32, blended, uploads);
+            let blend = if shares_animation_pixels() {
+                blend_frames
+            } else {
+                weigh_frames
+            };
+            let blended = blend(
+                current,
+                &self.frames[next][level],
+                current_weight,
+                next_weight,
+            );
+            self.write_level(atlas, level as u32, Arc::new(blended), uploads);
         }
     }
 
@@ -617,7 +734,7 @@ impl AnimatedSprite {
         &self,
         atlas: &mut Atlas,
         level: u32,
-        rgba: Vec<u8>,
+        rgba: Arc<Vec<u8>>,
         uploads: &mut Vec<AtlasAnimationUpload>,
     ) {
         let width = self.width >> level;
@@ -635,7 +752,7 @@ impl AnimatedSprite {
         // later setting toggle or another GPU owner.  ATLAS-6: with the transform off (the live
         // animator is always built that way) the raw bytes move into the record uncopied.
         let upload_rgba = if self.anaglyph {
-            anaglyph_rgba(&rgba, true)
+            Arc::new(anaglyph_rgba(&rgba, true))
         } else {
             rgba
         };
@@ -648,6 +765,45 @@ impl AnimatedSprite {
             rgba: upload_rgba,
         });
     }
+}
+
+/// [`blend_frames`] without its tables.
+fn weigh_frames(current: &[u8], next: &[u8], current_weight: f64, next_weight: f64) -> Vec<u8> {
+    current
+        .chunks_exact(4)
+        .zip(next.chunks_exact(4))
+        .flat_map(|(a, b)| {
+            let mix =
+                |c: usize| (f64::from(a[c]) * current_weight + f64::from(b[c]) * next_weight) as u8;
+            [mix(0), mix(1), mix(2), a[3]]
+        })
+        .collect()
+}
+
+/// Blend two frames of one level: red, green and blue weighed in `f64` and cut to an integer, the
+/// alpha of `current`.
+///
+/// The products of the 256 possible values are looked up. They are the same `f64` products, so
+/// the sums and the pixels are the same too.
+fn blend_frames(current: &[u8], next: &[u8], current_weight: f64, next_weight: f64) -> Vec<u8> {
+    let products = |weight: f64| -> [f64; 256] {
+        std::array::from_fn(|value| f64::from(value as u8) * weight)
+    };
+    let (from_current, from_next) = (products(current_weight), products(next_weight));
+    let mut blended = vec![0; current.len()];
+    for ((out, a), b) in blended
+        .chunks_exact_mut(4)
+        .zip(current.chunks_exact(4))
+        .zip(next.chunks_exact(4))
+    {
+        for channel in 0..3 {
+            // Never negative and at most about 255, so the `i32` cast cuts like Java's `(int)`.
+            let sum = from_current[usize::from(a[channel])] + from_next[usize::from(b[channel])];
+            out[channel] = (sum as i32).min(255) as u8;
+        }
+        out[3] = a[3];
+    }
+    blended
 }
 
 /// One pixel used for the well-known magenta/black "missing texture" checkerboard, and the
@@ -714,9 +870,10 @@ pub fn build_atlas_with_mipmap_levels(
     mipmap_levels: u32,
 ) -> Result<(Atlas, HashMap<ResourceLocation, Sprite>), AssetError> {
     let mut sprites: Vec<LoadedSprite> = Vec::with_capacity(locations.len());
+    let mut animation_bytes = crate::sprite::MAX_ATLAS_ANIMATION_BYTES;
+    let mut area_left = u64::from(max_dimension) * u64::from(max_dimension);
     for loc in locations {
         let (sprite, atlas_frame, atlas_mipmaps) = if *loc == missing_texture_location() {
-            let pixels = missing_texture_pixels();
             (
                 Sprite {
                     location: loc.clone(),
@@ -724,22 +881,21 @@ pub fn build_atlas_with_mipmap_levels(
                     height: MISSING_TEXTURE_SIZE,
                     uv: UvRect::FULL,
                     frames: vec![crate::sprite::SpriteFrame {
-                        rgba: pixels.clone(),
+                        rgba: missing_texture_pixels(),
                         duration_ticks: None,
                     }],
                     default_duration_ticks: 1,
                     interpolate: false,
                     texture_metadata: Default::default(),
                 },
-                pixels,
+                None,
                 Vec::new(),
             )
         } else {
-            match load_sprite_with_atlas_frame(rm, loc, mipmap_levels) {
+            match load_sprite_with_atlas_frame(rm, loc, mipmap_levels, &mut animation_bytes) {
                 Ok(loaded) => loaded,
                 Err(e) => {
                     tracing::warn!(location = %loc, error = %e, "texture failed to load; using missing-texture placeholder");
-                    let pixels = missing_texture_pixels();
                     (
                         Sprite {
                             location: loc.clone(),
@@ -747,19 +903,32 @@ pub fn build_atlas_with_mipmap_levels(
                             height: MISSING_TEXTURE_SIZE,
                             uv: UvRect::FULL,
                             frames: vec![crate::sprite::SpriteFrame {
-                                rgba: pixels.clone(),
+                                rgba: missing_texture_pixels(),
                                 duration_ticks: None,
                             }],
                             default_duration_ticks: 1,
                             interpolate: false,
                             texture_metadata: Default::default(),
                         },
-                        pixels,
+                        None,
                         Vec::new(),
                     )
                 }
             }
         };
+        // Sprites with more pixels together than the largest atlas has can never be stitched. Stop
+        // at the first one too many: all of them are held until the stitch.
+        let area = u64::from(sprite.width) * u64::from(sprite.height);
+        let Some(left) = area_left.checked_sub(area) else {
+            return Err(stitch_error_to_asset(StitchError {
+                index: sprites.len(),
+                width: sprite.width,
+                height: sprite.height,
+                max_width: max_dimension,
+                max_height: max_dimension,
+            }));
+        };
+        area_left = left;
         sprites.push((sprite, atlas_frame, atlas_mipmaps));
     }
 
@@ -778,12 +947,13 @@ pub fn build_atlas_with_mipmap_levels(
         stitch_with_mipmap_named(&sizes, max_dimension, max_dimension, true, mipmap_levels)
             .map_err(stitch_error_to_asset)?;
 
-    let mut texture = vec![0u8; (layout.width * layout.height * 4) as usize];
+    let mut texture = vec![0u8; rgba_len(layout.width, layout.height)];
     let mut mipmaps: Vec<Vec<u8>> = (1..=mipmap_levels)
-        .map(|level| vec![0u8; ((layout.width >> level) * (layout.height >> level) * 4) as usize])
+        .map(|level| vec![0u8; rgba_len(layout.width >> level, layout.height >> level)])
         .collect();
     for placement in &layout.placements {
         let (sprite, atlas_frame, atlas_mipmaps) = &mut sprites[placement.index];
+        let atlas_frame = atlas_frame.as_deref().unwrap_or(&sprite.frames[0].rgba);
         blit(
             &mut texture,
             layout.width,
@@ -869,6 +1039,12 @@ fn atlas_mipmap_levels(sprites: &[LoadedSprite], configured: u32) -> u32 {
         .min(configured)
 }
 
+/// The bytes of a `w` x `h` RGBA8 image. A 16384 x 16384 atlas, the largest vanilla stitches,
+/// already has one more than a `u32` can count.
+fn rgba_len(w: u32, h: u32) -> usize {
+    w as usize * h as usize * 4
+}
+
 fn stitch_error_to_asset(e: StitchError) -> AssetError {
     AssetError::ModelResolve {
         location: ResourceLocation::minecraft("atlas"),
@@ -900,16 +1076,18 @@ fn blit(
     y: u32,
     _rotated: bool,
 ) {
+    let (dst_w, src_w, src_h) = (dst_w as usize, src_w as usize, src_h as usize);
+    let (x, y) = (x as usize, y as usize);
     for row in 0..src_h {
         for col in 0..src_w {
-            let src_o = ((row * src_w + col) * 4) as usize;
+            let src_o = (row * src_w + col) * 4;
             if src_o + 4 > src.len() {
                 continue;
             }
             // Vanilla records Stitcher.Holder's rotation flag but uploads the original pixel
             // dimensions and derives UVs from them; the flag is otherwise vestigial.
             let (dx, dy) = (col, row);
-            let dst_o = (((y + dy) * dst_w + (x + dx)) * 4) as usize;
+            let dst_o = ((y + dy) * dst_w + (x + dx)) * 4;
             if dst_o + 4 > dst.len() {
                 continue;
             }
@@ -955,10 +1133,10 @@ mod tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![0, 0, 255, 31],
+            rgba: Arc::new(vec![0, 0, 255, 31]),
         };
         assert_eq!(
-            upload.upload_pixels(true).rgba,
+            *upload.upload_pixels(true).rgba,
             [0, 28, 178, 31],
             "dirty rectangles use the same boundary transform as the static atlas"
         );
@@ -1306,7 +1484,7 @@ mod tests {
         assert_eq!(uploads.len(), 2);
         assert_eq!(uploads[0].rgba[..4], [255, 0, 0, 255]);
         assert_eq!(uploads[1].mip_level, 1);
-        assert_eq!(uploads[1].rgba, vec![0, 0, 255, 255]);
+        assert_eq!(*uploads[1].rgba, [0, 0, 255, 255]);
         assert_eq!(atlas_mip_pixel(&atlas, sprite, 1), [0, 0, 255, 255]);
     }
 
@@ -1407,8 +1585,8 @@ mod tests {
     #[test]
     fn atlas_mipmap_level_drops_to_smallest_sprite_lowest_bit() {
         let sprites = vec![
-            (test_sprite(16, 16), vec![255; 16 * 16 * 4], Vec::new()),
-            (test_sprite(24, 24), vec![255; 24 * 24 * 4], Vec::new()),
+            (test_sprite(16, 16), None, Vec::new()),
+            (test_sprite(24, 24), None, Vec::new()),
         ];
         assert_eq!(atlas_mipmap_levels(&sprites, DEFAULT_MIPMAP_LEVELS), 3);
         // §7.6 / ATLAS-4: the configured `mipmapLevels` is the other cap.
@@ -1522,10 +1700,10 @@ mod tests {
             "level zero and the stitched mip both update"
         );
         assert_eq!(uploads[0].mip_level, 0);
-        assert_eq!(uploads[0].rgba, solid_frame([0, 0, 255, 255]).rgba);
+        assert_eq!(*uploads[0].rgba, solid_frame([0, 0, 255, 255]).rgba);
         assert_eq!(uploads[1].mip_level, 1);
         assert_eq!(&atlas.texture[..4], &[0, 0, 255, 255]);
-        assert_eq!(atlas.mipmaps[0], uploads[1].rgba);
+        assert_eq!(atlas.mipmaps[0], *uploads[1].rgba);
     }
 
     #[test]
@@ -1541,7 +1719,7 @@ mod tests {
         assert_eq!(&atlas.texture[..4], &[127, 0, 127, 255]);
 
         let uploads = animator.tick(&mut atlas);
-        assert_eq!(uploads[0].rgba, solid_frame([0, 0, 255, 255]).rgba);
+        assert_eq!(*uploads[0].rgba, solid_frame([0, 0, 255, 255]).rgba);
     }
 
     /// The first texel of the level-0 record one more tick produces.
@@ -2049,6 +2227,7 @@ mod tests {
         for _ in 0..200 {
             let mut every_tick = vec![vec![0_u8; 8 * 4 * 4], vec![0_u8; 4 * 2 * 4]];
             let mut coalesced = every_tick.clone();
+            let kept = RawAtlasLevels::new(every_tick.clone(), 8);
             let mut queue = Vec::new();
             for _ in 0..1 + next(10) {
                 let tick: Vec<_> = (0..next(6))
@@ -2062,15 +2241,57 @@ mod tests {
                             y,
                             width,
                             height,
-                            rgba: vec![value; (width * height * 4) as usize],
+                            rgba: Arc::new(vec![value; (width * height * 4) as usize]),
                         }
                     })
                     .collect();
                 apply_uploads(&mut every_tick, 8, &tick);
+                for upload in &tick {
+                    // Two owners of one copy note each record in turn.
+                    kept.note(upload);
+                    kept.note(upload);
+                }
+                assert!(kept.noted.borrow().len() <= rects.len());
+                if next(4) == 0 {
+                    assert_eq!(*kept.borrow(), every_tick, "read between two ticks");
+                    assert!(kept.noted.borrow().is_empty());
+                }
                 coalesce_animation_uploads(&mut queue, tick);
             }
+            assert_eq!(*kept.borrow(), every_tick);
             apply_uploads(&mut coalesced, 8, &queue);
             assert_eq!(coalesced, every_tick);
+        }
+    }
+
+    /// Blending through tables gives the bytes of weighing every channel by itself, for every pair
+    /// of values and every step of the usual and of long frame times.
+    #[test]
+    fn blended_frames_match_weighing_each_channel() {
+        let current: Vec<u8> = (0..=255_u8)
+            .flat_map(|a| (0..=255_u8).flat_map(move |b| [a, b, a ^ b, b]))
+            .collect();
+        let next: Vec<u8> = (0..=255_u8)
+            .flat_map(|a| (0..=255_u8).flat_map(move |b| [b, a, a.wrapping_add(b), a]))
+            .collect();
+        for (tick, duration) in [
+            (0, 1),
+            (1, 2),
+            (1, 3),
+            (2, 3),
+            (3, 10),
+            (7, 10),
+            (19, 20),
+            (297, 300),
+            (299, 300),
+        ] {
+            let current_weight = 1.0 - f64::from(tick) / f64::from(duration);
+            let next_weight = 1.0 - current_weight;
+            assert!(
+                blend_frames(&current, &next, current_weight, next_weight)
+                    == weigh_frames(&current, &next, current_weight, next_weight),
+                "tick {tick} of {duration}"
+            );
         }
     }
 }

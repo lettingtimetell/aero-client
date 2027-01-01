@@ -15,6 +15,9 @@ const RATE: i64 = mc_replay::desktop::SAMPLE_RATE as i64;
 const FRAME: i64 = mc_replay::desktop::FRAME_SAMPLES as i64;
 /// Samples of a block at the streams' rate.
 const BLOCK_24K: usize = BLOCK / 2;
+/// The most frames played in a block. A recorder's frames follow each other, so a block touches two
+/// of them.
+const MOST_AT_ONCE: usize = 16;
 
 /// The frames of one stream.
 #[derive(Debug, Default)]
@@ -65,7 +68,7 @@ impl Recorded {
             .frames
             .partition_point(|(start, _)| start + FRAME <= first);
         let mut any = false;
-        for (start, record) in &self.frames[start..] {
+        for (start, record) in self.frames[start..].iter().take(MOST_AT_ONCE) {
             if *start >= end {
                 break;
             }
@@ -202,5 +205,24 @@ pub(crate) mod tests {
                 assert!(sound.iter().all(|sample| *sample == 0.0), "block {block}");
             }
         }
+    }
+
+    /// No more frames are played in one moment than two streams have there.
+    #[test]
+    fn a_crowded_moment_is_not_played_whole() {
+        let one = tone(StreamId::Mic, 500.0, 0.001, 0.02);
+        let peak = |copies: usize| {
+            let records = one.iter().cycle().take(copies).cloned().collect();
+            let records = RecordStore::from_records(records);
+            let recorded = listed(&records);
+            let mut out = [[0.0; 2]; BLOCK];
+            recorded.add(&records, 0, (1.0, 1.0), &mut out, &mut Vec::new());
+            let sound = out.as_flattened().iter();
+            sound.fold(0.0f32, |most, sample| most.max(sample.abs()))
+        };
+        let alone = peak(1);
+        assert!(alone > 0.0);
+        assert!((peak(3) - alone * 3.0).abs() < 1e-4);
+        assert!(peak(5_000) < alone * 100.0, "{} {alone}", peak(5_000));
     }
 }

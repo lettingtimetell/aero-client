@@ -249,6 +249,9 @@ struct Setup {
     /// Upload through the live arena path (`upload_all_with_deadline_retaining`) with these
     /// `(first page bytes, page 0 growth limit)`, instead of the batch plan.
     live_arena: Option<(u64, u64)>,
+    /// Also draw the faces that point away, which built-in graphics otherwise leave out (never
+    /// with packed vertices), so that the counts are the same on every graphics card.
+    every_face: bool,
 }
 
 impl Setup {
@@ -260,6 +263,7 @@ impl Setup {
         overlapping_translucent: false,
         translucent_near_to_far: false,
         live_arena: None,
+        every_face: false,
     };
     const BATCHED: Setup = Setup {
         batched: true,
@@ -269,6 +273,7 @@ impl Setup {
         overlapping_translucent: false,
         translucent_near_to_far: false,
         live_arena: None,
+        every_face: false,
     };
     const BATCHED_MDI: Setup = Setup {
         batched: true,
@@ -278,6 +283,7 @@ impl Setup {
         overlapping_translucent: false,
         translucent_near_to_far: false,
         live_arena: None,
+        every_face: false,
     };
 }
 
@@ -304,6 +310,9 @@ fn render(gpu: &mut Gpu, atlas: &mc_assets::Atlas, setup: Setup) -> Frame {
     {
         let mut r = shared.borrow_mut();
         r.set_multi_draw_indirect(setup.multi_draw_indirect);
+        if setup.every_face {
+            r.set_face_skip(false);
+        }
         r.set_translucent_near_to_far_for_test(setup.translucent_near_to_far);
         r.render_distance = 8;
         if setup.force_u32_indices {
@@ -1060,7 +1069,14 @@ fn the_faithful_vertex_format_and_packed_control_both_render_the_scene() {
             ..Setup::BATCHED
         },
     );
-    let faithful = render(&mut gpu, atlas, Setup::BATCHED);
+    let faithful = render(
+        &mut gpu,
+        atlas,
+        Setup {
+            every_face: true,
+            ..Setup::BATCHED
+        },
+    );
 
     // Control 1: the two runs really are different GPU states — different vertex bytes resident,
     // in exactly the 28:20 ratio the change is about. If these were equal the equality below

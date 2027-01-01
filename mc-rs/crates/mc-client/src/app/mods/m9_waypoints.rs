@@ -44,6 +44,7 @@ use mc_mods::mods::waypoints::store::{self, Waypoint, WaypointStore};
 use mc_mods::{ModEvent, RowButton, RowIcon};
 use mc_render::entity::tile::{self, BeaconPhase, BeaconVertex};
 use mc_render::entity::NameplatePhase;
+use mc_render::pipeline::world_scale::ScreenArea;
 use mc_render::{Camera, Gpu, Input, InputState, PhaseList, PhaseOrder, RenderPhase};
 use mc_ui::font::{FontRenderer, FontTexture};
 use mc_ui::waypoint_label::{self, LabelScratch, WaypointLabel};
@@ -183,6 +184,17 @@ impl RenderPhase for WaypointLabelPhase {
 
     fn name(&self) -> &'static str {
         "waypoints/labels"
+    }
+
+    // Already after the world, so at the window's size: this asks for the world's depth there.
+    fn stays_sharp(&self) -> bool {
+        self.enabled()
+    }
+
+    fn sharp_area(&self, cam: &Camera, area: &mut ScreenArea) {
+        if let Some(inner) = &self.inner {
+            inner.sharp_area(cam, area);
+        }
     }
 
     fn enabled(&self) -> bool {

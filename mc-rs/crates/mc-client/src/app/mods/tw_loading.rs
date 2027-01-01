@@ -26,8 +26,10 @@
 //!    own `startGame` loads in one go, with no limiter at all).
 //! 4. **Loaded**: the game switches to the title screen exactly as before, underneath, and the
 //!    overlay starts its fade ([`FADE_OUT`]) on that same frame; the title screen takes the
-//!    input from then on. The fade's clock steps by at most `MAX_STEP_S` a frame, so the title
-//!    screen's first frame (which builds its scene) cannot make it jump.
+//!    input from then on. If the title screen's scene is still being made on its thread
+//!    (`nw_menu.rs`), the overlay stays up until it is there, the bar still moving, but at most
+//!    [`WAIT_FOR_SCENE`]. The fade's clock steps by at most `MAX_STEP_S` a frame, so a slow first
+//!    frame of the title screen cannot make it jump.
 //! 5. **Gone**: the phase is removed from the phase list and dropped. From then on every hook is
 //!    one `Option` test.
 //!
@@ -67,13 +69,20 @@ pub(crate) const MOD_ID: &str = "aero_title";
 /// The fade into the title screen (the earlier was 0.7 s; quicker now that nothing holds
 /// the screen up).
 pub(crate) const FADE_OUT: Duration = Duration::from_millis(500);
+/// How long the loading screen stays up after loading for a title screen's scene that is still
+/// being made. Only slow graphics need any of it.
+const WAIT_FOR_SCENE: Duration = Duration::from_secs(3);
+/// How much of the progress bar the game's own loading fills while the scene is being made.
+const LOADING_SHARE: f32 = 0.85;
+/// How much of the game's own loading the assets are; the renderers made after them are the rest.
+const ASSETS_SHARE: f32 = 0.4;
 /// [`RenderPhase::name`] of the overlay (the backdrop, the logo and the bar).
 pub(crate) const OVERLAY_PHASE_NAME: &str = "loading/overlay";
 /// The backdrop's top and bottom colours: a calm, cool near-black, a little lighter at the top,
 /// that none of the three title-screen scenes clashes with.
-const BACKDROP_TOP: [f32; 4] = [0.071, 0.078, 0.106, 1.0];
+pub(crate) const BACKDROP_TOP: [f32; 4] = [0.071, 0.078, 0.106, 1.0];
 /// See [`BACKDROP_TOP`].
-const BACKDROP_BOTTOM: [f32; 4] = [0.035, 0.039, 0.055, 1.0];
+pub(crate) const BACKDROP_BOTTOM: [f32; 4] = [0.035, 0.039, 0.055, 1.0];
 
 /// The overlay's phase: the title screen's content phase (the logo bitmap and the painter's
 /// shapes in physical pixels, no glass) under its own name.
@@ -318,10 +327,9 @@ impl Client {
             .map(|_| self.aero_title_refresh_cap())
     }
 
-    /// Whether the loading screen still covers everything (it has not started fading). Only
-    /// true while the game loads: the fade starts on the frame loading finishes, so the title
-    /// screen's clock (the greenhouse's intro, the buttons' pop-in) starts with it. One `Option`
-    /// test.
+    /// Whether the loading screen still covers everything (it has not started fading): while the
+    /// game loads, and while the title screen's scene is still being made. The title screen's
+    /// clock (the greenhouse's intro, the buttons' pop-in) starts with the fade. One `Option` test.
     pub(crate) fn tw_loading_holds_title(&self) -> bool {
         self.tw_loading
             .live
@@ -349,9 +357,14 @@ impl Client {
         // never to a world: a replay opened during the earlier fade once played under the
         // fading loading screen and its logo, a "ghost logo" in its frames.
         let world_on_screen = self.machine.state().is_in_world() || self.replay_is_active();
-        let target = match &self.loader {
-            Some(loader) => loader.percent().clamp(0, 100) as f32 / 100.0,
-            None => 1.0,
+        let scene_on_its_way = self.nw_menu_is_building();
+        let title_waits = loaded && !world_on_screen && self.nw_menu_title_waits();
+        let target = match (&self.loader, &self.pending_install) {
+            (Some(_), Some(pending)) => {
+                ASSETS_SHARE + (1.0 - ASSETS_SHARE) * pending.progress().min(1.0)
+            }
+            (Some(loader), None) => ASSETS_SHARE * loader.percent().clamp(0, 100) as f32 / 100.0,
+            (None, _) => 1.0,
         };
         // The logo style: read again only when the settings changed.
         let generation = self.mods.settings.generation();
@@ -370,7 +383,7 @@ impl Client {
         }
 
         // The clock: real time in steps of at most `MAX_STEP_S`, so a slow frame (the title
-        // screen's first, which builds its scene) cannot make the fade jump.
+        // screen's first) cannot make the fade jump.
         live.started.get_or_insert(now);
         let step = live
             .last
@@ -382,11 +395,24 @@ impl Client {
         live.frames += 1;
 
         // Loading progress, eased toward the loader's figure and never going back; full once
-        // loaded, and the fade starts on that frame (still fully covered).
-        let gap = (target - live.progress).max(0.0);
-        live.progress += gap * (1.0 - (-step * 9.0).exp());
+        // loaded, and the fade starts on that frame (still fully covered). A scene that is still
+        // being made has the end of the bar, which it fills ever slower.
         if loaded {
             live.loaded_at.get_or_insert(now);
+        }
+        let waited = live
+            .loaded_at
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let target = if scene_on_its_way {
+            let late = 1.0 - (-waited.as_secs_f32()).exp();
+            target * (LOADING_SHARE + (1.0 - LOADING_SHARE) * 0.9 * late)
+        } else {
+            target
+        };
+        let gap = (target - live.progress).max(0.0);
+        live.progress += gap * (1.0 - (-step * 9.0).exp());
+        let waits = title_waits && live.fade.is_none() && waited < WAIT_FOR_SCENE;
+        if loaded && !waits {
             live.progress = 1.0;
             live.fade = Some(live.fade.map_or(0.0, |fade| fade + step));
         }
@@ -507,8 +533,8 @@ mod client_tests {
     use mc_render::{Camera, Gpu, GpuOptions, InputState, PhaseList};
 
     use super::super::super::{Client, Ui};
-    use super::super::nw_menu::OPT_MENU_SCENE;
-    use super::{MOD_ID, OVERLAY_PHASE_NAME};
+    use super::super::nw_menu::{MenuKind, OPT_MENU_SCENE};
+    use super::{MOD_ID, OVERLAY_PHASE_NAME, WAIT_FOR_SCENE};
     use crate::app::config::{ClientConfig, LoginMode};
 
     const SIZE: (u32, u32) = (640, 360);
@@ -662,6 +688,219 @@ mod client_tests {
         // A later phase-list rebuild (a resource pack change) does not bring it back.
         client.reinstall(&gpu, &mut phases, SIZE.0, SIZE.1);
         assert!(!has(&phases, OVERLAY_PHASE_NAME));
+    }
+
+    /// After the assets the renderers are made behind the loading screen, some in each frame: no
+    /// frame draws half of them, the bar goes on, and what takes over at the end is what an
+    /// install in one go registers, in the same order.
+    #[test]
+    fn the_renderers_are_made_over_some_frames_behind_the_loading_screen() {
+        let Some((mut client, _dir)) = deferred_client() else {
+            return;
+        };
+        let Some(mut gpu) = gpu() else {
+            return;
+        };
+        let mut phases = PhaseList::new();
+        let mut input = InputState::new();
+        client.install_loading_ui(&gpu, &mut phases, SIZE.0, SIZE.1);
+        let mut before = 0.0;
+        let mut frames = 0;
+        while client.is_loading() {
+            frame(&mut client, &mut gpu, &mut phases, &mut input);
+            let Some(pending) = client.pending_install.as_ref() else {
+                continue;
+            };
+            assert!(client.assets.ready, "after the assets");
+            frames += 1;
+            let progress = pending.progress();
+            assert!(
+                progress >= before && progress <= 1.0,
+                "{before} -> {progress}"
+            );
+            before = progress;
+            assert!(client.is_loading() && client.render.is_none());
+            assert!(matches!(client.ui, Ui::Loading));
+            assert_eq!(
+                phases.names().collect::<Vec<_>>(),
+                ["ui", OVERLAY_PHASE_NAME],
+                "the frame draws the loading screen's phases"
+            );
+            client.tick_atlas_animation();
+            assert!(client.atlas_animator.is_none(), "the atlas stands still");
+        }
+        assert!(frames >= 1, "the renderers take more than a frame's worth");
+        assert!(
+            (before - 1.0).abs() < 1e-6,
+            "`StackParts::STEPS` counts every step: {before}"
+        );
+        assert!(client.pending_install.is_none());
+        client.tick_atlas_animation();
+        assert!(client.atlas_animator.is_some(), "and moves from now on");
+        assert!(client.render.is_some() && matches!(client.ui, Ui::MainMenu(_)));
+        let names = |phases: &PhaseList| phases.names().collect::<Vec<_>>();
+        let staged = names(&phases);
+        assert!(
+            staged.contains(&"terrain/solid") && staged.len() > 30,
+            "{staged:?}"
+        );
+        client.reinstall(&gpu, &mut phases, SIZE.0, SIZE.1);
+        assert_eq!(staged, names(&phases));
+    }
+
+    /// The window can be resized while the renderers wait: all of them have the new size when
+    /// they take over.
+    #[test]
+    fn a_window_resized_while_the_renderers_are_made_reaches_them() {
+        let Some((mut client, _dir)) = deferred_client() else {
+            return;
+        };
+        let Some(mut gpu) = gpu() else {
+            return;
+        };
+        let mut phases = PhaseList::new();
+        load_half(&mut client, &mut gpu, &mut phases);
+        let size = (900, 620);
+        gpu.resize(size.0, size.1);
+        phases.resize(&gpu, size.0, size.1);
+        while client.is_loading() {
+            client.step_loading(&gpu, &mut phases, size.0, size.1, 0);
+        }
+        let ui = client.render().expect("installed").ui.clone();
+        let target = ui.with(|ui| ui.resolution().display_size());
+        assert_eq!(target, (900, 620));
+        // Every phase draws at that size (a target of another one is a validation error).
+        client.build_ui(&gpu, 0.0);
+        let target = gpu.acquire().expect("offscreen frame");
+        phases.render(&gpu, target.view(), &Camera::default(), 0.0);
+    }
+
+    /// Load until some of the renderers are there and some are not.
+    fn load_half(client: &mut Client, gpu: &mut Gpu, phases: &mut PhaseList) {
+        let mut input = InputState::new();
+        client.install_loading_ui(gpu, phases, SIZE.0, SIZE.1);
+        while client.pending_install.is_none() {
+            assert!(
+                client.is_loading(),
+                "the renderers take more than a frame's worth"
+            );
+            frame(client, gpu, phases, &mut input);
+        }
+    }
+
+    /// Packs that are read again while the renderers are made: a renderer with the old block atlas
+    /// never comes to stand beside one with the new. All of them are made again.
+    #[test]
+    fn packs_read_again_while_the_renderers_are_made_start_them_over() {
+        let Some((mut client, _dir)) = deferred_client() else {
+            return;
+        };
+        let Some(mut gpu) = gpu() else {
+            return;
+        };
+        let mut phases = PhaseList::new();
+        load_half(&mut client, &mut gpu, &mut phases);
+        client
+            .reload_resource_packs(Some(&gpu), Some(&mut phases), &mut |_, _| {})
+            .expect("the packs load again");
+        assert!(client.pending_install.is_none(), "over again");
+        assert!(client.is_loading() && client.render.is_none());
+        let mut input = InputState::new();
+        load(&mut client, &mut gpu, &mut phases, &mut input);
+        assert!(client.render.is_some() && matches!(client.ui, Ui::MainMenu(_)));
+        // And once more from the menu, where the whole install runs in one go.
+        client
+            .reload_resource_packs(Some(&gpu), Some(&mut phases), &mut |_, _| {})
+            .expect("the packs load again");
+        frame(&mut client, &mut gpu, &mut phases, &mut input);
+    }
+
+    /// A start straight into a server connects when every renderer is there, not before.
+    #[test]
+    fn a_start_into_a_server_connects_once_every_renderer_is_there() {
+        let Some((mut client, _dir)) = deferred_client() else {
+            return;
+        };
+        let Some(mut gpu) = gpu() else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().expect("its address").port();
+        client.config.server = Some(("127.0.0.1".to_owned(), port));
+        let mut phases = PhaseList::new();
+        load_half(&mut client, &mut gpu, &mut phases);
+        let mut input = InputState::new();
+        while client.is_loading() {
+            assert!(client.session.is_none() && client.render.is_none());
+            assert!(matches!(client.ui, Ui::Loading));
+            frame(&mut client, &mut gpu, &mut phases, &mut input);
+        }
+        assert!(client.fatal_error().is_none(), "{:?}", client.fatal_error());
+        assert!(client.render.is_some(), "every renderer is there");
+        assert!(matches!(client.ui, Ui::Connecting(_)));
+        for _ in 0..3 {
+            frame(&mut client, &mut gpu, &mut phases, &mut input);
+        }
+    }
+
+    /// A title screen's scene that is still being made when loading ends: the loading screen
+    /// stays up (its bar still moving, no click reaching the buttons underneath) and fades once
+    /// the scene is there, so the title screen never shows without it. It does not wait for ever.
+    #[test]
+    fn the_loading_screen_stays_up_for_a_scene_on_its_way_but_not_for_ever() {
+        for in_time in [true, false] {
+            let Some((mut client, _dir)) = deferred_client() else {
+                return;
+            };
+            let Some(mut gpu) = gpu() else {
+                return;
+            };
+            let settings = &mut client.mods.settings;
+            settings.set_choice(MOD_ID, OPT_MENU_SCENE, 2);
+            client.aero.menu.slow = true;
+            let mut phases = PhaseList::new();
+            let mut input = InputState::new();
+            client.install_loading_ui(&gpu, &mut phases, SIZE.0, SIZE.1);
+            assert!(
+                client.aero.menu.expects(MenuKind::Glass),
+                "it starts as soon as the loading screen can draw"
+            );
+            load(&mut client, &mut gpu, &mut phases, &mut input);
+            assert!(matches!(client.ui, Ui::MainMenu(_)));
+            let progress = |client: &Client| {
+                let live = client.tw_loading.live.as_ref().expect("still up");
+                assert!(live.fade.is_none(), "no fade yet");
+                live.progress
+            };
+            let mut before = progress(&client);
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(20));
+                frame(&mut client, &mut gpu, &mut phases, &mut input);
+                assert!(client.tw_loading_holds_title());
+                assert!(!client.aero_title_clock_started(), "nobody sees it yet");
+                assert!(client.aero_title_mouse(0, true), "a click goes nowhere");
+                let now = progress(&client);
+                assert!(now > before && now < 1.0, "{before} -> {now}");
+                before = now;
+            }
+            if in_time {
+                client.aero.menu.slow = false;
+                let asked = Instant::now();
+                while client.tw_loading_holds_title() {
+                    frame(&mut client, &mut gpu, &mut phases, &mut input);
+                    assert!(asked.elapsed() < Duration::from_secs(60), "the scene comes");
+                }
+            } else {
+                let live = client.tw_loading.live.as_mut().expect("still up");
+                *live.loaded_at.as_mut().expect("loaded") -= WAIT_FOR_SCENE;
+                frame(&mut client, &mut gpu, &mut phases, &mut input);
+            }
+            assert!(!client.tw_loading_holds_title());
+            assert!(client.aero_title_clock_started());
+            assert_eq!(client.aero_title_scene_builds(), u64::from(in_time));
+            let live = client.tw_loading.live.as_ref().expect("fading");
+            assert_eq!((live.progress, live.fade), (1.0, Some(0.0)));
+        }
     }
 
     /// The earlier screen took every click and key while it held the title screen hidden;

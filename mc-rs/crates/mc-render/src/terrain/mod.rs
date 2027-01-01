@@ -37,6 +37,7 @@
 //! | [`sort`] | back-to-front translucent ordering | `WorldRenderer.sortVertexData` |
 //! | [`jobs`] | background meshing, dirty-set driven | `ChunkRenderDispatcher` |
 //! | [`phase`] | the wgpu pipelines and the [`RenderPhase`](crate::RenderPhase) impl | `RenderGlobal.renderBlockLayer` |
+//! | [`cover`] | what stands wholly behind solid blocks | none |
 //! | [`overlay`] | block-breaking progress and the selection box | `RenderGlobal.drawSelectionBox` |
 //! | [`fixture`] | test-support world builders | — |
 //!
@@ -53,6 +54,7 @@
 //! 1.8.9 jar just to exercise the culling logic.
 
 pub mod ao;
+pub mod cover;
 // Connected textures in the mesher.
 pub mod ctm;
 pub mod cull;
@@ -77,13 +79,14 @@ pub mod vertex;
 pub mod visgraph;
 mod walk_grid;
 
+pub use cover::CoverView;
 pub use ctm::CtmMode;
 pub use cull::{
     visible_sections, visible_sections_with_view, SectionSource, SectionWalk, VisibleSection,
 };
 pub use cull_face::{should_side_be_rendered, MeshSettings};
 pub use frustum::Frustum;
-pub use jobs::{mesh_worker_panics, MeshQueue};
+pub use jobs::{mesh_worker_panics, BlankSection, MeshQueue};
 pub use layer_shade::LayerShade;
 pub use mesher::{
     block_meshing_panic_is_being_wrapped, mesh_section, mesh_section_with, BlockMeshingPanic,

@@ -66,6 +66,8 @@ pub(crate) const KIND_HUD: u8 = 16;
 pub(crate) const HUD_RECORDS_VERSION: u8 = 1;
 /// How long a press counts, the live counter's one second (µs).
 const CPS_WINDOW_US: ReplayTime = 1_000_000;
+/// The most presses of a button taken from tick records: a day of 40 a second.
+const MOST_TICK_PRESSES: usize = 4 << 20;
 /// The Toggle Sprint statuses by record code minus one (0 is "the mod is off").
 const SPRINT_STATUSES: [SprintStatus; 8] = [
     SprintStatus::Hidden,
@@ -301,11 +303,15 @@ impl ReplayHud {
                 else {
                     continue;
                 };
-                // `RECORDED_BINDINGS` 0 and 1: attack and use.
-                for &(binding, count) in &tick.keys.presses {
-                    if let Some(clicks) = hud.clicks.get_mut(usize::from(binding)) {
-                        clicks.extend(std::iter::repeat_n(record.time, usize::from(count)));
-                    }
+                // `RECORDED_BINDINGS` 0 and 1: attack and use, each at most once in a record.
+                let presses = &tick.keys.presses;
+                for (binding, clicks) in hud.clicks.iter_mut().enumerate() {
+                    let count = presses
+                        .iter()
+                        .find(|(pressed, _)| usize::from(*pressed) == binding)
+                        .map_or(0, |(_, count)| usize::from(*count))
+                        .min(MOST_TICK_PRESSES - clicks.len());
+                    clicks.extend(std::iter::repeat_n(record.time, count));
                 }
             }
         }
@@ -313,6 +319,12 @@ impl ReplayHud {
             clicks.sort_unstable();
         }
         hud
+    }
+
+    /// How many presses of attack and of use it holds.
+    #[cfg(test)]
+    pub(super) fn pressed(&self) -> [usize; 2] {
+        [self.clicks[0].len(), self.clicks[1].len()]
     }
 
     /// The presses of `slot` less than a second old at `at`: what the live counter showed then,

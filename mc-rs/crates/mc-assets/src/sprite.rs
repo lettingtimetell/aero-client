@@ -507,8 +507,14 @@ pub fn load_sprite(
     rm: &ResourceManager,
     location: &ResourceLocation,
 ) -> Result<Sprite, AssetError> {
-    load_sprite_with_atlas_frame(rm, location, crate::atlas::DEFAULT_MIPMAP_LEVELS)
-        .map(|(sprite, _, _)| sprite)
+    let mut animation_bytes = MAX_ATLAS_ANIMATION_BYTES;
+    load_sprite_with_atlas_frame(
+        rm,
+        location,
+        crate::atlas::DEFAULT_MIPMAP_LEVELS,
+        &mut animation_bytes,
+    )
+    .map(|(sprite, _, _)| sprite)
 }
 
 /// Loads a sprite together with sheet frame zero, which is the frame vanilla initially
@@ -517,10 +523,14 @@ pub fn load_sprite(
 /// The public [`load_sprite`] API keeps exposing the animation sequence through
 /// [`Sprite::frames`]. Atlas construction needs the separate sheet-frame-zero bytes because
 /// those are distinct index spaces in `TextureAtlasSprite`.
+///
+/// An animated sprite takes its frames from `animation_bytes`, what is left of the
+/// [`MAX_ATLAS_ANIMATION_BYTES`] of its atlas.
 pub(crate) fn load_sprite_with_atlas_frame(
     rm: &ResourceManager,
     location: &ResourceLocation,
     mipmap_levels: u32,
+    animation_bytes: &mut usize,
 ) -> Result<LoadedSprite, AssetError> {
     let png_loc = location.with_suffix(".png");
     let resource = rm.resource(&png_loc)?;
@@ -530,6 +540,7 @@ pub(crate) fn load_sprite_with_atlas_frame(
         &png_loc,
         &resource.data,
         resource.metadata.as_deref(),
+        animation_bytes,
     )?;
     let mut sprite = decoded.sprite;
     let mut texture_metadata = parse_texture_metadata(location, resource.metadata.as_deref())?;
@@ -552,14 +563,16 @@ pub(crate) fn load_sprite_with_atlas_frame(
 /// metadata playback order for later animation uploads.
 struct DecodedSprite {
     sprite: Sprite,
-    atlas_frame: Vec<u8>,
+    /// Sheet frame zero of an animation; `None` for a static sprite, whose one frame it is.
+    atlas_frame: Option<Vec<u8>>,
     source_width: u32,
     source_height: u32,
     playback_indices: Vec<u32>,
 }
 
-/// A decoded sprite plus the sheet-frame-zero pixels and explicit atlas-level overrides.
-pub(crate) type LoadedSprite = (Sprite, Vec<u8>, Vec<(u32, Vec<u8>)>);
+/// A decoded sprite plus the sheet-frame-zero pixels (`None` for a static sprite, whose one frame
+/// they are) and explicit atlas-level overrides.
+pub(crate) type LoadedSprite = (Sprite, Option<Vec<u8>>, Vec<(u32, Vec<u8>)>);
 
 type ExplicitMipmapData = (Vec<Vec<(u32, Vec<u8>)>>, Vec<(u32, Vec<u8>)>);
 
@@ -570,8 +583,12 @@ fn decode_sprite(
     png: &[u8],
     metadata: Option<&[u8]>,
 ) -> Result<(Sprite, Vec<u8>), AssetError> {
-    let decoded = decode_sprite_with_info(location, png_loc, png, metadata)?;
-    Ok((decoded.sprite, decoded.atlas_frame))
+    let mut animation_bytes = MAX_ATLAS_ANIMATION_BYTES;
+    let decoded = decode_sprite_with_info(location, png_loc, png, metadata, &mut animation_bytes)?;
+    let atlas_frame = decoded
+        .atlas_frame
+        .unwrap_or_else(|| decoded.sprite.frames[0].rgba.clone());
+    Ok((decoded.sprite, atlas_frame))
 }
 
 /// How many times its own sheet an animation's per-entry frame copies may take (see
@@ -579,12 +596,16 @@ fn decode_sprite(
 const MAX_PLAYBACK_COPIES_PER_SHEET: usize = 8;
 /// The frame copies an animation may always take, whatever its sheet: 64 MiB.
 const MAX_PLAYBACK_COPY_FLOOR: usize = 64 << 20;
+/// The frames of every animation of one atlas together: 1 GiB. All of vanilla's animations drawn
+/// at 512x512 take less than half of it; past it, an animation is refused like a broken one.
+pub(crate) const MAX_ATLAS_ANIMATION_BYTES: usize = 1 << 30;
 
 fn decode_sprite_with_info(
     location: &ResourceLocation,
     png_loc: &ResourceLocation,
     png: &[u8],
     metadata: Option<&[u8]>,
+    animation_bytes: &mut usize,
 ) -> Result<DecodedSprite, AssetError> {
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .map_err(|e| AssetError::Image {
@@ -615,7 +636,6 @@ fn decode_sprite_with_info(
                 "broken aspect ratio and not an animation",
             ));
         }
-        let atlas_frame = pixels.clone();
         return Ok(DecodedSprite {
             sprite: Sprite {
                 location: location.clone(),
@@ -630,7 +650,7 @@ fn decode_sprite_with_info(
                 interpolate: false,
                 texture_metadata: TextureMetadata::default(),
             },
-            atlas_frame,
+            atlas_frame: None,
             source_width: width,
             source_height: height,
             playback_indices: vec![0],
@@ -684,6 +704,13 @@ fn decode_sprite_with_info(
             "the animation lists too many frames",
         ));
     }
+    let Some(left) = animation_bytes.checked_sub(copied) else {
+        return Err(invalid_animation(
+            location,
+            "the pack's animations are too large together",
+        ));
+    };
+    *animation_bytes = left;
     let atlas_frame = if frame_bytes <= pixels.len() {
         pixels[..frame_bytes].to_vec()
     } else {
@@ -749,7 +776,7 @@ fn decode_sprite_with_info(
             interpolate: anim.interpolate,
             texture_metadata: TextureMetadata::default(),
         },
-        atlas_frame,
+        atlas_frame: Some(atlas_frame),
         source_width: width,
         source_height: height,
         playback_indices,

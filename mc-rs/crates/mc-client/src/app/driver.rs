@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mc_core::frame_parts::{self, FramePart};
 use mc_data::Material;
 use mc_math::{floor_f64, sin, BlockPos, ChunkSectionPos, DVec3, Vec3};
 use mc_physics::state::MoveInput;
@@ -50,14 +51,16 @@ use mc_render::sky::{
 };
 use mc_render::terrain::jobs::MeshFrameBudget;
 use mc_render::terrain::jobs::MeshTaskResult;
-use mc_render::terrain::{BlockOverlayPhase, ChunkMesh, MeshQueue, TerrainPhase, TerrainRenderer};
+use mc_render::terrain::{
+    BlankSection, BlockOverlayPhase, ChunkMesh, CoverView, MeshQueue, TerrainPhase, TerrainRenderer,
+};
 use mc_render::{
     Camera, Gpu, InputState, KeyBindings, PhaseList, PhaseOrder, RenderPhase, SmoothCamera,
 };
 use mc_ui::font::FontRenderer;
 use mc_ui::screen_stack::{Screen as _, ScreenCtx};
 use mc_ui::screens::book::{BookAction, BookScreen};
-use mc_ui::screens::chat::{ChatHoverContent, ChatLayout, ChatLog, ChatScreen};
+use mc_ui::screens::chat::{ChatLayout, ChatLog, ChatScreen};
 use mc_ui::screens::connect::{
     AddServerScreen, ConnectingScreen, ConnectionParent, DirectConnectScreen, DisconnectedScreen,
 };
@@ -110,9 +113,9 @@ use crate::net::{ConnectOptions, DisconnectReason, NetRuntime, ServerPing};
 use crate::session::{JoinSettings, Session};
 use crate::sync::{scoreboard, BorderState, ChatPosition, ClientEvent};
 
-// The PvP mod framework and the lanes' per-mod client code. It is a
+// The PvP mod framework and the per-mod client code. It is a
 // *child* of this module on purpose: its files can read `Client`'s private fields and call its
-// private methods, so each lane writes `impl Client` blocks in its own file under `app/mods/`
+// private methods, so each mod writes `impl Client` blocks in its own file under `app/mods/`
 // and touches this 2.3 MB file only to call a hook at its `<<MOD-...>>` marker. See API.md.
 #[path = "mods/mod.rs"]
 pub(crate) mod mods;
@@ -300,19 +303,26 @@ fn prewarm_unicode_pages(
     resources: &mc_assets::ResourceManager,
 ) {
     for &page in &PREWARMED_UNICODE_PAGES {
-        let _ = renderer.ensure_texture(
-            gpu,
-            resources,
-            &UiTexture::Font(mc_ui::font::FontTexture::UnicodePage(page)),
-        );
+        prewarm_unicode_page(renderer, gpu, resources, page);
     }
+}
+
+fn prewarm_unicode_page(
+    renderer: &mut mc_ui::widget::gpu::UiRenderer,
+    gpu: &Gpu,
+    resources: &mc_assets::ResourceManager,
+    page: u8,
+) {
+    let key = UiTexture::Font(mc_ui::font::FontTexture::UnicodePage(page));
+    let _ = renderer.ensure_texture(gpu, resources, &key);
 }
 
 /// Entity sheets every PvP game draws within seconds — all armour materials and the leather
 /// overlays, the enchantment glint, the default skins, shop villagers, armour stands, golems,
-/// silverfish, arrows and XP orbs — loaded at install instead of in the frame that first draws
-/// them (#32 / ENTR-8, est. 0.2–2 ms each). Keys are exactly the descriptor strings the entity
-/// renderers ask [`EntityPhase::load_texture`] for, so this only changes *when* they load.
+/// silverfish, arrows, XP orbs and the fishing bobber (a large sheet in a sharp pack) — loaded at
+/// install instead of in the frame that first draws them (#32 / ENTR-8, est. 0.2–2 ms each). Keys
+/// are exactly the descriptor strings the entity renderers ask [`EntityPhase::load_texture`] for,
+/// so this only changes *when* they load.
 const PREWARMED_ENTITY_TEXTURES: &[&str] = &[
     "textures/models/armor/leather_layer_1.png",
     "textures/models/armor/leather_layer_1_overlay.png",
@@ -340,6 +350,7 @@ const PREWARMED_ENTITY_TEXTURES: &[&str] = &[
     "textures/entity/silverfish.png",
     "textures/entity/arrow.png",
     "textures/entity/experience_orb.png",
+    mc_render::entity::objects::FISH_TEXTURE,
 ];
 
 /// Load [`PREWARMED_ENTITY_TEXTURES`] into the entity phase. A sheet the packs lack is simply not
@@ -1247,6 +1258,14 @@ impl<T: RenderPhase> RenderPhase for Shared<T> {
         self.0.borrow().needs_scene_color()
     }
 
+    fn stays_sharp(&self) -> bool {
+        self.0.borrow().stays_sharp()
+    }
+
+    fn sharp_area(&self, cam: &Camera, area: &mut mc_render::pipeline::world_scale::ScreenArea) {
+        self.0.borrow().sharp_area(cam, area);
+    }
+
     fn record_scene(
         &mut self,
         gpu: &Gpu,
@@ -1329,168 +1348,459 @@ impl RenderStack {
     /// Build and register every phase.
     ///
     /// java: the `startGame` block from `new TextureMap` (`:548`) to `new GuiIngame` (`:569`).
-    pub fn install(
+    fn install(
         gpu: &Gpu,
         assets: &GameAssets,
-        settings: &GameSettings,
-        width: u32,
-        height: u32,
+        look: StackLook<'_>,
         phases: &mut PhaseList,
-    ) -> RenderStack {
+    ) -> (RenderStack, LaterPhases) {
         mc_core::profile_scope!("render.install");
         // One GPU block atlas for the five full-mip owners installed below
         // (terrain, block overlay, particles, first person, screen overlay), as vanilla has one
         // `TextureMap`: each adopts the first owner's texture instead of uploading its own copy,
         // so an animation flush copies each dirty rectangle once, not five times. Owners keep
         // their own views and samplers (same pixels). `MC_SHARED_ATLAS=0` restores private copies.
-        let _atlas_share =
-            mc_render::atlas_transfer::AtlasShareScope::begin(&assets.atlas, settings.anaglyph);
+        let _atlas_share = mc_render::atlas_transfer::AtlasShareScope::begin(
+            &assets.atlas,
+            look.settings.anaglyph,
+        );
+        let mut parts = StackParts::new(None);
+        while parts.build_next(gpu, assets.stack_source(), look) {}
+        parts.register(phases)
+    }
+}
+
+/// A render stack that is built and not registered yet, with the sections already meshed for it.
+pub(crate) type BuiltStack = (StackParts, Option<super::pack_swap::NewWorld>);
+
+/// The render stack of a start, while it is built behind the loading screen.
+pub(crate) struct PendingInstall {
+    parts: StackParts,
+    /// Between two frames. [`Client::assets`] has the atlas it was begun with.
+    share: Option<mc_render::atlas_transfer::PausedAtlasShare>,
+    /// Whether the title screen is laid out ([`Client::aero_title_prepare`]).
+    title_ready: bool,
+    /// The size of the window, and whether it changed since the first part.
+    size: (u32, u32),
+    resized: bool,
+}
+
+impl PendingInstall {
+    /// The share of the work that is done.
+    pub(crate) fn progress(&self) -> f32 {
+        self.parts.step() as f32 / StackParts::STEPS as f32
+    }
+}
+
+/// The pipelines that take the drivers longest, made on a thread while the game loads: the
+/// renderers find them ready. One that is still being made is waited for.
+struct StartPipelines(Option<std::thread::JoinHandle<()>>);
+
+impl StartPipelines {
+    fn make(gpu: &Gpu) -> StartPipelines {
+        let (maker, camera) = (gpu.pipeline_maker(), gpu.camera_layout().clone());
+        let thread = std::thread::Builder::new()
+            .name("start-pipelines".to_owned())
+            .spawn(move || {
+                EntityPhase::make_pipelines(&maker, &camera);
+                mc_ui::screens::modmenu::glass::make_pipelines(&maker);
+            });
+        if let Err(error) = &thread {
+            tracing::warn!(%error, "no thread for the pipelines; the renderers make them");
+        }
+        StartPipelines(thread.ok())
+    }
+}
+
+impl Drop for StartPipelines {
+    /// A game that is left while it starts ends after the thread, not under it.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How long a frame of the loading screen makes renderers: no step starts after this. Long enough
+/// that the frames in between cost the start next to nothing, short enough that the bar moves.
+const INSTALL_FRAME_TIME: Duration = Duration::from_millis(12);
+
+/// Whether a start spreads its renderers over the frames of its loading screen, with a thread for
+/// the slowest pipelines; `MC_STAGED_START=0` makes all of them in one frame. Read once.
+fn staged_start() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_STAGED_START").is_none_or(|value| value != "0"))
+}
+
+/// What the phases of a [`RenderStack`] are built from: the packs the game uses, or a stack of
+/// packs that is ready and not in use yet.
+#[derive(Clone, Copy)]
+pub(crate) struct StackSource<'a> {
+    pub(crate) atlas: &'a mc_assets::Atlas,
+    pub(crate) resources: &'a mc_assets::ResourceManager,
+    pub(crate) font: &'a mc_ui::font::glyphs::FontData,
+    pub(crate) language: &'a mc_assets::Language,
+}
+
+/// The settings and the size a [`RenderStack`] is built for.
+#[derive(Clone, Copy)]
+pub(crate) struct StackLook<'a> {
+    pub(crate) settings: &'a GameSettings,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// The height of the monitor the GUI's fractional scales belong to.
+    pub(crate) monitor_height: u32,
+}
+
+/// The phases that [`Client::install`] registers itself, after the ones of a [`RenderStack`].
+pub(crate) struct LaterPhases {
+    tiles: mc_render::entity::tilepass::TilePhase,
+    beacons: mc_render::entity::tile::BeaconPhase,
+    menu: mc_ui::screens::modmenu::glass::ModMenuPhase,
+    motion_grade: mc_render::post::motion_grade::MotionGradePhase,
+    anti_aliasing: mods::x9_aa::X9Phases,
+}
+
+/// The phases of a [`RenderStack`], built one step at a time: all at once at the start of the
+/// game, over many frames when the resource packs change.
+#[derive(Default)]
+pub(crate) struct StackParts {
+    step: usize,
+    /// The next texture of a step that loads a list of them.
+    texture: usize,
+    sky: Option<SkyPhase>,
+    clouds: Option<CloudsPhase>,
+    pub(crate) terrain: Option<Rc<RefCell<TerrainRenderer>>>,
+    pub(crate) entities: Option<EntityPhase>,
+    nameplates: Option<NameplatePhase>,
+    block_overlay: Option<BlockOverlayPhase>,
+    particles: Option<ParticlePhase>,
+    weather: Option<WeatherPhase>,
+    first_person: Option<FirstPersonPhase>,
+    fog: Option<FogPhase>,
+    overlay: Option<OverlayPhase>,
+    world_directions: Option<mc_render::world_directions::WorldDirectionsPhase>,
+    post: Option<mc_render::post::PostPhase>,
+    pub(crate) ui: Option<UiPhase>,
+    tiles: Option<mc_render::entity::tilepass::TilePhase>,
+    beacons: Option<mc_render::entity::tile::BeaconPhase>,
+    menu: Option<mc_ui::screens::modmenu::glass::ModMenuPhase>,
+    motion_grade: Option<mc_render::post::motion_grade::MotionGradePhase>,
+    anti_aliasing: Option<mods::x9_aa::X9Phases>,
+    /// The GUI's copy of the atlas, when it is on the graphics card already.
+    gui_atlas: Option<mc_render::atlas_transfer::FilledTexture>,
+}
+
+impl StackParts {
+    /// Nothing built yet. `gui_atlas`: the GUI's copy of the atlas, if there is one.
+    pub(crate) fn new(gui_atlas: Option<mc_render::atlas_transfer::FilledTexture>) -> Self {
+        StackParts {
+            gui_atlas,
+            ..StackParts::default()
+        }
+    }
+
+    /// How many steps there are.
+    const STEPS: usize = 26;
+
+    /// How many steps are done.
+    pub(crate) fn step(&self) -> usize {
+        self.step
+    }
+
+    /// Build the next part, or load the next texture of the last one. `false` when nothing is
+    /// left to do.
+    pub(crate) fn build_next(
+        &mut self,
+        gpu: &Gpu,
+        assets: StackSource<'_>,
+        look: StackLook<'_>,
+    ) -> bool {
+        let StackLook {
+            settings,
+            width,
+            height,
+            monitor_height,
+        } = look;
+        // The next of `list` for the current step, or on to the next step.
+        fn next<T: Copy>(list: &[T], at: &mut usize, step: &mut usize) -> Option<T> {
+            let item = list.get(*at).copied();
+            if item.is_some() {
+                *at += 1;
+            } else {
+                (*at, *step) = (0, *step + 1);
+            }
+            item
+        }
+        match self.step {
+            0 => {
+                let mut sky = SkyPhase::new_with_anaglyph(gpu, settings.anaglyph);
+                sky.load_textures(gpu, assets.resources);
+                // The frame is cleared to this frame's world `FogState::color` (`pending_clear_color`),
+                // and `drive_atmosphere` gives the sky the same fog inputs, so the dome's full-screen
+                // backdrop would only repaint the clear colour (vanilla shows the clear colour there).
+                sky.paint_backdrop = false;
+                self.sky = Some(sky);
+            }
+            1 => {
+                let mut clouds = CloudsPhase::new_with_anaglyph(gpu, settings.anaglyph);
+                clouds.load_texture(gpu, assets.resources);
+                clouds.mode = CloudMode::from_setting(settings.clouds);
+                self.clouds = Some(clouds);
+            }
+            2 => {
+                let terrain =
+                    TerrainRenderer::new_with_anaglyph(gpu, assets.atlas, settings.anaglyph);
+                self.terrain = Some(Rc::new(RefCell::new(terrain)));
+            }
+            3 => {
+                // Upload the ascii font once, at asset load.
+                let mut nameplates = NameplatePhase::new_with_anaglyph(gpu, settings.anaglyph);
+                mc_ui::nameplate::upload_ascii_font(&mut nameplates, gpu, assets.font);
+                self.nameplates = Some(nameplates);
+            }
+            4 => {
+                let page = next(&PREWARMED_UNICODE_PAGES, &mut self.texture, &mut self.step);
+                if let (Some(page), Some(nameplates)) = (page, &mut self.nameplates) {
+                    // A page a pack lacks stays absent, exactly as on first use.
+                    let _ = mc_ui::nameplate::upload_unicode_page(
+                        nameplates,
+                        gpu,
+                        assets.resources,
+                        page,
+                    );
+                }
+                return true;
+            }
+            5 => {
+                self.block_overlay = Some(BlockOverlayPhase::new_with_anaglyph(
+                    gpu,
+                    Some(assets.atlas),
+                    settings.anaglyph,
+                ));
+            }
+            6 => {
+                // The block atlas supplies block-break and block-dust icons.
+                let mut particles = ParticlePhase::new_with_anaglyph(gpu, settings.anaglyph);
+                particles.install_block_atlas(gpu, assets.atlas);
+                // The block atlas alone covers only `FxLayer::Terrain` (block-break,
+                // block-dust, item-break). The other two slots come from files in the pack —
+                // `textures/particle/particles.png` (smoke, flame, lava, portal, crit, reddust, bubble,
+                // rain, drip, spell, firework spark: 24 of the 27 ported families) and
+                // `textures/entity/explosion.png`. Without this line `ParticlePhase::record` built,
+                // batched and then silently dropped every one of them.
+                // java: `EffectRenderer.renderParticles` binds `particleTextures`;
+                // `EntityLargeExplodeFX:44` binds the explosion sheet.
+                particles.load_textures(gpu, assets.resources);
+                self.particles = Some(particles);
+            }
+            7 => {
+                let mut weather = WeatherPhase::new_with_anaglyph(gpu, settings.anaglyph);
+                weather.load_textures(gpu, assets.resources);
+                self.weather = Some(weather);
+            }
+            8 => {
+                let mut first_person = FirstPersonPhase::new_with_anaglyph(gpu, settings.anaglyph);
+                first_person.set_atlas(gpu, assets.atlas);
+                // java: `TextureManager` resolves these two files when `MapItemRenderer` is built.
+                first_person.load_map_textures(gpu, assets.resources);
+                // Install a valid fallback before the first frame. The live preparation path below
+                // replaces this with the UUID/profile-selected Alex, Steve, or custom skin.
+                first_person.load_skin_texture(
+                    gpu,
+                    assets.resources,
+                    SkinModel::Classic.default_texture(),
+                );
+                // java: `RenderItem.RES_ITEM_GLINT` is a standalone repeating texture, not an atlas
+                // sprite. Keep it on the first-person phase so the held model's two foil replays share the
+                // exact entity-side timing/UV policy.
+                first_person.load_glint_texture(gpu, assets.resources);
+                self.first_person = Some(first_person);
+            }
+            9 => {
+                let mut world_fog = FogPhase::new_with_anaglyph(gpu, settings.anaglyph);
+                // Match the official Java reference's GL_EYE_RADIAL_NV world fog. This is an explicit
+                // client compatibility policy, independent of the wgpu backend; AdapterInfo cannot
+                // report the OpenGL extension. Generic FogPhase users retain the planar default.
+                world_fog.set_distance(mc_render::sky::FogDistance::Radial);
+                self.fog = Some(world_fog);
+            }
+            10 => {
+                let mut overlay = OverlayPhase::new_with_anaglyph(gpu, settings.anaglyph);
+                overlay.set_block_atlas(gpu, assets.atlas);
+                overlay.load_portal_texture(gpu, assets.resources);
+                self.overlay = Some(overlay);
+            }
+            11 => {
+                let phase = mc_render::world_directions::WorldDirectionsPhase::new(gpu);
+                self.world_directions = Some(phase);
+                let mut phase = mc_render::post::PostPhase::new(gpu);
+                phase.set_anaglyph_with_gpu(gpu, settings.anaglyph);
+                self.post = Some(phase);
+            }
+            12 => {
+                let unicode = assets.language.is_unicode() || settings.force_unicode_font;
+                let mut ui = UiPhase::new_with_anaglyph(
+                    gpu,
+                    width,
+                    height,
+                    settings.gui_scale,
+                    unicode,
+                    settings.anaglyph,
+                );
+                ui.renderer.upload_ascii_font(gpu, assets.font);
+                self.ui = Some(ui);
+            }
+            13 => {
+                let page = next(&PREWARMED_UNICODE_PAGES, &mut self.texture, &mut self.step);
+                if let (Some(page), Some(ui)) = (page, &mut self.ui) {
+                    prewarm_unicode_page(&mut ui.renderer, gpu, assets.resources, page);
+                }
+                return true;
+            }
+            14 => {
+                let sheets = mods::w19_o2::prewarmed_gui_textures();
+                let path = next(sheets, &mut self.texture, &mut self.step);
+                if let (Some(path), Some(ui)) = (path, &mut self.ui) {
+                    let key = UiTexture::gui(path);
+                    let _ = ui.renderer.ensure_texture(gpu, assets.resources, &key);
+                }
+                return true;
+            }
+            15 => {
+                // The stitched block/item atlas, under the key both the hotbar and the container
+                // screens sample. It is **not** a file in the pack, so `ensure_list_textures` can never
+                // find it — it has to be pushed in here, and until it was, every item icon in the game
+                // drew nothing. java: `TextureMap` registers `textures/atlas/blocks.png` with the
+                // `TextureManager` the same way, from the stitcher's output rather than from disk.
+                let Some(ui) = &mut self.ui else {
+                    unreachable!("the GUI phase is built before its atlas");
+                };
+                match self.gui_atlas.take() {
+                    Some(filled) => ui.renderer.adopt_texture(
+                        gpu,
+                        atlas_texture_key(),
+                        filled.texture,
+                        filled.rgba,
+                    ),
+                    None => ui.renderer.upload(
+                        gpu,
+                        atlas_texture_key(),
+                        &assets.atlas.texture,
+                        assets.atlas.w,
+                        assets.atlas.h,
+                    ),
+                }
+            }
+            16 => {
+                // The pipelines of the GUI's fractional scales, on a monitor that has some.
+                if let Some(ui) = &mut self.ui {
+                    mods::w19_o2::prewarm_gui_scales(ui, gpu, monitor_height);
+                }
+            }
+            17 => {
+                // The ones with the most pipelines: a start makes those on a thread meanwhile.
+                self.entities = Some(EntityPhase::new_with_anaglyph(gpu, settings.anaglyph));
+            }
+            18 => {
+                let path = next(PREWARMED_ENTITY_TEXTURES, &mut self.texture, &mut self.step);
+                if let (Some(path), Some(entities)) = (path, &mut self.entities) {
+                    let _ = entities.load_texture(gpu, assets.resources, path);
+                }
+                return true;
+            }
+            19 => {
+                // java: `RenderGlobal.makeEntityOutlineShader` installs the post chain alongside
+                // the entity renderer. Keep the mask/chain optional: a resource-pack without the
+                // vanilla descriptor must leave ordinary entity rendering fully operational.
+                if let Some(entities) = &mut self.entities {
+                    if !entities.install_outline(gpu, assets.resources, width, height) {
+                        tracing::debug!("spectator entity-outline resources unavailable");
+                    }
+                }
+            }
+            20 => {
+                let anaglyph = settings.anaglyph;
+                let tiles =
+                    mc_render::entity::tilepass::TilePhase::new_with_anaglyph(gpu, anaglyph);
+                self.tiles = Some(tiles);
+            }
+            21 => self.beacons = Some(mc_render::entity::tile::BeaconPhase::new(gpu)),
+            22 => self.menu = Some(mc_ui::screens::modmenu::glass::ModMenuPhase::new(gpu)),
+            23 => {
+                let phase = mc_render::post::motion_grade::MotionGradePhase::new(gpu);
+                self.motion_grade = Some(phase);
+            }
+            24 => self.anti_aliasing = Some(mods::x9_aa::X9Phases::new(gpu)),
+            25 => {
+                // The pipelines that draw players and armour as boxes.
+                if let Some(entities) = &mut self.entities {
+                    if mc_render::entity::limb::limb_boxes_enabled() {
+                        entities.prepare_limb_boxes(gpu);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.step += 1;
+        true
+    }
+
+    /// Register the phases, in the order a frame draws them, once every one is built.
+    fn register(self, phases: &mut PhaseList) -> (RenderStack, LaterPhases) {
+        fn built<T>(part: Option<T>) -> T {
+            part.expect("every phase is built before the first is registered")
+        }
 
         // `SkyPhase` and `CloudsPhase` share `PhaseOrder::SKY`; insertion is stable, so clouds
         // land on top of the dome exactly as `renderSky` draws them.
-        let mut sky = SkyPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        sky.load_textures(gpu, &assets.resources);
-        // The frame is cleared to this frame's world `FogState::color` (`pending_clear_color`),
-        // and `drive_atmosphere` gives the sky the same fog inputs, so the dome's full-screen
-        // backdrop would only repaint the clear colour (vanilla shows the clear colour there).
-        sky.paint_backdrop = false;
-        let sky = Shared::new(sky);
+        let sky = Shared::new(built(self.sky));
         phases.insert(PhaseOrder::SKY, Box::new(sky.clone()));
-
-        let mut clouds = CloudsPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        clouds.load_texture(gpu, &assets.resources);
-        clouds.mode = CloudMode::from_setting(settings.clouds);
-        let clouds = Shared::new(clouds);
+        let clouds = Shared::new(built(self.clouds));
         // java: `renderWorldPass` draws the clouds here while the eye is below y=128 and after
         // the world at or above it; `drive_atmosphere` feeds the eye height that picks the point.
         CloudsPhase::install(&clouds.0, phases);
 
         // S11's recipe: one call registers solid, cutout and translucent over one renderer.
-        let terrain =
-            TerrainPhase::install_with_anaglyph(gpu, &assets.atlas, settings.anaglyph, phases);
+        let terrain = built(self.terrain);
+        TerrainPhase::register(&terrain, phases);
 
-        let mut entity_phase = EntityPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        prewarm_entity_textures(&mut entity_phase, gpu, &assets.resources);
-        let entities = Shared::new(entity_phase);
+        let entities = Shared::new(built(self.entities));
         phases.insert(PhaseOrder::ENTITIES, Box::new(entities.clone()));
-
-        // S12's recipe: upload the ascii font once, at asset load.
-        let mut nameplates = NameplatePhase::new_with_anaglyph(gpu, settings.anaglyph);
-        mc_ui::nameplate::upload_ascii_font(&mut nameplates, gpu, &assets.font);
-        for &page in &PREWARMED_UNICODE_PAGES {
-            // A page a pack lacks stays absent, exactly as on first use.
-            let _ = mc_ui::nameplate::upload_unicode_page(
-                &mut nameplates,
-                gpu,
-                &assets.resources,
-                page,
-            );
-        }
-        let nameplates = Shared::new(nameplates);
+        let nameplates = Shared::new(built(self.nameplates));
         phases.insert(NAMEPLATE_ORDER, Box::new(nameplates.clone()));
-
-        let block_overlay = Shared::new(BlockOverlayPhase::new_with_anaglyph(
-            gpu,
-            Some(&assets.atlas),
-            settings.anaglyph,
-        ));
+        let block_overlay = Shared::new(built(self.block_overlay));
         phases.insert(PhaseOrder::BLOCK_OVERLAY, Box::new(block_overlay.clone()));
-
-        // S18's recipe: the block atlas supplies block-break and block-dust icons.
-        let mut particles = ParticlePhase::new_with_anaglyph(gpu, settings.anaglyph);
-        particles.install_block_atlas(gpu, &assets.atlas);
-        // The block atlas alone covers only `FxLayer::Terrain` (block-break,
-        // block-dust, item-break). The other two slots come from files in the pack —
-        // `textures/particle/particles.png` (smoke, flame, lava, portal, crit, reddust, bubble,
-        // rain, drip, spell, firework spark: 24 of the 27 ported families) and
-        // `textures/entity/explosion.png`. Without this line `ParticlePhase::record` built,
-        // batched and then silently dropped every one of them.
-        // java: `EffectRenderer.renderParticles` binds `particleTextures`;
-        // `EntityLargeExplodeFX:44` binds the explosion sheet.
-        particles.load_textures(gpu, &assets.resources);
-        let particles = Shared::new(particles);
+        let particles = Shared::new(built(self.particles));
         phases.insert(PhaseOrder::PARTICLES, Box::new(particles.clone()));
-
-        let mut weather = WeatherPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        weather.load_textures(gpu, &assets.resources);
-        let weather = Shared::new(weather);
+        let weather = Shared::new(built(self.weather));
         phases.insert(PhaseOrder::WEATHER, Box::new(weather.clone()));
-
-        let mut first_person = FirstPersonPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        first_person.set_atlas(gpu, &assets.atlas);
-        // java: `TextureManager` resolves these two files when `MapItemRenderer` is built.
-        first_person.load_map_textures(gpu, &assets.resources);
-        // Install a valid fallback before the first frame. The live preparation path below
-        // replaces this with the UUID/profile-selected Alex, Steve, or custom skin.
-        first_person.load_skin_texture(
-            gpu,
-            &assets.resources,
-            SkinModel::Classic.default_texture(),
-        );
-        // java: `RenderItem.RES_ITEM_GLINT` is a standalone repeating texture, not an atlas
-        // sprite. Keep it on the first-person phase so the held model's two foil replays share the
-        // exact entity-side timing/UV policy.
-        first_person.load_glint_texture(gpu, &assets.resources);
-        let first_person = Shared::new(first_person);
+        let first_person = Shared::new(built(self.first_person));
         phases.insert(PhaseOrder::FIRST_PERSON, Box::new(first_person.clone()));
 
-        let mut world_fog = FogPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        // Match the official Java reference's GL_EYE_RADIAL_NV world fog. This is an explicit
-        // client compatibility policy, independent of the wgpu backend; AdapterInfo cannot
-        // report the OpenGL extension. Generic FogPhase users retain the planar default.
-        world_fog.set_distance(mc_render::sky::FogDistance::Radial);
-        let fog = Shared::new(world_fog);
+        let fog = Shared::new(built(self.fog));
         // Before translucent terrain, which fogs itself per draw
         // (`drive_atmosphere`): vanilla fogs water and glass at their own depth.
         phases.insert(FogPhase::BEFORE_TRANSLUCENT_ORDER, Box::new(fog.clone()));
 
-        let mut overlay = OverlayPhase::new_with_anaglyph(gpu, settings.anaglyph);
-        overlay.set_block_atlas(gpu, &assets.atlas);
-        let overlay = Shared::new(overlay);
-        overlay.with(|phase| phase.load_portal_texture(gpu, &assets.resources));
+        let overlay = Shared::new(built(self.overlay));
         phases.insert(PhaseOrder::POST, Box::new(overlay.clone()));
 
         // java: `renderWorldPass` ends with `renderHand` (hand, then the water/fire/in-wall
         // overlays) and then `renderWorldDirections`; the shader group and GUI come later. Equal
         // orders record in insertion order, so this sits after the overlays, before the chain.
-        let world_directions =
-            Shared::new(mc_render::world_directions::WorldDirectionsPhase::new(gpu));
+        let world_directions = Shared::new(built(self.world_directions));
         phases.insert(PhaseOrder::POST, Box::new(world_directions.clone()));
 
         // S20's live seam: one empty post phase is registered at startup. Super Secret Settings
         // later installs/clears a parsed chain, while F4 only toggles its visibility.
-        let post = Shared::new(mc_render::post::PostPhase::new(gpu));
-        post.with(|phase| phase.set_anaglyph_with_gpu(gpu, settings.anaglyph));
+        let post = Shared::new(built(self.post));
         phases.insert(PhaseOrder::POST, Box::new(post.clone()));
 
-        let unicode = assets.language.is_unicode() || settings.force_unicode_font;
-        let mut ui = UiPhase::new_with_anaglyph(
-            gpu,
-            width,
-            height,
-            settings.gui_scale,
-            unicode,
-            settings.anaglyph,
-        );
-        ui.renderer.upload_ascii_font(gpu, &assets.font);
-        prewarm_unicode_pages(&mut ui.renderer, gpu, &assets.resources);
-        mods::w19_o2::prewarm_gui_textures(&mut ui.renderer, gpu, &assets.resources);
-        // The stitched block/item atlas, under the key both S16's hotbar and S17's container
-        // screens sample. It is **not** a file in the pack, so `ensure_list_textures` can never
-        // find it — it has to be pushed in here, and until it was, every item icon in the game
-        // drew nothing. java: `TextureMap` registers `textures/atlas/blocks.png` with the
-        // `TextureManager` the same way, from the stitcher's output rather than from disk.
-        ui.renderer.upload(
-            gpu,
-            atlas_texture_key(),
-            &assets.atlas.texture,
-            assets.atlas.w,
-            assets.atlas.h,
-        );
-        let ui = Shared::new(ui);
+        let ui = Shared::new(built(self.ui));
         phases.insert(PhaseOrder::UI, Box::new(ui.clone()));
 
-        RenderStack {
+        let stack = RenderStack {
             terrain,
             sky,
             clouds,
@@ -1505,7 +1815,15 @@ impl RenderStack {
             world_directions,
             post,
             ui,
-        }
+        };
+        let later = LaterPhases {
+            tiles: built(self.tiles),
+            beacons: built(self.beacons),
+            menu: built(self.menu),
+            motion_grade: built(self.motion_grade),
+            anti_aliasing: built(self.anti_aliasing),
+        };
+        (stack, later)
     }
 }
 
@@ -1885,6 +2203,9 @@ struct LanDiscoveryTask {
 const LAN_DISCOVERY_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(224, 0, 2, 60);
 const LAN_DISCOVERY_PORT: u16 = 4445;
 const LAN_DISCOVERY_BUFFER: usize = 1024;
+/// Windows' error for a datagram longer than the buffer it is received into.
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
 
 async fn run_lan_discovery(generation: u64, tx: std::sync::mpsc::Sender<AsyncMessage>) {
     let socket =
@@ -1903,7 +2224,15 @@ async fn run_lan_discovery(generation: u64, tx: std::sync::mpsc::Sender<AsyncMes
         tracing::warn!(%error, "unable to join the LAN discovery multicast group");
         return;
     }
+    receive_lan_announcements(socket, generation, tx).await;
+}
 
+/// [`run_lan_discovery`]'s loop: every announcement `socket` receives, until the screen is gone.
+async fn receive_lan_announcements(
+    socket: tokio::net::UdpSocket,
+    generation: u64,
+    tx: std::sync::mpsc::Sender<AsyncMessage>,
+) {
     let mut buffer = [0_u8; LAN_DISCOVERY_BUFFER];
     loop {
         let received =
@@ -1911,6 +2240,10 @@ async fn run_lan_discovery(generation: u64, tx: std::sync::mpsc::Sender<AsyncMes
         let (length, source) = match received {
             Err(_) => continue,
             Ok(Ok(received)) => received,
+            // A datagram longer than the buffer: Windows reports it as an error, where Java's
+            // socket keeps its first 1024 bytes. Not an announcement, and no reason to stop.
+            #[cfg(windows)]
+            Ok(Err(error)) if error.raw_os_error() == Some(WSAEMSGSIZE) => continue,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "LAN discovery receive failed");
                 return;
@@ -2221,13 +2554,17 @@ pub struct Client {
     /// F5 inside a visible opaque block: hide the world after post effects, before the HUD.
     third_person_obstructed: bool,
     /// java: `gameSettings.hideGUI`, toggled by the raw F1 edge.
-    hide_gui: bool,
+    pub(crate) hide_gui: bool,
 
     /// The remaining asset stages, while a deferred startup is still running. `None` once the
     /// assets are complete, which is also what [`Client::is_loading`] reports.
     loader: Option<crate::app::assets::AssetLoader>,
     /// The UI phase registered during a deferred load, before the full [`RenderStack`] exists.
     boot_ui: Option<Shared<UiPhase>>,
+    /// The renderers a deferred load is making ([`Client::step_loading`]).
+    pub(crate) pending_install: Option<Box<PendingInstall>>,
+    /// The thread that makes pipelines for them.
+    start_pipelines: Option<StartPipelines>,
     /// Whether the stage named on the loading screen has been presented yet. Announce, present,
     /// *then* work — java: `displayLoadingString` before the listener runs, so the label the user
     /// reads is the one that is about to stall, not the one that just did.
@@ -2284,13 +2621,15 @@ pub struct Client {
     pub(crate) render: Option<RenderStack>,
     pub(crate) models: RenderManager,
     entity_scratch: super::frame_scratch::EntityScratch,
+    /// Which players and dropped items solid blocks hide wholly (`app/hidden.rs`).
+    hidden: super::hidden::HiddenEntities,
     object_scratch: super::entrender::ObjectScratch,
     // `pub(crate)` for the same reason `render`/`models` are: [`crate::app::relight`] owns the
     // A12-02/A12-03 mesh-teardown paths and lives in its own file.
     pub(crate) mesh_queue: MeshQueue,
     /// Keep replay on the production asynchronous terrain lifecycle unless a deterministic
     /// harness explicitly opts into the synchronous compatibility seam.
-    replay_deterministic_mesh: bool,
+    pub(crate) replay_deterministic_mesh: bool,
     diagnostic_progress: Option<super::diagnostic::DiagnosticProgress>,
     /// Whether the currently rendered frame started after the diagnostic reached Frozen.
     ///
@@ -2424,24 +2763,27 @@ pub struct Client {
     /// java: the position and orientation `SoundManager.setListener` pushes into `sndSystem`.
     pub listener: mc_audio::Listener,
     /// The local player's feet position as of the *start* of the current tick. java:
-    /// `Entity.prevPosX/prevPosY/prevPosZ`, assigned at the top of `Entity.onEntityUpdate`
-    /// (`entity/Entity.java:421`) before any movement runs.
+    /// `Entity.lastTickPosX/Y/Z`, assigned by `World.updateEntityWithOptionalForce`
+    /// (`world/World.java:1863`) before any movement runs.
     ///
-    /// [`Client::place_camera`] lerps this toward the live position by `partial_ticks`, which is
-    /// what `EntityRenderer.orientCamera` (`:637`–`:639`) does and what makes the world translate
-    /// at frame rate instead of stepping once per 20 Hz tick.
+    /// [`Client::place_camera`] lerps this toward the live position by `partial_ticks`, as
+    /// `RenderGlobal.setupTerrain` (`:798`), `RenderGlobal.renderEntities` (`:574`) and
+    /// `RenderManager.cacheActiveRenderInfo` (`:269`) do. It is what makes the world translate at
+    /// frame rate instead of stepping once per 20 Hz tick.
     ///
     /// `None` means "no snapshot yet" — no session, or the predictor was just replaced — and
     /// makes `place_camera` fall back to the un-interpolated position for that frame.
     ///
-    /// **Why this lives on `Client` and not on `PhysicsState`.** Vanilla carries `prevPos` on the
-    /// entity, but every vanilla path that *displaces* a player non-physically
-    /// (`Entity.setPositionAndRotation`, `:1275`) assigns `prevPos` and `pos` in the same
-    /// statement, so the camera can never interpolate across a teleport. This client applies
-    /// those displacements from three places outside `mc-physics`' tick — `Session`'s
-    /// `PositionCorrection` handler, `Client::react`'s join, and `drive_scripted_camera` — so the
-    /// invalidation is tracked here, next to the three of them, rather than added to a `Copy`,
-    /// `PartialEq` struct that the prediction/replay reconciliation compares.
+    /// **An S08 leaves it where it was.** `Entity.setPositionAndRotation` (`:1275`) assigns
+    /// `prevPos` and `pos` together, but not `lastTickPos`: the world, the entities and the
+    /// player's own body take `partial_ticks` of the shift at once and glide through the rest
+    /// until the next tick. What vanilla lerps from `prevPos` (the crosshair's ray, the
+    /// third-person camera's rays, the sky's horizon, `ActiveRenderInfo`'s block) is at the new
+    /// position at once: those readers compare [`Client::camera_prev_corrections`], or add
+    /// [`Client::view_lead`].
+    ///
+    /// It lives on `Client` and not on `PhysicsState` because the prediction/replay
+    /// reconciliation compares that `Copy`, `PartialEq` struct.
     camera_prev_pos: Option<DVec3>,
     /// Previous tick yaw/pitch paired with [`Client::camera_prev_pos`]. SoundManager interpolates
     /// listener orientation from the same entity snapshot as its position; `None` snaps after a
@@ -2450,10 +2792,12 @@ pub struct Client {
     /// `Predictor::corrections` as of the [`Client::camera_prev_pos`] snapshot.
     ///
     /// A server teleport is applied by `Session::poll` immediately before the frame's tick loop.
-    /// A counter mismatch means "the position moved without the physics tick moving it": suppress
-    /// the lerp for the rest of this tick, which is exactly the `prevPos = pos` that
-    /// `setPositionAndRotation` would have left behind.
+    /// A counter mismatch means "the position moved without the physics tick moving it": what
+    /// vanilla lerps from `prevPos` is not lerped for the rest of this tick, which is exactly the
+    /// `prevPos = pos` that `setPositionAndRotation` would have left behind.
     pub(super) camera_prev_corrections: u64,
+    /// [`Client::prev_pos_lead`] of the frame being drawn, zero in a replay's free camera.
+    view_lead: DVec3,
     /// java: `RenderGlobal.damagedBlocks` — every block currently being broken, keyed by the
     /// **breaker's entity id** and not by position, exactly as vanilla keys it. One breaker can
     /// only be working on one block, so moving to a new one replaces the entry and restarts the
@@ -2499,7 +2843,9 @@ pub struct Client {
     /// `&mut PhaseList` are both in scope, which a full reload needs (see
     /// [`Client::reload_resource_packs`]). java: `scheduleResourcesRefresh`, which is likewise a
     /// deferral rather than an immediate call.
-    pending_pack_reload: bool,
+    pub(crate) pending_pack_reload: bool,
+    /// The resource packs being read beside the game (`app/pack_swap.rs`).
+    pub(crate) pack_swap: super::pack_swap::PackSwap,
     /// The Resource Packs screen's rows and icons, read off the game thread and kept between
     /// visits (`app/pack_list.rs`).
     pack_list: crate::app::pack_list::PackList,
@@ -2769,7 +3115,7 @@ pub struct Client {
     pub(crate) gui_monitor: u32,
     /// The shell reported a monitor since the last frame.
     gui_monitor_changed: bool,
-    // One field per lane, holding a state struct defined in the lane's own `app/mods/` file.
+    // One field per mod, holding a state struct defined in the mod's own `app/mods/` file.
     pub(crate) m1: mods::m1_hud::M1State,
     pub(crate) m2: mods::m2_interface::M2State,
     /// Controls: toggle sprint, zoom, no dynamic FOV, raw input, borderless
@@ -2788,6 +3134,8 @@ pub struct Client {
     pub(crate) m7: mods::m7_postfx::M7State,
     // Anti-aliasing + per-pixel motion blur.
     pub(crate) x9: mods::x9_aa::X9State,
+    /// 3D Resolution (`app/mods/render_scale.rs`).
+    pub(crate) render_scale: mods::render_scale::RenderScaleState,
     pub(crate) m8: mods::m8_ctm::M8State,
     /// Item Renderer's custom item textures. See `app/mods/cit.rs`.
     pub(crate) cit: mods::cit::CitState,
@@ -2888,6 +3236,11 @@ pub struct Client {
     background_fps: std::cell::Cell<mods::background_fps::BackgroundFpsSnapshot>,
     /// The Graphics API option's session side. See `app/mods/graphics_api.rs`.
     pub(crate) graphics_api: mods::graphics_api::GraphicsApiState,
+    /// Whether this start gets past loading the selected resource packs
+    /// (`app/pack_start_check.rs`).
+    pack_start: crate::app::pack_start_check::PackStartCheck,
+    /// This start found no settings file (`app/first_settings.rs`).
+    new_player: bool,
     /// The memory limit's watch and what it wants done. See `app/mods/memory_limit/mod.rs`. Boxed,
     /// so that a client on the stack stays as small as it was.
     pub(crate) memory_limit: Box<mods::memory_limit::MemoryLimitState>,
@@ -2904,7 +3257,7 @@ pub struct Client {
     /// Safe Chat Links: the switch as the chat tooltip reads it. See
     /// `app/mods/safe_chat_links.rs`.
     pub(crate) safe_chat_links: mods::safe_chat_links::SafeChatLinksState,
-    /// Toggle Chat: its key's state and whether the chat is hidden (never saved). See
+    /// Chat's hide key: its state and whether the chat is hidden (never saved). See
     /// `app/mods/toggle_chat.rs`.
     pub(crate) toggle_chat: mods::toggle_chat::ToggleChat,
     /// Voice Chat: idle while the mod is off. See `app/mods/aero_voice/mod.rs`. Boxed, so that a
@@ -4430,16 +4783,31 @@ impl Client {
         // The binary's path only: tests that build clients with `Client::new` keep sampling on
         // first use. Off-thread and fire-and-forget; see the function for the waiting rules.
         Self::prime_debug_overlay_samples();
+        let new_player = crate::app::first_settings::is_new_player(&config.options_path());
         let mut settings = load_settings(&config);
         evict_unconfirmed_incompatible_user_packs(&config, &mut settings);
         clear_active_server_resource_pack(&config);
+        let (pack_start, dropped_packs) =
+            crate::app::pack_start_check::PackStartCheck::before_start(
+                &config.game_dir,
+                &mut settings,
+            );
         // A brand-new game folder starts with one server, written
         // before `assemble` loads the list (the binary's path only: `Client::new` starts empty).
         crate::app::stability::seed_new_player_server_list(&config.servers_path());
-        let (assets, loader) = GameAssets::boot(&config, &settings, &mut |message, percent| {
-            tracing::info!(percent, "{message}");
-        })?;
+        let (assets, loader, reverted) =
+            GameAssets::boot_reverting(&config, &mut settings, &mut |message, percent| {
+                tracing::info!(percent, "{message}");
+            })?;
+        // java: `refreshResources`' recovery arm ends with `gameSettings.saveOptions()`.
+        if dropped_packs || reverted {
+            if let Err(error) = settings.save(&config.options_path()) {
+                tracing::warn!(%error, "could not save options.txt");
+            }
+        }
         let mut client = Client::assemble(config, settings, assets, Some(loader))?;
+        client.pack_start = pack_start;
+        client.new_player = new_player;
         // The loading screen (the logo and a progress bar).
         client.tw_loading_boot();
         // This launch's title-screen scene (Random's pick), prepared on a
@@ -4572,6 +4940,8 @@ impl Client {
             grab_pending: false,
             loader,
             boot_ui: None,
+            pending_install: None,
+            start_pipelines: None,
             loading_announced: false,
             fatal: None,
             loading_frames: 0,
@@ -4582,6 +4952,7 @@ impl Client {
             render: None,
             models: RenderManager::new(),
             entity_scratch: Default::default(),
+            hidden: Default::default(),
             object_scratch: Default::default(),
             mesh_queue: {
                 // **EFFECTS-2's item 4.** `MeshQueue::set_settings` had no caller anywhere, so
@@ -4647,6 +5018,7 @@ impl Client {
             camera_prev_pos: None,
             camera_prev_rotation: None,
             camera_prev_corrections: 0,
+            view_lead: DVec3::ZERO,
             damaged_blocks: HashMap::new(),
             // java: `EntityRenderer`'s own initialiser — both start neutral, so a client that
             // has never ticked renders at exactly `GameSettings::fov`.
@@ -4659,6 +5031,7 @@ impl Client {
             achievement_statistics_received: false,
             tab_list_held: false,
             pending_pack_reload: false,
+            pack_swap: Default::default(),
             pack_list: crate::app::pack_list::PackList::default(),
             pack_screen_waiting: None,
             atlas_mipmap_levels_seen: None,
@@ -4753,6 +5126,7 @@ impl Client {
             m6: Default::default(),
             m7: Default::default(),
             x9: Default::default(),
+            render_scale: Default::default(),
             m8: Default::default(),
             cit: Default::default(),
             m9: Default::default(),
@@ -4792,6 +5166,8 @@ impl Client {
             acc,
             background_fps: Default::default(),
             graphics_api: Default::default(),
+            pack_start: Default::default(),
+            new_player: false,
             memory_limit: Default::default(),
             slim_arm_fix: Default::default(),
             quick_respawn: Default::default(),
@@ -4812,6 +5188,32 @@ impl Client {
     /// the whole world in one transparent texel. Use [`Client::install_loading_ui`] until
     /// [`Client::is_loading`] goes false.
     pub fn install(&mut self, gpu: &Gpu, phases: &mut PhaseList, width: u32, height: u32) {
+        self.install_stack(gpu, phases, width, height, None);
+    }
+
+    /// java: `Minecraft.debugFPS`.
+    pub(crate) fn frames_per_second(&self) -> u32 {
+        self.debug_fps.fps
+    }
+
+    pub(crate) fn stack_look(&self, width: u32, height: u32) -> StackLook<'_> {
+        StackLook {
+            settings: &self.settings,
+            width,
+            height,
+            monitor_height: self.gui_monitor,
+        }
+    }
+
+    /// [`Client::install`] with a render stack that is built already.
+    fn install_stack(
+        &mut self,
+        gpu: &Gpu,
+        phases: &mut PhaseList,
+        width: u32,
+        height: u32,
+        parts: Option<StackParts>,
+    ) {
         assert!(
             self.assets.ready,
             "install() needs finished assets; the deferred load is still on {:?}",
@@ -4819,20 +5221,10 @@ impl Client {
                 .as_ref()
                 .map(crate::app::assets::AssetLoader::message)
         );
-        let stack = RenderStack::install(gpu, &self.assets, &self.settings, width, height, phases);
-        // The pipelines of the GUI's fractional scales, on a monitor that has some. `reinstall` (a
-        // resource reload) routes through here too.
-        stack
-            .ui
-            .with(|ui| mods::w19_o2::prewarm_gui_scales(ui, gpu, self.gui_monitor));
-        // java: `RenderGlobal.makeEntityOutlineShader` installs the post chain alongside the
-        // entity renderer. Keep the mask/chain optional: a resource-pack without the vanilla
-        // descriptor must leave ordinary entity rendering fully operational.
-        stack.entities.with(|phase| {
-            if !phase.install_outline(gpu, &self.assets.resources, width, height) {
-                tracing::debug!("spectator entity-outline resources unavailable");
-            }
-        });
+        let (stack, later) = match parts {
+            Some(parts) => parts.register(phases),
+            None => RenderStack::install(gpu, &self.assets, self.stack_look(width, height), phases),
+        };
         stack.terrain.borrow_mut().render_distance =
             self.settings.render_distance_chunks.clamp(2, 32) as u32;
         // The two tile-entity phases. `RenderStack::install` is shared by
@@ -4845,14 +5237,11 @@ impl Client {
         // order exactly: entities, then the TESR loop, then the beams — all after opaque
         // terrain (`TERRAIN_SOLID`/`TERRAIN_CUTOUT`) and before translucent
         // (`TERRAIN_TRANSLUCENT`).
-        let tiles = Shared::new(mc_render::entity::tilepass::TilePhase::new_with_anaglyph(
-            gpu,
-            self.settings.anaglyph,
-        ));
+        let tiles = Shared::new(later.tiles);
         phases.insert(PhaseOrder::ENTITIES, Box::new(tiles.clone()));
         // java: the damaged-block loop at the end of `renderEntities`, after the sign text above.
         mc_render::entity::tilepass::TilePhase::install_cracks(&tiles.0, phases);
-        let beacons = Shared::new(mc_render::entity::tile::BeaconPhase::new(gpu));
+        let beacons = Shared::new(later.beacons);
         phases.insert(PhaseOrder::ENTITIES, Box::new(beacons.clone()));
         self.tiles = Some(tiles);
         self.beacons = Some(beacons);
@@ -4860,7 +5249,7 @@ impl Client {
         // `PhaseList::insert` is stable, so a phase inserted here at `PhaseOrder::POST` records
         // after the world, the hand, the overlays and vanilla's post chain, and before the UI
         // (`PhaseOrder::UI` = 800): the post-process slot. `reinstall` routes through here too.
-        self.install_mod_phases(gpu, phases);
+        self.install_mod_phases(later.menu, phases);
         // The Aero title screen's three phase slots (empty unless it is up).
         self.aero_title_install_phases(phases);
         // The loading screen goes back on top while it fades out (an `Option`
@@ -4871,9 +5260,9 @@ impl Client {
         // Volumetric Clouds' two slots (VOLUMETRIC_CLOUDS and after the fog):
         // disabled, and nothing allocated, unless the mod is on.
         self.install_volumetric_clouds(phases);
-        self.install_m7_postfx(gpu, phases);
+        self.install_m7_postfx(later.motion_grade, phases);
         // Motion target + TAA/FXAA at TEMPORAL_AA, per-pixel blur after it.
-        self.install_x9_phases(gpu, phases);
+        self.install_x9_phases(later.anti_aliasing, phases);
         // Ambient Occlusion at PhaseOrder::AMBIENT_OCCLUSION (340).
         self.install_x8(phases);
         // Shader packs: the shadow map (150), bloom/tone map at POST, and the
@@ -4941,6 +5330,19 @@ impl Client {
     /// Every chunk section that had GPU buffers is re-queued for meshing, because those buffers
     /// went with the old `TerrainRenderer` and their UVs referred to the old atlas anyway.
     pub fn reinstall(&mut self, gpu: &Gpu, phases: &mut PhaseList, width: u32, height: u32) {
+        self.reinstall_stack(gpu, phases, width, height, None);
+    }
+
+    /// [`Client::reinstall`] with a render stack that is built already, and with the sections on
+    /// screen meshed for it if it brings a world.
+    fn reinstall_stack(
+        &mut self,
+        gpu: &Gpu,
+        phases: &mut PhaseList,
+        width: u32,
+        height: u32,
+        new: Option<BuiltStack>,
+    ) {
         // java: `ItemRenderer` outlives a reload. Keep the hand's equip
         // and swing state, and have the next tick give the new phase the held stack's model (it
         // would otherwise wait for an equip edge that never comes: an empty hand).
@@ -4959,7 +5361,8 @@ impl Client {
         }
         let dropped = phases.clear();
         self.render = None;
-        self.install(gpu, phases, width, height);
+        let (parts, world) = new.map_or((None, None), |(parts, world)| (Some(parts), world));
+        self.install_stack(gpu, phases, width, height, parts);
         if let (Some(state), Some(render)) = (first_person, &self.render) {
             render.first_person.with(|phase| phase.render_state = state);
             self.first_person_latch.mark_model_stale();
@@ -4967,12 +5370,17 @@ impl Client {
         // The new sky, clouds, weather and fog start with a clear noon. The next tick would tell
         // them the world's time and weather, but a paused replay has no next tick.
         self.sync_environment();
-        // The meshes are gone with the renderer that owned them; ask for them back.
-        for pos in std::mem::take(&mut self.uploaded_sections) {
-            self.mesh_queue.enqueue(pos);
-        }
-        for pos in again {
-            self.mesh_queue.enqueue(pos);
+        let terrain = self.render.as_ref().map(|render| render.terrain.clone());
+        if let (Some(world), Some(terrain)) = (world, terrain) {
+            self.adopt_new_world(world, &mut terrain.borrow_mut());
+        } else {
+            // The meshes are gone with the renderer that owned them; ask for them back.
+            for pos in std::mem::take(&mut self.uploaded_sections) {
+                self.mesh_queue.enqueue(pos);
+            }
+            for pos in again {
+                self.mesh_queue.enqueue(pos);
+            }
         }
         tracing::debug!(dropped, registered = phases.len(), "render phases rebuilt");
     }
@@ -5002,6 +5410,11 @@ impl Client {
         self.boot_ui = Some(ui);
         // The Aero loading screen (logo and bar; scene-less) over everything (nothing without one).
         self.tw_loading_install(gpu, phases);
+        // After the loading screen's own pipelines, so that its first picture does not come later.
+        self.start_pipelines = staged_start().then(|| StartPipelines::make(gpu));
+        // The title screen's scene, made on a thread while the game loads. After
+        // the loading screen's own pipelines, so that its first picture does not come later.
+        self.nw_menu_start_build(gpu);
     }
 
     /// Whether a deferred asset load is still running.
@@ -5015,6 +5428,7 @@ impl Client {
     pub fn loading_stage(&self) -> Option<&'static str> {
         self.loader
             .as_ref()
+            .filter(|loader| !loader.is_done())
             .map(crate::app::assets::AssetLoader::message)
     }
 
@@ -5036,9 +5450,10 @@ impl Client {
     /// is likewise called before the listener it names, and forces the next redraw by zeroing
     /// `systemTime`.
     ///
-    /// When the last stage finishes this installs the real [`RenderStack`] over `phases`, drops
-    /// the loading screen for the main menu, and honours `--server`. That is the moment the
-    /// `&mut PhaseList` on `FrameCtx` exists for.
+    /// After the last stage the next frames build the real [`RenderStack`], out of sight and a few
+    /// steps each. When it is there it is installed over `phases`, the main menu takes over from
+    /// the loading screen, and `--server` is honoured. That is the moment the `&mut PhaseList` on
+    /// `FrameCtx` exists for.
     pub fn step_loading(
         &mut self,
         gpu: &Gpu,
@@ -5053,15 +5468,7 @@ impl Client {
         self.loading_frames += 1;
         if self.loading_announced {
             self.loading_announced = false;
-            let mut loader = self.loader.take().expect("checked above");
-            let outcome = loader.step(
-                &mut self.assets,
-                gpu.atlas_max_dimension(),
-                &self.config,
-                &self.settings,
-            );
-            self.loader = Some(loader);
-            if let Err(error) = outcome {
+            if let Err(error) = self.run_loading_stage(gpu.atlas_max_dimension()) {
                 tracing::error!(%error, "asset loading failed");
                 self.fatal = Some(error);
                 self.loader = None;
@@ -5074,6 +5481,9 @@ impl Client {
             .as_ref()
             .is_some_and(crate::app::assets::AssetLoader::is_done);
         if finished {
+            if self.install_behind_loading(gpu, (width, height)) {
+                return true;
+            }
             self.finish_loading(gpu, phases, width, height);
             return false;
         }
@@ -5086,12 +5496,84 @@ impl Client {
         true
     }
 
+    /// A normal exit: the selected resource packs did not end this start.
+    pub fn resource_packs_start_confirmed(&mut self) {
+        self.pack_start.confirmed();
+    }
+
+    /// Run the deferred load's next stage. Selected resource packs it fails on are dropped, as a
+    /// reload drops them, and the load goes on with the default packs.
+    ///
+    /// java: `startGame` loads through the same `refreshResources`, whose `catch
+    /// (RuntimeException)` arm this is.
+    ///
+    /// # Errors
+    ///
+    /// The default packs do not load.
+    fn run_loading_stage(&mut self, atlas_max_dimension: u32) -> Result<(), ClientError> {
+        let Some(loader) = self.loader.as_mut() else {
+            return Ok(());
+        };
+        let Err(error) = loader.step(
+            &mut self.assets,
+            atlas_max_dimension,
+            &self.config,
+            &self.settings,
+        ) else {
+            return Ok(());
+        };
+        if self.settings.resource_packs.is_empty() {
+            return Err(error);
+        }
+        tracing::warn!(%error, "resource pack broke the block atlas; reverting to defaults");
+        self.loader = Some(self.assets.revert_to_default_packs(
+            &self.config,
+            &mut self.settings,
+            atlas_max_dimension,
+        )?);
+        self.save_settings_quietly();
+        self.reload_fonts()
+    }
+
     /// How many frames the deferred load has been driven for — i.e. how many times the progress
     /// screen was built and presented. Reported by the binary at the end of the load so a real
     /// windowed run can state the number rather than claim it.
     #[must_use]
     pub fn loading_frames(&self) -> u64 {
         self.loading_frames
+    }
+
+    /// Build a frame's worth of the render stack, while the loading screen goes on. Returns
+    /// whether something is left to do.
+    fn install_behind_loading(&mut self, gpu: &Gpu, size: (u32, u32)) -> bool {
+        use mc_render::atlas_transfer::{AtlasShareScope, PausedAtlasShare};
+
+        let started = Instant::now();
+        let mut pending = self.pending_install.take().unwrap_or_else(|| {
+            let share = AtlasShareScope::begin(&self.assets.atlas, self.settings.anaglyph);
+            Box::new(PendingInstall {
+                parts: StackParts::new(None),
+                share: share.pause(),
+                title_ready: false,
+                size,
+                resized: false,
+            })
+        });
+        pending.resized |= std::mem::replace(&mut pending.size, size) != size;
+        let share = pending.share.take().map(PausedAtlasShare::resume);
+        let (source, look) = (self.assets.stack_source(), self.stack_look(size.0, size.1));
+        let mut more = true;
+        while more && (started.elapsed() < INSTALL_FRAME_TIME || !staged_start()) {
+            more = pending.parts.build_next(gpu, source, look);
+        }
+        pending.share = share.and_then(AtlasShareScope::pause);
+        if !more && !pending.title_ready {
+            self.aero_title_prepare(gpu);
+            pending.title_ready = true;
+            more = staged_start();
+        }
+        self.pending_install = Some(pending);
+        more
     }
 
     fn finish_loading(&mut self, gpu: &Gpu, phases: &mut PhaseList, width: u32, height: u32) {
@@ -5107,7 +5589,13 @@ impl Client {
         // without this the windowed binary — the only path that defers — would be silent while
         // `Client::new` was not.
         self.refresh_sound_registry();
-        self.reinstall(gpu, phases, width, height);
+        let pending = self.pending_install.take();
+        let resized = pending.as_ref().is_some_and(|pending| pending.resized);
+        let built = pending.map(|pending| (pending.parts, None));
+        self.reinstall_stack(gpu, phases, width, height, built);
+        if resized {
+            phases.resize(gpu, width, height);
+        }
         self.ui = Ui::MainMenu(self.main_menu(pick_splash(&self.assets)));
         // java: `startGame:571` — `--server` skips the main menu. It has to happen here rather
         // than before `Shell::run`, or `Ui::Connecting` would hide the loading screen.
@@ -5810,6 +6298,7 @@ impl Client {
         if let Some(render) = &self.render {
             render.terrain.borrow_mut().cancel_all_pending_uploads();
         }
+        self.forget_world_of_new_packs();
     }
 
     /// java: `GameSettings.sendSettingsToServer`'s payload, built from `options.txt`.
@@ -5935,6 +6424,10 @@ impl Client {
             session.begin_poll();
         }
         loop {
+            // The rest of a flood waits for the next frame.
+            if self.session.as_ref().is_some_and(Session::drain_is_over) {
+                break;
+            }
             let first = events.len();
             let more = match &mut self.session {
                 Some(session) => session.poll_next(&mut events),
@@ -6018,6 +6511,7 @@ impl Client {
                 self.focus_lost_at = None;
                 // java: handleJoinGame -> Minecraft.loadWorld(new WorldClient) -> stopSounds.
                 self.stop_audio_for_world_change();
+                frame_parts::expect_a_long_frame();
                 // java: `handleJoinGame` installs `new GuiDownloadTerrain(this)` before the
                 // first S08 position correction. Keep the existing no-input loading slot in
                 // front of the freshly-created world; `TerrainDownloaded` below is the only
@@ -6089,6 +6583,9 @@ impl Client {
                     .as_ref()
                     .is_some_and(|session| session.state().local.entity_id_known)
                 {
+                    // The player stood at its constructor's position until now: nothing to
+                    // glide from (see `Session`'s `PositionCorrection` arm).
+                    self.camera_prev_pos = None;
                     self.close_screen_for_first_position();
                 }
             }
@@ -6203,9 +6700,12 @@ impl Client {
                 // `handleRespawn` replaces EntityPlayerSP even in the same dimension; do not
                 // carry the old entity's ten-tick Peaceful food phase into the replacement.
                 self.local_player_ticks_existed = 0;
-                // Nor the old one's steps still being drawn (the 60 TPS mode).
+                // Nor the old one's steps still being drawn (the 60 TPS mode), nor the position
+                // it is drawn from.
                 self.tps_clear_view_y();
+                self.camera_prev_pos = None;
                 if *changed_world {
+                    frame_parts::expect_a_long_frame();
                     self.appearance.reset_capes();
                 }
                 self.server_brand = None;
@@ -6754,10 +7254,11 @@ impl Client {
 
             // Consumed before `react` ever sees them; listed so the exhaustiveness is honest.
             // `PositionCorrection` is applied by [`Session::poll`] and re-checked in
-            // [`Client::tick`]; `BlockBreakProgress` is drained by
-            // [`Client::react_to_break_progress`], which needs the whole slice rather than one
-            // event at a time.
-            ClientEvent::PositionCorrection(_) | ClientEvent::BlockBreakProgress { .. } => {}
+            // [`Client::tick`]; only the anti-aliasing asks how far it went.
+            // `BlockBreakProgress` is drained by [`Client::react_to_break_progress`], which needs
+            // the whole slice rather than one event at a time.
+            ClientEvent::PositionCorrection(_) => self.x9_note_correction(),
+            ClientEvent::BlockBreakProgress { .. } => {}
 
             ClientEvent::EntitySpawned { network_id, .. }
             | ClientEvent::EntityRemoved { network_id } => {
@@ -6817,7 +7318,7 @@ impl Client {
             // - `GameState`          A06-28 — the end poem is handled below; demo/hit/guardian
             //   presentation remains absent.
             // ---- WAVE-1 REACT SLOTS ----------------------------------------------------
-            // New `ClientEvent` arms go under YOUR lane's marker, ABOVE the discarded-event
+            // New `ClientEvent` arms go under YOUR marker, ABOVE the discarded-event
             // arm below. When you wire a variant, DELETE it from that arm's pattern list and
             // from its comment block, or the compiler reports the arm unreachable.
             //
@@ -6967,7 +7468,7 @@ impl Client {
                 self.react_to_server_resource_pack(url.clone(), hash.clone());
             }
             // java: `handleCollectItem` (`:819-843`). The pickup has three halves and this arm
-            // is the one that is not another lane's: `clientWorldController.removeEntityFromWorld
+            // is the one that is done here: `clientWorldController.removeEntityFromWorld
             // (packetIn.getCollectedItemEntityID())` — the collected item or orb leaves the world
             // **on this packet**, not on the `S13PacketDestroyEntities` the server sends
             // afterwards. `ClientEvent::ItemCollected`'s own doc comment in `sync/event.rs`
@@ -7165,7 +7666,7 @@ impl Client {
             | ClientEvent::CombatEvent(_)
             | ClientEvent::SpawnPositionChanged(_)
             // EnterCredits, hit-marker and guardian-effect reasons are handled above. Demo
-            // presentation remains outside this lane.
+            // presentation is left out.
             | ClientEvent::GameState { .. }
             // Unknown/plugin-defined channels have no vanilla client-side action. The three
             // vanilla channels with actions are handled above (`MC|TrList`, `MC|Brand`, and
@@ -7221,7 +7722,13 @@ impl Client {
                     }
                 }
             }
-            self.statistics.insert(entry.stat_id.clone(), entry.value);
+            // java: names `StatList` does not have are ignored. It has about 2,200; the limits are
+            // far above those and what any mod adds.
+            if self.statistics.contains_key(&entry.stat_id)
+                || (self.statistics.len() < 1 << 15 && entry.stat_id.len() <= 128)
+            {
+                self.statistics.insert(entry.stat_id.clone(), entry.value);
+            }
         }
 
         if first_snapshot
@@ -8676,7 +9183,7 @@ impl Client {
         };
     }
 
-    fn drain_open_link_choice(&mut self) {
+    pub(crate) fn drain_open_link_choice(&mut self) {
         let choice = match &mut self.ui {
             Ui::ConfirmOpenLink(screen, _) => screen
                 .take_result()
@@ -8689,7 +9196,7 @@ impl Client {
         self.close_link_dialog();
         match choice {
             OpenLinkChoice::Open => {
-                if let Err(error) = open_external_target(std::path::Path::new(&link)) {
+                if let Err(error) = open_external_link(&link) {
                     tracing::warn!(%error, url = %link, "could not open external URL");
                 }
             }
@@ -9736,7 +10243,9 @@ impl Client {
     ///
     /// java: `EntityRenderer.updateCameraAndRender` → `renderWorldPass` calls
     /// `getMouseOver(partialTicks)` at `EntityRenderer.java:1299`, after `runTick`'s `1.0F`
-    /// interaction pick. Position is lerped exactly like `orientCamera`.
+    /// interaction pick. The eye is `Entity.getPositionEyes` (`:1485`), lerped from `prevPos`: the
+    /// camera's own, except between an S08 and the next tick, when it is at the new position
+    /// already and the view still glides there ([`Client::camera_prev_pos`]).
     ///
     /// The look is `EntityLivingBase.getLook(partialTicks)` (`:2177-2181`): the pitch lerp, which
     /// `setAngles` keeps on the live mouse pitch by moving `prevRotationPitch` with it, and the
@@ -9793,11 +10302,12 @@ impl Client {
                 // The yaw `place_camera` turns the local view by.
                 crate::session::LocalAimYaw::Camera => predictor.state.yaw,
             };
-            Some((
-                self.interpolated_eye(&predictor.state, partial_ticks),
-                yaw,
-                predictor.state.pitch,
-            ))
+            let eye = if self.camera_prev_corrections == predictor.corrections {
+                self.interpolated_eye(&predictor.state, partial_ticks)
+            } else {
+                predictor.state.eye_pos()
+            };
+            Some((eye, yaw, predictor.state.pitch))
         } else {
             let eye = session.render_view_eye_position(partial_ticks)?;
             let (yaw, pitch) = session.render_view_rotation(partial_ticks)?;
@@ -10267,7 +10777,7 @@ impl Client {
         if code == winit::keyboard::KeyCode::F3 {
             self.debug_f3_held = pressed;
         }
-        // The menu key and the lanes' raw-key hooks; `true` swallows the event.
+        // The menu key and the mods' raw-key hooks; `true` swallows the event.
         if self.mod_raw_key(code, pressed, repeat) {
             return;
         }
@@ -10306,7 +10816,7 @@ impl Client {
         }
         // Runs at event time, *before* the shell applies this edge to the key
         // bindings, so the menu key can open the mod menu without any binding ever seeing the
-        // press. `true` swallows the event. Lanes hook raw keys inside `mod_raw_key`.
+        // press. `true` swallows the event. Mods hook raw keys inside `mod_raw_key`.
         if self.mod_raw_key(code, pressed, repeat) {
             return;
         }
@@ -10401,7 +10911,7 @@ impl Client {
                 // F3+S and F3+T: `refreshResources()`, the whole reload the resource-pack
                 // screen also schedules (run where the GPU and phases are in scope).
                 KeyCode::KeyS | KeyCode::KeyT if self.debug_f3_held => {
-                    self.pending_pack_reload = true;
+                    self.schedule_pack_reload();
                     return;
                 }
                 // F3+F: `setOptionValue(RENDER_DISTANCE, shift ? -1 : 1)`. 1.8.9's int
@@ -16575,7 +17085,9 @@ impl Client {
     fn tick_atlas_animation(&mut self) {
         mc_core::profile_scope!("client.tick_atlas_animation");
         let generation = mc_assets::model::installed_generation();
-        if !self.assets.ready || !self.assets.models_installed {
+        // The renderers built behind the loading screen share the atlas as it is at the start, so
+        // the animations wait for the last of them.
+        if !self.assets.ready || !self.assets.models_installed || self.is_loading() {
             self.atlas_animator = None;
             self.atlas_animation_uploads.clear();
             // Paired with no bake while loading. The deferred load (the binary's startup)
@@ -17963,8 +18475,9 @@ impl Client {
 
     /// Record the feet position the next tick will move away from.
     ///
-    /// java: `Entity.onEntityUpdate` (`entity/Entity.java:421`). Called once per tick, before the
-    /// player is simulated. With no predictor there is nothing to interpolate from, and the
+    /// java: `World.updateEntityWithOptionalForce` (`world/World.java:1863`, `lastTickPos`) and
+    /// `Entity.onEntityUpdate` (`entity/Entity.java:421`, `prevPos`). Called once per tick, before
+    /// the player is simulated. With no predictor there is nothing to interpolate from, and the
     /// snapshot is cleared rather than left pointing at a previous world's coordinates.
     fn snapshot_prev_pos(&mut self) {
         let snapshot = self
@@ -17994,23 +18507,39 @@ impl Client {
 
     /// The eye position to render this frame from. See [`interpolated_eye`].
     ///
-    /// The snapshot is withheld when it is stale — see [`Client::camera_prev_corrections`] —
-    /// which makes the interpolation an identity, exactly as vanilla's teleport paths do by
-    /// assigning `prevPos` alongside `pos`.
+    /// Lerped from `lastTickPos`, as vanilla draws the world, so the view glides through an S08's
+    /// shift as through a tick's motion ([`Client::camera_prev_pos`]).
     ///
     /// The 60 TPS mode draws a step-up over a world tick ([`Client::tps_view_point`]).
     fn interpolated_eye(&self, state: &mc_physics::PhysicsState, partial_ticks: f32) -> DVec3 {
-        let prev = self
-            .camera_prev_pos
-            .filter(|_| self.camera_prev_corrections == self.corrections());
-        self.tps_view_point(interpolated_eye(prev, state, partial_ticks), partial_ticks)
+        let eye = interpolated_eye(self.camera_prev_pos, state, partial_ticks);
+        self.tps_view_point(eye, partial_ticks)
+    }
+
+    /// From the point the local player is drawn at to the one vanilla lerps from `prevPos`: what
+    /// is left of an S08's shift until the next tick ([`Client::camera_prev_pos`]). Zero at any
+    /// other time, after one comparison.
+    fn prev_pos_lead(&self, partial_ticks: f32) -> DVec3 {
+        let Some((session, prev)) = self.session.as_ref().zip(self.camera_prev_pos) else {
+            return DVec3::ZERO;
+        };
+        match session.predictor() {
+            Some(predictor)
+                if self.camera_prev_corrections != predictor.corrections
+                    && session.render_view_is_local() =>
+            {
+                let partial_ticks = self.tps_partial(partial_ticks);
+                predictor.state.pos - interpolated_feet(Some(prev), &predictor.state, partial_ticks)
+            }
+            _ => DVec3::ZERO,
+        }
     }
 
     /// The interpolated feet of the entity that owns the current view.
     ///
-    /// java: `RenderGlobal.renderEntities` (`:564-566`) passes the render-view entity's feet to
-    /// `Render.shouldRender`; this is deliberately not [`Camera::pos`], which includes eye height
-    /// and can be translated several blocks by the third-person orbit.
+    /// java: `RenderGlobal.renderEntities` (`:564-566`) passes the render-view entity's feet,
+    /// lerped from `prevPos`, to `Render.shouldRender`; this is deliberately not [`Camera::pos`],
+    /// which includes eye height and can be translated several blocks by the third-person orbit.
     fn render_view_position(&self, camera: &Camera, partial_ticks: f32) -> DVec3 {
         self.session.as_ref().map_or(camera.pos, |session| {
             if session.render_view_is_local() {
@@ -18163,10 +18692,11 @@ impl Client {
         if let Some(session) = &self.session {
             let player_feet = if session.render_view_is_local() {
                 session.predictor().map_or(camera.pos, |predictor| {
-                    let prev = self
-                        .camera_prev_pos
-                        .filter(|_| self.camera_prev_corrections == predictor.corrections);
-                    interpolated_feet(prev, &predictor.state, self.tps_partial(partial_ticks))
+                    interpolated_feet(
+                        self.camera_prev_pos,
+                        &predictor.state,
+                        self.tps_partial(partial_ticks),
+                    )
                 })
             } else {
                 session
@@ -18427,14 +18957,18 @@ impl Client {
             && render.overlay.with(|phase| phase.anaglyph_enabled()) == anaglyph;
         if common_anaglyph {
             // The entity and GUI copies join the batch only while their own setting matches;
-            // otherwise each keeps its queue write. Their textures are theirs alone, and the
-            // batch submits before any later queue write, so every texture sees the same
-            // writes in the same order either way.
+            // otherwise each keeps its queue write, into a texture of its own by then. Nothing
+            // else writes these textures between here and the frame, so every texture sees the
+            // same writes in the same order either way.
             let entity_ui = atlas_batch_entity_ui();
             let entity_sink =
                 entity_ui && render.entities.with(|phase| phase.anaglyph_enabled()) == anaglyph;
             let ui_sink =
                 entity_ui && render.ui.with(|phase| phase.renderer.anaglyph_enabled()) == anaglyph;
+            if !(entity_sink && ui_sink) {
+                // Copies of a frame that was given up come before this flush's queue writes.
+                gpu.flush_staged_uploads();
+            }
             let staging = self
                 .atlas_staging
                 .get_or_insert_with(|| mc_render::atlas_transfer::AtlasStaging::new(gpu));
@@ -18528,10 +19062,10 @@ impl Client {
                     tests::atlas_batch_driver_event("ui");
                     // ATLAS_BATCH_TEST_OBSERVER_END
                 }
-                // Immediate submission preserves ordering against later direct queue writes.
+                // Nothing else writes these textures before the frame, which these copies go with.
                 let stats = {
                     mc_core::profile_scope!("client.atlas_flush.finish");
-                    batch.finish(gpu)
+                    batch.finish_with_frame(gpu)
                 };
                 // ATLAS_BATCH_TEST_OBSERVER_BEGIN
                 #[cfg(test)]
@@ -18558,6 +19092,8 @@ impl Client {
         #[cfg(test)]
         tests::atlas_batch_driver_event("legacy");
         // ATLAS_BATCH_TEST_OBSERVER_END
+        // Copies of a frame that was given up come before these queue writes.
+        gpu.flush_staged_uploads();
         for upload in &uploads {
             let _ = render.terrain.borrow().upload_atlas_animation(gpu, upload);
             // ATLAS_BATCH_TEST_OBSERVER_BEGIN
@@ -18620,7 +19156,9 @@ impl Client {
                     third_person_obstruction(
                         &session.state().world,
                         &predictor.state,
-                        camera.pos,
+                        // Where the camera's rays cleared the walls: a glide after an S08 may
+                        // draw it a little inside one, and must not blacken the picture.
+                        camera.pos + self.view_lead,
                         self.third_person_view != 0,
                         session.state().local.sleeping,
                     )
@@ -18646,6 +19184,7 @@ impl Client {
         self.drive_scripted_camera();
         {
             mc_core::profile_scope!("client.place_camera");
+            self.view_lead = self.prev_pos_lead(partial_ticks);
             self.place_camera(camera, partial_ticks);
         }
         // 1.7 Animations: settings sync + the smooth-sneak render eye only.
@@ -18688,12 +19227,16 @@ impl Client {
         // timer.renderPartialTicks)`, once a frame, after the tick loop and before the render.
         // It reads the *player*, not the camera, so F5 does not move the listener.
         self.update_listener(partial_ticks);
+        // The marks of this kind are for the log line about a slow frame.
+        let chunks = frame_parts::within(FramePart::Chunks);
         self.upload_terrain(gpu, camera);
+        self.mesh_for_new_packs(gpu, camera);
         // java: `RenderGlobal.setupTerrain` runs before `renderEntities`, whose entity and tile
         // entity loops read the sections it reached. The terrain pass reuses this result.
         if let Some(render) = &self.render {
             render.terrain.borrow_mut().prepare_culling_walk(camera);
         }
+        drop(chunks);
         // After `place_camera`: the 32-block cull inside it measures from the interpolated eye,
         // which is what `drawBlockDamageTexture` measures from too.
         self.update_render_hit_result(partial_ticks);
@@ -18716,7 +19259,18 @@ impl Client {
                 phase.set_outline_enabled(outline_enabled);
                 phase.set_debug_bounding_box(vanilla_debug_boxes);
             });
+            // Whoever solid blocks hide wholly is left out only of a plain picture through the
+            // player's own eyes, with nothing that shows an entity in another way.
+            self.hidden.begin(
+                self.third_person_view == 0
+                    && !self.is_spectator()
+                    && !outline_enabled
+                    && !self.debug_bounding_box
+                    && !self.settings.anaglyph
+                    && !self.a_shader_pack_may_run(),
+            );
         }
+        let entities = frame_parts::within(FramePart::Entities);
         self.upload_entities(gpu, camera, partial_ticks);
         // java: the TESR half of `RenderGlobal.renderEntities` (`:695-735`), which runs straight
         // after the entity loop above and before translucent terrain.
@@ -18776,6 +19330,7 @@ impl Client {
                     angler
                 }
             });
+            let entity_render_caps = self.drawn_entity_caps();
             crate::app::entrender::upload_objects_unfinalized(
                 gpu,
                 render,
@@ -18790,13 +19345,16 @@ impl Client {
                 self.settings.entity_shadows,
                 &self.pickup_effects,
                 local_fishing_angler,
-                crate::app::entrender::EntityRenderCaps::from_settings(&self.settings),
+                entity_render_caps,
                 crate::app::entrender::render_manager_view(camera, self.third_person_view),
                 mods::x6_entities::first_person_view_entity(session, self.third_person_view),
                 // `RenderFallingBlock` lights through
                 // `BlockModelRenderer.renderModel`, which reads the live smooth-lighting setting.
                 mesh_settings(&self.settings),
                 &mut self.object_scratch,
+                self.hidden
+                    .active()
+                    .then_some((&mut self.hidden, &self.mesh_queue)),
             );
         }
         // Finalize shared entity streams once, after living, tile/spawner and object producers.
@@ -18805,6 +19363,7 @@ impl Client {
             mc_core::profile_scope!("entity.finish");
             render.entities.with(|phase| phase.finish(gpu));
         }
+        drop(entities);
         // java: `GuiIngame.renderFrame` (`:65`) — `prevTimeInPortal + (timeInPortal -
         // prevTimeInPortal) * partialTicks`.
         // `GuiIngame.renderGameOverlay` (`:152-160`) skips `renderPortal` while
@@ -18902,7 +19461,9 @@ impl Client {
         // Debounced mod-settings persistence (one u64 compare when nothing changed),
         // then this frame's menu events are dropped.
         self.drive_mods_frame();
+        let interface = frame_parts::within(FramePart::Interface);
         self.build_ui(gpu, partial_ticks);
+        drop(interface);
         // (undo a replay camera's per-frame overrides; one `Option` test)
         self.tw_rb_frame_end();
     }
@@ -19089,12 +19650,7 @@ impl Client {
                 return;
             };
             let eye = if session.state().local.sleeping {
-                sleeping_camera_eye(
-                    self.camera_prev_pos
-                        .filter(|_| self.camera_prev_corrections == predictor.corrections),
-                    &predictor.state,
-                    partial_ticks,
-                )
+                sleeping_camera_eye(self.camera_prev_pos, &predictor.state, partial_ticks)
             } else {
                 self.interpolated_eye(&predictor.state, partial_ticks)
             };
@@ -19151,10 +19707,11 @@ impl Client {
                 .render_view_ray_rotation()
                 .unwrap_or((camera.yaw, camera.pitch));
             // The rays pass through cobwebs (not vanilla's), and with the Tall
-            // Grass mod off through hidden grass.
+            // Grass mod off through hidden grass. They start from `prevPos`' eye, which an S08 has
+            // moved already; the view is drawn from `lastTickPos`'.
             let distance = mods::w5_grass::third_person_camera_distance(
                 &session.state().world,
-                eye,
+                eye + self.prev_pos_lead(world_partial),
                 ray_yaw,
                 ray_pitch,
                 self.third_person_view,
@@ -19284,8 +19841,9 @@ impl Client {
     /// S11's recipe: mesh what is dirty, upload what is meshed.
     fn upload_terrain(&mut self, gpu: &Gpu, camera: &Camera) {
         enum TerrainMeshes {
-            /// Live sessions use the non-blocking two-worker dispatcher.
-            Async(Vec<MeshTaskResult>),
+            /// Live sessions use the non-blocking two-worker dispatcher; the sections without
+            /// blocks need no mesh and come apart.
+            Async(Vec<BlankSection>, Vec<MeshTaskResult>),
             /// Explicitly deterministic replay harnesses use the queue's synchronous
             /// compatibility seam so frame-count assertions do not depend on Rayon timing.
             Replay(Vec<ChunkMesh>),
@@ -19325,13 +19883,19 @@ impl Client {
                 ))
             } else {
                 // Live sessions and ordinary replays retain the non-blocking worker lifecycle.
-                TerrainMeshes::Async(self.mesh_queue.dispatch_for_frame_with_elapsed(
+                let blank = if mc_render::terrain::phase::blank_sections_directly() {
+                    self.mesh_queue.take_blank_sections()
+                } else {
+                    Vec::new()
+                };
+                let meshes = self.mesh_queue.dispatch_for_frame_with_elapsed(
                     &session.state().world,
                     camera.pos,
                     self.debug_fps.fps,
                     self.settings.limit_framerate,
                     elapsed_before_meshing,
-                ))
+                );
+                TerrainMeshes::Async(blank, meshes)
             }
         })) {
             Ok(meshes) => meshes,
@@ -19368,8 +19932,23 @@ impl Client {
         let mut refused_positions: Vec<ChunkSectionPos> = Vec::new();
         let uploaded_count;
         match meshes {
-            TerrainMeshes::Async(meshes) => {
-                let mut meshes = meshes;
+            TerrainMeshes::Async(blank, mut meshes) => {
+                let mut recorded = 0;
+                {
+                    mc_core::profile_scope!("client.upload_terrain.blank");
+                    let world = &session.state().world;
+                    for section in blank {
+                        // As below: a section of an unloaded column goes.
+                        if !world.is_chunk_loaded(section.pos.chunk_pos()) {
+                            if terrain.remove_if_revision(section.pos, section.revision) {
+                                self.uploaded_sections.remove(&section.pos);
+                            }
+                        } else if terrain.install_blank(section) {
+                            self.uploaded_sections.insert(section.pos);
+                            recorded += 1;
+                        }
+                    }
+                }
                 {
                     mc_core::profile_scope!("client.upload_terrain.unloaded");
                     // The results of unloaded columns, in order, become removals; the rest keep
@@ -19400,7 +19979,7 @@ impl Client {
                     terrain_deadline,
                 );
                 uploaded_positions.extend(upload.uploaded_positions().iter().copied());
-                uploaded_count = upload.uploaded_count();
+                uploaded_count = upload.uploaded_count() + recorded;
                 if self.frame_diagnostics_enabled {
                     self.diagnostic_upload_rejections = Some((
                         upload.input_revision_rejections() as u64,
@@ -19476,9 +20055,8 @@ impl Client {
         // The 60 TPS mode: the player's own F5 body moves every sub-tick (`app/tps60.rs`).
         let (tps_partial, tps_rate) = (self.tps_partial(partial_ticks), self.tps_rate());
         let render_view_position = self.render_view_position(camera, partial_ticks);
-        // Opt-in, non-vanilla `playerRenderDistance`/`entityRenderDistance`; off by default.
-        let entity_render_caps =
-            crate::app::entrender::EntityRenderCaps::from_settings(&self.settings);
+        // Opt-in and non-vanilla: how far players and other entities are drawn; no limit by default.
+        let entity_render_caps = self.drawn_entity_caps();
         let Some(render) = &self.render else { return };
         let mut debug_entities = EntityDebugStats::default();
         render.entities.with(|phase| phase.begin());
@@ -19521,6 +20099,11 @@ impl Client {
             let entity_frustum = mc_render::terrain::frustum::Frustum::from_camera(camera);
             let local_vehicle = session.riding();
             let outlines_enabled = render.entities.with(|phase| phase.outline_enabled());
+            // Players and armour as boxes. The spectator outlines and a shader pack's shadows are
+            // made of vertices.
+            let limb_boxes = !outlines_enabled
+                && self.tw_shaders.core().active().is_none()
+                && render.entities.with(|phase| phase.takes_limb_boxes());
             // The entity a spectator looks out of is not drawn in first
             // person (`RenderGlobal.renderEntities`); `None` unless spectating in first person.
             let hidden_view_entity =
@@ -19587,6 +20170,9 @@ impl Client {
             let memo_gates = mods::w18_oa::plate_gates();
             let mut gate_memo = std::mem::take(&mut self.w18_oa.gate_memo);
             gate_memo.clear();
+            // What this frame's terrain covers, looked up when the first player needs it.
+            let drawn_terrain = render.terrain.borrow();
+            let cover = std::cell::OnceCell::new();
             for (network_id, tracked) in session.state().entities.iter() {
                 // One slot per walked entity, in walk order.
                 if memo_gates {
@@ -19727,10 +20313,9 @@ impl Client {
                 // override *after* `getBrightnessForRender`. This preserves concrete entity
                 // overrides (Wither/MagmaCube) and ordinary world light when clear, while a
                 // burning tracked body is always submitted at packed 15728880.
-                let combined_light = entity_combined_light_with_burning_override(
-                    entity_combined_light,
-                    crate::app::appearance::is_burning(world, tracked),
-                );
+                let burning = crate::app::appearance::is_burning(world, tracked);
+                let combined_light =
+                    entity_combined_light_with_burning_override(entity_combined_light, burning);
                 // java: `RendererLivingEntity.doRender` (`:99-152`) — the whole derivation,
                 // including the baby limb-swing triple and `head - body` for the net head yaw.
                 // This used to be `AnimParams::still()` with three fields overridden, which left
@@ -20107,6 +20692,50 @@ impl Client {
                     minecart_rail_pose,
                 );
 
+                // A player whom solid blocks hide wholly needs no body. The skin and the cape
+                // were asked for above, as for one in sight.
+                if self.hidden.active()
+                    && tracked.kind == crate::sync::entities::TrackedKind::Player
+                    && self.hidden.player(
+                        network_id,
+                        tracked,
+                        position,
+                        camera.pos,
+                        &super::hidden::Outfit {
+                            held: tracked.equipment[0].as_ref(),
+                            on_head: tracked.equipment[4].as_ref(),
+                            cape: player_cape_texture.is_some(),
+                            burning,
+                            arrows: params.entity.arrow_count > 0,
+                        },
+                        |stack| {
+                            self.models.pose_with(desc.model, &params);
+                            held_item_placement(
+                                &mut self.models,
+                                desc.model,
+                                &params,
+                                base,
+                                stack,
+                                tracked.fishing_hook_out(),
+                            )
+                        },
+                        || {
+                            cover
+                                .get_or_init(|| {
+                                    CoverView::new(
+                                        &drawn_terrain,
+                                        &self.mesh_queue,
+                                        world.dirty_sections(),
+                                        camera,
+                                    )
+                                })
+                                .as_ref()
+                        },
+                    )
+                {
+                    continue;
+                }
+
                 // <<MINECART-DISPLAY-LIVE>> java: `RenderMinecart.doRender` draws the display
                 // tile before the shell, under its own block-atlas/chest texture, then rebinds
                 // `minecart.png`. It shares the shell's retained damage rock and exact rail pose.
@@ -20219,6 +20848,7 @@ impl Client {
                 }
 
                 verts.clear();
+                let mut body_as_limbs = false;
                 // R2-1/ENTM-6: only the eyes and collar layers redraw the posed body itself.
                 let replays_body = desc.layers.iter().any(|layer| layer.replays_body());
                 let mut horse_texture_selection = None;
@@ -20269,7 +20899,17 @@ impl Client {
                         &mut verts,
                     ))
                 {
-                    self.models.emit_with(desc.model, base, &params, &mut verts);
+                    body_as_limbs = limb_boxes
+                        && draw != crate::app::appearance::BodyDraw::Skip
+                        && !player_is_spectator
+                        && matches!(
+                            desc.model,
+                            mc_render::entity::ModelKind::Player
+                                | mc_render::entity::ModelKind::PlayerSlim
+                        );
+                    if !body_as_limbs {
+                        self.models.emit_with(desc.model, base, &params, &mut verts);
+                    }
                 }
                 // A normal horse's RenderHorse.getEntityTexture is a generated LayeredTexture,
                 // not the descriptor's static white sheet. Resolve all selected resource-pack
@@ -20421,15 +21061,31 @@ impl Client {
                     } else {
                         draw.blend()
                     };
-                    push_entity_geometry_lit(
-                        gpu,
-                        render,
-                        resources,
-                        &texture,
-                        body_blend,
-                        combined_light,
-                        &verts,
-                    );
+                    if body_as_limbs {
+                        push_entity_limbs(
+                            gpu,
+                            render,
+                            resources,
+                            &texture,
+                            body_blend,
+                            combined_light,
+                            tints.body,
+                            |out| {
+                                self.models
+                                    .emit_player_limbs(desc.model, base, &params, out);
+                            },
+                        );
+                    } else {
+                        push_entity_geometry_lit(
+                            gpu,
+                            render,
+                            resources,
+                            &texture,
+                            body_blend,
+                            combined_light,
+                            &verts,
+                        );
+                    }
                     // Hurt/death red has precedence over the entity colour multiplier in Java
                     // and is already applied by the textured in-draw LivingHurt material above.
                     // The creeper's independent white multiplier retains its existing replay.
@@ -20603,6 +21259,23 @@ impl Client {
                                     },
                                 )
                             })
+                        {
+                            continue;
+                        }
+                        if limb_boxes
+                            && layer == mc_render::entity::layers::LayerKind::Armor
+                            && push_armor_limbs(
+                                gpu,
+                                render,
+                                resources,
+                                &mut self.models,
+                                &tracked.equipment,
+                                desc.model,
+                                &params,
+                                base,
+                                living_flash.is_some(),
+                                combined_light,
+                            )
                         {
                             continue;
                         }
@@ -20869,15 +21542,10 @@ impl Client {
                     // world (and so the F5 camera) is rendered from, so the body never moves
                     // against the camera. The current tick's `pos` ran up to a tick ahead of the
                     // interpolated camera and snapped back every tick: "teleporty" F5 while
-                    // moving, jumping or riding. Use `place_camera`'s own teleport-aware
-                    // snapshot so a server correction snaps body and camera together.
+                    // moving, jumping or riding. Use `place_camera`'s own snapshot, so that body
+                    // and camera glide through a server correction together.
                     let local_render_position = self.tps_view_point(
-                        interpolated_feet(
-                            self.camera_prev_pos
-                                .filter(|_| self.camera_prev_corrections == predictor.corrections),
-                            &predictor.state,
-                            partial_ticks,
-                        ),
+                        interpolated_feet(self.camera_prev_pos, &predictor.state, partial_ticks),
                         partial_ticks,
                     );
                     let mut body_position = local_render_position;
@@ -21026,7 +21694,8 @@ impl Client {
                     // (the "cape flicks up" bug); this only samples. The predictor owns Java's
                     // exact camera bob and walk inputs; LayerCape's yaw is the body's, not the
                     // head's. The interpolated feet are `local_render_position` above, shared
-                    // with the body so cape, body and F3+B box stay on one point. At 60 Hz the
+                    // with the body so cape, body and F3+B box stay on one point; only the lean
+                    // is measured from `prevPos`, as in `LayerCape.doRenderLayer`. At 60 Hz the
                     // chase steps every sub-tick with the body (`x5_tick`), so it takes the
                     // body's partial; the cloth's clock keeps the world tick.
                     let local_cape_state = self.appearance.local_cape_state(
@@ -21034,7 +21703,7 @@ impl Client {
                         self.tick,
                         &predictor.state,
                         session.local_render_state(),
-                        local_render_position,
+                        local_render_position + self.view_lead,
                         partial_ticks,
                         world_partial,
                         params.entity.sneaking,
@@ -21830,10 +22499,11 @@ impl Client {
             let raw = session.render_view_position(1.0)?;
             let rendered = if session.render_view_is_local() {
                 let predictor = session.predictor()?;
-                let previous = self
-                    .camera_prev_pos
-                    .filter(|_| self.camera_prev_corrections == predictor.corrections);
-                interpolated_feet(previous, &predictor.state, self.tps_partial(partial_ticks))
+                interpolated_feet(
+                    self.camera_prev_pos,
+                    &predictor.state,
+                    self.tps_partial(partial_ticks),
+                )
             } else {
                 session.render_view_position(partial_ticks)?
             };
@@ -22509,16 +23179,7 @@ impl Client {
             // Safe Chat Links: what a click does, under the server's own text or alone
             // (`app/mods/safe_chat_links.rs`). Off, or a click that does nothing: no lines.
             let click_lines = self.safe_chat_links_lines(ctx, &layout);
-            let lines = match hover {
-                Some(
-                    ChatHoverContent::Text(mut lines) | ChatHoverContent::Achievement(mut lines),
-                ) => {
-                    lines.extend(click_lines);
-                    Some(lines)
-                }
-                None => (!click_lines.is_empty()).then_some(click_lines),
-            };
-            if let Some(lines) = lines {
+            if let Some(lines) = mods::safe_chat_links::tooltip_lines(hover, click_lines) {
                 draw_hovering_text(
                     list,
                     &mut self.font,
@@ -22684,6 +23345,7 @@ impl Client {
         }
         // Flat item icons leave out their edge-on side quads (pixel-identical).
         self.nw_f3_prepare_ui_list(&mut list);
+        list.set_text_screen(ctx.width, ctx.height);
         // This world obstruction is deliberately after all world post effects and before HUD
         // and menu geometry. It is independent of F1: hiding the HUD must not expose backfaces.
         if self.third_person_obstructed && self.session.is_some() {
@@ -23163,6 +23825,22 @@ impl Client {
                         mouse,
                         &self.assets.language,
                     );
+                    // java: `GuiScreenBook.drawScreen` calls `handleComponentHover` and draws the
+                    // buttons over it. Here the tooltip comes last, so that no button hides what a
+                    // click does.
+                    if let Some(style) = screen.hovered().cloned() {
+                        if let Some(lines) = self.book_tooltip_lines(&style, ctx.width) {
+                            draw_hovering_text(
+                                &mut list,
+                                &mut self.font,
+                                &lines,
+                                mouse.0,
+                                mouse.1,
+                                ctx.width,
+                                ctx.height,
+                            );
+                        }
+                    }
                 } else if let Ui::GameOver(screen) = &mut self.ui {
                     // java: `doesGuiPauseGame()` is false and `drawScreen` paints its gradient
                     // over the live world, with the HUD already drawn underneath.
@@ -23208,6 +23886,8 @@ impl Client {
         self.draw_achievement_toast(&mut list, &atlas, &ctx, now_ms as i64);
         // "Replay saved" after a disconnect (an `Option` test otherwise).
         self.rec_draw_title_notice(&mut list, &ctx);
+        // Resource packs on their way (an `Option` test otherwise).
+        self.draw_pack_swap(&mut list, &ctx);
 
         self.sync_sign_editor_render_state();
         self.drain_sign_actions();
@@ -24520,7 +25200,7 @@ impl Client {
             Action::OpenResourcePackFolder => {
                 if let Err(error) = std::fs::create_dir_all(&self.config.resource_pack_dir) {
                     tracing::warn!(%error, path = %self.config.resource_pack_dir.display(), "could not create resource-pack directory");
-                } else if let Err(error) = open_external_target(&self.config.resource_pack_dir) {
+                } else if let Err(error) = open_external_folder(&self.config.resource_pack_dir) {
                     tracing::warn!(%error, path = %self.config.resource_pack_dir.display(), "could not open resource-pack directory");
                 }
             }
@@ -24543,7 +25223,7 @@ impl Client {
                     .with_world_loaded(world_loaded);
                     let parent = std::mem::replace(&mut self.ui, Ui::Loading);
                     self.ui = Ui::ConfirmOpenLink(Box::new(dialog), Box::new(parent));
-                } else if let Err(error) = open_external_target(std::path::Path::new(&url)) {
+                } else if let Err(error) = open_external_link(&url) {
                     tracing::warn!(%error, %url, "could not open external URL");
                 }
             }
@@ -25111,26 +25791,67 @@ impl Client {
             crate::app::assets::MAX_ATLAS_DIMENSION,
             Gpu::atlas_max_dimension,
         );
-        // Where a pack switch's time goes, for the one log line at the end.
         let started = std::time::Instant::now();
-        let mut lap = started;
-        let mut lap_ms = || {
-            let ms = lap.elapsed().as_secs_f64() * 1000.0;
-            lap = std::time::Instant::now();
-            ms
-        };
         let outcome = self.assets.reload_packs_with_atlas_dimension(
             &self.config,
             &mut self.settings,
             atlas_max_dimension,
             progress,
         )?;
+        self.show_new_packs(gpu, phases, None, outcome, started)?;
+        Ok(outcome)
+    }
+
+    /// [`Client::reload_resource_packs`] with packs that are read and baked already, and maybe
+    /// with a render stack built from them.
+    pub(crate) fn adopt_resource_packs(
+        &mut self,
+        gpu: &Gpu,
+        phases: &mut PhaseList,
+        mut prepared: crate::app::assets::PreparedPacks,
+        new: Option<BuiltStack>,
+    ) -> Result<crate::app::assets::ReloadOutcome, ClientError> {
+        let started = std::time::Instant::now();
+        if prepared.reverted {
+            crate::app::pack_start_check::clear_selection(&mut self.settings);
+        }
+        let animator = prepared.animator.take();
+        let outcome = self.assets.adopt(prepared, &self.settings);
+        if animator.is_some() {
+            // As the next tick would do it.
+            self.atlas_animator = animator;
+            self.atlas_animation_generation = outcome.model_generation;
+            self.atlas_animation_uploads.clear();
+        }
+        self.show_new_packs(Some(gpu), Some(phases), new, outcome, started)?;
+        Ok(outcome)
+    }
+
+    /// The second half of a reload: [`Client::assets`] is the new stack, and everything made from
+    /// the old one is made again. `started` is when the reload began, for the log.
+    fn show_new_packs(
+        &mut self,
+        gpu: Option<&Gpu>,
+        phases: Option<&mut PhaseList>,
+        new: Option<BuiltStack>,
+        outcome: crate::app::assets::ReloadOutcome,
+        started: std::time::Instant,
+    ) -> Result<(), ClientError> {
+        // Renderers a start has built by now hold the old packs: it builds them again.
+        self.pending_install = None;
+        // Where a pack switch's time goes, for the one log line at the end.
+        let mut lap = std::time::Instant::now();
+        let assets_ms = (lap - started).as_secs_f64() * 1000.0;
+        let mut lap_ms = || {
+            let ms = lap.elapsed().as_secs_f64() * 1000.0;
+            lap = std::time::Instant::now();
+            ms
+        };
         // java: the recovery arm ends with `gameSettings.saveOptions()`,
         // so the dropped selection is not loaded again at the next start.
         if outcome.reverted {
             self.save_settings_quietly();
         }
-        let assets_ms = lap_ms();
 
         // java: `SoundHandler` is itself an `IResourceManagerReloadListener`, so `refreshResources`
         // re-derives the event table from the new pack stack. `GameAssets::reload_packs` has
@@ -25139,29 +25860,14 @@ impl Client {
         let sounds_ms = lap_ms();
 
         let unicode = self.assets.language.is_unicode() || self.settings.force_unicode_font;
-        self.font
-            .reload_ascii(&self.assets.resources)
-            .map_err(|error| ClientError::Io(std::io::Error::other(format!("font: {error}"))))?;
-        self.font.set_unicode_flag(unicode);
-        // A resource-pack reload can replace a descriptor in place, changing only its direction
-        // bit. Re-read the live descriptor even when the selected locale and unicode mode stayed
-        // the same.
-        let language_code = self.assets.language.code().to_owned();
-        apply_language_direction(&mut self.font, &self.assets.resources, &language_code);
-        self.standard_galactic_font
-            .reload_standard_galactic(&self.assets.resources)
-            .map_err(|error| {
-                ClientError::Io(std::io::Error::other(format!(
-                    "standard galactic font: {error}"
-                )))
-            })?;
+        self.reload_fonts()?;
         let fonts_ms = lap_ms();
 
         match (gpu, phases) {
             (Some(gpu), Some(phases)) => {
                 let (width, height) = (gpu.config.width, gpu.config.height);
                 if self.render.is_some() {
-                    self.reinstall(gpu, phases, width, height);
+                    self.reinstall_stack(gpu, phases, width, height, new);
                 }
             }
             (Some(gpu), None) => {
@@ -25230,7 +25936,28 @@ impl Client {
         if let Ui::Language(screen) = &mut self.ui {
             screen.replace_languages(languages);
         }
-        Ok(outcome)
+        Ok(())
+    }
+
+    /// Re-read both font renderers from the current pack stack.
+    fn reload_fonts(&mut self) -> Result<(), ClientError> {
+        let unicode = self.assets.language.is_unicode() || self.settings.force_unicode_font;
+        self.font
+            .reload_ascii(&self.assets.resources)
+            .map_err(|error| ClientError::Io(std::io::Error::other(format!("font: {error}"))))?;
+        self.font.set_unicode_flag(unicode);
+        // A resource-pack reload can replace a descriptor in place, changing only its direction
+        // bit. Re-read the live descriptor even when the selected locale and unicode mode stayed
+        // the same.
+        let language_code = self.assets.language.code().to_owned();
+        apply_language_direction(&mut self.font, &self.assets.resources, &language_code);
+        self.standard_galactic_font
+            .reload_standard_galactic(&self.assets.resources)
+            .map_err(|error| {
+                ClientError::Io(std::io::Error::other(format!(
+                    "standard galactic font: {error}"
+                )))
+            })
     }
 
     // ---------------------------------------------------------------------------------------
@@ -25366,6 +26093,12 @@ fn allowed_external_url(url: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
+/// Open a web link that [`allowed_external_url`] accepted with the default browser.
+fn open_external_link(url: &str) -> std::io::Result<()> {
+    let link = super::external_links::link_in_ascii(url);
+    open_external_target(std::path::Path::new(&*link))
+}
+
 #[cfg(test)]
 thread_local! {
     /// <<W21-SN:test-open>> What [`open_external_target`] was asked to open on this test thread.
@@ -25387,8 +26120,19 @@ fn open_external_target(target: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Launch a URL or filesystem path with the platform's default handler. This is called only
-/// after an explicit UI action (and, for chat/book links, after the confirmation dialog).
+/// Show a folder in the system's file browser, after an explicit UI action. On Windows always
+/// through Explorer itself ([`crate::packaged::open_folder`]), never through
+/// [`open_external_target`].
+fn open_external_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(all(windows, not(test)))]
+    return crate::packaged::open_folder(folder);
+    #[cfg(any(not(windows), test))]
+    open_external_target(folder)
+}
+
+/// Launch a URL or a file with the platform's default handler; folders go to
+/// [`open_external_folder`]. This is called only after an explicit UI action (and, for chat/book
+/// links, after the confirmation dialog).
 #[cfg(not(test))]
 fn open_external_target(target: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -25767,7 +26511,7 @@ fn player_body_renderer(uuid: Option<uuid::Uuid>) -> &'static EntityRenderer {
 /// a resource path — the atlas is stitched at load time and has no file — so it is uploaded
 /// directly rather than through [`EntityPhase::load_texture`], and the key is namespaced so it
 /// cannot collide with one.
-const BLOCK_ATLAS_TEXTURE: &str = "mc-render/entity/block-atlas";
+pub(crate) const BLOCK_ATLAS_TEXTURE: &str = "mc-render/entity/block-atlas";
 
 /// Whether the atlas animation flush records the entity and GUI block-atlas copies into its
 /// transfer batch, so a tick's animated sprites reach all seven owners in one submission.
@@ -25797,6 +26541,37 @@ fn push_entity_geometry(
     );
 }
 
+/// `texture`, loaded if it is not on the graphics card yet; the fallback's key if it cannot be.
+fn resident_entity_texture<'a>(
+    phase: &mut EntityPhase,
+    gpu: &Gpu,
+    resources: &mc_assets::ResourceManager,
+    texture: &'a str,
+) -> &'a str {
+    let resident = if phase.has_texture(texture) {
+        true
+    } else if let Some(skin) = mc_render::entity::skin::shared_skin(texture) {
+        // Profile-backed skulls and player bodies use a process-local cache key rather than
+        // a resource-pack PNG.  This also makes the worn-skull route converge on the same
+        // uploaded pixels as dropped items and item frames once the async fetch completes.
+        phase.upload_texture(
+            gpu,
+            texture,
+            &skin.rgba,
+            mc_render::entity::SkinTexture::WIDTH,
+            mc_render::entity::SkinTexture::HEIGHT,
+        );
+        true
+    } else {
+        phase.load_texture(gpu, resources, texture)
+    };
+    if resident {
+        texture
+    } else {
+        EntityPhase::FALLBACK_TEXTURE
+    }
+}
+
 /// The same submission with the packed `Entity.getBrightnessForRender` lightmap coordinate.
 fn push_entity_geometry_lit(
     gpu: &Gpu,
@@ -25811,33 +26586,107 @@ fn push_entity_geometry_lit(
         return;
     }
     render.entities.with(|phase| {
-        let resident = if phase.has_texture(texture) {
-            true
-        } else if let Some(skin) = mc_render::entity::skin::shared_skin(texture) {
-            // Profile-backed skulls and player bodies use a process-local cache key rather than
-            // a resource-pack PNG.  This also makes the worn-skull route converge on the same
-            // uploaded pixels as dropped items and item frames once the async fetch completes.
-            phase.upload_texture(
-                gpu,
-                texture,
-                &skin.rgba,
-                mc_render::entity::SkinTexture::WIDTH,
-                mc_render::entity::SkinTexture::HEIGHT,
-            );
-            true
-        } else {
-            phase.load_texture(gpu, resources, texture)
-        };
-        let key = if resident {
-            texture
-        } else {
-            EntityPhase::FALLBACK_TEXTURE
-        };
+        let key = resident_entity_texture(phase, gpu, resources, texture);
         // `blend` picks one of `EntityPhase`'s three pipelines. Opaque is the ambient
         // state every body and most layers draw in; the eyes and auras are additive and the
         // invisibility ghost and the shadow are translucent.
         phase.push_blended_lit(key, blend, combined_light, verts);
     });
+}
+
+/// [`push_entity_geometry_lit`] for the boxes `add` appends ([`EntityPhase::push_limbs`]).
+#[allow(clippy::too_many_arguments)]
+fn push_entity_limbs(
+    gpu: &Gpu,
+    render: &RenderStack,
+    resources: &mc_assets::ResourceManager,
+    texture: &str,
+    blend: mc_render::entity::LayerBlend,
+    combined_light: u32,
+    color: [f32; 4],
+    add: impl FnOnce(&mut Vec<mc_render::entity::limb::LimbBox>),
+) {
+    render.entities.with(|phase| {
+        let key = resident_entity_texture(phase, gpu, resources, texture);
+        phase.push_limbs(gpu, key, blend, combined_light, color, add);
+    });
+}
+
+/// `LayerBipedArmor` as boxes. `false`, and nothing drawn, for an armor stand: the ordinary layer
+/// adapter has to draw its armour.
+///
+/// `flashing`: the wearer is drawn with the hurt colour.
+#[allow(clippy::too_many_arguments)]
+fn push_armor_limbs(
+    gpu: &Gpu,
+    render: &RenderStack,
+    resources: &mc_assets::ResourceManager,
+    models: &mut mc_render::entity::RenderManager,
+    equipment: &[Option<mc_protocol::ItemStack>; crate::sync::entities::EQUIPMENT_SLOTS],
+    model_kind: mc_render::entity::ModelKind,
+    params: &mc_render::entity::AnimParams,
+    base: mc_render::entity::Mat4,
+    flashing: bool,
+    combined_light: u32,
+) -> bool {
+    use mc_render::entity::layers::{ArmorSlot, LayerBlend, LayerKind};
+
+    if model_kind == mc_render::entity::ModelKind::ArmorStand {
+        return false;
+    }
+    let white = mc_render::entity::EntityVertex::WHITE;
+    let blend = living_layer_blend(LayerKind::Armor, LayerKind::Armor.blend(), flashing);
+    let foil = living_layer_blend(LayerKind::Armor, LayerBlend::Glint, flashing);
+    let mut armor_poses = mc_render::entity::manager::ArmorPoses::default();
+    // The enchanted pieces whose foil is still to be drawn.
+    let mut waiting = [const { 0..0 }; ArmorSlot::DRAW_ORDER.len()];
+    let mut waits = 0;
+    let draw_foil = |phase: &mut EntityPhase, pieces: &[std::ops::Range<usize>]| {
+        let glint = resident_entity_texture(
+            phase,
+            gpu,
+            resources,
+            mc_render::entity::item::ENCHANTED_ITEM_GLINT_TEXTURE,
+        );
+        for piece in pieces {
+            let age = params.age_in_ticks;
+            phase.push_limb_foil(glint, foil, combined_light, piece.clone(), age);
+        }
+    };
+    render.entities.with(|phase| {
+        for slot in ArmorSlot::DRAW_ORDER {
+            let stack = equipment[slot.slot_index() as usize].as_ref();
+            let Some(worn) = stack.and_then(|stack| worn_armor(stack, slot)) else {
+                continue;
+            };
+            let sheet = resident_entity_texture(phase, gpu, resources, worn.sheet);
+            let overlay = worn
+                .leather
+                .map(|(_, overlay)| resident_entity_texture(phase, gpu, resources, overlay));
+            if waits > 0 {
+                let sheets = std::iter::once(sheet).chain(overlay);
+                if phase.foil_goes_first(slot, params.net_head_yaw, sheets) {
+                    draw_foil(phase, &waiting[..waits]);
+                    waits = 0;
+                }
+            }
+            let color = worn.leather.map_or(white, |(dye, _)| dye);
+            let boxes = phase.push_limbs(gpu, sheet, blend, combined_light, color, |out| {
+                models.emit_armor_limbs(model_kind, slot, params, base, &mut armor_poses, out);
+            });
+            if let Some(overlay) = overlay {
+                phase.push_limbs_again(gpu, overlay, blend, combined_light, white, boxes.clone());
+            }
+            if worn.enchanted {
+                waiting[waits] = boxes;
+                waits += 1;
+            }
+        }
+        if waits > 0 {
+            draw_foil(phase, &waiting[..waits]);
+        }
+    });
+    true
 }
 
 /// Submit an entity-phase builtin item, including the dynamic profile texture used by a player
@@ -25861,19 +26710,13 @@ fn push_entity_builtin_geometry_lit(
         return;
     }
     render.entities.with(|phase| {
-        let resident = if phase.has_texture(texture) {
+        let resident = if let mc_render::entity::tilepass::BuiltinTileItem::Banner { state } = item
+        {
+            phase.load_banner_texture(gpu, resources, texture, state)
+        } else if phase.has_texture(texture) {
             true
         } else {
             match item {
-                mc_render::entity::tilepass::BuiltinTileItem::Banner { state } => {
-                    match mc_render::entity::tilepass::banner_texture_pixels(resources, state) {
-                        Some((key, pixels, width, height)) if key == texture => {
-                            phase.upload_texture(gpu, &key, &pixels, width, height);
-                            true
-                        }
-                        _ => false,
-                    }
-                }
                 mc_render::entity::tilepass::BuiltinTileItem::PlayerSkull { owner, .. }
                     if texture == owner.cache_key =>
                 {
@@ -26209,7 +27052,47 @@ fn held_item_layer_blend(
     }
 }
 
-fn emit_held_item_model(
+/// What `LayerHeldItem.doRenderLayer` draws of `stack` in a posed biped's right hand: the item's
+/// model, and the matrix that [`emit_held_item_model`] takes. `None` when it draws nothing.
+fn held_item_placement(
+    models: &mut mc_render::entity::RenderManager,
+    model_kind: mc_render::entity::ModelKind,
+    params: &mc_render::entity::AnimParams,
+    base: mc_render::entity::Mat4,
+    stack: &mc_protocol::ItemStack,
+    // java: `EntityPlayer.fishEntity != null` for this wearer; picks `fishing_rod_cast`.
+    fishing_hook_out: bool,
+) -> Option<(&'static mc_assets::BakedModel, mc_render::entity::Mat4)> {
+    let state = &params.entity;
+    let item = mc_data::ItemId(u16::try_from(stack.item_id).ok()?);
+    // java: `itemstack.getItem() instanceof ItemBlock && Block.getBlockFromItem(...)
+    // .getRenderType() == 2`. `2` is the chest-family `TileEntity` render type, not a
+    // full-cube/model test (`3`): those blocks receive the tilted, shrunken held pose.
+    let uses_tile_entity_item_pose = mc_data::item_props(item).block.is_some_and(|block| {
+        mc_data::block_props(block.default_state()).render_type == mc_data::RenderType::TileEntity
+    });
+    // Not a biped: vanilla would not have added this layer to that renderer at all.
+    let matrix = models.held_item_matrix_for(
+        model_kind,
+        params.scale,
+        base,
+        state.child,
+        uses_tile_entity_item_pose,
+        state.sneaking,
+    )?;
+    // 1.7 sword block for a blocking player (off: unchanged).
+    let matrix = mc_render::pipeline::old_animations::third_person_held_item_matrix(
+        matrix,
+        state.held_item_right,
+    );
+    // java: `RenderItem.renderItemModelForEntity` (`:284-287`): a player holding the rod while
+    // its `fishEntity` is set draws the rod's `fishing_rod_cast` variant.
+    let variant = (fishing_hook_out && stack.item_id == interact::FISHING_ROD_ITEM_ID).then_some(1);
+    let model = mc_ui::screens::container::stack_ext::item_model(item, stack, variant);
+    Some((model, matrix))
+}
+
+pub(crate) fn emit_held_item_model(
     stack: &mc_protocol::ItemStack,
     model: &mc_assets::BakedModel,
     matrix: mc_render::entity::Mat4,
@@ -26533,6 +27416,40 @@ fn emit_builtin_custom_head_layer(
     true
 }
 
+/// What `LayerArmorBase.renderLayer` draws of one worn piece.
+struct WornArmor {
+    sheet: &'static str,
+    /// The dye of a leather piece's `sheet`, and the undyed sheet drawn over it.
+    leather: Option<([f32; 4], &'static str)>,
+    enchanted: bool,
+}
+
+/// `None` for anything but armour: a mob holding a sword in slot 0 lands here every frame, which
+/// is exactly `getCurrentArmor`'s `instanceof ItemArmor` test failing.
+fn worn_armor(
+    stack: &mc_protocol::ItemStack,
+    slot: mc_render::entity::layers::ArmorSlot,
+) -> Option<WornArmor> {
+    let id = mc_data::ItemId(u16::try_from(stack.item_id).ok()?);
+    let material = mc_data::item_props(id).armor_material?;
+    // Item Renderer's "Custom item textures": a pack's armor rule may swap the sheet
+    // (a match per worn piece; the keys are made once per bake).
+    let cit = mc_ui::screens::container::stack_ext::cit_stack(id, stack);
+    // Static keys: no per-slot `format!` (ENTM-6); same paths as `armor_texture`.
+    let sheet = |overlay: bool| {
+        let vanilla = mc_render::entity::layers::armor_texture_key(material, slot, overlay);
+        mc_assets::model::armor_texture_for_stack(&cit, vanilla).unwrap_or(vanilla)
+    };
+    Some(WornArmor {
+        sheet: sheet(false),
+        leather: (material == mc_data::ArmorMaterial::Leather).then(|| {
+            let dye = crate::app::appearance::leather_dye(stack.nbt.as_ref());
+            (dye, sheet(true))
+        }),
+        enchanted: mc_ui::screens::container::tooltip::is_item_enchanted(stack),
+    })
+}
+
 // Retained as a thin Java-layer seam for callers that only need the ordinary entity layer path.
 #[allow(dead_code, clippy::too_many_arguments)]
 fn emit_entity_layer(
@@ -26624,7 +27541,7 @@ fn emit_entity_layer_with_equipment(
     scratch: &mut Vec<mc_render::entity::EntityVertex>,
     push: &mut dyn FnMut(&str, mc_render::entity::LayerBlend, &[mc_render::entity::EntityVertex]),
 ) {
-    use mc_render::entity::layers::{armor_texture_key, ArmorSlot, LayerBlend, LayerKind};
+    use mc_render::entity::layers::{ArmorSlot, LayerBlend, LayerKind};
 
     // Everything a layer does to its own draw state before replaying geometry —
     // `GlStateManager.color`, the texture-matrix translate, and `blendFunc`. `ctx.dye` is the
@@ -26712,15 +27629,8 @@ fn emit_entity_layer_with_equipment(
             // Each of the two armour models is posed once for this entity, not once per slot.
             let mut armor_poses = mc_render::entity::manager::ArmorPoses::default();
             for slot in ArmorSlot::DRAW_ORDER {
-                let Some(stack) = equipment[slot.slot_index() as usize] else {
-                    continue;
-                };
-                let Ok(id) = u16::try_from(stack.item_id) else {
-                    continue;
-                };
-                let Some(material) = mc_data::item_props(mc_data::ItemId(id)).armor_material else {
-                    // Not armour — a mob holding a sword in slot 0 lands here every frame, which
-                    // is exactly `getCurrentArmor`'s `instanceof ItemArmor` test failing.
+                let stack = equipment[slot.slot_index() as usize];
+                let Some(worn) = stack.and_then(|stack| worn_armor(stack, slot)) else {
                     continue;
                 };
                 scratch.clear();
@@ -26736,14 +27646,6 @@ fn emit_entity_layer_with_equipment(
                 if scratch.is_empty() {
                     continue;
                 }
-                // Item Renderer's "Custom item textures": a pack's armor rule may swap the sheet
-                // (a match per worn piece; the keys are made once per bake).
-                let cit =
-                    mc_ui::screens::container::stack_ext::cit_stack(mc_data::ItemId(id), stack);
-                let sheet = |overlay: bool| {
-                    let vanilla = armor_texture_key(material, slot, overlay);
-                    mc_assets::model::armor_texture_for_stack(&cit, vanilla).unwrap_or(vanilla)
-                };
                 // java: `LayerArmorBase.renderLayer` (`:74-84`) — the `LEATHER` case colours the
                 // **base** sheet by `ItemArmor.getColor(stack)` and then *falls through* (no
                 // `break`) into the `CHAIN/IRON/GOLD/DIAMOND` case, which rebinds nothing but
@@ -26751,25 +27653,23 @@ fn emit_entity_layer_with_equipment(
                 // on the way past. So a dyed leather chestplate is two passes: a tinted body and
                 // an untinted overlay, in that order. Before A02-07 the tint had nowhere to live
                 // and the whole second pass was skipped.
-                if material == mc_data::ArmorMaterial::Leather {
-                    let dye = crate::app::appearance::leather_dye(stack.nbt.as_ref());
+                if let Some((dye, overlay)) = worn.leather {
                     // The dyed copy lives behind the posed base in the same scratch (no
                     // per-slot clone) and is dropped again before the overlay replays the base.
                     let base_len = scratch.len();
                     scratch.extend_from_within(..);
                     mc_render::entity::tint(&mut scratch[base_len..], dye);
-                    push(sheet(false), layer.blend(), &scratch[base_len..]);
+                    push(worn.sheet, layer.blend(), &scratch[base_len..]);
                     scratch.truncate(base_len);
-                    push(sheet(true), layer.blend(), scratch);
+                    push(overlay, layer.blend(), scratch);
                 } else {
-                    // Static keys: no per-slot `format!` (ENTM-6); same paths as `armor_texture`.
-                    push(sheet(false), layer.blend(), scratch);
+                    push(worn.sheet, layer.blend(), scratch);
                 }
                 // java: `LayerArmorBase.renderLayer` calls `renderGlint` after the base/overlay
                 // texture switch.  That helper replays the posed model under the standalone
                 // glint texture, with its own tick-domain UV matrix and `GL_SRC_COLOR, GL_ONE`
                 // blend state; it does not inherit leather's dye colour.
-                if mc_ui::screens::container::tooltip::is_item_enchanted(stack) {
+                if worn.enchanted {
                     let base_len = scratch.len();
                     mc_render::entity::item::append_armor_glint(
                         scratch,
@@ -26852,38 +27752,11 @@ fn emit_entity_layer_with_equipment(
             let Some(stack) = equipment[0] else {
                 return;
             };
-            let Ok(id) = u16::try_from(stack.item_id) else {
+            let Some((model, matrix)) =
+                held_item_placement(models, model_kind, params, base, stack, fishing_hook_out)
+            else {
                 return;
             };
-            let item = mc_data::ItemId(id);
-            // java: `itemstack.getItem() instanceof ItemBlock && Block.getBlockFromItem(...)
-            // .getRenderType() == 2`. `2` is the chest-family `TileEntity` render type, not a
-            // full-cube/model test (`3`): those blocks receive the tilted, shrunken held pose.
-            let uses_tile_entity_item_pose = mc_data::item_props(item).block.is_some_and(|block| {
-                mc_data::block_props(block.default_state()).render_type
-                    == mc_data::RenderType::TileEntity
-            });
-            let Some(matrix) = models.held_item_matrix_for(
-                model_kind,
-                params.scale,
-                base,
-                state.child,
-                uses_tile_entity_item_pose,
-                state.sneaking,
-            ) else {
-                // Not a biped — vanilla would not have added this layer to that renderer at all.
-                return;
-            };
-            // 1.7 sword block for a blocking player (off: unchanged).
-            let matrix = mc_render::pipeline::old_animations::third_person_held_item_matrix(
-                matrix,
-                state.held_item_right,
-            );
-            // java: `RenderItem.renderItemModelForEntity` (`:284-287`) — a player holding the
-            // rod while its `fishEntity` is set draws the rod's `fishing_rod_cast` variant.
-            let variant =
-                (fishing_hook_out && stack.item_id == interact::FISHING_ROD_ITEM_ID).then_some(1);
-            let model = mc_ui::screens::container::stack_ext::item_model(item, stack, variant);
             scratch.clear();
             emit_held_item_model(stack, model, matrix, scratch);
             if !scratch.is_empty() {
@@ -27439,6 +28312,13 @@ impl mc_render::ShellApp for Client {
         self.diagnostic_queue_error = None;
         self.diagnostic_upload_rejections = None;
         self.mesh_queue.set_diagnostics_enabled(false);
+        // A new player on built-in graphics starts with less far to draw
+        // (`app/first_settings.rs`), before anything reads the render distance.
+        let new_player = std::mem::take(&mut self.new_player);
+        let adapter = gpu.adapter_info().device_type;
+        if crate::app::first_settings::lighten(&mut self.settings, new_player, adapter) {
+            tracing::info!("first start on built-in graphics: render distance 8, Fast clouds");
+        }
         // The Graphics API the context runs on (`app/mods/graphics_api.rs`).
         self.graphics_api_context_ready(gpu);
         // The memory is watched from here on (`app/mods/memory_limit/mod.rs`).
@@ -27497,6 +28377,16 @@ impl mc_render::ShellApp for Client {
                 .is_some_and(|session| matches!(session.phase(), crate::session::Phase::Playing)),
             !matches!(self.ui, Ui::InGame),
         )
+    }
+
+    fn slow_frames_matter(&self) -> bool {
+        !self.is_loading()
+            && !matches!(self.ui, Ui::Loading)
+            && self.tw_loading_frame_cap().is_none()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| matches!(session.phase(), crate::session::Phase::Playing))
     }
 
     // Another window has the focus, or this one is minimized: Background
@@ -27724,6 +28614,7 @@ impl mc_render::ShellApp for Client {
         // graphics API works (a flag test once confirmed; `app/mods/graphics_api.rs`).
         if !self.diagnostic_frame_loading {
             self.graphics_api_frame_loaded();
+            self.pack_start.frame_loaded();
         }
         // The shell reported a monitor since the last frame (a `bool` test otherwise): build its
         // fractional GUI scales' pipelines now. A load still running ends with `install`, which
@@ -27788,18 +28679,9 @@ impl mc_render::ShellApp for Client {
         }
         // java: `GuiScreenResourcePacks`'s `refreshResources()`, deferred to here because it is
         // the only place a `&Gpu` and a `&mut PhaseList` are both in scope — a re-stitched atlas
-        // cannot be pushed into a phase that captured the old one.
-        if std::mem::take(&mut self.pending_pack_reload) {
-            let mut progress = |stage: &str, percent: i32| {
-                tracing::debug!(stage, percent, "reloading resource packs");
-            };
-            self.memory_limit_reloading(true);
-            match self.reload_resource_packs(Some(ctx.gpu), Some(ctx.phases), &mut progress) {
-                Ok(outcome) => tracing::info!(?outcome, "resource packs reloaded"),
-                Err(error) => tracing::error!(%error, "resource pack reload failed"),
-            }
-            self.memory_limit_reloading(false);
-        }
+        // cannot be pushed into a phase that captured the old one. The packs are read and
+        // baked beside the game; the frame that finds them ready puts them in place.
+        self.change_packs(ctx.gpu, ctx.phases);
         // Match Minecraft.setIngameFocus/setIngameNotInFocus before sampling the raw delta. A
         // GUI transition ungrabs while preserving MouseHelper.deltaX/Y; the next gameplay grab
         // zeros them before the first look frame. Requesting the mode first makes that boundary
@@ -27837,7 +28719,7 @@ impl mc_render::ShellApp for Client {
         self.w9_shell_frame(ctx.input);
         // (Chat Macros keys: a u64 compare and a `bool` while off)
         self.x2_shell_frame(ctx.input);
-        // Toggle Chat's key (`app/mods/toggle_chat.rs`; a u64 compare and a few `bool`s while off)
+        // Chat's hide key (`app/mods/toggle_chat.rs`; a u64 compare and a few `bool`s without one)
         self.toggle_chat_shell_frame(ctx.input);
         // Voice Chat's keys (`app/mods/aero_voice/mod.rs`; two u64 compares and a `bool` while off)
         self.voice_shell_frame(ctx.input);
@@ -27849,6 +28731,8 @@ impl mc_render::ShellApp for Client {
         // Closes the `S20c → S21` clear-colour row: `ctx.phases` and `self` are only both in
         // scope here, never inside `Client::frame` itself (see `FrameCtx`'s own doc on why).
         ctx.phases.clear_color = self.pending_clear_color;
+        // 3D Resolution, after everything that decides what this frame draws.
+        self.render_scale_frame(ctx.gpu, ctx.phases);
         self.advance_diagnostic_barrier();
     }
 
@@ -28031,7 +28915,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![value, 17, 29, 255],
+            rgba: vec![value, 17, 29, 255].into(),
         };
         let render = client.render.as_ref().expect("installed render");
         let terrain = render.terrain.clone();
@@ -28228,7 +29112,7 @@ mod tests {
             match malformed {
                 0 => bad.width = 0,
                 1 => {
-                    bad.rgba.pop();
+                    std::sync::Arc::make_mut(&mut bad.rgba).pop();
                 }
                 2 => bad.x = u32::MAX,
                 _ => unreachable!(),
@@ -28359,6 +29243,59 @@ mod tests {
         client.diagnostic_frame_frozen = true;
         assert!(client.diagnostic_simulation_frozen());
         assert_eq!(client.diagnostic_phase(), "frozen_steady_state");
+    }
+
+    /// A selected pack that can't be loaded: the start drops it, saves that and goes on with the
+    /// default packs.
+    #[test]
+    fn a_start_goes_on_without_a_pack_that_cannot_be_stitched() {
+        use crate::app::assets::tests::{grey_png, write_pack};
+        const ATLAS: u32 = 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ClientConfig {
+            game_dir: dir.path().to_path_buf(),
+            resource_pack_dir: dir.path().join("resourcepacks"),
+            login: LoginMode::Offline("Dev".to_owned()),
+            ..ClientConfig::default()
+        }
+        .with_discovered_assets();
+        if !config
+            .version_jar
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+        {
+            eprintln!("skip: no vanilla jar in this checkout");
+            return;
+        }
+        write_pack(
+            &config.resource_pack_dir.join("Huge"),
+            &[("textures/blocks/stone.png", &grey_png(ATLAS * 2))],
+        );
+        let options = config.options_path();
+        GameSettings {
+            resource_packs: vec!["Huge".to_owned()],
+            ..GameSettings::default()
+        }
+        .save(&options)
+        .expect("options.txt");
+
+        let mut client = Client::new_deferred(config).expect("deferred client");
+        assert_eq!(client.settings.resource_packs, ["Huge"], "the pack opens");
+        while client.loading_stage().is_some() {
+            client
+                .run_loading_stage(ATLAS)
+                .expect("the start goes on with the default packs");
+        }
+        assert!(client.assets.ready && client.assets.models_installed);
+        assert!(client.settings.resource_packs.is_empty());
+        assert!(
+            GameSettings::load(&options)
+                .expect("options.txt")
+                .resource_packs
+                .is_empty(),
+            "the next start does not try the pack again"
+        );
     }
 
     #[test]
@@ -29956,7 +30893,7 @@ mod tests {
         assert!(include_str!("driver.rs").contains("fullbright: self.settings.fullbright,"));
         // TESR models take a CPU brightness instead of a lightmap coordinate; fullbright gives
         // them the white-texel value, which is the full-light brightness.
-        assert!(include_str!("tiles.rs").contains("light: if fullbright {"));
+        assert!(include_str!("tiles.rs").contains("light = if fullbright {"));
         assert_eq!(mc_render::entity::tilepass::light_brightness(15), 1.0);
 
         // The same `Copy` value is passed to both phase owners in the live driver. Keep a
@@ -30729,8 +31666,7 @@ mod tests {
                 .expect("join channel");
             client.poll();
             let mut fuzzer = crate::sync::fuzz::PacketFuzzer::new(seed, LOCAL);
-            // The client ticks here, so motion-feeding values stay finite and small: a huge one
-            // only reproduces vanilla's own `getCollidingBoundingBoxes` freeze.
+            // The client ticks here: positions stay inside the world, most motions small.
             fuzzer.physical = true;
             // `H4_FUZZ_TRACE=1` prints each packet before it is applied, so a stall names the
             // packet that caused it.
@@ -31447,7 +32383,7 @@ mod tests {
         for constructor in [
             "SkyPhase::new_with_anaglyph(gpu, settings.anaglyph)",
             "CloudsPhase::new_with_anaglyph(gpu, settings.anaglyph)",
-            "TerrainPhase::install_with_anaglyph(",
+            "TerrainRenderer::new_with_anaglyph(",
             "EntityPhase::new_with_anaglyph(gpu, settings.anaglyph)",
             "NameplatePhase::new_with_anaglyph(gpu, settings.anaglyph)",
             "BlockOverlayPhase::new_with_anaglyph(",
@@ -31468,7 +32404,7 @@ mod tests {
             .find("CloudsPhase::new_with_anaglyph(gpu, settings.anaglyph)")
             .expect("clouds keep their startup anaglyph seed");
         let cloud_load = stack
-            .find("clouds.load_texture(gpu, &assets.resources);")
+            .find("clouds.load_texture(gpu, assets.resources);")
             .expect("clouds retain their startup texture upload");
         assert!(
             cloud_seed < cloud_load,
@@ -31478,7 +32414,7 @@ mod tests {
             .find("BlockOverlayPhase::new_with_anaglyph(")
             .expect("block overlay keeps its startup anaglyph seed");
         let block_overlay_atlas = stack[block_overlay_seed..]
-            .find("Some(&assets.atlas)")
+            .find("Some(assets.atlas)")
             .map(|offset| block_overlay_seed + offset)
             .expect("block overlay keeps its atlas source");
         let block_overlay_setting = stack[block_overlay_atlas..]
@@ -31490,9 +32426,7 @@ mod tests {
             "block overlay anaglyph state must be seeded alongside its atlas upload"
         );
         let tile_seed = source
-            .find(
-                "TilePhase::new_with_anaglyph(\n            gpu,\n            self.settings.anaglyph,\n        )",
-            )
+            .find("TilePhase::new_with_anaglyph(gpu, anaglyph)")
             .expect("tile phase keeps its startup anaglyph seed");
         let tile_register = source[tile_seed..]
             .find("phases.insert(PhaseOrder::ENTITIES, Box::new(tiles.clone()));")
@@ -36004,6 +36938,33 @@ mod tests {
         );
     }
 
+    /// The bobber is drawn from the particle sheet, a large picture in a sharp pack. It is loaded
+    /// with the render stack and again with new packs, not in the frame of the first cast.
+    #[test]
+    fn the_bobbers_sheet_is_loaded_before_the_first_cast() {
+        use mc_render::entity::objects::{FISH_TEXTURE, PAINTING_TEXTURE};
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let Ok(gpu) = mc_render::Gpu::headless(64, 64, mc_render::GpuOptions::default()) else {
+            eprintln!("skip: no wgpu adapter available on this machine");
+            return;
+        };
+        let loaded = |client: &Client, path: &str| {
+            let render = client.render.as_ref().expect("installed");
+            render.entities.with(|phase| phase.has_texture(path))
+        };
+        client.install(&gpu, &mut PhaseList::new(), 64, 64);
+        assert!(loaded(&client, FISH_TEXTURE));
+        assert!(!loaded(&client, PAINTING_TEXTURE), "at its first use");
+
+        client
+            .reload_resource_packs(Some(&gpu), None, &mut |_, _| {})
+            .expect("the packs load again");
+        assert!(loaded(&client, FISH_TEXTURE));
+    }
+
     /// F-P2-client.main-01-3: the launcher's version survives the client seam and reaches the
     /// live F3 header. The vanilla prefix is still literal `1.8.9`, while the parenthesised
     /// value comes from `Minecraft.getVersion()` and the brand is the one a join sends: always
@@ -37296,6 +38257,33 @@ mod tests {
         );
     }
 
+    /// Statistics this client does not know are kept up to a limit.
+    #[test]
+    fn made_up_statistic_names_stay_bounded() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let (session, _to_game, _to_net) = offline_session(mc_world::World::new());
+        client.session = Some(session);
+        let entry =
+            |stat_id: String, value: i32| mc_protocol::play::s2c::StatisticEntry { stat_id, value };
+        client.react_to_statistics(&[entry("stat.jump".into(), 3), entry("s".repeat(30_000), 1)]);
+        for packet in 0..20 {
+            let entries: Vec<_> = (0..5_000)
+                .map(|index| entry(format!("made.up{packet}.{index}"), 1))
+                .collect();
+            client.react_to_statistics(&entries);
+        }
+        assert!(
+            client.statistics.len() <= 1 << 15,
+            "{} statistics kept",
+            client.statistics.len()
+        );
+        client.react_to_statistics(&[entry("stat.jump".into(), 4)]);
+        assert_eq!(client.statistics.get("stat.jump"), Some(&4));
+        assert!(client.statistics.keys().all(|name| name.len() <= 128));
+    }
+
     #[test]
     fn statistics_toast_uses_the_first_snapshot_as_a_silent_baseline() {
         let Some((mut client, _dir)) = offline_client() else {
@@ -37707,7 +38695,7 @@ mod tests {
         client
             .mods
             .settings
-            .set_enabled(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
+            .set_built_in(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
         let tick_target = BlockPos::new(3, 65, 4);
         let render_target = BlockPos::new(6, 65, 3);
         mc_render::terrain::fixture::place(
@@ -37811,7 +38799,7 @@ mod tests {
         client
             .mods
             .settings
-            .set_enabled(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
+            .set_built_in(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
         let plus_z = BlockPos::new(3, 65, 4);
         let plus_x = BlockPos::new(6, 65, 3);
         let up_z = BlockPos::new(3, 66, 4);
@@ -37898,7 +38886,7 @@ mod tests {
         );
     }
 
-    /// Aim Delay Fix on (its default): the click pick aims with the yaw the
+    /// Aim Delay Fix on (as players have it): the click pick aims with the yaw the
     /// camera shows, `Entity.getLook(1.0F)`'s `rotationYaw`, so a mouse turn since the last tick
     /// moves it. Off it is vanilla 1.8.9's `rotationYawHead`, and the same turn does not. Only
     /// the predictor's yaw is turned, as the frames' mouse look turns it.
@@ -37945,7 +38933,7 @@ mod tests {
             ),
             (true, plus_x, "on again, at once"),
         ] {
-            client.mods.settings.set_enabled(aim_delay_fix, on);
+            client.mods.settings.set_built_in(aim_delay_fix, on);
             client.update_hit_result();
             assert_eq!(block(&client), Some(expected), "{why}");
         }
@@ -38025,10 +39013,10 @@ mod tests {
 
         // Through the frame hook: the switch picks the ray.
         let outline = |client: &Client| client.render_hit.block().map(|hit| hit.pos);
-        client.mods.settings.set_enabled(aim_delay_fix, true);
+        client.mods.settings.set_built_in(aim_delay_fix, true);
         client.update_render_hit_result(partial_ticks);
         assert_eq!(outline(&client), Some(plus_x), "on: under the crosshair");
-        client.mods.settings.set_enabled(aim_delay_fix, false);
+        client.mods.settings.set_built_in(aim_delay_fix, false);
         client.update_render_hit_result(partial_ticks);
         assert_eq!(outline(&client), Some(plus_z), "off: where the head looked");
     }
@@ -38086,7 +39074,7 @@ mod tests {
         let aim_delay_fix = mc_mods::mods::aim_delay_fix::DESCRIPTOR.id;
         let mut seen = Vec::new();
         for on in [true, false] {
-            client.mods.settings.set_enabled(aim_delay_fix, on);
+            client.mods.settings.set_built_in(aim_delay_fix, on);
             client.update_hit_result();
             client.update_render_hit_result(0.5);
             seen.push((client.hit, client.render_hit));
@@ -38691,7 +39679,7 @@ mod tests {
         assert!(helper.contains("minecraft:written_book"));
         assert!(helper.contains("minecraft:nether_star"));
         assert!(production.contains("phase.set_item_glint_enabled(item_has_effect);"));
-        assert!(production.contains("load_glint_texture(gpu, &assets.resources);"));
+        assert!(production.contains("load_glint_texture(gpu, assets.resources);"));
     }
 
     #[test]
@@ -39778,9 +40766,9 @@ mod tests {
 
     #[test]
     fn a_missing_snapshot_renders_the_current_position_outright() {
-        // java: every vanilla path that displaces a player without simulating them —
-        // `Entity.setPositionAndRotation:1275` — assigns `prevPos` and `pos` together, so the
-        // camera never interpolates across a teleport. `None` is how that is spelled here.
+        // java: `Entity.setLocationAndAngles:1306`, which places a new player, assigns
+        // `lastTickPos`, `prevPos` and `pos` together, so its first frames have nothing to glide
+        // from. `None` is how that is spelled here. (An S08 does not: `s08_view_tests.rs`.)
         let state = mc_physics::state::PhysicsState::new_player(DVec3::new(300.0, 70.0, -80.0));
         for pt in [0.0, 0.25, 0.5, 0.99, 1.0] {
             assert_eq!(interpolated_eye(None, &state, pt), state.eye_pos());
@@ -41471,6 +42459,401 @@ mod tests {
         }
     }
 
+    /// Players and their armour drawn as boxes are the same picture as drawn corner by corner:
+    /// every kind of armour, dyed and enchanted, sneaking, burning, invisible to all but their
+    /// team, hurt, and the player's own body seen from outside. So they are after a change of the
+    /// resource packs to other skins and armour sheets, and back.
+    #[test]
+    fn players_drawn_as_boxes_are_the_same_picture_in_the_world() {
+        use mc_protocol::play::{s2c, S2CPlay};
+        use mc_protocol::{Angle, MetadataEntry, MetadataValue};
+
+        const SIZE: u32 = 512;
+        const PLAYERS: i32 = 12;
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let Ok(mut gpu) = mc_render::Gpu::headless(SIZE, SIZE, mc_render::GpuOptions::default())
+        else {
+            eprintln!("skip: no wgpu adapter available on this machine");
+            return;
+        };
+        let (mut session, to_game, _to_net) = offline_session(mc_world::World::new());
+        let send = |packet| {
+            to_game
+                .try_send(crate::net::ToGame::Packet(packet))
+                .expect("channel");
+        };
+        send(S2CPlay::JoinGame(s2c::JoinGame {
+            entity_id: 1,
+            hardcore_mode: false,
+            game_mode: 0,
+            dimension: 0,
+            difficulty: 2,
+            max_players: 20,
+            level_type: "default".into(),
+            reduced_debug_info: false,
+        }));
+        session.poll(16);
+        session.state_mut().world = mc_render::terrain::fixture::blank_world(1);
+        session.state_mut().local.username = "Viewer".into();
+        let name = |i: i32| format!("Player{i}");
+        send(S2CPlay::Teams(s2c::Teams {
+            team_name: "red".into(),
+            action: s2c::TeamsAction::Create {
+                info: s2c::TeamInfo {
+                    display_name: "red".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    friendly_flags: 3,
+                    name_tag_visibility: "never".into(),
+                    color: 12,
+                },
+                players: std::iter::once("Viewer".to_owned())
+                    .chain((0..PLAYERS).map(name))
+                    .collect(),
+            },
+        }));
+        for i in 0..PLAYERS {
+            let uuid = uuid::Uuid::from_u128(200 + i as u128);
+            send(S2CPlay::PlayerListItem(s2c::PlayerListItem::AddPlayer(
+                vec![s2c::AddPlayerEntry {
+                    uuid,
+                    username: name(i),
+                    properties: Vec::new(),
+                    game_mode: s2c::GameMode::Survival,
+                    ping: 0,
+                    display_name: None,
+                }],
+            )));
+            send(S2CPlay::SpawnPlayer(s2c::SpawnPlayer {
+                entity_id: 200 + i,
+                player_uuid: uuid,
+                x: (13 - i % 6 * 2) * 32 + 16 + i / 6 * 24,
+                y: 64 * 32,
+                z: (6 + i / 6 * 2) * 32,
+                yaw: Angle((i * 47) as u8),
+                pitch: Angle((i * 9 - 50) as u8),
+                current_item: 0,
+                metadata: Vec::new(),
+            }));
+            // Every other player looks aside.
+            send(S2CPlay::EntityHeadLook(s2c::EntityHeadLook {
+                entity_id: 200 + i,
+                yaw: Angle((i * 47 + i % 2 * 25) as u8),
+            }));
+            // Burning, sneaking, both, invisible.
+            let flags = [0, 1, 2, 3, 0x20, 0][i as usize % 6];
+            let watched = |index, value| MetadataEntry { index, value };
+            send(S2CPlay::EntityMetadata(s2c::EntityMetadata {
+                entity_id: 200 + i,
+                metadata: vec![
+                    watched(0, MetadataValue::Byte(flags)),
+                    watched(10, MetadataValue::Byte((127 - i * 5) as i8)),
+                ],
+            }));
+            let materials = ["leather", "chainmail", "iron", "golden", "diamond"];
+            for (slot, piece) in ["boots", "leggings", "chestplate", "helmet"]
+                .into_iter()
+                .enumerate()
+            {
+                let at = i as usize + slot;
+                if at % 7 == 6 {
+                    continue;
+                }
+                let mut stack = l6_stack(&format!("{}_{piece}", materials[at % 5]), 0);
+                stack.nbt = mc_nbt::parse_snbt_compound(match at % 4 {
+                    0 => "{ench:[{id:0s,lvl:4s}],display:{color:3361970}}",
+                    1 => "{ench:[{id:0s,lvl:4s}]}",
+                    2 => "{display:{color:14602026}}",
+                    _ => "{}",
+                })
+                .ok();
+                send(S2CPlay::EntityEquipment(s2c::EntityEquipment {
+                    entity_id: 200 + i,
+                    equipment_slot: slot as i16 + 1,
+                    item: Some(stack),
+                }));
+            }
+        }
+        for (slot, piece) in (5..).zip(["helmet", "chestplate", "leggings", "boots"]) {
+            let mut stack = l6_stack(&format!("iron_{piece}"), 0);
+            stack.nbt = mc_nbt::parse_snbt_compound("{ench:[{id:0s,lvl:4s}]}").ok();
+            send(S2CPlay::SetSlot(s2c::SetSlot {
+                window_id: 0,
+                slot,
+                item: Some(stack),
+            }));
+        }
+        send(S2CPlay::PlayerPositionLook(s2c::PlayerPositionLook {
+            x: 8.5,
+            y: 64.0,
+            z: 1.5,
+            yaw: 0.0,
+            pitch: 8.0,
+            flags: 0,
+        }));
+        client.session = Some(session);
+        client.poll();
+
+        let mut installed = PhaseList::new();
+        client.install(&gpu, &mut installed, SIZE, SIZE);
+        let mut camera = menu_camera();
+        let mut picture = |client: &mut Client, gpu: &mut mc_render::Gpu, boxes: bool| {
+            // Nothing but the entities, of the render stack there is now.
+            let mut phases = PhaseList::new();
+            let entities = client.render.as_ref().expect("installed").entities.clone();
+            phases.insert(PhaseOrder::ENTITIES, Box::new(entities.clone()));
+            entities.with(|phase| {
+                phase.prepare_limb_boxes(gpu);
+                phase.rest_limb_boxes(!boxes);
+            });
+            client.frame(gpu, &mut camera, 1.0);
+            let target = gpu.acquire().expect("headless frame");
+            phases.render(gpu, target.view(), &camera, 0.0);
+            target.present(&gpu.queue);
+            let counts = entities.with(|phase| {
+                let places = phase.vertex_positions().map(|at| at.map(f32::to_bits));
+                let mut places: Vec<_> = places.collect();
+                // Foil that waits for the last piece changes the order.
+                places.sort_unstable();
+                (phase.limb_box_count(), phase.batch_count(), places)
+            });
+            (gpu.read_pixels().expect("frame readback"), counts)
+        };
+        let mut same = |client: &mut Client, gpu: &mut mc_render::Gpu, state: &str| {
+            let (corners, (none, more, places)) = picture(client, gpu, false);
+            let (boxes, (some, fewer, same)) = picture(client, gpu, true);
+            assert!(none == 0 && some > 150, "{state}: {none} and {some} boxes");
+            assert!(places == same, "{state}: the corners are where they were");
+            // The sheet that does not fit among the others takes some of the draws back.
+            assert!(fewer * 3 < more * 2, "{state}: {more} draws, then {fewer}");
+            let changed = different_pixels(&corners, &boxes);
+            eprintln!("{state}: {some} boxes, {more} draws, then {fewer}; {changed} pixels");
+            // Where the planes of a turned helmet and a chestplate cross, foil may lie on the
+            // other piece.
+            assert!(changed < 12, "{state}: {changed} pixels");
+            boxes
+        };
+        for (hurt, view) in [(false, 0), (true, 0), (true, 1)] {
+            if hurt {
+                for i in (0..PLAYERS).step_by(3) {
+                    send(S2CPlay::EntityStatus(s2c::EntityStatus {
+                        entity_id: 200 + i,
+                        opcode: 2,
+                    }));
+                }
+                client.poll();
+            }
+            client.third_person_view = view;
+            let boxes = same(&mut client, &mut gpu, &format!("hurt {hurt}, view {view}"));
+            let background = boxes[..4].to_vec();
+            let painted = boxes.chunks_exact(4).filter(|pixel| *pixel != background);
+            let painted = painted.count();
+            assert!(painted > 10_000, "{painted} pixels painted");
+        }
+
+        // A pack with other armour and another skin, and back, while the game goes on.
+        let pack = client.config.resource_pack_dir.join("Other");
+        let paint = |path: &str, size: (u32, u32)| {
+            let path = pack.join("assets/minecraft/textures").join(path);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("the pack");
+            image::RgbaImage::from_fn(size.0, size.1, |x, y| {
+                image::Rgba([
+                    (x * 4) as u8,
+                    (y * 4) as u8,
+                    200,
+                    255 * u8::from((x + y) % 5 > 0),
+                ])
+            })
+            .save(path)
+            .expect("a picture");
+        };
+        paint("models/armor/iron_layer_1.png", (64, 32));
+        paint("models/armor/iron_layer_2.png", (64, 32));
+        paint("entity/steve.png", (64, 64));
+        paint("entity/alex.png", (64, 64));
+        // Too large for the texture the others share.
+        paint("models/armor/diamond_layer_1.png", (128, 64));
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"pack_format":1,"description":"other"}}"#,
+        )
+        .expect("the pack");
+        let mut change =
+            |client: &mut Client, gpu: &mc_render::Gpu, packs: &[&str], at_once: bool| {
+                client.settings.resource_packs =
+                    packs.iter().map(|&name| name.to_owned()).collect();
+                if at_once {
+                    client
+                        .reload_resource_packs(Some(gpu), Some(&mut installed), &mut |_, _| {})
+                        .expect("the packs");
+                    return;
+                }
+                client.schedule_pack_reload();
+                let started = Instant::now();
+                loop {
+                    client.change_packs(gpu, &mut installed);
+                    if !client.is_changing_packs() {
+                        break;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(120), "the packs");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+        // Changing the packs also sets the light of the sky, which waits for a tick at the start.
+        change(&mut client, &gpu, &[], true);
+        let first = same(&mut client, &mut gpu, "the same pack");
+        change(&mut client, &gpu, &["Other"], false);
+        let other = same(&mut client, &mut gpu, "another pack");
+        assert!(different_pixels(&first, &other) > 5_000);
+        change(&mut client, &gpu, &["Other"], true);
+        let fresh = same(&mut client, &mut gpu, "another pack, all built anew");
+        assert_eq!(different_pixels(&other, &fresh), 0);
+        change(&mut client, &gpu, &[], false);
+        let back = same(&mut client, &mut gpu, "back");
+        assert_eq!(different_pixels(&first, &back), 0);
+    }
+
+    fn different_pixels(a: &[u8], b: &[u8]) -> usize {
+        assert_eq!(a.len(), b.len());
+        let pixels = a.chunks_exact(4).zip(b.chunks_exact(4));
+        pixels.filter(|(a, b)| a != b).count()
+    }
+
+    /// A player wholly behind a wall leaves the entity batch, their name does not, and both show
+    /// from the frame on that may draw a hole in the wall.
+    #[test]
+    fn a_player_behind_a_wall_keeps_only_their_name() {
+        use mc_protocol::play::{s2c, S2CPlay};
+        use mc_render::terrain::fixture;
+
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let Ok(gpu) = mc_render::Gpu::headless(64, 64, mc_render::GpuOptions::default()) else {
+            eprintln!("skip: no wgpu adapter available on this machine");
+            return;
+        };
+        let (mut session, to_game, _to_net) = offline_session(mc_world::World::new());
+        let send = |packet| {
+            to_game
+                .try_send(crate::net::ToGame::Packet(packet))
+                .expect("channel");
+        };
+        send(S2CPlay::JoinGame(s2c::JoinGame {
+            entity_id: 1,
+            hardcore_mode: false,
+            game_mode: 0,
+            dimension: 0,
+            difficulty: 2,
+            max_players: 20,
+            level_type: "default".into(),
+            reduced_debug_info: false,
+        }));
+        session.poll(16);
+        let mut world = fixture::blank_world(1);
+        for (x, y) in (-16..32).flat_map(|x| (60..80).map(move |y| (x, y))) {
+            fixture::place(&mut world, BlockPos::new(x, y, 10), "minecraft:stone");
+        }
+        session.state_mut().world = world;
+        let uuid = uuid::Uuid::from_u128(200);
+        send(S2CPlay::PlayerListItem(s2c::PlayerListItem::AddPlayer(
+            vec![s2c::AddPlayerEntry {
+                uuid,
+                username: "Target".into(),
+                properties: Vec::new(),
+                game_mode: s2c::GameMode::Survival,
+                ping: 0,
+                display_name: None,
+            }],
+        )));
+        send(S2CPlay::SpawnPlayer(s2c::SpawnPlayer {
+            entity_id: 200,
+            player_uuid: uuid,
+            x: 17 * 16,
+            y: 64 * 32,
+            z: 33 * 16,
+            yaw: mc_protocol::Angle(0),
+            pitch: mc_protocol::Angle(0),
+            current_item: 0,
+            metadata: Vec::new(),
+        }));
+        send(S2CPlay::PlayerPositionLook(s2c::PlayerPositionLook {
+            x: 8.5,
+            y: 64.0,
+            z: 2.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+        }));
+        client.session = Some(session);
+        client.poll();
+
+        let mut phases = PhaseList::new();
+        client.install(&gpu, &mut phases, 64, 64);
+        let mut camera = menu_camera();
+        // What a frame draws of bodies and of names; `settled`: once all sections are meshed.
+        let mut frame = |client: &mut Client, settled: bool| {
+            let started = Instant::now();
+            if settled {
+                // What a tick does.
+                let session = client.session.as_mut().expect("the session");
+                client
+                    .mesh_queue
+                    .enqueue_dirty(&mut session.state_mut().world);
+            }
+            loop {
+                client.frame(&gpu, &mut camera, 1.0);
+                assert!(started.elapsed() < Duration::from_secs(20), "the terrain");
+                if !settled || client.mesh_queue.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let render = client.render.as_ref().expect("install populated it");
+            let bodies = render.entities.with(|phase| phase.vertex_count());
+            let names = render.nameplates.with(|phase| phase.glyph_vertex_counts());
+            (bodies, names)
+        };
+        // No mesh yet: the first frame draws the player.
+        let (body, name) = frame(&mut client, false);
+        assert!(body > 0 && name != (0, 0), "{body} {name:?}");
+        for _ in 0..40 {
+            frame(&mut client, true);
+        }
+        assert!(client.hidden.active());
+        assert_eq!(frame(&mut client, true), (0, name), "only the name");
+        client.hidden.begin(false);
+        assert!(!client.hidden.active());
+
+        for _ in 0..40 {
+            frame(&mut client, true);
+        }
+        assert_eq!(frame(&mut client, true), (0, name));
+        let hole = BlockPos::new(8, 65, 10);
+        let world = |client: &mut Client, name| {
+            let session = client.session.as_mut().expect("the session");
+            fixture::place(&mut session.state_mut().world, hole, name);
+        };
+        world(&mut client, "minecraft:air");
+        assert_eq!(frame(&mut client, false), (0, name), "in no mesh yet");
+        assert_eq!(frame(&mut client, true), (body, name), "with the mesh");
+        for _ in 0..40 {
+            assert_eq!(frame(&mut client, true), (body, name), "through the hole");
+        }
+        world(&mut client, "minecraft:stone");
+        assert_eq!(frame(&mut client, false), (body, name), "in no mesh yet");
+        for _ in 0..40 {
+            frame(&mut client, true);
+        }
+        assert_eq!(frame(&mut client, true), (0, name));
+        // Seen from outside the player's own eyes everybody is drawn.
+        client.third_person_view = 1;
+        let (all, _) = frame(&mut client, true);
+        assert!(all > body, "{all}");
+    }
+
     #[test]
     fn the_selection_outline_is_driven_from_the_hit_result_and_reaches_the_phase() {
         // `BlockOverlayPhase::selection` had exactly one assignment in the
@@ -42996,10 +44379,13 @@ mod tests {
         client.settings.chat_links_prompt = true;
         let layout = ChatLayout::from_settings(&client.settings);
         let linked = mc_ui::font::component::ChatComponent::text("open").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::OpenUrl,
-                value: "https://example.invalid/".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::OpenUrl,
+                    value: "https://example.invalid/".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         client.chat.add_message(
@@ -49782,8 +51168,8 @@ mod tests {
         );
     }
 
-    /// The interaction packets of one tick, in wire order. The walking tick's C0B/C03 family is
-    /// another lane's and is left out.
+    /// The interaction packets of one tick, in wire order. The walking tick's C0B/C03 family
+    /// is left out.
     fn interaction_packet_names(sent: &[mc_protocol::play::C2SPlay]) -> Vec<&'static str> {
         use mc_protocol::play::{c2s, C2SPlay};
         sent.iter()
@@ -57883,10 +59269,13 @@ mod tests {
         let layout = ChatLayout::from_settings(&client.settings);
         let clickable = |action, value: &str| {
             ChatComponent::text("w".repeat(40)).with_style(ChatStyle {
-                click_event: Some(ClickEvent {
-                    action,
-                    value: value.into(),
-                }),
+                click_event: Some(
+                    ClickEvent {
+                        action,
+                        value: value.into(),
+                    }
+                    .into(),
+                ),
                 ..ChatStyle::default()
             })
         };
@@ -58567,6 +59956,38 @@ mod tests {
         assert_eq!(screen.lan_servers().len(), 1);
         assert_eq!(screen.lan_servers()[0].motd, "fresh");
         assert_eq!(screen.lan_servers()[0].address, "192.0.2.9:25567");
+    }
+
+    /// A datagram no announcement is as long as is passed over, and the next announcement is
+    /// still found.
+    #[tokio::test]
+    async fn an_overlong_datagram_does_not_end_the_lan_discovery() {
+        let local = (std::net::Ipv4Addr::LOCALHOST, 0);
+        let socket = tokio::net::UdpSocket::bind(local).await.expect("socket");
+        let to = socket.local_addr().expect("address");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(receive_lan_announcements(socket, 7, tx));
+        let sender = tokio::net::UdpSocket::bind(local).await.expect("sender");
+        sender
+            .send_to(&[b'x'; 4 * LAN_DISCOVERY_BUFFER], to)
+            .await
+            .expect("send");
+        sender
+            .send_to(b"[MOTD]still here[/MOTD][AD]25701[/AD]", to)
+            .await
+            .expect("send");
+        for _ in 0..200 {
+            if let Ok(AsyncMessage::LanBeacon { motd, address, .. }) = rx.try_recv() {
+                assert_eq!((&*motd, &*address), ("still here", "127.0.0.1:25701"));
+                task.abort();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "no announcement; the loop has ended: {}",
+            task.is_finished()
+        );
     }
 
     /// A folder pack named `name` in the test client's pack folder.

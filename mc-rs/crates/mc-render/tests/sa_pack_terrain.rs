@@ -280,6 +280,9 @@ fn render(gpu: &mut Gpu, atlas: &mc_assets::Atlas, pack: Pack, slab: bool) -> Fr
     {
         let mut r = shared.borrow_mut();
         r.render_distance = 8;
+        // A running pack draws every face; without one, built-in graphics leave out those that
+        // point away. The draws are compared here, so every face it is.
+        r.set_face_skip(false);
         let deferred = r.upload_all(gpu, meshes(&world, mesh), cam.pos);
         assert!(deferred.is_empty());
     }

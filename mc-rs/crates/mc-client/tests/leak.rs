@@ -146,6 +146,13 @@ const HEIGHT: u32 = 192;
 /// them settle by the tenth cycle; measured before that, they read as "~0.1-0.2 MB per
 /// reconnect" without being a leak.
 const WARMUP_CYCLES: usize = 10;
+/// The most cycles the warm-up may go on for. What the client prepares on other threads arrives by
+/// the clock, not by the cycle (the volumetric clouds, some 600 blocks once, three or four seconds
+/// after the start), and so the warm-up ends when [`SETTLED_CYCLES`] in a row add no more than
+/// [`MAX_BLOCKS_PER_CYCLE`]. A leak never does, and is then measured after this many.
+const MAX_WARMUP_CYCLES: usize = 30;
+/// Cycles in a row without a new one-time cost that end the warm-up.
+const SETTLED_CYCLES: usize = 5;
 /// Cycles measured.
 const MEASURED_CYCLES: usize = 12;
 
@@ -227,39 +234,46 @@ fn repeated_connect_disconnect_cycles_leak_nothing() {
         .block_on(TcpListener::bind("127.0.0.1:0"))
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let total = WARMUP_CYCLES + MEASURED_CYCLES;
 
     // One peer per cycle on one port, each serving a join and then waiting for the client to
     // hang up — which is what a `Disconnect` button looks like from a server's side.
     let server = client.runtime().handle().spawn(async move {
         let chunks = chunks();
-        for cycle in 0..total {
-            let mut peer = serve_join(&listener, 40 + cycle as i32, &chunks, SECTION_MASK).await;
+        for entity_id in 40.. {
+            let mut peer = serve_join(&listener, entity_id, &chunks, SECTION_MASK).await;
             peer.drain_until_closed().await;
         }
     });
 
-    let mut baseline = None;
-    let mut live_baseline = 0;
-    let mut small_baseline = (0, 0);
-    for cycle in 0..total {
+    let (mut warmup, mut settled) = (0, 0);
+    let mut blocks_before = live_blocks_and_small_bytes().0;
+    while warmup < WARMUP_CYCLES || (settled < SETTLED_CYCLES && warmup < MAX_WARMUP_CYCLES) {
+        run_cycle(
+            &mut client,
+            &mut gpu,
+            &mut phases,
+            &mut camera,
+            port,
+            warmup,
+        );
+        settle(&mut client, &mut gpu, &mut phases, &mut camera);
+        warmup += 1;
+        let blocks = live_blocks_and_small_bytes().0;
+        let quiet = blocks - blocks_before <= MAX_BLOCKS_PER_CYCLE;
+        settled = if quiet { settled + 1 } else { 0 };
+        blocks_before = blocks;
+    }
+    let live_baseline = live_heap_bytes();
+    let small_baseline = live_blocks_and_small_bytes();
+    let baseline = process_memory_bytes();
+    let total = warmup + MEASURED_CYCLES;
+    for cycle in warmup..total {
         run_cycle(&mut client, &mut gpu, &mut phases, &mut camera, port, cycle);
-        if cycle + 1 == WARMUP_CYCLES {
-            settle(&mut client, &mut gpu, &mut phases, &mut camera);
-            live_baseline = live_heap_bytes();
-            small_baseline = live_blocks_and_small_bytes();
-            baseline = process_memory_bytes();
-        }
     }
     settle(&mut client, &mut gpu, &mut phases, &mut camera);
     let live_after = live_heap_bytes();
     let small_after = live_blocks_and_small_bytes();
-
-    client
-        .runtime()
-        .handle()
-        .block_on(server)
-        .expect("the scripted peer must serve every cycle");
+    server.abort();
 
     assert_eq!(client.machine.joins() as usize, total);
     assert_eq!(client.machine.disconnects() as usize, total);
@@ -277,7 +291,7 @@ fn repeated_connect_disconnect_cycles_leak_nothing() {
     if let (Some(baseline), Some(after)) = (baseline, process_memory_bytes()) {
         let growth = after.saturating_sub(baseline);
         println!(
-            "resident set: {:.1} MB after {WARMUP_CYCLES} warm-up cycles, {:.1} MB after \
+            "resident set: {:.1} MB after {warmup} warm-up cycles, {:.1} MB after \
              {MEASURED_CYCLES} more — growth {:.1} MB ({:.0} KB/cycle), not gated",
             baseline as f64 / 1_048_576.0,
             after as f64 / 1_048_576.0,
@@ -287,7 +301,7 @@ fn repeated_connect_disconnect_cycles_leak_nothing() {
     }
     let live_growth = live_after - live_baseline;
     println!(
-        "live heap: {:.1} MB after {WARMUP_CYCLES} warm-up cycles, {:.1} MB after \
+        "live heap: {:.1} MB after {warmup} warm-up cycles, {:.1} MB after \
          {MEASURED_CYCLES} more — growth {:.1} KB ({:.1} KB/cycle)",
         live_baseline as f64 / 1_048_576.0,
         live_after as f64 / 1_048_576.0,

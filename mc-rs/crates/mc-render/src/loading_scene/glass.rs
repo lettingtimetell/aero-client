@@ -33,7 +33,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use super::{JarTextures, Scene, SceneFrame, SceneInit, SCENE_FORMAT};
+use super::build::Card;
+use super::{JarTextures, Scene, SceneFrame, SceneInit, NOT_STOPPED, SCENE_FORMAT};
 use crate::Gpu;
 
 /// The vanilla textures the scene reads from the jar.
@@ -212,6 +213,9 @@ struct Targets {
     _baked: [wgpu::Texture; 2],
 }
 
+/// The scene's shader.
+pub(super) const SHADER: &str = include_str!("glass.wgsl");
+
 /// The glass scene.
 pub(super) struct GlassScene {
     look: GlassLook,
@@ -233,19 +237,25 @@ pub(super) struct GlassScene {
 }
 
 impl GlassScene {
-    /// Build the scene with the compiled-in shader and the tuned look.
-    pub(super) fn new(gpu: &Gpu, init: &SceneInit<'_>) -> GlassScene {
-        GlassScene::with_shader(gpu, init, include_str!("glass.wgsl"), GlassLook::default())
-    }
-
-    /// Build the scene from `wgsl` (the render harness's edited copy of `glass.wgsl`) and `look`.
+    /// Build the scene from `wgsl` (the render harness's edited copy of `glass.wgsl`) and `look`,
+    /// here and now.
     pub(super) fn with_shader(
         gpu: &Gpu,
         init: &SceneInit<'_>,
         wgsl: &str,
         look: GlassLook,
     ) -> GlassScene {
-        let device = &gpu.device;
+        GlassScene::build(&Card::of(gpu), init, wgsl, look).expect(NOT_STOPPED)
+    }
+
+    /// The scene, unless `card` is told to stop.
+    pub(super) fn build(
+        card: &Card,
+        init: &SceneInit<'_>,
+        wgsl: &str,
+        look: GlassLook,
+    ) -> Option<GlassScene> {
+        let device = &card.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("loading/glass"),
             source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -258,7 +268,7 @@ impl GlassScene {
         });
 
         // The plants' textures, and the biome colours from the jar's colormaps.
-        let (plants, plant_view) = upload_plants(gpu, init.textures);
+        let (plants, plant_view) = upload_plants(card, init.textures);
         let colors = BiomeColors::from_jar(init.textures);
         let (sprite_list, ranges) = layout_plants(init.seed, &colors);
         let sprites = device.create_buffer(&wgpu::BufferDescriptor {
@@ -267,7 +277,7 @@ impl GlassScene {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        gpu.queue
+        card.queue
             .write_buffer(&sprites, 0, bytemuck::cast_slice(&sprite_list));
 
         let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -381,6 +391,7 @@ impl GlassScene {
                 operation: wgpu::BlendOperation::Add,
             },
         };
+        card.go_on()?;
         let sprite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("loading/glass sprites"),
             layout: Some(&pipeline_layout(&sprite_layout)),
@@ -436,6 +447,7 @@ impl GlassScene {
             multiview_mask: None,
             cache: None,
         });
+        card.go_on()?;
         let bake_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("loading/glass bake"),
             layout: Some(&pipeline_layout(&sprite_layout)),
@@ -468,6 +480,7 @@ impl GlassScene {
             multiview_mask: None,
             cache: None,
         });
+        card.go_on()?;
         let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("loading/glass"),
             layout: Some(&pipeline_layout(&glass_layout)),
@@ -494,7 +507,7 @@ impl GlassScene {
             cache: None,
         });
 
-        GlassScene {
+        Some(GlassScene {
             look,
             seed: init.seed,
             uniform,
@@ -510,7 +523,7 @@ impl GlassScene {
             linear,
             targets: None,
             _plants: plants,
-        }
+        })
     }
 
     fn ensure_targets(&mut self, gpu: &Gpu, size: (u32, u32)) {
@@ -798,9 +811,9 @@ impl Scene for GlassScene {
 
 /// The plant textures as one 16x16 texture array (sRGB, so sampling returns linear colour). A
 /// texture the jar lacks becomes a soft leafy blob, so the scene still reads without the jar.
-fn upload_plants(gpu: &Gpu, textures: &JarTextures) -> (wgpu::Texture, wgpu::TextureView) {
+fn upload_plants(card: &Card, textures: &JarTextures) -> (wgpu::Texture, wgpu::TextureView) {
     const SIZE: u32 = 16;
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = card.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("loading/glass plants"),
         size: wgpu::Extent3d {
             width: SIZE,
@@ -830,7 +843,7 @@ fn upload_plants(gpu: &Gpu, textures: &JarTextures) -> (wgpu::Texture, wgpu::Tex
             }
             None => fallback_blob(&mut pixels, SIZE, index as u32),
         }
-        gpu.queue.write_texture(
+        card.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,

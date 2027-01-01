@@ -46,6 +46,11 @@ pub fn sweep(world: &World, bb: Aabb, motion: DVec3, no_clip: bool) -> SweepResu
         };
     }
 
+    let cells = mc_physics::movement::cells_moved_through(&bb, motion);
+    if cells.is_nan() || cells > LONG_MOVE_CELLS {
+        return sweep_long(world, bb, motion);
+    }
+
     // java: `World.getCollidingBoundingBoxes(entity, entity.boundingBox.addCoord(x, y, z))` —
     // the swept region, then every block whose collision box could possibly be touched. A
     // 1-block margin covers boxes that extend beyond their own block's unit cube (open trapdoors,
@@ -62,6 +67,51 @@ pub fn sweep(world: &World, bb: Aabb, motion: DVec3, no_clip: bool) -> SweepResu
     })
 }
 
+/// A move over more cells than this is swept axis by axis ([`sweep_long`]). An ordinary particle
+/// covers a few dozen.
+const LONG_MOVE_CELLS: f64 = 4_096.0;
+
+/// How far a particle swept axis by axis flies in a tick, in blocks: out of sight.
+const LONG_MOVE: f64 = 128.0;
+
+/// [`sweep`] for a fast particle. Each axis is clipped by the boxes on its own way only, so the
+/// boxes of the whole region between the start and the end need not be gathered.
+fn sweep_long(world: &World, bb: Aabb, motion: DVec3) -> SweepResult {
+    let motion = DVec3::new(
+        motion.x.clamp(-LONG_MOVE, LONG_MOVE),
+        motion.y.clamp(-LONG_MOVE, LONG_MOVE),
+        motion.z.clamp(-LONG_MOVE, LONG_MOVE),
+    );
+    SWEEP_BOXES.with(|boxes| {
+        let mut boxes = boxes.borrow_mut();
+        let mut moved = bb;
+        let mut off = motion;
+
+        boxes.clear();
+        mc_physics::collision_boxes_in(world, &moved.add_coord(0.0, off.y, 0.0), &mut boxes);
+        for b in boxes.iter() {
+            off.y = b.calculate_y_offset(&moved, off.y);
+        }
+        moved = moved.offset(0.0, off.y, 0.0);
+
+        boxes.clear();
+        mc_physics::collision_boxes_in(world, &moved.add_coord(off.x, 0.0, 0.0), &mut boxes);
+        for b in boxes.iter() {
+            off.x = b.calculate_x_offset(&moved, off.x);
+        }
+        moved = moved.offset(off.x, 0.0, 0.0);
+
+        boxes.clear();
+        mc_physics::collision_boxes_in(world, &moved.add_coord(0.0, 0.0, off.z), &mut boxes);
+        for b in boxes.iter() {
+            off.z = b.calculate_z_offset(&moved, off.z);
+        }
+        moved = moved.offset(0.0, 0.0, off.z);
+
+        came_to_rest(moved, motion, off)
+    })
+}
+
 /// The Y, then X, then Z clip of `bb` by `motion` against `boxes`, in list order.
 fn clip(bb: Aabb, motion: DVec3, boxes: &[Aabb]) -> SweepResult {
     let mut off = motion;
@@ -69,7 +119,6 @@ fn clip(bb: Aabb, motion: DVec3, boxes: &[Aabb]) -> SweepResult {
         off.y = b.calculate_y_offset(&bb, off.y);
     }
     let bb = bb.offset(0.0, off.y, 0.0);
-    let y_applied = off.y;
 
     for b in boxes {
         off.x = b.calculate_x_offset(&bb, off.x);
@@ -81,12 +130,17 @@ fn clip(bb: Aabb, motion: DVec3, boxes: &[Aabb]) -> SweepResult {
     }
     let bb = bb.offset(0.0, 0.0, off.z);
 
+    came_to_rest(bb, motion, off)
+}
+
+/// The result of a move of `motion` that got as far as `off`, with the box at its end.
+fn came_to_rest(bb: Aabb, motion: DVec3, off: DVec3) -> SweepResult {
     let resting = DVec3::new(
         if off.x != motion.x { 0.0 } else { motion.x },
         if off.y != motion.y { 0.0 } else { motion.y },
         if off.z != motion.z { 0.0 } else { motion.z },
     );
-    let on_ground = motion.y != y_applied && motion.y < 0.0;
+    let on_ground = motion.y != off.y && motion.y < 0.0;
 
     SweepResult {
         bb,
@@ -267,5 +321,92 @@ mod tests {
             straight.bb.max.x >= 0.5 - 1e-9,
             "the straight stair leaves the inner quadrant open: {straight:?}"
         );
+    }
+
+    /// Among blocks of all shapes, a particle swept axis by axis ends where one swept through
+    /// everything on its way at once does.
+    #[test]
+    fn a_long_sweep_ends_where_the_whole_one_does() {
+        let mut world = World::new();
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let shapes = [
+            "stone",
+            "stone_slab",
+            "fence",
+            "snow_layer",
+            "chest",
+            "stone_stairs",
+        ];
+        for _ in 0..500 {
+            let shape = shapes[next(shapes.len() as u64) as usize];
+            let at = BlockPos::new(
+                next(48) as i32 - 24,
+                60 + next(40) as i32,
+                next(48) as i32 - 24,
+            );
+            place(
+                &mut world,
+                at,
+                BlockState::new(block_by_name(shape).unwrap(), 0),
+            );
+        }
+        let mut stopped = 0;
+        for _ in 0..2_000 {
+            let mut part = |span: f64| (next(1 << 20) as f64 / f64::from(1 << 20) - 0.5) * span;
+            let at = DVec3::new(part(40.0), 80.0 + part(40.0), part(40.0));
+            let motion = DVec3::new(part(60.0), part(60.0), part(60.0));
+            let bb = Aabb::from_bounds(at.x, at.y, at.z, at.x + 0.2, at.y + 0.2, at.z + 0.2);
+            let mut boxes = Vec::new();
+            mc_physics::collision_boxes_in(
+                &world,
+                &bb.add_coord(motion.x, motion.y, motion.z),
+                &mut boxes,
+            );
+            let whole = clip(bb, motion, &boxes);
+            let long = sweep_long(&world, bb, motion);
+            assert_eq!(
+                (long.bb, long.motion, long.on_ground),
+                (whole.bb, whole.motion, whole.on_ground),
+                "{at:?} by {motion:?}"
+            );
+            stopped += usize::from(whole.motion != motion);
+        }
+        assert!(stopped > 100, "{stopped} of the particles met a block");
+    }
+
+    /// Particles of any speed.
+    #[test]
+    fn particles_of_any_speed_are_swept_quickly() {
+        let mut world = World::new();
+        stone_floor(&mut world, 63);
+        let bb = Aabb::from_bounds(0.4, 65.0, 0.4, 0.6, 65.2, 0.6);
+        let started = std::time::Instant::now();
+        for speed in [
+            150.0,
+            1e6,
+            1e30,
+            f64::from(f32::MAX),
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            for motion in [
+                DVec3::new(speed, speed, speed),
+                DVec3::new(-speed, 0.0, speed),
+                DVec3::new(f64::NAN, speed, -speed),
+            ] {
+                let _ = sweep(&world, bb, motion, false);
+            }
+            let down = sweep(&world, bb, DVec3::new(0.0, -speed, 0.0), false);
+            assert!(down.bb.min.y == 64.0 || speed.is_nan(), "{down:?}");
+        }
+        let took = started.elapsed();
+        println!("24 sweeps: {took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 }

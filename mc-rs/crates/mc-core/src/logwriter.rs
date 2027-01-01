@@ -53,6 +53,10 @@ const CAPACITY: usize = 8192;
 /// Upper bound for one coalesced `write`; keeps a backlog from turning into one huge allocation.
 const BATCH_BYTES: usize = 64 * 1024;
 
+/// How large the log file may grow ([`write_to_file`]). Normal play logs a line now and then, and
+/// nobody reads or sends a log this large.
+const FILE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+
 enum Message {
     Line(Vec<u8>),
     /// Answered once every line queued before it has been written.
@@ -81,6 +85,8 @@ struct Counters {
     written_bytes: AtomicU64,
     /// Lines whose write failed.
     failed: AtomicU64,
+    /// Lines left out because the file had reached its size limit.
+    over_limit: AtomicU64,
     /// The first failed write's error.
     first_error: OnceLock<String>,
 }
@@ -93,6 +99,7 @@ impl Counters {
             written: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            over_limit: AtomicU64::new(0),
             first_error: OnceLock::new(),
         }
     }
@@ -119,6 +126,7 @@ impl Counters {
             written_bytes: self.written_bytes.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
+            over_limit: self.over_limit.load(Ordering::Relaxed),
             first_error: self.first_error.get().cloned(),
             to_file: FILE.get().is_some(),
         }
@@ -139,6 +147,8 @@ pub struct Stats {
     pub dropped: u64,
     /// Lines whose write failed.
     pub failed: u64,
+    /// Lines left out because the file had reached its size limit.
+    pub over_limit: u64,
     /// The first failed write's error.
     pub first_error: Option<String>,
     /// Whether the lines go to the file given to [`write_to_file`] (else to standard output).
@@ -146,14 +156,15 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// Lines handed to the writer and not yet written, failed or dropped: still queued, or in a
-    /// write that has not returned.
+    /// Lines handed to the writer and not yet written, failed, dropped or left out: still queued,
+    /// or in a write that has not returned.
     #[must_use]
     pub fn waiting(&self) -> u64 {
         self.logged.saturating_sub(
             self.written
                 .saturating_add(self.failed)
-                .saturating_add(self.dropped),
+                .saturating_add(self.dropped)
+                .saturating_add(self.over_limit),
         )
     }
 }
@@ -168,7 +179,8 @@ pub fn stats() -> Stats {
 /// Write log lines to `file` from now on instead of standard output: for a process whose
 /// standard output is a file it opened itself. Give the writer its own handle to that file
 /// (`File::try_clone`), so code that closes or replaces the process's standard output cannot
-/// silence the log (see the module docs). Lines already queued go to the file too.
+/// silence the log (see the module docs). Lines already queued go to the file too. The file ends
+/// at 256 MiB; the lines after that are only counted ([`Stats::over_limit`]).
 ///
 /// Only the first call counts; it returns whether this one did.
 pub fn write_to_file(file: File) -> bool {
@@ -340,7 +352,7 @@ impl NonBlockingStdout {
         let (queue, receiver) = mpsc::sync_channel(CAPACITY);
         let spawned = std::thread::Builder::new()
             .name("mc-log-writer".to_owned())
-            .spawn(move || run(&receiver, &mut Output, &COUNTERS, home()));
+            .spawn(move || run(&receiver, &mut Output, &COUNTERS, home(), &size_limit));
         match spawned {
             Ok(_) => {
                 let queue = QUEUE.get_or_init(|| queue).clone();
@@ -407,18 +419,30 @@ fn write_now(buf: &[u8]) -> io::Result<usize> {
     result.map(|()| buf.len())
 }
 
+/// How many bytes the current output takes: a console or a pipe any number, the file its limit.
+fn size_limit() -> u64 {
+    if FILE.get().is_some() {
+        FILE_LIMIT_BYTES
+    } else {
+        u64::MAX
+    }
+}
+
 /// The worker: write queued lines in order, coalescing whatever is already waiting.
 /// `counters` are the counts the writers and the worker keep (a parameter so tests can isolate
-/// them), and `home` the folder written as its stand-in (see the module docs).
+/// them), `home` the folder written as its stand-in (see the module docs), and `limit` how many
+/// bytes the output takes before the log ends with a notice.
 fn run(
     receiver: &Receiver<Message>,
     out: &mut dyn Write,
     counters: &Counters,
     home: Option<&HomeRedaction>,
+    limit: &dyn Fn() -> u64,
 ) {
     let mut batch: Vec<u8> = Vec::with_capacity(BATCH_BYTES);
     let mut acks: Vec<SyncSender<()>> = Vec::new();
     let mut reported = 0u64;
+    let mut ended = false;
     while let Ok(first) = receiver.recv() {
         let mut next = Some(first);
         let mut lines = 0u64;
@@ -433,6 +457,14 @@ fn run(
             if batch.len() < BATCH_BYTES {
                 next = receiver.try_recv().ok();
             }
+        }
+        if ended {
+            counters.over_limit.fetch_add(lines, Ordering::Relaxed);
+            batch.clear();
+            for ack in acks.drain(..) {
+                let _ = ack.send(());
+            }
+            continue;
         }
         let dropped = counters.dropped.load(Ordering::Relaxed);
         if dropped != reported {
@@ -453,6 +485,13 @@ fn run(
             if let Some(redacted) = home.and_then(|home| home.apply(&batch)) {
                 batch.clear();
                 batch.extend_from_slice(&redacted);
+            }
+            let size = counters.written_bytes.load(Ordering::Relaxed);
+            if size.saturating_add(batch.len() as u64) >= limit() {
+                ended = true;
+                batch.extend_from_slice(
+                    b"mc-rs: the log has reached its size limit and ends here\n",
+                );
             }
             // A failed write is only counted ([`stats`]), as `fmt` ignores errors for its
             // default stdout writer: there is nowhere better to report a broken console.
@@ -512,7 +551,7 @@ mod tests {
         drop(queue);
 
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &Counters::new(), None);
+        run(&receiver, &mut out, &Counters::new(), None, &|| u64::MAX);
         done.try_recv().expect("flush acknowledged");
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -531,7 +570,7 @@ mod tests {
         }
         drop(queue);
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &counters, None);
+        run(&receiver, &mut out, &counters, None, &|| u64::MAX);
         let stats = counters.stats();
         assert_eq!((stats.logged, stats.written, stats.failed), (3, 3, 0));
         assert_eq!(stats.written_bytes, 14);
@@ -558,7 +597,7 @@ mod tests {
             queue.send(Message::Line(line.as_bytes().to_vec())).unwrap();
         }
         drop(queue);
-        run(&receiver, &mut Refuses, &counters, None);
+        run(&receiver, &mut Refuses, &counters, None, &|| u64::MAX);
         let stats = counters.stats();
         assert_eq!(
             (stats.written, stats.written_bytes, stats.failed),
@@ -568,7 +607,47 @@ mod tests {
         assert_eq!(stats.waiting(), 0);
     }
 
-    /// Lines handed over and not yet written, failed or dropped are waiting.
+    /// The log ends with a notice once its size limit is reached, however many lines still come;
+    /// those are counted, and a flush is still answered.
+    #[test]
+    fn the_log_ends_at_its_size_limit() {
+        const LINES: u64 = 40_000;
+        const LIMIT: u64 = 300_000;
+        let line = [b'x'; 99];
+        let counters = Counters::new();
+        let (queue, receiver) = mpsc::sync_channel(64);
+        let mut out: Vec<u8> = Vec::new();
+        let flushed = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                for _ in 0..LINES {
+                    counters.logged.fetch_add(1, Ordering::Relaxed);
+                    let line = [&line[..], b"\n"].concat();
+                    queue.send(Message::Line(line)).unwrap();
+                }
+                let (ack, done) = mpsc::sync_channel(1);
+                queue.send(Message::Flush(ack)).unwrap();
+                drop(queue);
+                done.recv_timeout(Duration::from_secs(20)).is_ok()
+            });
+            run(&receiver, &mut out, &counters, None, &|| LIMIT);
+            sender.join().unwrap()
+        });
+        assert!(flushed, "a flush after the end is answered");
+        // One batch and the notice past the limit at most, of four megabytes logged.
+        assert!(
+            (out.len() as u64) < LIMIT + 2 * BATCH_BYTES as u64,
+            "{} bytes",
+            out.len()
+        );
+        assert!(out.ends_with(b"\nmc-rs: the log has reached its size limit and ends here\n"));
+        let stats = counters.stats();
+        assert_eq!(stats.written_bytes, out.len() as u64);
+        assert!(stats.written > 0 && stats.over_limit > 0, "{stats:?}");
+        assert_eq!(stats.written + stats.over_limit, LINES);
+        assert_eq!(stats.waiting(), 0);
+    }
+
+    /// Lines handed over and not yet written, failed, dropped or left out are waiting.
     #[test]
     fn lines_not_accounted_for_are_waiting() {
         let stats = Stats {
@@ -576,9 +655,10 @@ mod tests {
             written: 4,
             failed: 1,
             dropped: 2,
+            over_limit: 1,
             ..Stats::default()
         };
-        assert_eq!(stats.waiting(), 3);
+        assert_eq!(stats.waiting(), 2);
         assert_eq!(Stats::default().waiting(), 0);
     }
 
@@ -681,7 +761,9 @@ mod tests {
             .unwrap();
         drop(queue);
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &Counters::new(), Some(&home));
+        run(&receiver, &mut out, &Counters::new(), Some(&home), &|| {
+            u64::MAX
+        });
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "saved %USERPROFILE%\\a.png\nnext %USERPROFILE%/b\n"
@@ -710,7 +792,9 @@ mod tests {
             .unwrap();
         drop(queue);
         let mut out: Vec<u8> = Vec::new();
-        run(&receiver, &mut out, &Counters::new(), Some(&home));
+        run(&receiver, &mut out, &Counters::new(), Some(&home), &|| {
+            u64::MAX
+        });
         let out = String::from_utf8(out).unwrap();
         assert!(!out.contains(token), "{out}");
         assert_eq!(

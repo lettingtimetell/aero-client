@@ -24,6 +24,8 @@
 //! is why a nested translation never double-counts its own text, and it is reproduced here.
 
 use std::fmt;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use mc_assets::Language;
 use serde_json::{Map, Value};
@@ -86,15 +88,41 @@ const MAX_JSON_CONTAINERS: usize = 96;
 /// format, which is a few hundred bytes for the longest 1.8.9 string.
 pub const MAX_FLATTEN_WORK: usize = 1 << 22;
 
-/// Charge one span of `len` bytes to the flatten budget; `false` (and the budget spent) if it
-/// no longer covers it.
-fn charge_span(work: &mut usize, len: usize) -> bool {
-    let cost = len.saturating_add(1);
-    if cost > *work {
-        *work = 0;
-        false
-    } else {
-        *work -= cost;
+/// The most text [`ChatComponent::spans`] makes out of one component, in bytes, each span
+/// counting [`SPAN_COST`] more. Chat, signs, books and kick screens split, measure and draw all of
+/// it, which costs far more than walking the tree does.
+///
+/// What people and servers write is far below it.
+const MAX_FLATTEN_TEXT: usize = 1 << 18;
+
+/// What a span costs besides its text.
+const SPAN_COST: usize = 16;
+
+/// What is left of a component's two budgets.
+struct FlattenBudget {
+    /// Of [`MAX_FLATTEN_WORK`]. The walk ends when it is spent.
+    work: usize,
+    /// Of [`MAX_FLATTEN_TEXT`].
+    text: usize,
+}
+
+impl FlattenBudget {
+    fn new() -> Self {
+        Self {
+            work: MAX_FLATTEN_WORK,
+            text: MAX_FLATTEN_TEXT,
+        }
+    }
+
+    /// Charge one span of `len` bytes; `false`, and nothing left at all, if it does not fit.
+    fn charge_span(&mut self, len: usize) -> bool {
+        let (work, text) = (len.saturating_add(1), len.saturating_add(SPAN_COST));
+        if work > self.work || text > self.text {
+            self.work = 0;
+            return false;
+        }
+        self.work -= work;
+        self.text -= text;
         true
     }
 }
@@ -251,12 +279,13 @@ pub struct ChatStyle {
     pub strikethrough: Option<bool>,
     /// `§k`
     pub obfuscated: Option<bool>,
-    /// Runs when the text is clicked.
-    pub click_event: Option<ClickEvent>,
+    /// Runs when the text is clicked. Shared, as are the next two: every text that inherits an
+    /// event has the same one, whatever its size.
+    pub click_event: Option<Arc<ClickEvent>>,
     /// Shown when the text is hovered.
-    pub hover_event: Option<HoverEvent>,
+    pub hover_event: Option<Arc<HoverEvent>>,
     /// Inserted into the chat box when the text is shift-clicked.
-    pub insertion: Option<String>,
+    pub insertion: Option<Arc<str>>,
 }
 
 impl ChatStyle {
@@ -316,11 +345,11 @@ pub struct ResolvedStyle {
     /// `§k`
     pub obfuscated: bool,
     /// Runs when the text is clicked.
-    pub click_event: Option<ClickEvent>,
+    pub click_event: Option<Arc<ClickEvent>>,
     /// Shown when the text is hovered.
-    pub hover_event: Option<HoverEvent>,
+    pub hover_event: Option<Arc<HoverEvent>>,
     /// Inserted into chat on shift-click.
-    pub insertion: Option<String>,
+    pub insertion: Option<Arc<str>>,
 }
 
 impl ResolvedStyle {
@@ -405,6 +434,42 @@ pub struct Span {
     pub text: String,
     /// The style in force for it.
     pub style: ResolvedStyle,
+}
+
+/// Spans on their way into lines (`GuiUtilRenderComponents.splitText`'s work list), taken from the
+/// front one line break at a time.
+pub(crate) struct PendingSpans(Vec<(Rc<str>, usize, ResolvedStyle)>);
+
+impl PendingSpans {
+    pub(crate) fn new(spans: Vec<Span>) -> Self {
+        let next_last = spans.into_iter().rev();
+        Self(
+            next_last
+                .map(|span| (span.text.into(), 0, span.style))
+                .collect(),
+        )
+    }
+
+    /// The next span up to and including its first line break, and whether it has one. What
+    /// follows the break, even nothing, is the next span then.
+    pub(crate) fn next_part(&mut self) -> Option<(Span, bool)> {
+        let (text, start, style) = self.0.pop()?;
+        let rest = &text[start..];
+        let end = rest.find('\n').map(|newline| newline + 1);
+        let span = Span {
+            text: rest[..end.unwrap_or(rest.len())].to_owned(),
+            style: style.clone(),
+        };
+        if let Some(end) = end {
+            self.0.push((text, start + end, style));
+        }
+        Some((span, end.is_some()))
+    }
+
+    /// Puts `text` in front of the others.
+    pub(crate) fn put_back(&mut self, text: &str, style: ResolvedStyle) {
+        self.0.push((text.into(), 0, style));
+    }
 }
 
 impl PartialEq for HoverEvent {
@@ -518,6 +583,22 @@ impl ChatComponent {
         self
     }
 
+    /// How many components this one is made of, itself and those of its hover texts included.
+    #[must_use]
+    pub fn part_count(&self) -> usize {
+        let mut count = 0;
+        let mut open = vec![self];
+        while let Some(part) = open.pop() {
+            count += 1;
+            if let ComponentKind::Translate { with, .. } = &part.kind {
+                open.extend(with);
+            }
+            open.extend(&part.extra);
+            open.extend(part.style.hover_event.as_ref().map(|hover| &*hover.value));
+        }
+        count
+    }
+
     /// Flatten to text runs with resolved styles, in render order.
     ///
     /// `lang` supplies translations; a missing key renders as the key itself, which is what
@@ -525,8 +606,8 @@ impl ChatComponent {
     #[must_use]
     pub fn spans(&self, lang: &Language) -> Vec<Span> {
         let mut out = Vec::new();
-        let mut work = MAX_FLATTEN_WORK;
-        self.visit(&ResolvedStyle::default(), lang, 0, &mut out, &mut work);
+        let mut budget = FlattenBudget::new();
+        self.visit(&ResolvedStyle::default(), lang, 0, &mut out, &mut budget);
         out
     }
 
@@ -536,17 +617,17 @@ impl ChatComponent {
         lang: &Language,
         depth: usize,
         out: &mut Vec<Span>,
-        work: &mut usize,
+        budget: &mut FlattenBudget,
     ) {
         // Every node visited costs one unit; see MAX_FLATTEN_WORK.
-        if depth > MAX_DEPTH || *work == 0 {
+        if depth > MAX_DEPTH || budget.work == 0 {
             return;
         }
-        *work -= 1;
+        budget.work -= 1;
         let resolved = self.style.inherit(parent);
         match &self.kind {
             ComponentKind::Text(t) => {
-                if charge_span(work, t.len()) {
+                if budget.charge_span(t.len()) {
                     out.push(Span {
                         text: t.clone(),
                         style: resolved.clone(),
@@ -554,7 +635,7 @@ impl ChatComponent {
                 }
             }
             ComponentKind::Selector(s) => {
-                if charge_span(work, s.len()) {
+                if budget.charge_span(s.len()) {
                     out.push(Span {
                         text: s.clone(),
                         style: resolved.clone(),
@@ -562,7 +643,7 @@ impl ChatComponent {
                 }
             }
             ComponentKind::Score { value, .. } => {
-                if charge_span(work, value.as_deref().map_or(0, str::len)) {
+                if budget.charge_span(value.as_deref().map_or(0, str::len)) {
                     out.push(Span {
                         text: value.clone().unwrap_or_default(),
                         style: resolved.clone(),
@@ -573,20 +654,20 @@ impl ChatComponent {
                 let (selected, fallback) = (lang.tr(key), lang.tr_fallback(key));
                 // Expanding reads both formats in full, so they are charged before it runs.
                 let reading = selected.len() + fallback.len();
-                if reading >= *work {
-                    *work = 0;
+                if reading >= budget.work {
+                    budget.work = 0;
                     return;
                 }
-                *work -= reading;
+                budget.work -= reading;
                 // Vanilla yields the *expanded* children instead of the translation node
                 // itself, so the node contributes no span of its own.
                 for piece in expand_translation_with_fallback(selected, fallback, with) {
-                    if *work == 0 {
+                    if budget.work == 0 {
                         return;
                     }
                     match piece {
                         Piece::Literal(t) => {
-                            if charge_span(work, t.len()) {
+                            if budget.charge_span(t.len()) {
                                 out.push(Span {
                                     text: t,
                                     style: resolved.clone(),
@@ -595,7 +676,7 @@ impl ChatComponent {
                         }
                         Piece::Arg(i) => {
                             if let Some(arg) = with.get(i) {
-                                arg.visit(&resolved, lang, depth + 1, out, work);
+                                arg.visit(&resolved, lang, depth + 1, out, budget);
                             }
                         }
                     }
@@ -603,10 +684,10 @@ impl ChatComponent {
             }
         }
         for sibling in &self.extra {
-            if *work == 0 {
+            if budget.work == 0 {
                 return;
             }
-            sibling.visit(&resolved, lang, depth + 1, out, work);
+            sibling.visit(&resolved, lang, depth + 1, out, budget);
         }
     }
 
@@ -1020,7 +1101,8 @@ fn style_from_object(obj: &Map<String, Value>, depth: usize) -> Result<ChatStyle
         insertion: obj
             .get("insertion")
             .map(|value| gson_primitive_string(value, "insertion"))
-            .transpose()?,
+            .transpose()?
+            .map(Arc::from),
         ..ChatStyle::default()
     };
 
@@ -1039,7 +1121,7 @@ fn style_from_object(obj: &Map<String, Value>, depth: usize) -> Result<ChatStyle
             // Vanilla drops disallowed actions silently rather than erroring, which is the
             // safe thing to do with a hostile server: `open_file` never survives the wire.
             if action.allowed_in_chat() {
-                style.click_event = Some(ClickEvent { action, value });
+                style.click_event = Some(Arc::new(ClickEvent { action, value }));
             }
         }
     }
@@ -1061,10 +1143,10 @@ fn style_from_object(obj: &Map<String, Value>, depth: usize) -> Result<ChatStyle
         };
         if let (Some(action), Some(value)) = (action, parsed_value) {
             if action.allowed_in_chat() {
-                style.hover_event = Some(HoverEvent {
+                style.hover_event = Some(Arc::new(HoverEvent {
                     action,
                     value: Box::new(value),
-                });
+                }));
             }
         }
     }
@@ -1682,7 +1764,7 @@ fn style_into_object(style: &ChatStyle, obj: &mut Map<String, Value>) {
         obj.insert("color".into(), Value::String(c.friendly_name().to_owned()));
     }
     if let Some(i) = &style.insertion {
-        obj.insert("insertion".into(), Value::String(i.clone()));
+        obj.insert("insertion".into(), Value::String(i.to_string()));
     }
     if let Some(c) = &style.click_event {
         let mut m = Map::new();
@@ -3035,13 +3117,65 @@ mod tests {
             started.elapsed()
         );
         assert!(!spans.is_empty() && spans.len() <= MAX_FLATTEN_WORK);
+        assert!(text.len() <= 1 << 18, "{} bytes of text", text.len());
         assert!(text.len() <= MAX_FLATTEN_WORK && text.bytes().all(|b| b == b'a'));
+
+        // What comes out is bounded, not only the work.
+        let json = format!(
+            r#"{{"translate":"{}","with":["{}"]}}"#,
+            "%1$s".repeat(3_000),
+            "a".repeat(15_000)
+        );
+        let text = ChatComponent::from_json(&json)
+            .expect("valid JSON")
+            .unformatted_text(&lang);
+        assert!(text.len() <= 1 << 18, "{} bytes of text", text.len());
 
         // A tower that emits nothing at all must stop too: every visit is charged.
         let silent = ChatComponent::from_json(&reused_argument_tower(40, 2, false)).unwrap();
         let started = std::time::Instant::now();
         assert!(silent.spans(&lang).is_empty());
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// java: a component's `ChatStyle` points at its parent's, so text inherits a hover event
+    /// without copying it. Here too all texts under one event share it.
+    #[test]
+    fn texts_share_the_events_they_inherit() {
+        let tip = "t".repeat(8_000);
+        for style in [
+            format!(r#""hoverEvent":{{"action":"show_text","value":"{tip}"}}"#),
+            format!(r#""clickEvent":{{"action":"run_command","value":"{tip}"}}"#),
+            format!(r#""color":"red","insertion":"{tip}""#),
+        ] {
+            // The event on the text itself, and on the message around it.
+            for (inner, outer) in [
+                (format!(",{style}"), String::new()),
+                (String::new(), format!(",{style}")),
+            ] {
+                let json = format!(
+                    r#"{{"translate":"{}","with":[{{"text":"a"{inner}}}]{outer}}}"#,
+                    "%1$s".repeat(2_000)
+                );
+                let spans = ChatComponent::from_json(&json)
+                    .expect("valid JSON")
+                    .spans(&Language::new("en_US"));
+                assert_eq!(spans.len(), 2_000);
+                let mut copies = std::collections::BTreeSet::new();
+                for span in &spans {
+                    if let Some(click) = &span.style.click_event {
+                        copies.insert(click.value.as_ptr() as usize);
+                    }
+                    if let Some(hover) = &span.style.hover_event {
+                        copies.insert(std::ptr::from_ref(&*hover.value) as usize);
+                    }
+                    if let Some(insertion) = &span.style.insertion {
+                        copies.insert(insertion.as_ptr() as usize);
+                    }
+                }
+                assert_eq!(copies.len(), 1, "copies of an 8 KB event in one message");
+            }
+        }
     }
 
     /// Gson skips its "fully consumed" check when the component is
@@ -3114,10 +3248,13 @@ mod tests {
         );
 
         let nested = ChatComponent::text("x").with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/msg <b> &y".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/msg <b> &y".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         assert_eq!(

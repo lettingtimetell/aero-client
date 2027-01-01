@@ -37,7 +37,8 @@
 
 use glam::Vec3;
 
-use super::{JarTextures, Scene, SceneFrame, SceneInit, SCENE_FORMAT};
+use super::build::Card;
+use super::{JarTextures, Scene, SceneFrame, SceneInit, NOT_STOPPED, SCENE_FORMAT};
 use crate::Gpu;
 
 const SHADER: &str = include_str!("shore.wgsl");
@@ -646,14 +647,14 @@ fn internal_size(width: u32, height: u32) -> (u32, u32) {
 }
 
 fn texture_2d(
-    gpu: &Gpu,
+    device: &wgpu::Device,
     label: &str,
     size: (u32, u32),
     format: wgpu::TextureFormat,
     (mips, layers): (u32, u32),
     usage: wgpu::TextureUsages,
 ) -> wgpu::Texture {
-    gpu.device.create_texture(&wgpu::TextureDescriptor {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width: size.0.max(1),
@@ -671,14 +672,14 @@ fn texture_2d(
 
 /// Upload one mip of one layer (`bpp` bytes per texel).
 fn upload(
-    gpu: &Gpu,
+    card: &Card,
     texture: &wgpu::Texture,
     (mip, layer): (u32, u32),
     size: (u32, u32),
     bpp: u32,
     data: &[u8],
 ) {
-    gpu.queue.write_texture(
+    card.queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: mip,
@@ -735,7 +736,7 @@ fn fullscreen(
 
 #[allow(clippy::too_many_arguments)]
 fn pipeline(
-    gpu: &Gpu,
+    device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     label: &str,
@@ -744,35 +745,34 @@ fn pipeline(
     samples: u32,
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
-    gpu.device
-        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_fullscreen"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                ..wgpu::MultisampleState::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some(fs),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            ..wgpu::MultisampleState::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 impl ShoreScene {
@@ -788,14 +788,19 @@ impl ShoreScene {
 
     /// The scene from textures already read; `seed` varies the waves from run to run (the first
     /// colour push still comes [`FIRST_REST_S`] in).
-    #[allow(clippy::too_many_lines)] // One constructor: textures, layouts, pipelines.
     #[must_use]
     pub fn with_textures(gpu: &Gpu, textures: &ShoreTextures, seed: u32) -> ShoreScene {
-        let device = &gpu.device;
+        ShoreScene::build(&Card::of(gpu), textures, seed).expect(NOT_STOPPED)
+    }
+
+    /// The scene, unless `card` is told to stop.
+    #[allow(clippy::too_many_lines)] // One constructor: textures, layouts, pipelines.
+    pub(super) fn build(card: &Card, textures: &ShoreTextures, seed: u32) -> Option<ShoreScene> {
+        let device = &card.device;
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
 
         let blocks = texture_2d(
-            gpu,
+            device,
             "shore blocks",
             (16, 16),
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -808,11 +813,11 @@ impl ShoreScene {
                 .enumerate()
             {
                 let s = (16_u32 >> mip).max(1);
-                upload(gpu, &blocks, (mip as u32, layer as u32), (s, s), 4, data);
+                upload(card, &blocks, (mip as u32, layer as u32), (s, s), 4, data);
             }
         }
         let heights = texture_2d(
-            gpu,
+            device,
             "shore height map",
             (HMAP_W, HMAP_H),
             wgpu::TextureFormat::Rg8Uint,
@@ -820,10 +825,10 @@ impl ShoreScene {
             sampled,
         );
         let (height_texels, x_land) = height_map();
-        upload(gpu, &heights, (0, 0), (HMAP_W, HMAP_H), 2, &height_texels);
+        upload(card, &heights, (0, 0), (HMAP_W, HMAP_H), 2, &height_texels);
         let noise_mips = NOISE.ilog2() + 1;
         let noise = texture_2d(
-            gpu,
+            device,
             "shore noise",
             (NOISE, NOISE),
             wgpu::TextureFormat::Rgba8Unorm,
@@ -835,10 +840,10 @@ impl ShoreScene {
             .enumerate()
         {
             let s = (NOISE >> mip).max(1);
-            upload(gpu, &noise, (mip as u32, 0), (s, s), 4, data);
+            upload(card, &noise, (mip as u32, 0), (s, s), 4, data);
         }
         let dummy_tex = texture_2d(
-            gpu,
+            device,
             "shore dummy",
             (1, 1),
             HDR,
@@ -980,14 +985,16 @@ impl ShoreScene {
             },
         };
         let build = |label: &str, fs: &str, blend| {
-            pipeline(gpu, &module, &layout, label, fs, HDR, 1, blend)
+            pipeline(device, &module, &layout, label, fs, HDR, 1, blend)
         };
+        card.go_on()?;
         let scene_pipe = build("shore scene", "fs_scene", None);
+        card.go_on()?;
         let bloom_first = build("shore bloom first", "fs_bloom_first", None);
         let bloom_down = build("shore bloom down", "fs_bloom_down", None);
         let bloom_up = build("shore bloom up", "fs_bloom_up", Some(additive));
         let focus_wave = 5 + (seed % 128) as i32 * 3;
-        ShoreScene {
+        let mut scene = ShoreScene {
             module,
             layout,
             input_layout,
@@ -1009,7 +1016,9 @@ impl ShoreScene {
             logo: [0.0; 4],
             x_land,
             table: ([[0.0; 4]; WAVE_SLOTS * 4], i32::MIN),
-        }
+        };
+        scene.ensure_output(device, (SCENE_FORMAT, 1));
+        Some(scene)
     }
 
     /// Advance to `time_s` seconds since the first frame.
@@ -1053,12 +1062,26 @@ impl ShoreScene {
         self.targets = None;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let view = |t: wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let scene = view(texture_2d(gpu, "shore hdr", size, HDR, (1, 1), usage));
+        let scene = view(texture_2d(
+            &gpu.device,
+            "shore hdr",
+            size,
+            HDR,
+            (1, 1),
+            usage,
+        ));
         let mut bloom = Vec::with_capacity(BLOOM_LEVELS);
         let mut s = size;
         for _ in 0..BLOOM_LEVELS {
             s = ((s.0 / 2).max(1), (s.1 / 2).max(1));
-            bloom.push(view(texture_2d(gpu, "shore bloom", s, HDR, (1, 1), usage)));
+            bloom.push(view(texture_2d(
+                &gpu.device,
+                "shore bloom",
+                s,
+                HDR,
+                (1, 1),
+                usage,
+            )));
         }
         let group = |a: &wgpu::TextureView, b: &wgpu::TextureView| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1097,12 +1120,12 @@ impl ShoreScene {
         });
     }
 
-    fn ensure_output(&mut self, gpu: &Gpu, key: (wgpu::TextureFormat, u32)) {
+    fn ensure_output(&mut self, device: &wgpu::Device, key: (wgpu::TextureFormat, u32)) {
         if self.output.as_ref().is_some_and(|o| o.key == key) {
             return;
         }
         let composite = pipeline(
-            gpu,
+            device,
             &self.module,
             &self.layout,
             "shore composite",
@@ -1197,7 +1220,7 @@ impl ShoreScene {
             internal_size(out.0, out.1)
         };
         self.ensure_targets(gpu, size);
-        self.ensure_output(gpu, (format, samples));
+        self.ensure_output(&gpu.device, (format, samples));
         self.write_uniform(gpu, size, out, format);
         let (Some(t), Some(output)) = (self.targets.as_ref(), self.output.as_ref()) else {
             return;

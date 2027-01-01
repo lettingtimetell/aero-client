@@ -177,6 +177,7 @@ pub fn measure_ascii_ink(rgba: &[u8], width: u32, height: u32) -> [bool; 256] {
 ///
 /// Construct with [`FontData::load`] (from a [`ResourceManager`]) or [`FontData::from_parts`]
 /// (from raw bytes, for tests).
+#[derive(Clone)]
 pub struct FontData {
     char_widths: [i32; 256],
     glyph_widths: Box<[u8; 0x1_0000]>,

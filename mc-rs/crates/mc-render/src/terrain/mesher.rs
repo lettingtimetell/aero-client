@@ -321,6 +321,11 @@ fn mesh_walk(world: &World, pos: ChunkSectionPos, settings: MeshSettings) -> Chu
     mesh_walk_with_alternatives(world, pos, settings, true)
 }
 
+/// A section stops adding block models to a layer that has this many vertices: a million quads, 112
+/// MiB. A section full of leaves has 98,304 vertices, and one with a 200-quad model of a 3D
+/// resource pack at all of its 4096 positions 3.3 million.
+const MAX_LAYER_VERTICES: usize = 4 << 20;
+
 fn mesh_walk_with_alternatives(
     world: &World,
     pos: ChunkSectionPos,
@@ -370,6 +375,14 @@ fn mesh_walk_impl<const FAST: bool>(
     // Connected textures: `None` (the vanilla path) unless the mod is on and
     // the installed bake carries a CTM table. Read once per section.
     let ctm = super::ctm::CtmSection::new(settings.connected_textures);
+    // What `super::cover` asks: whether each opaque cell is drawn as a whole cube. A shader pack
+    // may draw or move the terrain in its own way, so nothing counts as one while it runs.
+    let whole_cubes = settings
+        .pack
+        .is_vanilla()
+        .then(mc_assets::model::whole_cubes)
+        .flatten();
+    let mut gaps = false;
 
     for y in 0..16i32 {
         // The Build Height mod's darkened layer: one compare per row, `false` unless the mod
@@ -391,6 +404,9 @@ fn mesh_walk_impl<const FAST: bool>(
                 // which for leaves depends on the graphics setting (see `is_opaque_cube`).
                 if super::cull_face::is_opaque_cube(state, settings) {
                     vis.set_opaque(x, y, z);
+                    gaps |= !whole_cubes.is_some_and(|whole| whole.contains(state))
+                        // Another tile than the block's own may have holes where they show.
+                        || (ctm.is_some() && props.render_layer != RenderLayer::Solid);
                 }
 
                 // The Tall Grass mod turned off: grass and ferns get no geometry.
@@ -427,6 +443,10 @@ fn mesh_walk_impl<const FAST: bool>(
                         let local = [x as f32, y as f32, z as f32];
                         let buffer = mesh.buffer_mut(layer);
                         let first = buffer.vertices().len();
+                        if first >= MAX_LAYER_VERTICES {
+                            gaps = true;
+                            return;
+                        }
                         let darken_from = (shade_row
                             && super::layer_shade::is_darkened_block(state))
                         .then(|| buffer.vertices().len());
@@ -457,7 +477,7 @@ fn mesh_walk_impl<const FAST: bool>(
     }
 
     mesh.visibility = vis.compute_visibility();
-    mesh.occlusion = vis.occlusion();
+    mesh.occlusion = vis.occlusion().with_gaps(gaps);
     mesh
 }
 

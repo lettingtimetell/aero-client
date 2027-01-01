@@ -65,7 +65,7 @@ fn a_file_from_the_earlier_mod_keeps_its_choices() {
     let text = format!(
         r#"{{
             "format": 1,
-            "pinned": ["zoom", "build_height"],
+            "pinned": ["zoom"],
             "mods": {{
                 "fps": {{ "enabled": true }},
                 "zoom": {{ "enabled": true, "options": {{ "key": 47 }} }},
@@ -88,15 +88,17 @@ fn a_file_from_the_earlier_mod_keeps_its_choices() {
         assert!(settings.enabled(id), "{id} still on");
     }
     assert_eq!(settings.key("zoom", "key"), 47);
-    // The pin names a mod again.
-    let pinned: Vec<_> = (0..settings.catalog().len())
-        .filter(|&index| settings.pinned_at(index))
-        .map(|index| settings.catalog()[index].id)
-        .collect();
-    assert!(
-        pinned.contains(&ID) && pinned.contains(&"zoom"),
-        "{pinned:?}"
-    );
+    // It is on, so the mod it is a part of is.
+    assert!(settings.enabled("bed_wars"));
+}
+
+/// A pin on it pins the mod it is a part of now.
+#[test]
+fn a_pin_on_the_earlier_mod_pins_bed_wars() {
+    let text = r#"{"format": 1, "pinned": ["zoom", "build_height"], "mods": {}}"#;
+    let (settings, report) = ModSettings::from_json_str(text);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert_eq!(settings.pinned_ids(), ["zoom", "bed_wars"]);
 }
 
 /// The shape of a typical saved entry: on, Darkness 50, Highest block Y 95, Custom height off.
@@ -128,29 +130,21 @@ fn a_profile_with_the_earlier_mod_applies() {
     assert!(store.setup_eq(&setup), "applied in full");
 }
 
-/// The menu lists both Bed Wars mods under HUD › Bed Wars, Build Height also under World, and
-/// search finds them by the words people use.
+/// The menu lists Bed Wars under HUD, with both readouts in it, and search finds it by the words
+/// people use for either.
 #[test]
-fn the_menu_lists_and_finds_both_bed_wars_mods() {
-    for id in [ID, "bedwars_resources"] {
+fn the_menu_lists_and_finds_bed_wars() {
+    let group = mc_mods::groups::group("bed_wars").expect("the mod");
+    let parts: Vec<_> = group.parts.iter().map(|part| part.id).collect();
+    assert_eq!(parts, ["bedwars_resources", ID]);
+    let home = menu_layout::home_category("bed_wars").expect("placed");
+    assert_eq!(home.id, "hud");
+    for id in parts {
         assert!(catalog::find(id).is_some(), "{id}");
-        assert_eq!(
-            menu_layout::home_category(id).map(|c| c.id),
-            Some("hud"),
-            "{id}"
-        );
+        assert!(menu_layout::home_category(id).is_none(), "{id}: a part");
         let meta = menu_layout::meta(id).expect("a summary");
         assert!(meta.keywords.contains(&"bedwars"), "{id}");
     }
-    let hud = menu_layout::category("hud").expect("HUD");
-    let section = hud
-        .sections
-        .iter()
-        .find(|s| s.title == "Bed Wars")
-        .expect("a Bed Wars section");
-    assert_eq!(section.mods, ["bedwars_resources", "build_height"]);
-    let world = menu_layout::category("world").expect("World");
-    assert!(world.lists_as_also_here(ID));
     let words = menu_layout::meta(ID).expect("a summary").keywords;
     for word in ["height limit", "build height", "pillar"] {
         assert!(words.contains(&word), "{word}");

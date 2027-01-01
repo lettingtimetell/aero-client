@@ -1741,3 +1741,105 @@ fn the_fallback_takes_only_cells_the_pack_leaves_blank_and_the_default_draws() {
     fallback.set_default_widths(&vec![0x16; 0x1_0000]);
     assert_eq!(fallback.default_width_byte(0x25B2, 0x0F), 0x16);
 }
+
+/// java: `wrapFormattedStringToWidth`'s recursion, one line at a time: the codes of the line in
+/// front of what is left. Codes past the longest useful run are the ones with an effect.
+fn wrapped_by_recursion(f: &FontRenderer, text: &str, width: i32) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let cut = f.size_string_to_width(text, width);
+    if units.len() <= cut {
+        return text.to_owned();
+    }
+    let head = String::from_utf16_lossy(&units[..cut]);
+    let skip = usize::from(units[cut] == 32 || units[cut] == 10);
+    let rest = String::from_utf16_lossy(&units[cut + skip..]);
+    let mut codes = format_from_string(&head);
+    if codes.encode_utf16().count() > 16 {
+        let units: Vec<u16> = codes.encode_utf16().collect();
+        codes = String::from_utf16_lossy(&super::format::effective_codes(&units));
+    }
+    format!(
+        "{head}\n{}",
+        wrapped_by_recursion(f, &format!("{codes}{rest}"), width)
+    )
+}
+
+/// Text as servers write it wraps as Java's recursion does.
+#[test]
+fn wrapping_matches_the_recursion_it_replaces() {
+    let f = font(false);
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = |n: usize| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+    };
+    let pieces = [
+        "a",
+        "word",
+        " ",
+        "  ",
+        "\n",
+        "\n\n",
+        "§c",
+        "§l",
+        "§r",
+        "§o§n",
+        "§",
+        "\u{4e00}",
+        "é",
+        "x y",
+        "§z",
+        "\u{1f600}",
+    ];
+    for _ in 0..4_000 {
+        let text: String = (0..next(24)).map(|_| pieces[next(pieces.len())]).collect();
+        let width = 12 + next(90) as i32;
+        assert_eq!(
+            f.wrap_to_width(&text, width),
+            wrapped_by_recursion(&f, &text, width),
+            "{text:?} at {width}"
+        );
+    }
+}
+
+/// Each line repeats what is in force, not every code there was.
+#[test]
+fn wrapped_text_grows_with_its_length_and_lines_only() {
+    let f = font(false);
+    let text = format!("{}{}", "§l".repeat(3_000), "a\n".repeat(3_000));
+    let wrapped = f.wrap_to_width(&text, 200);
+    println!("{} bytes from {}", wrapped.len(), text.len());
+    assert_eq!(wrapped.matches('a').count(), 3_000);
+    assert!(
+        wrapped.len() < 12 * text.len(),
+        "{} bytes from {}",
+        wrapped.len(),
+        text.len()
+    );
+}
+
+/// A width no glyph fits in ends too. On a thread, so that a wrap that never ends fails here
+/// instead of hanging the suite.
+#[test]
+fn wrapping_ends_when_not_one_glyph_fits_behind_its_codes() {
+    let (done, results) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let f = font(false);
+        for width in [0, 1, 4, -50] {
+            let lines = f.wrap_to_lines("§laa §cb§r§ob", width);
+            let shown: String = lines.iter().map(|line| strip_formatting(line)).collect();
+            let _ = done.send((width, shown));
+        }
+    });
+    for _ in 0..4 {
+        let (width, shown) = results
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("wrapping must end for every width");
+        // A negative width cuts between a code's two characters, as vanilla does.
+        if width >= 0 {
+            assert_eq!(shown.replace(' ', ""), "aabb", "width {width}");
+        }
+    }
+}

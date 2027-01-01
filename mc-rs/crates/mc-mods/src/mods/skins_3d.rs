@@ -65,7 +65,7 @@ static OPTIONS: [OptionDescriptor; 6] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "skins_3d",
     name: "3D Skins",
-    category: Category::Players,
+    category: Category::Visuals,
     description: "Draws the outer skin layer (hat, jacket, sleeves, pants) as 3D pixels. Armor \
                   still draws over it.",
     default_enabled: false,

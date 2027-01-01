@@ -17,7 +17,7 @@ use crate::descriptor::ModDescriptor;
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "vignette",
     name: "Vignette",
-    category: Category::Graphics,
+    category: Category::Visuals,
     description: "The dark shading around the screen edges, strongest in dark places. Turn it \
                   off for a flat view; the red world-border warning still shows.",
     default_enabled: true,

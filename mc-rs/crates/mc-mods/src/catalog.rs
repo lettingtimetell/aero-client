@@ -6,10 +6,11 @@
 
 use crate::category::Category;
 use crate::descriptor::ModDescriptor;
+use crate::groups;
 use crate::mods;
 
 /// The catalog. Within a window the menu lists mods in this order.
-pub static ALL: [&ModDescriptor; 82] = [
+pub static ALL: [&ModDescriptor; 89] = [
     &mods::fps::DESCRIPTOR,
     &mods::cps::DESCRIPTOR,
     &mods::ping::DESCRIPTOR,
@@ -23,6 +24,7 @@ pub static ALL: [&ModDescriptor; 82] = [
     &mods::keystrokes::DESCRIPTOR,
     &mods::spotify::DESCRIPTOR,
     // Bed Wars: the resources you carry, and the build limit.
+    &groups::BED_WARS,
     &mods::bedwars_resources::DESCRIPTOR,
     &mods::build_height::DESCRIPTOR,
     &mods::old_animations::DESCRIPTOR,
@@ -40,6 +42,8 @@ pub static ALL: [&ModDescriptor; 82] = [
     &mods::connected_textures::DESCRIPTOR,
     &mods::time_changer::DESCRIPTOR,
     &mods::weather_changer::DESCRIPTOR,
+    // The resource pack's sky and the vanilla one.
+    &groups::SKIES,
     &mods::sky::DESCRIPTOR,
     &mods::custom_sky::DESCRIPTOR,
     &mods::fog::DESCRIPTOR,
@@ -50,11 +54,16 @@ pub static ALL: [&ModDescriptor; 82] = [
     &mods::crosshair::DESCRIPTOR,
     &mods::motion_blur::DESCRIPTOR,
     &mods::color_grading::DESCRIPTOR,
+    // Three ways to a cleaner picture, and two to a faster one.
+    &groups::IMAGE_QUALITY,
     &mods::ambient_occlusion::DESCRIPTOR,
     &mods::anti_aliasing::DESCRIPTOR,
     &mods::anisotropic_filtering::DESCRIPTOR,
+    &mods::render_scale::DESCRIPTOR,
+    &mods::entity_distance::DESCRIPTOR,
     &mods::volumetric_clouds::DESCRIPTOR,
-    // The three shader packs.
+    // The shader packs, one at a time.
+    &groups::SHADERS,
     &mods::shaders_classic::DESCRIPTOR,
     &mods::shaders_dreamy::DESCRIPTOR,
     &mods::shaders_underwater::DESCRIPTOR,
@@ -67,6 +76,8 @@ pub static ALL: [&ModDescriptor; 82] = [
     // 2026-11-28.
     &mods::view_bobbing::DESCRIPTOR,
     &mods::modern_keybinds::DESCRIPTOR,
+    // Messages sent with a key, or when a match ends.
+    &groups::CHAT_MESSAGES,
     &mods::chat_macros::DESCRIPTOR,
     &mods::raw_input::DESCRIPTOR,
     // Next to Raw Mouse Input.
@@ -74,13 +85,13 @@ pub static ALL: [&ModDescriptor; 82] = [
     &mods::borderless_fullscreen::DESCRIPTOR,
     // Replay.
     &mods::replay::DESCRIPTOR,
+    // The game's own boss bar, titles, action bar, item name and hunger bar.
+    &groups::VANILLA_HUD,
     &mods::boss_bar::DESCRIPTOR,
     &mods::scoreboard::DESCRIPTOR,
     &mods::chat::DESCRIPTOR,
     // What a chat link or command does, in its tooltip (new in 1.2.0).
     &mods::safe_chat_links::DESCRIPTOR,
-    // A key that hides or shows the chat.
-    &mods::toggle_chat::DESCRIPTOR,
     // Voice chat on servers that have it.
     &mods::aero_voice::DESCRIPTOR,
     &mods::auto_gg::DESCRIPTOR,
@@ -172,19 +183,20 @@ mod tests {
     ///
     /// `sky`, `stuck_arrows` and `modern_keybinds` joined the list later.
     /// 256-character chat remains on by default as an option inside Chat.
+    /// `discord_presence` is always on (`crate::groups::BUILT_IN`): Discord's own activity
+    /// settings decide who sees it.
     /// `background_fps` changes nothing while the game has the focus: it only lowers the frame
     /// rate while the window is in the background. `held_item_name` is vanilla's item name above
     /// the hotbar, named as a switch. `centered_inventory` keeps the inventory where it is
     /// without effects; on by default since 1.1.1. `old_animations` (1.7 Animations) is on out of
     /// the box at the request of the client's players; a saved settings file keeps its own switch.
-    /// `aim_delay_fix` (Aim Delay Fix) is on by default since 1.1.3: off is vanilla 1.8.9's aim,
-    /// which trails a fast turn by a tick; a saved off is kept. `tps60_pvp` (60 TPS PvP Mode)
-    /// changes nothing until a server offers the mode. `slim_arm_fix`, `quick_respawn`,
-    /// `xp_orb_fix` and `safe_chat_links` (new in 1.2.0) each fix one small vanilla annoyance:
-    /// off is vanilla 1.8.9, and a saved off is kept. `hitfix` (HitFix) gives 1.7.10 mode
+    /// `aim_delay_fix`, `slim_arm_fix`, `xp_orb_fix`, `safe_chat_links` and `modern_keybinds` are
+    /// always on (`crate::groups::BUILT_IN`). `tps60_pvp` (60 TPS PvP Mode) changes nothing until a
+    /// server offers the mode. `quick_respawn` (new in 1.2.0) fixes one small vanilla annoyance: off
+    /// is vanilla 1.8.9, and a saved off is kept. `hitfix` (HitFix) gives 1.7.10 mode
     /// 1.8.9's timing for the packets it receives; off is vanilla 1.7.10's, a saved off is kept,
     /// and a server can turn it off for its connection.
-    const DEFAULT_ON: [&str; 21] = [
+    const DEFAULT_ON: [&str; 22] = [
         "borderless_fullscreen",
         "fog",
         "vignette",
@@ -212,16 +224,17 @@ mod tests {
         "safe_chat_links",
         // 1.7.10 mode: packets applied every frame, as in 1.8.9.
         "hitfix",
+        "discord_presence",
     ];
 
-    /// Discord Rich Presence is a mod of the menu, a plain switch listed in Chat & Menus. It is
-    /// off until the player switches it on: on, it shares what the player does with Discord.
+    /// Discord Rich Presence is always on and not in the menu: who sees it is picked in Discord.
     #[test]
-    fn discord_rich_presence_is_in_the_catalog_and_off_by_default() {
+    fn discord_rich_presence_is_built_in() {
         let descriptor = find("discord_presence").expect("Discord Rich Presence is in the catalog");
         assert_eq!(descriptor.name, "Discord Rich Presence");
-        assert!(!descriptor.default_enabled, "it shares data: opt-in");
-        assert_eq!(descriptor.category, Category::Interface);
+        assert!(descriptor.default_enabled);
+        assert!(groups::is_built_in(descriptor.id));
+        assert_eq!(descriptor.category, Category::Chat);
         assert!(descriptor.options.is_empty() && descriptor.hud_elements.is_empty());
     }
 
@@ -241,7 +254,8 @@ mod tests {
     /// holds it on from the start.
     #[test]
     fn the_mods_that_are_always_on_exist_and_default_on() {
-        assert_eq!(crate::settings::ALWAYS_ON, ["aero_title"]);
+        assert_eq!(crate::settings::ALWAYS_ON[0], "aero_title");
+        assert_eq!(crate::settings::ALWAYS_ON[1..], *groups::BUILT_IN);
         for id in crate::settings::ALWAYS_ON {
             let descriptor = find(id).unwrap_or_else(|| panic!("{id} is not in the catalog"));
             assert!(descriptor.default_enabled, "{id} defaults on");

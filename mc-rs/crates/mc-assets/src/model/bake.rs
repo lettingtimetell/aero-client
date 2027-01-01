@@ -15,7 +15,9 @@ use super::facebakery::{bake_quad, BakeRotation};
 use super::item::{
     install_item_models, item_model_key, missing_item_model, registrations_for, texture_location,
 };
+use super::limits::BakeBudget;
 use super::state_mapper;
+use super::whole_cubes::WholeCubes;
 use super::{BakedModel, BakedQuad, HotSwap};
 use crate::atlas::{
     build_atlas_with_mipmap_levels, missing_texture_location, missing_texture_pixels, Atlas,
@@ -55,9 +57,109 @@ pub struct BakedAssets {
     /// Custom item textures: `Some` exactly when the bake was asked for them
     /// ([`bake_all_with_extras`] or [`BakedAssets::attach_cit`]). Never cached.
     cit: Option<super::cit_bake::CitTable>,
+    /// Which block states nothing shows behind; worked out when the first section is meshed.
+    whole_cubes: OnceLock<WholeCubes>,
 }
 
 impl BakedAssets {
+    /// The block states every model of which is a whole cube without holes ([`WholeCubes`]).
+    fn whole_cubes(&self) -> &WholeCubes {
+        self.whole_cubes.get_or_init(|| {
+            let mut whole = WholeCubes::default();
+            // The states of one blockstate file share its neighbour-derived models.
+            let mut actual: HashMap<&str, Vec<&BakedModel>> = HashMap::new();
+            let derived = self.actual_models.iter();
+            let weighted = self
+                .actual_weighted
+                .iter()
+                .flat_map(|(at, models)| models.iter().map(move |(_, model)| (at, model)));
+            for (at, model) in derived.chain(weighted) {
+                actual.entry(&at.file_stem).or_default().push(model);
+            }
+            for state in mc_data::legal_states() {
+                let props = mc_data::block_props(state);
+                if !props.opaque_cube || props.render_type != mc_data::RenderType::Model {
+                    continue;
+                }
+                let no_holes = |quad: &BakedQuad| {
+                    super::whole_cubes::ignores_alpha(state) || self.covered_by_texture(quad)
+                };
+                let own = self.models.get(usize::from(state.id)).into_iter();
+                let weighted = self.weighted.get(&state.id).into_iter().flatten();
+                let mapping = state_mapper::resolve(state);
+                let derived = actual.get(mapping.file_stem.as_str()).into_iter().flatten();
+                if own
+                    .chain(weighted.map(|(_, model)| model))
+                    .chain(derived.copied())
+                    .all(|model| super::whole_cubes::draws_whole_cube(model, no_holes))
+                {
+                    whole.insert(state);
+                }
+            }
+            whole
+        })
+    }
+
+    /// Whether the texture `quad` shows has no texel that is even partly see-through. `false` when
+    /// the quad shows no single sprite, or an animated one.
+    fn covered_by_texture(&self, quad: &BakedQuad) -> bool {
+        const NEAR: f32 = 1e-6;
+        let on = |uv: &UvRect| {
+            quad.verts.iter().all(|vertex| {
+                let [u, v] = vertex.uv;
+                (uv.min_u - NEAR..=uv.max_u + NEAR).contains(&u)
+                    && (uv.min_v - NEAR..=uv.max_v + NEAR).contains(&v)
+            })
+        };
+        let mut shown = self.sprites.values().filter(|sprite| on(&sprite.uv));
+        let (Some(sprite), None) = (shown.next(), shown.next()) else {
+            return false;
+        };
+        // An animation may also show the sheet's first frame, which need not be one of these.
+        let [frame] = sprite.frames.as_slice() else {
+            return false;
+        };
+        let smaller = sprite.texture_metadata.explicit_mipmaps.iter().flatten();
+        std::iter::once(&frame.rgba)
+            .chain(smaller.map(|(_, rgba)| rgba))
+            .all(|rgba| rgba.chunks_exact(4).all(|texel| texel[3] == u8::MAX))
+    }
+
+    /// About how much memory this bake takes: its pixels (the atlas, its mip levels and every
+    /// animation frame) and its quads.
+    #[must_use]
+    pub fn held_bytes(&self) -> u64 {
+        let atlas = std::iter::once(&self.atlas.texture)
+            .chain(&self.atlas.mipmaps)
+            .map(Vec::len);
+        let frames = self
+            .sprites
+            .values()
+            .flat_map(|sprite| sprite.frames.iter().map(|frame| frame.rgba.len()));
+        let models = self
+            .models
+            .iter()
+            .chain(self.actual_models.values())
+            .chain(self.weighted.values().flatten().map(|(_, model)| model))
+            .chain(
+                self.actual_weighted
+                    .values()
+                    .flatten()
+                    .map(|(_, model)| model),
+            )
+            .chain(self.item_models.values());
+        let quads = models.map(|model| {
+            let quads =
+                model.general_quads.len() + model.face_quads.iter().map(Vec::len).sum::<usize>();
+            quads * std::mem::size_of::<BakedQuad>()
+        });
+        atlas
+            .chain(frames)
+            .chain(quads)
+            .map(|bytes| bytes as u64)
+            .sum()
+    }
+
     /// The custom item textures this bake carries, if it was baked with them.
     #[must_use]
     pub fn cit(&self) -> Option<&super::cit_bake::CitTable> {
@@ -184,6 +286,7 @@ impl BakedAssets {
             item_frame_models: std::array::from_fn(|_| empty_model()),
             ctm: None,
             cit: None,
+            whole_cubes: OnceLock::new(),
         }
     }
 
@@ -474,7 +577,7 @@ fn load_blockstate_definition(
     rm: &ResourceManager,
     location: &ResourceLocation,
 ) -> Result<BlockStateJson, AssetError> {
-    let resources = rm.all_resources(location);
+    let resources = rm.all_resources_within(location, super::limits::MAX_BLOCKSTATE_BYTES);
     if resources.is_empty() {
         return Err(AssetError::NotFound(location.clone()));
     }
@@ -612,7 +715,14 @@ pub fn bake_all_with_extras(
     mipmap_levels: u32,
     extras: BakeExtras,
 ) -> Result<(BakedAssets, BakeReport), AssetError> {
-    bake_all_inner(rm, max_atlas_dimension, mipmap_levels, extras, true)
+    bake_all_inner(
+        rm,
+        max_atlas_dimension,
+        mipmap_levels,
+        extras,
+        true,
+        BakeBudget::new(),
+    )
 }
 
 /// [`bake_all_with_mipmap_levels`] that publishes **nothing**
@@ -638,17 +748,19 @@ pub fn bake_all_unpublished(
         mipmap_levels,
         BakeExtras::default(),
         false,
+        BakeBudget::new(),
     )
 }
 
 /// The body of every `bake_all*`. `publish_item_models` is `false` only for
 /// [`bake_all_unpublished`].
-fn bake_all_inner(
+pub(super) fn bake_all_inner(
     rm: &ResourceManager,
     max_atlas_dimension: u32,
     mipmap_levels: u32,
     extras: BakeExtras,
     publish_item_models: bool,
+    mut budget: BakeBudget,
 ) -> Result<(BakedAssets, BakeReport), AssetError> {
     mc_core::profile_scope!("assets.bake_all");
 
@@ -675,17 +787,22 @@ fn bake_all_inner(
         considered += 1;
         let mapping = state_mapper::resolve(state);
         raw_states.push((state, mapping.clone()));
-        let bs = blockstate_cache.entry(mapping.file_stem.clone()).or_insert_with(|| {
-            let loc = ResourceLocation::minecraft(format!("blockstates/{}.json", mapping.file_stem));
-            match load_blockstate_definition(rm, &loc) {
-                Ok(j) => Some(j),
+        if !blockstate_cache.contains_key(&mapping.file_stem) {
+            let loc =
+                ResourceLocation::minecraft(format!("blockstates/{}.json", mapping.file_stem));
+            let loaded = match load_blockstate_definition(rm, &loc) {
+                Ok(j) => {
+                    budget.blockstate(&j)?;
+                    Some(j)
+                }
                 Err(e) => {
                     tracing::warn!(file = %mapping.file_stem, error = %e, "blockstate file failed to load");
                     None
                 }
-            }
-        });
-        let Some(bs) = bs else {
+            };
+            blockstate_cache.insert(mapping.file_stem.clone(), loaded);
+        }
+        let Some(Some(bs)) = blockstate_cache.get(&mapping.file_stem) else {
             failures.push((
                 state,
                 format!("blockstates/{}.json failed to load", mapping.file_stem),
@@ -712,6 +829,7 @@ fn bake_all_inner(
     let item_frame_location = ResourceLocation::minecraft("blockstates/item_frame.json");
     match load_blockstate_definition(rm, &item_frame_location) {
         Ok(blockstate) => {
+            budget.blockstate(&blockstate)?;
             for (index, key) in ["normal", "map"].iter().enumerate() {
                 let Some(candidates) = blockstate.variants.get(*key) else {
                     tracing::warn!(
@@ -730,7 +848,7 @@ fn bake_all_inner(
                     if resolved_cache.contains_key(&variant.model) {
                         continue;
                     }
-                    match ResolvedModel::resolve(rm, &variant.model) {
+                    match budget.resolve(rm, &variant.model)? {
                         Ok(model) => {
                             resolved_cache.insert(variant.model.clone(), model);
                         }
@@ -774,7 +892,7 @@ fn bake_all_inner(
             };
             for v in candidates {
                 if !resolved_cache.contains_key(&v.model) {
-                    match ResolvedModel::resolve(rm, &v.model) {
+                    match budget.resolve(rm, &v.model)? {
                         Ok(rm_model) => {
                             resolved_cache.insert(v.model.clone(), rm_model);
                         }
@@ -814,7 +932,7 @@ fn bake_all_inner(
         for registration in registrations_for(short) {
             let model_loc = ResourceLocation::minecraft(format!("item/{}", registration.model));
             if !resolved_cache.contains_key(&model_loc) {
-                match ResolvedModel::resolve(rm, &model_loc) {
+                match budget.resolve(rm, &model_loc)? {
                     Ok(rm_model) => {
                         resolved_cache.insert(model_loc.clone(), rm_model);
                     }
@@ -939,8 +1057,9 @@ fn bake_all_inner(
     // same base model.
     let mut baked_cache: HashMap<(ResourceLocation, u8, u8, bool), BakedModel> = HashMap::new();
     let bake_variant = |v: &Variant,
-                        cache: &mut HashMap<(ResourceLocation, u8, u8, bool), BakedModel>|
-     -> BakedModel {
+                        cache: &mut HashMap<(ResourceLocation, u8, u8, bool), BakedModel>,
+                        budget: &mut BakeBudget|
+     -> Result<BakedModel, AssetError> {
         let key = (
             v.model.clone(),
             v.rotation.quarters_x,
@@ -948,7 +1067,8 @@ fn bake_all_inner(
             v.uvlock,
         );
         if let Some(m) = cache.get(&key) {
-            return m.clone();
+            budget.copy(m)?;
+            return Ok(m.clone());
         }
         let baked = match resolved_cache.get(&v.model) {
             Some(resolved) => bake_resolved_model(
@@ -961,8 +1081,10 @@ fn bake_all_inner(
             ),
             None => missing_block.clone(),
         };
+        budget.copy(&baked)?;
+        budget.copy(&baked)?;
         cache.insert(key, baked.clone());
-        baked
+        Ok(baked)
     };
 
     let mut models = vec![empty_model(); mc_data::STATE_COUNT];
@@ -971,12 +1093,16 @@ fn bake_all_inner(
     let mut actual_weighted: HashMap<state_mapper::StateMapping, Vec<(i32, BakedModel)>> =
         HashMap::new();
 
-    let item_frame_models = std::array::from_fn(|index| {
-        let mut baked: Vec<(i32, BakedModel)> = item_frame_candidates[index]
+    let mut item_frame_models: [BakedModel; 2] = std::array::from_fn(|_| empty_model());
+    for (candidates, model) in item_frame_candidates.iter().zip(&mut item_frame_models) {
+        let mut baked: Vec<(i32, BakedModel)> = candidates
             .iter()
             .filter(|variant| resolved_cache.contains_key(&variant.model))
-            .map(|variant| (variant.weight, bake_variant(variant, &mut baked_cache)))
-            .collect();
+            .map(|variant| {
+                let model = bake_variant(variant, &mut baked_cache, &mut budget)?;
+                Ok((variant.weight, model))
+            })
+            .collect::<Result<_, AssetError>>()?;
         baked.sort_by(|a, b| {
             b.0.cmp(&a.0).then_with(|| {
                 let quad_count = |model: &BakedModel| {
@@ -990,11 +1116,10 @@ fn bake_all_inner(
                 quad_count(&a.1).cmp(&quad_count(&b.1))
             })
         });
-        baked
-            .into_iter()
-            .next()
-            .map_or_else(empty_model, |(_, model)| model)
-    });
+        if let Some((_, base)) = baked.into_iter().next() {
+            *model = base;
+        }
+    }
 
     for p in &pending {
         let mut baked: Vec<(i32, BakedModel)> = p
@@ -1003,8 +1128,11 @@ fn bake_all_inner(
             // java: `loadModelsCheck` drops a variant whose model failed to load. Keeping an
             // empty candidate changes both the base model and weighted selection.
             .filter(|v| resolved_cache.contains_key(&v.model))
-            .map(|v| (v.weight, bake_variant(v, &mut baked_cache)))
-            .collect();
+            .map(|v| {
+                let model = bake_variant(v, &mut baked_cache, &mut budget)?;
+                Ok((v.weight, model))
+            })
+            .collect::<Result<_, AssetError>>()?;
         if baked.is_empty() {
             actual_models.insert(p.mapping.clone(), missing_block.clone());
             continue;
@@ -1020,6 +1148,7 @@ fn bake_all_inner(
                 qa.cmp(&qb)
             })
         });
+        budget.copy(&baked[0].1)?;
         actual_models.insert(p.mapping.clone(), baked[0].1.clone());
         if baked.len() > 1 {
             actual_weighted.insert(p.mapping.clone(), baked);
@@ -1036,9 +1165,13 @@ fn bake_all_inner(
     // index. `model_for_actual_at` uses the latter directly after the mesher resolves neighbours.
     for (state, mapping) in raw_states {
         if let Some(model) = actual_models.get(&mapping) {
+            budget.copy(model)?;
             models[state.id as usize] = model.clone();
         }
         if let Some(candidates) = actual_weighted.get(&mapping) {
+            for (_, model) in candidates {
+                budget.copy(model)?;
+            }
             weighted.insert(state.id, candidates.clone());
         }
     }
@@ -1050,6 +1183,9 @@ fn bake_all_inner(
         };
         let baked = bake_item_model(resolved, &sprites, missing_uv);
         if should_register_item_model(resolved, &baked) {
+            // Kept with the bake and in the item registry.
+            budget.copy(&baked)?;
+            budget.copy(&baked)?;
             item_models.insert(item_model_key(pi.id, pi.metadata), baked);
         }
     }
@@ -1073,6 +1209,7 @@ fn bake_all_inner(
             item_frame_models,
             ctm,
             cit,
+            whole_cubes: OnceLock::new(),
         },
         BakeReport {
             failures,
@@ -1411,6 +1548,64 @@ pub fn reinstall_keyed(assets: BakedAssets, key: Option<String>) -> u64 {
     generation
 }
 
+/// A bake that is ready but not published: the game still reads the one before it. Several
+/// threads can work with it ([`with_thread_registry`]) until [`HeldBake::publish`] makes it the
+/// one everybody reads.
+#[derive(Clone, Copy)]
+pub struct HeldBake {
+    assets: &'static BakedAssets,
+    items: &'static super::item::InstalledItemModels,
+}
+
+impl std::fmt::Debug for HeldBake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldBake")
+            .field("atlas", &(self.assets.atlas.w, self.assets.atlas.h))
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeldBake {
+    /// The bake itself.
+    #[must_use]
+    pub fn assets(&self) -> &'static BakedAssets {
+        self.assets
+    }
+
+    /// Make it the installed bake, block and item models together. Returns the new generation.
+    pub fn publish(self) -> u64 {
+        let generation = REGISTRY.show(self.assets);
+        super::item::show_item_models(self.items);
+        generation
+    }
+}
+
+/// [`reinstall_keyed`] in two steps: this keeps the bake (or the one kept under the same `key`
+/// before), and [`HeldBake::publish`] installs it.
+pub fn hold_keyed(assets: BakedAssets, key: Option<String>) -> HeldBake {
+    hold_items(REGISTRY.hold(key.clone(), assets), key)
+}
+
+/// The bake an earlier install or reload published under `key`, for [`HeldBake::publish`]: what
+/// [`reinstall_published`] publishes at once. `None` when there is none.
+#[must_use]
+pub fn held_published(key: &str) -> Option<HeldBake> {
+    Some(hold_items(published_bake(key)?, Some(key.to_owned())))
+}
+
+fn hold_items(assets: &'static BakedAssets, key: Option<String>) -> HeldBake {
+    let missing_uv = assets
+        .sprites
+        .get(&missing_texture_location())
+        .map_or(UvRect::FULL, |sprite| sprite.uv);
+    let items = super::item::hold_item_models(
+        assets.item_models.clone(),
+        missing_item_model(missing_uv),
+        key,
+    );
+    HeldBake { assets, items }
+}
+
 /// The bake published under `key` by an earlier install or reload, if any; nothing changes.
 #[must_use]
 pub fn published_bake(key: &str) -> Option<&'static BakedAssets> {
@@ -1509,6 +1704,13 @@ pub fn cit_table() -> Option<&'static super::cit_bake::CitTable> {
     registry().and_then(|assets| assets.cit.as_ref())
 }
 
+/// The block states the installed bake always draws as a whole cube without holes, or `None`
+/// without a bake. Read through the same per-thread registry cache as [`model_for`].
+#[must_use]
+pub fn whole_cubes() -> Option<&'static WholeCubes> {
+    registry().map(BakedAssets::whole_cubes)
+}
+
 fn empty_model_static() -> &'static BakedModel {
     static EMPTY: OnceLock<BakedModel> = OnceLock::new();
     EMPTY.get_or_init(empty_model)
@@ -1541,12 +1743,7 @@ pub fn model_for_at(state: BlockState, pos: [i32; 3]) -> &'static BakedModel {
     let Some(candidates) = r.weighted.get(&state.id) else {
         return model_for(state);
     };
-    let total = java_weight_total(candidates);
-    let hash = coordinate_random(pos[0], pos[1], pos[2]);
-    let idx = weighted_index(hash, total);
-    let selected = weighted_candidate_index(candidates, idx)
-        .expect("Java WeightedRandom selection produced no model");
-    &candidates[selected].1
+    weighted_alternative(candidates, pos).unwrap_or_else(|| model_for(state))
 }
 
 fn actual_base_for<'a>(
@@ -1593,12 +1790,25 @@ pub fn model_for_actual_at(
     let Some(candidates) = r.actual_weighted.get(&mapping) else {
         return base;
     };
-    let total = java_weight_total(candidates);
-    let hash = coordinate_random(pos[0], pos[1], pos[2]);
-    let idx = weighted_index(hash, total);
-    let selected = weighted_candidate_index(candidates, idx)
-        .expect("Java WeightedRandom selection produced no model");
-    &candidates[selected].1
+    weighted_alternative(candidates, pos).unwrap_or(base)
+}
+
+/// java: `WeightedBakedModel.getAlternativeModel`. A list whose weights select none of its models
+/// gives the block the list's base model, its first candidate.
+fn weighted_alternative(
+    candidates: &'static [(i32, BakedModel)],
+    pos: [i32; 3],
+) -> Option<&'static BakedModel> {
+    let selected = match java_weight_total(candidates) {
+        0 => None,
+        total => {
+            let hash = coordinate_random(pos[0], pos[1], pos[2]);
+            weighted_candidate_index(candidates, weighted_index(hash, total))
+        }
+    };
+    candidates
+        .get(selected.unwrap_or(0))
+        .map(|(_, model)| model)
 }
 
 /// Java `WeightedBakedModel.getAlternativeModel`'s

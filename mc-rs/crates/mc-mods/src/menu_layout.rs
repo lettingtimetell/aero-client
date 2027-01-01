@@ -23,8 +23,8 @@ pub struct MenuCategory {
 pub struct MenuSection {
     /// The section title, drawn in capitals.
     pub title: &'static str,
-    /// Mod ids, in order. A mod listed in a second category's "Also here" section keeps its home
-    /// in the first category that lists it.
+    /// Mod ids, in order. A mod in an [`ALSO_HERE`] section has its home in another category. A mod
+    /// made of parts is listed once, by its own id ([`crate::groups`]).
     pub mods: &'static [&'static str],
 }
 
@@ -40,168 +40,46 @@ pub struct ModMeta {
     pub keywords: &'static [&'static str],
 }
 
-/// The categories, in window-1 order.
+/// The title of a section with mods whose home is another category.
+pub const ALSO_HERE: &str = "Also here";
+
+/// The categories, in the wheel's order: clockwise from the top.
 pub static CATEGORIES: &[MenuCategory] = &[
     MenuCategory {
         id: "hud",
         title: "HUD",
-        description: "Things drawn over the game while you play. Move them with Edit HUD.",
+        description: "Readouts over the game while you play. Move them with Edit HUD.",
         sections: &[
             MenuSection {
                 title: "Counters",
-                mods: &["fps", "cps", "ping", "reach_display", "coordinates"],
+                mods: &["fps", "cps", "ping", "coordinates"],
             },
             MenuSection {
                 title: "Gear",
-                // Pot Counter: the healing potions you carry.
                 mods: &["armor_status", "potion_status", "item_info", "pot_counter"],
             },
             MenuSection {
                 title: "Overlays",
-                mods: &["keystrokes", "spotify"],
-            },
-            MenuSection {
-                title: "Bed Wars",
-                mods: &["bedwars_resources", "build_height"],
-            },
-            MenuSection {
-                title: "Vanilla HUD",
-                // Held Item Name (2026-11-28).
-                // Saturation: the vanilla hunger bar, with its saturation in yellow.
-                mods: &[
-                    "crosshair",
-                    "scoreboard",
-                    "boss_bar",
-                    "titles",
-                    "action_bar",
-                    "held_item_name",
-                    "saturation",
-                ],
+                mods: &["keystrokes", "spotify", "bed_wars"],
             },
         ],
     },
     MenuCategory {
         id: "pvp",
         title: "PvP",
-        description: "How fights look and feel.",
+        description: "Hits, timing and what helps you in a fight.",
         sections: &[
             MenuSection {
                 title: "Feel",
-                mods: &["old_animations", "no_hurt_cam", "tps60_pvp", "hitfix"],
+                mods: &["old_animations", "tps60_pvp", "hitfix"],
             },
             MenuSection {
-                title: "Clarity",
-                // XP Orb Fix: orbs that fly at your face block the view.
-                mods: &[
-                    "hitboxes",
-                    "particles",
-                    "fire_height",
-                    "stuck_arrows",
-                    "item_renderer",
-                    "xp_orb_fix",
-                ],
+                title: "Fights",
+                mods: &["hitboxes", "reach_display"],
             },
             MenuSection {
-                title: "Also here",
+                title: ALSO_HERE,
                 mods: &["crosshair"],
-            },
-        ],
-    },
-    MenuCategory {
-        id: "world",
-        title: "World",
-        description: "What the world looks like: light, weather, sky, clouds and blocks.",
-        sections: &[
-            MenuSection {
-                title: "Light, time & weather",
-                // Weather Changer beside Time Changer.
-                mods: &["fullbright", "time_changer", "weather_changer"],
-            },
-            MenuSection {
-                title: "Sky & fog",
-                mods: &["sky", "custom_sky", "volumetric_clouds", "fog"],
-            },
-            MenuSection {
-                title: "Blocks",
-                mods: &["block_overlay", "connected_textures", "tall_grass"],
-            },
-            MenuSection {
-                // Build Height darkens the blocks at a Bed Wars map's build limit.
-                title: "Also here",
-                mods: &["build_height"],
-            },
-        ],
-    },
-    MenuCategory {
-        id: "graphics",
-        title: "Graphics",
-        description: "Shader packs, image quality, and effects on the whole picture.",
-        sections: &[
-            MenuSection {
-                title: "Shader packs",
-                mods: &[
-                    "shaders_classic",
-                    "shaders_dreamy",
-                    "shaders_underwater",
-                    "shaders_raytraced",
-                ],
-            },
-            MenuSection {
-                title: "Quality",
-                mods: &[
-                    "anti_aliasing",
-                    "anisotropic_filtering",
-                    "ambient_occlusion",
-                ],
-            },
-            MenuSection {
-                title: "Effects",
-                mods: &[
-                    "motion_blur",
-                    "color_grading",
-                    "vignette",
-                    "super_secret_settings",
-                    "menu_blur",
-                ],
-            },
-        ],
-    },
-    MenuCategory {
-        id: "chat_menus",
-        title: "Chat & Menus",
-        description: "Chat, voice chat, the tab list, tooltips, inventories and menus.",
-        sections: &[
-            MenuSection {
-                title: "Chat",
-                // Safe Chat Links beside Chat: what a link or command in chat does.
-                mods: &[
-                    "chat",
-                    "safe_chat_links",
-                    "toggle_chat",
-                    "chat_macros",
-                    "auto_gg",
-                    "discord_presence",
-                ],
-            },
-            MenuSection {
-                title: "Voice",
-                mods: &["aero_voice"],
-            },
-            MenuSection {
-                title: "Lists & tooltips",
-                mods: &["tab_list", "scrollable_tooltips"],
-            },
-            MenuSection {
-                title: "Inventory & menus",
-                // Confirm Disconnect.
-                // Quick Respawn: the death screen, beside Confirm Disconnect.
-                mods: &[
-                    "centered_inventory",
-                    "independent_gui",
-                    "aero_title",
-                    "smart_disconnect",
-                    "quick_respawn",
-                ],
             },
         ],
     },
@@ -211,40 +89,56 @@ pub static CATEGORIES: &[MenuCategory] = &[
         description: "Keys, mouse, camera and the game window.",
         sections: &[
             MenuSection {
-                title: "Movement",
-                mods: &["toggle_sprint", "modern_keybinds"],
-            },
-            MenuSection {
-                title: "Camera",
-                // View Bobbing Strength (2026-11-28).
-                mods: &["zoom", "dynamic_fov", "view_bobbing"],
-            },
-            MenuSection {
-                title: "Mouse & window",
-                // Background FPS.
-                // Aim Delay Fix, next to Raw Mouse Input.
+                title: "Movement & camera",
                 mods: &[
-                    "raw_input",
-                    "aim_delay_fix",
-                    "borderless_fullscreen",
-                    "background_fps",
+                    "toggle_sprint",
+                    "zoom",
+                    "dynamic_fov",
+                    "view_bobbing",
+                    "no_hurt_cam",
                 ],
             },
             MenuSection {
-                title: "Also here",
-                mods: &["chat_macros", "toggle_chat"],
+                title: "Mouse & window",
+                mods: &["raw_input", "borderless_fullscreen", "background_fps"],
             },
         ],
     },
     MenuCategory {
-        id: "players_places",
-        title: "Players & Places",
-        description: "Other players, and marking places in the world.",
+        id: "visuals",
+        title: "Visuals",
+        description: "How players, items and effects look, and what blocks your view.",
         sections: &[
             MenuSection {
                 title: "Players",
-                // Slim Arm Fix beside 3D Skins: both change how the player model looks.
-                mods: &["nametags", "skins_3d", "slim_arm_fix", "cape_physics"],
+                mods: &["nametags", "skins_3d", "cape_physics"],
+            },
+            MenuSection {
+                title: "Items & blocks",
+                mods: &["item_renderer", "block_overlay"],
+            },
+            MenuSection {
+                title: "Clear view",
+                mods: &["particles", "fire_height", "stuck_arrows", "vignette"],
+            },
+        ],
+    },
+    MenuCategory {
+        id: "world",
+        title: "World",
+        description: "Light, weather, sky, blocks, and marks on places.",
+        sections: &[
+            MenuSection {
+                title: "Light, time & weather",
+                mods: &["fullbright", "time_changer", "weather_changer"],
+            },
+            MenuSection {
+                title: "Sky & fog",
+                mods: &["skies", "volumetric_clouds", "fog"],
+            },
+            MenuSection {
+                title: "Blocks",
+                mods: &["connected_textures", "tall_grass"],
             },
             MenuSection {
                 title: "Places",
@@ -253,13 +147,57 @@ pub static CATEGORIES: &[MenuCategory] = &[
         ],
     },
     MenuCategory {
-        id: "replay",
-        title: "Replay",
-        description: "Record your games, save clips and export them to video.",
-        sections: &[MenuSection {
-            title: "Recording",
-            mods: &["replay"],
-        }],
+        id: "graphics",
+        title: "Graphics",
+        description: "Shader packs, image quality, and effects on the whole picture.",
+        sections: &[
+            MenuSection {
+                title: "Shaders & quality",
+                mods: &["shaders", "image_quality"],
+            },
+            MenuSection {
+                title: "Effects",
+                mods: &["motion_blur", "color_grading", "super_secret_settings"],
+            },
+        ],
+    },
+    MenuCategory {
+        id: "chat",
+        title: "Chat & Replay",
+        description: "Chat, voice chat and your recordings.",
+        sections: &[
+            MenuSection {
+                title: "Chat",
+                mods: &["chat", "chat_messages"],
+            },
+            MenuSection {
+                title: "Voice & recording",
+                mods: &["aero_voice", "replay"],
+            },
+        ],
+    },
+    MenuCategory {
+        id: "interface",
+        title: "Interface",
+        description: "The game's own HUD, inventories and menus.",
+        sections: &[
+            MenuSection {
+                title: "Game HUD",
+                mods: &["crosshair", "scoreboard", "tab_list", "vanilla_hud"],
+            },
+            MenuSection {
+                title: "Inventory & menus",
+                mods: &[
+                    "centered_inventory",
+                    "independent_gui",
+                    "scrollable_tooltips",
+                    "menu_blur",
+                    "smart_disconnect",
+                    "quick_respawn",
+                    "aero_title",
+                ],
+            },
+        ],
     },
 ];
 
@@ -267,10 +205,11 @@ pub static CATEGORIES: &[MenuCategory] = &[
 ///
 /// A summary says what the mod does in plain words (at most [`SUMMARY_MAX`] characters). The
 /// keywords are the words people type that are not already in the name or summary: other names
-/// people use for the feature ("blockhit", "f3+b"), the thing it changes ("gamma", "coords")
-/// and common misnamings. A test checks that every catalog mod has exactly one entry.
+/// people use for the feature ("rtx", "blockhit", "f3+b"), the thing it changes ("gamma",
+/// "coords"), what they want to be rid of ("no rain"), common misnamings and misspellings. They
+/// never name another program or mod. A test checks that every catalog mod has exactly one entry.
+/// A part of a group ([`crate::groups`]) has its own, and its words find the group.
 pub static MOD_META: &[ModMeta] = &[
-    // ---- HUD ----
     meta_row(
         "fps",
         "Frames per second",
@@ -281,6 +220,12 @@ pub static MOD_META: &[ModMeta] = &[
             "ms",
             "counter",
             "performance",
+            "frames",
+            "frame counter",
+            "fps counter",
+            "fps display",
+            "frametime",
+            "refresh rate",
         ],
     ),
     meta_row(
@@ -293,17 +238,44 @@ pub static MOD_META: &[ModMeta] = &[
             "jitter",
             "butterfly",
             "counter",
+            "click speed",
+            "cps counter",
+            "cps display",
+            "double click",
+            "drag click",
         ],
     ),
     meta_row(
         "ping",
         "Your latency to the server",
-        &["latency", "lag", "ms", "connection", "counter"],
+        &[
+            "latency",
+            "lag",
+            "ms",
+            "connection",
+            "counter",
+            "delay",
+            "network",
+            "internet",
+            "response time",
+            "ping display",
+            "ping counter",
+        ],
     ),
     meta_row(
         "reach_display",
         "How far away your last hit landed",
-        &["reach", "distance", "range", "hit distance", "counter"],
+        &[
+            "reach",
+            "distance",
+            "range",
+            "hit distance",
+            "counter",
+            "reach counter",
+            "combat range",
+            "blocks away",
+            "hit range",
+        ],
     ),
     meta_row(
         "coordinates",
@@ -317,6 +289,13 @@ pub static MOD_META: &[ModMeta] = &[
             "direction",
             "facing",
             "compass",
+            "coordinate",
+            "xyz hud",
+            "where am i",
+            "north",
+            "south",
+            "east",
+            "west",
         ],
     ),
     meta_row(
@@ -331,6 +310,12 @@ pub static MOD_META: &[ModMeta] = &[
             "leggings",
             "boots",
             "arrow count",
+            "armor display",
+            "equipment",
+            "armor durability",
+            "breaking",
+            "item durability",
+            "held item",
         ],
     ),
     meta_row(
@@ -344,6 +329,14 @@ pub static MOD_META: &[ModMeta] = &[
             "buffs",
             "status",
             "timer",
+            "potion hud",
+            "potion timer",
+            "effect hud",
+            "effect timer",
+            "speed timer",
+            "strength timer",
+            "absorption",
+            "regeneration",
         ],
     ),
     meta_row(
@@ -357,6 +350,10 @@ pub static MOD_META: &[ModMeta] = &[
             "item info",
             "sharpness",
             "protection",
+            "item stats",
+            "hand item",
+            "enchantment display",
+            "held item info",
         ],
     ),
     meta_row(
@@ -374,18 +371,37 @@ pub static MOD_META: &[ModMeta] = &[
             "pot pvp",
             "nodebuff",
             "refill",
+            "healing",
+            "healing potions",
+            "health potions",
+            "instant health potions",
+            "pots left",
+            "soup",
         ],
     ),
     meta_row(
         "keystrokes",
         "WASD and mouse clicks as you press them",
-        &["keys", "wasd", "key display", "cps", "keystroke", "inputs"],
+        &[
+            "keys",
+            "wasd",
+            "key display",
+            "cps",
+            "keystroke",
+            "inputs",
+            "key strokes",
+            "input display",
+            "keyboard",
+            "mouse buttons",
+            "key overlay",
+            "keypresses",
+            "key presses",
+        ],
     ),
     meta_row(
         "spotify",
         "Now playing, with cover and controls",
         &[
-            // The mod's name until 2026-11-22, and the player it reads by default.
             "spotify",
             "music",
             "song",
@@ -397,7 +413,21 @@ pub static MOD_META: &[ModMeta] = &[
             "skip",
             "track",
             "album",
+            "artist",
+            "song name",
+            "album cover",
+            "music player",
+            "tunes",
+            "mp3",
+            "lyrics",
+            "now playing hud",
+            "next song",
         ],
+    ),
+    meta_row(
+        "bed_wars",
+        "Resources you carry and the build limit",
+        &["bedwars", "bw", "bed wars hud"],
     ),
     meta_row(
         "bedwars_resources",
@@ -410,6 +440,15 @@ pub static MOD_META: &[ModMeta] = &[
             "currency",
             "money",
             "hypixel",
+            "bw",
+            "bed wars",
+            "resources",
+            "iron",
+            "gold",
+            "diamonds",
+            "emeralds",
+            "generator",
+            "shop",
         ],
     ),
     meta_row(
@@ -426,17 +465,59 @@ pub static MOD_META: &[ModMeta] = &[
             "darken",
             "top layer",
             "hypixel",
+            "bw",
+            "bed wars",
+            "height cap",
+            "world height",
+            "build limit",
+            "y level",
+            "how high",
+            "max build height",
         ],
     ),
     meta_row(
         "crosshair",
         "Shape, size and color of the crosshair",
-        &["reticle", "cursor", "aim", "dot", "custom crosshair"],
+        &[
+            "reticle",
+            "cursor",
+            "aim",
+            "dot",
+            "custom crosshair",
+            "cross hair",
+            "reticule",
+            "aim dot",
+            "pointer",
+            "sight",
+            "center dot",
+            "change crosshair",
+        ],
     ),
     meta_row(
         "scoreboard",
         "Restyle, hide or move the sidebar",
-        &["sidebar", "scores", "board", "score"],
+        &[
+            "sidebar",
+            "scores",
+            "board",
+            "score",
+            "side bar",
+            "score board",
+            "objective",
+            "leaderboard",
+            "right side",
+        ],
+    ),
+    meta_row(
+        "vanilla_hud",
+        "Boss bar, titles, item names, hunger",
+        &[
+            "hide hud",
+            "default hud",
+            "minecraft hud",
+            "game hud",
+            "move hud",
+        ],
     ),
     meta_row(
         "boss_bar",
@@ -448,6 +529,12 @@ pub static MOD_META: &[ModMeta] = &[
             "ender dragon",
             "adverts",
             "ads",
+            "boss",
+            "dragon",
+            "dragon bar",
+            "bar at the top",
+            "withers",
+            "boss bars",
         ],
     ),
     meta_row(
@@ -459,12 +546,26 @@ pub static MOD_META: &[ModMeta] = &[
             "subtitles",
             "big text",
             "announcements",
+            "title text",
+            "screen text",
+            "big letters",
+            "title size",
+            "hide titles",
         ],
     ),
     meta_row(
         "action_bar",
         "Hide or move the text above the hotbar",
-        &["actionbar", "overlay message", "hotbar text", "now playing"],
+        &[
+            "actionbar",
+            "overlay message",
+            "hotbar text",
+            "now playing",
+            "action text",
+            "bar text",
+            "text above hotbar",
+            "hide action bar",
+        ],
     ),
     meta_row(
         "held_item_name",
@@ -476,6 +577,10 @@ pub static MOD_META: &[ModMeta] = &[
             "selected item",
             "switch item",
             "hotbar name",
+            "item name",
+            "item names",
+            "tool name",
+            "hotbar text",
         ],
     ),
     meta_row(
@@ -490,9 +595,13 @@ pub static MOD_META: &[ModMeta] = &[
             "exhaustion",
             "starving",
             "hunger overlay",
+            "hunger bar",
+            "hidden hunger",
+            "hunger",
+            "food saturation",
+            "shanks",
         ],
     ),
-    // ---- PvP ----
     meta_row(
         "old_animations",
         "1.7 block-hit, item poses and red armor",
@@ -504,6 +613,21 @@ pub static MOD_META: &[ModMeta] = &[
             "animations",
             "sword block",
             "red armor",
+            "1.7 animations",
+            "blockhitting",
+            "block hitting",
+            "block-hitting",
+            "sword blocking",
+            "legacy animations",
+            "1.7.10 animations",
+            "swing",
+            "rod position",
+            "item position",
+            "bow position",
+            "drinking animation",
+            "armor turns red",
+            "smooth sneak",
+            "punching",
         ],
     ),
     meta_row(
@@ -516,6 +640,15 @@ pub static MOD_META: &[ModMeta] = &[
             "screen shake",
             "camera shake",
             "tilt",
+            "hurt cam",
+            "hurt shake",
+            "hurt animation",
+            "damage tilt",
+            "damage animation",
+            "hit shake",
+            "less shake",
+            "remove hurt cam",
+            "red screen",
         ],
     ),
     meta_row(
@@ -530,6 +663,15 @@ pub static MOD_META: &[ModMeta] = &[
             "sub-tick",
             "hit registration",
             "latency",
+            "60tps",
+            "60 tick",
+            "60tick",
+            "tickrate",
+            "tick",
+            "smooth pvp",
+            "fast ticks",
+            "60 fps pvp",
+            "20 tps",
         ],
     ),
     meta_row(
@@ -543,12 +685,33 @@ pub static MOD_META: &[ModMeta] = &[
             "1.7",
             "packets",
             "latency",
+            "hitreg",
+            "hit reg",
+            "ghost hits",
+            "hits don't register",
+            "no hit delay",
+            "hit registration fix",
+            "1.7 hits",
         ],
     ),
     meta_row(
         "hitboxes",
         "Outlines around players, mobs and items",
-        &["hitbox", "f3+b", "bounding box", "boxes", "hit box"],
+        &[
+            "hitbox",
+            "f3+b",
+            "bounding box",
+            "boxes",
+            "hit box",
+            "hit boxes",
+            "f3b",
+            "entity boxes",
+            "entity outline",
+            "mob outline",
+            "player outline",
+            "eye line",
+            "show hitboxes",
+        ],
     ),
     meta_row(
         "particles",
@@ -564,9 +727,6 @@ pub static MOD_META: &[ModMeta] = &[
             "lava",
             "explosion",
             "block breaking",
-            // Every particle type has a group now (the "All particles" list, whose row labels
-            // search also finds). Words that find other mods ("rain", "eat", "flames") are not
-            // repeated here.
             "particle settings",
             "all particles",
             "bubbles",
@@ -594,17 +754,52 @@ pub static MOD_META: &[ModMeta] = &[
             "void",
             "spores",
             "mycelium",
+            "particle",
+            "particle effects",
+            "effects",
+            "damage particles",
+            "enchant particles",
+            "crit multiplier",
+            "more crits",
+            "particles mod",
+            "blood",
+            "hit effects",
+            "no particles",
+            "sweat",
         ],
     ),
     meta_row(
         "fire_height",
         "Lower or fade the fire on your screen",
-        &["low fire", "burning", "fire overlay", "flames"],
+        &[
+            "low fire",
+            "burning",
+            "fire overlay",
+            "flames",
+            "fire",
+            "lowered fire",
+            "burn",
+            "on fire",
+            "short fire",
+            "small fire",
+            "fire size",
+            "fire opacity",
+        ],
     ),
     meta_row(
         "stuck_arrows",
         "Arrows stuck in players",
-        &["arrows", "arrow", "stuck", "invisible"],
+        &[
+            "arrows",
+            "arrow",
+            "stuck",
+            "invisible",
+            "arrows in body",
+            "arrows in players",
+            "remove arrows",
+            "arrow layer",
+            "arrows sticking out",
+        ],
     ),
     meta_row(
         "xp_orb_fix",
@@ -618,6 +813,9 @@ pub static MOD_META: &[ModMeta] = &[
             "eye height",
             "face",
             "kills",
+            "xp",
+            "experience orb",
+            "orbs in face",
         ],
     ),
     meta_row(
@@ -632,9 +830,18 @@ pub static MOD_META: &[ModMeta] = &[
             "shiny pots",
             "enchant glint",
             "1.7",
+            "items",
+            "item render",
+            "item textures",
+            "custom items",
+            "cit",
+            "potion glint",
+            "enchantment glint",
+            "shiny potions",
+            "item glow",
+            "held item look",
         ],
     ),
-    // ---- World ----
     meta_row(
         "fullbright",
         "See in the dark",
@@ -645,13 +852,46 @@ pub static MOD_META: &[ModMeta] = &[
             "bright",
             "light",
             "dark",
+            "full bright",
+            "lighting",
+            "cave vision",
+            "no dark",
+            "always bright",
+            "max brightness",
+            "see at night",
+            "darkness",
+            "lightmap",
+            "bright caves",
+            "full brightness",
         ],
     ),
     meta_row(
         "time_changer",
         "Pick the time of day you see",
         &[
-            "time", "day", "night", "noon", "midnight", "sunset", "clock", "daytime",
+            "time",
+            "day",
+            "night",
+            "noon",
+            "midnight",
+            "sunset",
+            "clock",
+            "daytime",
+            "morning",
+            "evening",
+            "always day",
+            "always night",
+            "freeze time",
+            "lock time",
+            "time lock",
+            "sunrise",
+            "dawn",
+            "dusk",
+            "day time",
+            "night time",
+            "set time",
+            "time set",
+            "perma day",
         ],
     ),
     meta_row(
@@ -669,17 +909,59 @@ pub static MOD_META: &[ModMeta] = &[
             "thunderstorm",
             "lightning",
             "sunny",
+            "no rain",
+            "stop rain",
+            "disable rain",
+            "remove rain",
+            "blizzard",
+            "climate",
+            "no weather",
+            "clear weather",
+            "clear sky",
+            "lightning storm",
         ],
+    ),
+    meta_row(
+        "skies",
+        "Your pack's sky, sun, moon and stars",
+        &["skybox", "vanilla sky"],
     ),
     meta_row(
         "sky",
         "The vanilla sky, sun, moon and stars",
-        &["sun", "moon", "stars", "sunrise", "sunset"],
+        &[
+            "sun",
+            "moon",
+            "stars",
+            "sunrise",
+            "sunset",
+            "horizon",
+            "blue sky",
+            "sun and moon",
+            "night sky",
+            "hide sun",
+            "hide moon",
+        ],
     ),
     meta_row(
         "custom_sky",
         "Your resource pack's custom sky",
-        &["skybox", "sky pack", "resource pack", "texture pack"],
+        &[
+            "skybox",
+            "sky pack",
+            "resource pack",
+            "texture pack",
+            "custom sky",
+            "sky box",
+            "better sky",
+            "sky overlay",
+            "galaxy",
+            "space sky",
+            "sky texture",
+            "anime sky",
+            "overlay pack",
+            "skies",
+        ],
     ),
     meta_row(
         "volumetric_clouds",
@@ -691,6 +973,12 @@ pub static MOD_META: &[ModMeta] = &[
             "volumetric",
             "realistic clouds",
             "weather",
+            "fluffy clouds",
+            "puffy clouds",
+            "cloudy",
+            "better clouds",
+            "shader clouds",
+            "fancy clouds",
         ],
     ),
     meta_row(
@@ -703,6 +991,17 @@ pub static MOD_META: &[ModMeta] = &[
             "lava fog",
             "mist",
             "no fog",
+            "remove fog",
+            "disable fog",
+            "clear water",
+            "clear lava",
+            "see through water",
+            "see further",
+            "view distance",
+            "draw distance",
+            "foggy",
+            "nether fog",
+            "blindness",
         ],
     ),
     meta_row(
@@ -715,6 +1014,14 @@ pub static MOD_META: &[ModMeta] = &[
             "highlight",
             "block highlight",
             "selection",
+            "block border",
+            "block selection",
+            "outline color",
+            "wireframe",
+            "black lines",
+            "block outline color",
+            "hovered block",
+            "target block",
         ],
     ),
     meta_row(
@@ -726,6 +1033,15 @@ pub static MOD_META: &[ModMeta] = &[
             "glass",
             "seamless",
             "framed glass",
+            "clear glass",
+            "connected blocks",
+            "borderless glass",
+            "glass panes",
+            "better glass",
+            "bookshelf",
+            "bookshelves",
+            "sandstone",
+            "glass borders",
         ],
     ),
     meta_row(
@@ -738,9 +1054,31 @@ pub static MOD_META: &[ModMeta] = &[
             "foliage",
             "hide grass",
             "bushes",
+            "long grass",
+            "remove grass",
+            "weeds",
+            "no grass",
+            "disable grass",
+            "fern",
+            "dead bush",
+            "shrubs",
+            "flowers",
         ],
     ),
-    // ---- Graphics ----
+    meta_row(
+        "shaders",
+        "Classic, Dreamy, Underwater, Ray Traced",
+        &[
+            "shader",
+            "shader pack",
+            "shaderpack",
+            "shader packs",
+            "graphics",
+            "realistic graphics",
+            "better graphics",
+            "beautiful",
+        ],
+    ),
     meta_row(
         "shaders_classic",
         "Sun shadows, warm light and shiny water",
@@ -756,6 +1094,17 @@ pub static MOD_META: &[ModMeta] = &[
             "reflections",
             "waving plants",
             "realistic",
+            "god ray",
+            "sunlight",
+            "water shader",
+            "shiny water",
+            "sun shadows",
+            "dynamic shadows",
+            "wavy leaves",
+            "waving leaves",
+            "waving grass",
+            "classic",
+            "water reflections",
         ],
     ),
     meta_row(
@@ -779,6 +1128,16 @@ pub static MOD_META: &[ModMeta] = &[
             "pastel",
             "aesthetic",
             "cinematic",
+            "foggy",
+            "cozy",
+            "soft",
+            "fairy",
+            "purple",
+            "pink",
+            "dream",
+            "lofi",
+            "vibes",
+            "aesthetics",
         ],
     ),
     meta_row(
@@ -796,6 +1155,13 @@ pub static MOD_META: &[ModMeta] = &[
             "water",
             "aquatic",
             "marine",
+            "under water",
+            "fish",
+            "aquarium",
+            "blue",
+            "waves",
+            "deep sea",
+            "atlantis",
         ],
     ),
     meta_row(
@@ -824,6 +1190,38 @@ pub static MOD_META: &[ModMeta] = &[
             "pbr",
             "normal maps",
             "preset",
+            "rtx",
+            "rtx on",
+            "raytraced",
+            "ray traced",
+            "ray trace",
+            "raytrace",
+            "path traced",
+            "rt shaders",
+            "rays",
+            "realistic",
+            "realistic lighting",
+            "realistic shadows",
+            "realistic reflections",
+            "light bounce",
+            "emissive",
+            "nvidia",
+            "gpu shaders",
+            "mirror",
+            "mirrors",
+            "specular",
+        ],
+    ),
+    meta_row(
+        "image_quality",
+        "Smooth edges, sharp textures, shading",
+        &[
+            "graphics quality",
+            "picture quality",
+            "image",
+            "quality",
+            "sharper picture",
+            "cleaner picture",
         ],
     ),
     meta_row(
@@ -839,6 +1237,25 @@ pub static MOD_META: &[ModMeta] = &[
             "smoothing",
             "msaa",
             "smooth edges",
+            "smaa",
+            "ssaa",
+            "supersampling",
+            "super sampling",
+            "anti alias",
+            "aliasing",
+            "antialising",
+            "anti-alising",
+            "edges",
+            "pixel edges",
+            "pixelated",
+            "stair steps",
+            "staircase",
+            "shimmer",
+            "shimmering",
+            "flickering edges",
+            "temporal",
+            "smooth lines",
+            "crisp",
         ],
     ),
     meta_row(
@@ -851,6 +1268,65 @@ pub static MOD_META: &[ModMeta] = &[
             "texture filtering",
             "blurry textures",
             "mipmap",
+            "16x",
+            "8x",
+            "filtering",
+            "anistropic",
+            "anisotropic",
+            "blurry floor",
+            "blurry ground",
+            "blurry distance",
+            "texture quality",
+            "sharp textures",
+            "distant textures",
+            "far textures",
+            "hd textures",
+        ],
+    ),
+    meta_row(
+        "render_scale",
+        "Draws the world smaller, for slow PCs",
+        &[
+            "render scale",
+            "resolution",
+            "resolution scale",
+            "3d resolution",
+            "internal resolution",
+            "lower resolution",
+            "fps",
+            "fps boost",
+            "more fps",
+            "performance",
+            "faster",
+            "lag",
+            "laptop",
+            "slow pc",
+            "low end",
+            "weak gpu",
+            "integrated graphics",
+            "built-in graphics",
+            "intel graphics",
+            "upscaling",
+            "upscale",
+            "downscale",
+        ],
+    ),
+    meta_row(
+        "entity_distance",
+        "Leaves out far players, mobs and items",
+        &[
+            "entities",
+            "player distance",
+            "mob distance",
+            "hide players",
+            "dropped items",
+            "armor stands",
+            "npc",
+            "crowd",
+            "lobby",
+            "fps boost",
+            "lag",
+            "slow pc",
         ],
     ),
     meta_row(
@@ -863,12 +1339,33 @@ pub static MOD_META: &[ModMeta] = &[
             "shading",
             "occlusion",
             "smooth lighting",
+            "hbao",
+            "corner shadows",
+            "contact shadows",
+            "depth",
+            "soft shadows",
+            "ambient",
+            "shadows in corners",
+            "ambiant occlusion",
         ],
     ),
     meta_row(
         "motion_blur",
         "Blurs the picture as things move",
-        &["blur", "motion", "trail", "smear"],
+        &[
+            "blur",
+            "motion",
+            "trail",
+            "smear",
+            "motionblur",
+            "ghosting",
+            "blurry",
+            "frame blending",
+            "smooth motion",
+            "trails",
+            "camera blur",
+            "after image",
+        ],
     ),
     meta_row(
         "color_grading",
@@ -881,12 +1378,41 @@ pub static MOD_META: &[ModMeta] = &[
             "filter",
             "tint",
             "look",
+            "vibrance",
+            "vibrant",
+            "vivid",
+            "color filter",
+            "color correction",
+            "hue",
+            "exposure",
+            "temperature",
+            "warmth",
+            "sepia",
+            "black and white",
+            "colors",
+            "color",
+            "dull",
+            "gamma curve",
+            "color changer",
+            "more color",
+            "brighter colors",
         ],
     ),
     meta_row(
         "vignette",
         "Dark shading at the screen edges",
-        &["dark edges", "edges", "screen edges", "corners", "shadow"],
+        &[
+            "dark edges",
+            "edges",
+            "screen edges",
+            "corners",
+            "shadow",
+            "dark corners",
+            "dark border",
+            "black edges",
+            "darkened edges",
+            "screen border",
+        ],
     ),
     meta_row(
         "super_secret_settings",
@@ -903,6 +1429,19 @@ pub static MOD_META: &[ModMeta] = &[
             "invert",
             "wobble",
             "ntsc",
+            "vanilla shader",
+            "shader button",
+            "filters",
+            "f4",
+            "fun shaders",
+            "green screen",
+            "flip",
+            "desaturate",
+            "spider",
+            "enderman vision",
+            "bits",
+            "art",
+            "old tv",
         ],
     ),
     meta_row(
@@ -914,9 +1453,17 @@ pub static MOD_META: &[ModMeta] = &[
             "pause menu",
             "inventory blur",
             "gui blur",
+            "blurred background",
+            "gaussian",
+            "gui background",
+            "inventory background",
+            "blurry menu",
+            "background",
+            "pause screen",
+            "chest blur",
+            "menu background blur",
         ],
     ),
-    // ---- Chat & Menus ----
     meta_row(
         "chat",
         "Timestamps, stacking, copy and history",
@@ -930,6 +1477,21 @@ pub static MOD_META: &[ModMeta] = &[
             "compact chat",
             "messages",
             "scrollback",
+            "anti spam",
+            "antispam",
+            "message history",
+            "unlimited chat",
+            "infinite chat",
+            "longer chat",
+            "chat time",
+            "chat copy",
+            "copy chat",
+            "clear chat",
+            "stacked messages",
+            "repeated messages",
+            "text shadow",
+            "duplicate messages",
+            "chat hud",
         ],
     ),
     meta_row(
@@ -946,18 +1508,9 @@ pub static MOD_META: &[ModMeta] = &[
             "run command",
             "suggest command",
             "fake link",
-        ],
-    ),
-    meta_row(
-        "toggle_chat",
-        "Hide or show the chat with a key",
-        &[
-            "hide chat",
-            "show chat",
-            "chat off",
-            "clean screen",
-            "streamer",
-            "screenshot",
+            "chat links",
+            "link preview",
+            "url preview",
         ],
     ),
     meta_row(
@@ -981,6 +1534,32 @@ pub static MOD_META: &[ModMeta] = &[
             "echo",
             "reverb",
             "muffle",
+            "voip",
+            "talk",
+            "talking",
+            "voice",
+            "voices",
+            "walkie talkie",
+            "prox chat",
+            "prox",
+            "voice chat",
+            "audio chat",
+            "headset",
+            "mic settings",
+            "speaking",
+            "group chat",
+            "team chat",
+            "hear players",
+        ],
+    ),
+    meta_row(
+        "chat_messages",
+        "Chat macros and Auto GG",
+        &[
+            "automatic messages",
+            "auto chat",
+            "send messages",
+            "message",
         ],
     ),
     meta_row(
@@ -997,12 +1576,43 @@ pub static MOD_META: &[ModMeta] = &[
             "quick chat",
             "/play",
             "requeue",
+            "macro key",
+            "text macro",
+            "command bind",
+            "command key",
+            "bind command",
+            "command keybind",
+            "shortcut",
+            "shortcuts",
+            "auto command",
+            "text hotkeys",
+            "hotkeys",
+            "play again",
+            "auto type",
+            "autotext",
+            "preset messages",
+            "chat hotkeys",
+            "spam message",
         ],
     ),
     meta_row(
         "auto_gg",
         "Says gg when a match ends",
-        &["gg", "good game", "match end", "auto message"],
+        &[
+            "gg",
+            "good game",
+            "match end",
+            "auto message",
+            "good fight",
+            "gf",
+            "glhf",
+            "end of game",
+            "end game message",
+            "after game message",
+            "win message",
+            "say gg",
+            "auto message after game",
+        ],
     ),
     meta_row(
         "discord_presence",
@@ -1014,6 +1624,9 @@ pub static MOD_META: &[ModMeta] = &[
             "game activity",
             "status",
             "playing",
+            "discord",
+            "rich presence",
+            "discord status",
         ],
     ),
     meta_row(
@@ -1027,6 +1640,16 @@ pub static MOD_META: &[ModMeta] = &[
             "ping",
             "header",
             "footer",
+            "tab menu",
+            "tab overlay",
+            "online players",
+            "playerlist",
+            "player heads",
+            "ping numbers",
+            "numerical ping",
+            "tab ping",
+            "tab key",
+            "who is online",
         ],
     ),
     meta_row(
@@ -1039,6 +1662,14 @@ pub static MOD_META: &[ModMeta] = &[
             "lore",
             "long tooltips",
             "item tooltip",
+            "scroll items",
+            "scroll lore",
+            "item description",
+            "hover text",
+            "long lore",
+            "cut off tooltip",
+            "enchant description",
+            "big tooltips",
         ],
     ),
     meta_row(
@@ -1050,6 +1681,13 @@ pub static MOD_META: &[ModMeta] = &[
             "potion shift",
             "inventory shift",
             "gui",
+            "centered",
+            "inventory fix",
+            "inventory moves",
+            "inventory position",
+            "potion effects inventory",
+            "middle",
+            "inventory in the middle",
         ],
     ),
     meta_row(
@@ -1063,6 +1701,19 @@ pub static MOD_META: &[ModMeta] = &[
             "inventory size",
             "scale",
             "gui size",
+            "ui scale",
+            "hud scale",
+            "interface scale",
+            "interface size",
+            "smaller inventory",
+            "bigger inventory",
+            "smaller hotbar",
+            "bigger hotbar",
+            "small hotbar",
+            "scale inventory",
+            "gui size mod",
+            "chest size",
+            "ui size",
         ],
     ),
     meta_row(
@@ -1078,6 +1729,25 @@ pub static MOD_META: &[ModMeta] = &[
             "start screen",
             "home screen",
             "splash",
+            "background",
+            "menu background",
+            "wallpaper",
+            "panorama",
+            "title",
+            "theme",
+            "accounts",
+            "account switcher",
+            "switch account",
+            "alt manager",
+            "game version",
+            "version slider",
+            "switch version",
+            "update",
+            "updates",
+            "updater",
+            "check for updates",
+            "aero",
+            "cover art",
         ],
     ),
     meta_row(
@@ -1093,6 +1763,17 @@ pub static MOD_META: &[ModMeta] = &[
             "pause menu",
             "escape menu",
             "safe disconnect",
+            "leave",
+            "leaving",
+            "exit",
+            "quit confirmation",
+            "logout",
+            "log out",
+            "misclick",
+            "rage quit",
+            "disconnect button",
+            "disconnect",
+            "confirm leave",
         ],
     ),
     meta_row(
@@ -1107,9 +1788,16 @@ pub static MOD_META: &[ModMeta] = &[
             "instant respawn",
             "fast respawn",
             "dead",
+            "death",
+            "die",
+            "died",
+            "dying",
+            "auto respawn",
+            "respawn fast",
+            "respawn cooldown",
+            "respawn wait",
         ],
     ),
-    // ---- Controls ----
     meta_row(
         "toggle_sprint",
         "Sprint without holding the key",
@@ -1120,17 +1808,57 @@ pub static MOD_META: &[ModMeta] = &[
             "sneak",
             "crouch",
             "shift",
+            "auto run",
+            "always sprint",
+            "perma sprint",
+            "sprinting",
+            "sneaking",
+            "run",
+            "running",
+            "walk",
+            "toggle shift",
+            "toggle crouch",
+            "togglesneak",
+            "ctrl",
+            "hold sprint",
+            "hold sneak",
         ],
     ),
     meta_row(
         "modern_keybinds",
         "Held keys keep working after menus",
-        &["keybinds", "held keys", "wasd", "1.13", "movement"],
+        &[
+            "keybinds",
+            "held keys",
+            "wasd",
+            "1.13",
+            "movement",
+            "keys stuck",
+            "walk after inventory",
+            "inventory walk",
+        ],
     ),
     meta_row(
         "zoom",
         "Hold a key to zoom in",
-        &["magnify", "spyglass", "scope", "binoculars"],
+        &[
+            "magnify",
+            "spyglass",
+            "scope",
+            "binoculars",
+            "binocular",
+            "telescope",
+            "closer",
+            "zoom in",
+            "smooth zoom",
+            "sniper",
+            "zooming",
+            "zoom out",
+            "scroll zoom",
+            "magnifier",
+            "see far",
+            "cinematic camera",
+        ],
     ),
     meta_row(
         "dynamic_fov",
@@ -1143,6 +1871,19 @@ pub static MOD_META: &[ModMeta] = &[
             "slowness fov",
             "underwater fov",
             "bow zoom",
+            "static fov",
+            "fov changer",
+            "fov effects",
+            "no fov change",
+            "lock fov",
+            "bow fov",
+            "speed effect",
+            "fov changes",
+            "speed zoom",
+            "fov modifier",
+            "fov slider",
+            "sprint zoom",
+            "fov when running",
         ],
     ),
     meta_row(
@@ -1157,6 +1898,17 @@ pub static MOD_META: &[ModMeta] = &[
             "hand bob",
             "minimal bobbing",
             "motion sickness",
+            "camera movement",
+            "walk bob",
+            "walking animation",
+            "head movement",
+            "view bobbing off",
+            "nausea",
+            "dizzy",
+            "bobbing screen",
+            "arm bob",
+            "camera sway",
+            "hand movement",
         ],
     ),
     meta_row(
@@ -1169,6 +1921,18 @@ pub static MOD_META: &[ModMeta] = &[
             "sensitivity",
             "enhance pointer precision",
             "mouse accel",
+            "mouse input",
+            "pointer precision",
+            "dpi",
+            "mouse smoothing",
+            "mouse fix",
+            "raw mouse",
+            "mouse speed",
+            "polling rate",
+            "mouse sensitivity",
+            "smooth mouse",
+            "aim feels off",
+            "mouse lag",
         ],
     ),
     meta_row(
@@ -1184,6 +1948,11 @@ pub static MOD_META: &[ModMeta] = &[
             "flick",
             "head yaw",
             "50 ms",
+            "aim delay",
+            "aim fix",
+            "click delay",
+            "mouse delay",
+            "hit delay fix",
         ],
     ),
     meta_row(
@@ -1196,6 +1965,17 @@ pub static MOD_META: &[ModMeta] = &[
             "f11",
             "alt tab",
             "exclusive",
+            "full screen",
+            "window mode",
+            "window",
+            "second monitor",
+            "multi monitor",
+            "dual monitor",
+            "windowed fullscreen",
+            "display mode",
+            "tab out",
+            "borderless window",
+            "fullscreen mode",
         ],
     ),
     meta_row(
@@ -1215,9 +1995,24 @@ pub static MOD_META: &[ModMeta] = &[
             "frame limit",
             "fps cap",
             "save energy",
+            "lower fps",
+            "limit fps",
+            "gpu usage",
+            "gpu",
+            "minimized",
+            "minimised",
+            "laptop",
+            "heat",
+            "hot",
+            "fans",
+            "fan noise",
+            "unfocused fps",
+            "tabbed out",
+            "low power",
+            "background limit",
+            "max fps",
         ],
     ),
-    // ---- Players & Places ----
     meta_row(
         "nametags",
         "Restyle the names above players",
@@ -1228,6 +2023,19 @@ pub static MOD_META: &[ModMeta] = &[
             "own name",
             "f5",
             "nameplate",
+            "username",
+            "usernames",
+            "player names",
+            "see own name",
+            "show own name",
+            "own nametag",
+            "name plate",
+            "ign",
+            "text above head",
+            "name above head",
+            "names above heads",
+            "bigger names",
+            "mob names",
         ],
     ),
     meta_row(
@@ -1241,6 +2049,18 @@ pub static MOD_META: &[ModMeta] = &[
             "jacket",
             "sleeves",
             "outer layer",
+            "3d skin",
+            "3d skins",
+            "skin layers",
+            "3d layers",
+            "3d hat",
+            "second layer",
+            "3d",
+            "overlay skin",
+            "blocky skin",
+            "better skins",
+            "glasses",
+            "hair",
         ],
     ),
     meta_row(
@@ -1256,12 +2076,29 @@ pub static MOD_META: &[ModMeta] = &[
             "arm position",
             "held item position",
             "half pixel",
+            "slim arms",
+            "arms",
         ],
     ),
     meta_row(
         "cape_physics",
         "Capes that wave as you move",
-        &["cape", "capes", "cloak", "waving cape", "physics"],
+        &[
+            "cape",
+            "capes",
+            "cloak",
+            "waving cape",
+            "physics",
+            "wavy cape",
+            "wavy capes",
+            "realistic cape",
+            "cape animation",
+            "3d cape",
+            "flowing cape",
+            "cape movement",
+            "moving cape",
+            "cape simulation",
+        ],
     ),
     meta_row(
         "waypoints",
@@ -1273,14 +2110,46 @@ pub static MOD_META: &[ModMeta] = &[
             "death point",
             "death waypoint",
             "location",
+            "way points",
+            "map",
+            "navigation",
+            "beam",
+            "home",
+            "base",
+            "save location",
+            "saved places",
+            "marker",
+            "save coords",
+            "where did i die",
+            "death location",
+            "locations",
+            "places",
+            "point",
         ],
     ),
     meta_row(
         "markers",
         "Ping a spot for a few minutes",
-        &["ping", "mark", "spot", "callout", "marker", "point"],
+        &[
+            "ping",
+            "mark",
+            "spot",
+            "callout",
+            "marker",
+            "point",
+            "pings",
+            "point out",
+            "team ping",
+            "flag",
+            "drop a marker",
+            "enemy spotted",
+            "location ping",
+            "ping system",
+            "show teammates",
+            "teammates",
+            "here",
+        ],
     ),
-    // ---- Replay ----
     meta_row(
         "replay",
         "Record games and export clips to video",
@@ -1302,6 +2171,27 @@ pub static MOD_META: &[ModMeta] = &[
             "viewer",
             "rewind",
             "screen recording",
+            "recorder",
+            "capture",
+            "camera path",
+            "cinematic",
+            "freecam",
+            "free cam",
+            "free camera",
+            "montage",
+            "footage",
+            "film",
+            "movie",
+            "screen capture",
+            "save clip",
+            "instant replay",
+            "highlights",
+            "video editor",
+            "timelapse",
+            "slow motion",
+            "play back",
+            "record game",
+            "game recording",
         ],
     ),
 ];
@@ -1530,6 +2420,21 @@ pub static OPTION_KEYWORDS: &[(&str, &str, &[&str])] = &[
         "symbol_shadows",
         &["unicode", "emoji", "special characters", "hearts", "stars"],
     ),
+    // The key was a mod of its own once, Toggle Chat.
+    (
+        "chat",
+        "hide_key",
+        &[
+            "toggle chat",
+            "hide chat",
+            "show chat",
+            "chat off",
+            "disable chat",
+            "clean screen",
+            "streamer",
+            "screenshot",
+        ],
+    ),
     // Chat's "Unicode font for symbols".
     (
         "chat",
@@ -1562,13 +2467,18 @@ pub fn meta(id: &str) -> Option<&'static ModMeta> {
     MOD_META.iter().find(|meta| meta.id == id)
 }
 
-/// The category that is `id`'s home: the first one that lists it.
+/// The category that is `id`'s home: the one that lists it outside its "Also here" section.
 #[must_use]
 pub fn home_category(id: &str) -> Option<&'static MenuCategory> {
-    CATEGORIES.iter().find(|category| category.lists(id))
+    CATEGORIES.iter().find(|category| {
+        category
+            .sections
+            .iter()
+            .any(|section| section.title != ALSO_HERE && section.mods.contains(&id))
+    })
 }
 
-/// The category with this category id (`"hud"`, `"chat_menus"`...).
+/// The category with this category id (`"hud"`, `"chat"`...).
 #[must_use]
 pub fn category(id: &str) -> Option<&'static MenuCategory> {
     CATEGORIES.iter().find(|category| category.id == id)
@@ -1577,13 +2487,11 @@ pub fn category(id: &str) -> Option<&'static MenuCategory> {
 /// Every placed mod once, in window order: each category's sections top to bottom, skipping a
 /// mod's second ("Also here") listing. Search uses it to order equal results.
 pub fn menu_order() -> impl Iterator<Item = &'static str> {
-    CATEGORIES.iter().enumerate().flat_map(|(index, category)| {
-        category
-            .sections
-            .iter()
-            .flat_map(|section| section.mods.iter().copied())
-            .filter(move |id| !CATEGORIES[..index].iter().any(|earlier| earlier.lists(id)))
-    })
+    CATEGORIES
+        .iter()
+        .flat_map(|category| category.sections)
+        .filter(|section| section.title != ALSO_HERE)
+        .flat_map(|section| section.mods.iter().copied())
 }
 
 /// The extra search words of one setting ([`OPTION_KEYWORDS`]); empty for most settings.
@@ -1628,14 +2536,22 @@ impl MenuCategory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog;
+    use crate::{catalog, groups};
     use std::collections::HashSet;
 
-    /// Plan §4.3/§5.1 item 2: every catalog mod sits in a named section, so a new mod that is not
-    /// placed fails here instead of landing in a catch-all "More" section.
+    /// The mods the menu lists: not the parts of one, nor what is always on.
+    fn listed() -> impl Iterator<Item = &'static crate::ModDescriptor> {
+        catalog::all()
+            .iter()
+            .copied()
+            .filter(|descriptor| groups::is_listed(descriptor.id))
+    }
+
+    /// Every mod the menu lists sits in a named section, so a new mod that is not placed fails here
+    /// instead of landing in a catch-all "More" section.
     #[test]
     fn every_catalog_mod_is_placed_and_every_listed_id_is_real() {
-        for descriptor in catalog::all() {
+        for descriptor in listed() {
             assert!(
                 home_category(descriptor.id).is_some(),
                 "{} is not placed in menu_layout::CATEGORIES",
@@ -1646,8 +2562,8 @@ mod tests {
             for section in category.sections {
                 for id in section.mods {
                     assert!(
-                        catalog::find(id).is_some(),
-                        "{} › {} lists {id}, which is not in the catalog",
+                        catalog::find(id).is_some() && groups::is_listed(id),
+                        "{} › {} lists {id}, which is not a mod of the menu",
                         category.title,
                         section.title
                     );
@@ -1655,14 +2571,13 @@ mod tests {
             }
         }
         let placed: HashSet<&str> = menu_order().collect();
-        assert_eq!(placed.len(), catalog::all().len());
-        assert_eq!(menu_order().count(), catalog::all().len(), "each mod once");
+        assert_eq!(placed.len(), listed().count());
+        assert_eq!(menu_order().count(), listed().count(), "each mod once");
     }
 
-    /// The catalog mods `categories` does not place.
+    /// The menu's mods `categories` does not place.
     fn unplaced(categories: &[MenuCategory]) -> Vec<&'static str> {
-        catalog::all()
-            .iter()
+        listed()
             .map(|descriptor| descriptor.id)
             .filter(|id| !categories.iter().any(|category| category.lists(id)))
             .collect()
@@ -1684,7 +2599,7 @@ mod tests {
         let missing = unplaced(BROKEN);
         assert!(missing.contains(&"cps") && missing.contains(&"replay"));
         assert!(!missing.contains(&"fps"));
-        assert_eq!(missing.len(), catalog::all().len() - 1);
+        assert_eq!(missing.len(), listed().count() - 1);
         assert!(unplaced(CATEGORIES).is_empty());
     }
 
@@ -1731,10 +2646,10 @@ mod tests {
                 for id in section.mods {
                     let home = home_category(id).expect("placed");
                     if home.id == category.id {
-                        assert_ne!(section.title, "Also here", "{id} is at home in {}", home.id);
+                        assert_ne!(section.title, ALSO_HERE, "{id} is at home in {}", home.id);
                     } else {
                         assert_eq!(
-                            section.title, "Also here",
+                            section.title, ALSO_HERE,
                             "{id}'s second listing in {}",
                             category.title
                         );
@@ -1744,7 +2659,7 @@ mod tests {
             }
         }
         let listings = |id: &str| CATEGORIES.iter().filter(|c| c.lists(id)).count();
-        for descriptor in catalog::all() {
+        for descriptor in listed() {
             assert!(listings(descriptor.id) <= 2, "{}", descriptor.id);
         }
     }
@@ -1752,7 +2667,7 @@ mod tests {
     /// A descriptor's `category` names the same home as this table, so the two never disagree.
     #[test]
     fn every_descriptor_category_is_its_home() {
-        for descriptor in catalog::all() {
+        for descriptor in listed() {
             let home = home_category(descriptor.id).expect("placed");
             assert_eq!(
                 descriptor.category.menu_id(),
@@ -1772,19 +2687,31 @@ mod tests {
         assert_eq!(crate::Category::ALL.len(), CATEGORIES.len());
     }
 
-    /// Plan §4.6 (D3): the seven moves.
+    /// The readouts are in HUD, the game's own HUD is in Interface, and the crosshair is also
+    /// where fighters look for it.
     #[test]
-    fn the_seven_moves_hold() {
+    fn the_games_own_hud_is_in_interface() {
         let home = |id: &str| home_category(id).map(|c| c.id);
-        assert_eq!(home("crosshair"), Some("hud"));
-        assert!(category("pvp").is_some_and(|pvp| pvp.lists_as_also_here("crosshair")));
-        for id in ["scoreboard", "boss_bar", "titles", "action_bar"] {
+        for id in ["fps", "keystrokes", "armor_status"] {
             assert_eq!(home(id), Some("hud"), "{id}");
         }
+        for id in ["crosshair", "scoreboard", "tab_list", "vanilla_hud"] {
+            assert_eq!(home(id), Some("interface"), "{id}");
+        }
+        assert!(category("pvp").is_some_and(|pvp| pvp.lists_as_also_here("crosshair")));
         assert_eq!(home("volumetric_clouds"), Some("world"));
-        assert_eq!(home("chat_macros"), Some("chat_menus"));
-        assert!(category("controls").is_some_and(|c| c.lists_as_also_here("chat_macros")));
+        assert_eq!(home("chat_messages"), Some("chat"));
+        assert_eq!(home("boss_bar"), None, "a part is found in its mod");
         assert!(catalog::find("sounds").is_none() && home("sounds").is_none());
+    }
+
+    /// The wheel's slices are alike: none is nearly empty, none is a long list to scroll through.
+    #[test]
+    fn the_categories_are_of_similar_size() {
+        for category in CATEGORIES {
+            let mods = category.mod_count();
+            assert!((4..=11).contains(&mods), "{}: {mods} mods", category.title);
+        }
     }
 
     #[test]
@@ -1863,24 +2790,18 @@ mod tests {
         assert_eq!(note("fps"), None);
     }
 
-    /// Discord Rich Presence is listed in Chat & Menus, under Chat, with a summary and the words
-    /// people search for it by; off by default, it has no default-on note.
+    /// What is always on is in no category, but keeps a summary and the words people search for it
+    /// by, so a search can say that it is on.
     #[test]
-    fn discord_rich_presence_is_in_chat_and_found_by_its_other_names() {
-        let home = home_category("discord_presence").map(|category| category.id);
-        assert_eq!(home, Some("chat_menus"));
-        let chat = category("chat_menus")
-            .and_then(|category| category.sections.iter().find(|s| s.title == "Chat"))
-            .expect("the Chat section");
-        assert!(chat.mods.contains(&"discord_presence"));
+    fn what_is_always_on_has_words_but_no_place() {
+        for id in groups::BUILT_IN {
+            assert!(home_category(id).is_none(), "{id}");
+            assert!(meta(id).is_some_and(|row| !row.keywords.is_empty()), "{id}");
+        }
         let row = meta("discord_presence").expect("a summary");
-        assert_eq!(row.summary, "Aero Client on your Discord profile");
-        // Words not already in the name or the summary (the keywords' rule).
         for word in ["rpc", "activity", "status"] {
             assert!(row.keywords.contains(&word), "{word}");
         }
-        let descriptor = catalog::find("discord_presence").expect("in the catalog");
-        assert_eq!(default_on_note(descriptor), None);
     }
 
     #[test]

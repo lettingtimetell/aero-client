@@ -95,7 +95,7 @@ static OPTIONS: &[OptionDescriptor] = &[
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "item_renderer",
     name: "Item Renderer",
-    category: Category::Pvp,
+    category: Category::Visuals,
     description: "Changes how items are drawn: closes the hairline cracks on your held item \
                   (its edges may shift by a pixel), uses your resource packs' custom item \
                   textures, and can add the enchantment glint to heads, chests and banners and \

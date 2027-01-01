@@ -1433,6 +1433,10 @@ impl Client {
             });
             if let Some(buffer) = conn.buffer.as_mut() {
                 buffer.writer.tick(now);
+                if buffer.writer.failed() {
+                    // A new one starts in the next frame, and clips again at the next world.
+                    conn.buffer = None;
+                }
             }
             self.rec_mic(now);
             self.rec_desktop(now);

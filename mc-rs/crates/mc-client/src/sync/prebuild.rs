@@ -38,6 +38,8 @@ pub struct PrebuildingChunkPacket {
     /// in `JoinGame`/`Respawn`. The columns are installed only if the world agrees when the
     /// packet's turn comes.
     assumed_sky: bool,
+    /// The chunk data's size in bytes, which is about what the columns unpacked from it take.
+    data_bytes: usize,
     slot: Mutex<Slot>,
 }
 
@@ -121,18 +123,21 @@ impl PrebuildingChunkPacket {
     // path every non-chunk packet takes, to save a move.
     #[allow(clippy::result_large_err)]
     pub fn spawn(packet: S2CPlay, dimension_has_sky: bool) -> Result<Arc<Self>, S2CPlay> {
-        let assumed_sky = match &packet {
+        let wrapped = match &packet {
             S2CPlay::ChunkData(chunk)
                 if chunk.ground_up_continuous && chunk.primary_bit_mask != 0 =>
             {
-                Some(dimension_has_sky)
+                Some((dimension_has_sky, chunk.data.len()))
             }
             // java: `Chunk.fillChunk` reads an `S26` column by the world's sky flag too; the
             // packet's own flag only cut the columns apart.
-            S2CPlay::MapChunkBulk(_) => Some(dimension_has_sky),
+            S2CPlay::MapChunkBulk(bulk) => {
+                let data = bulk.columns.iter().map(|column| column.data.len()).sum();
+                Some((dimension_has_sky, data))
+            }
             _ => None,
         };
-        let Some(assumed_sky) = assumed_sky else {
+        let Some((assumed_sky, data_bytes)) = wrapped else {
             return Err(packet);
         };
         let Some(worker) = unpack_worker() else {
@@ -140,6 +145,7 @@ impl PrebuildingChunkPacket {
         };
         let job = Arc::new(Self {
             assumed_sky,
+            data_bytes,
             slot: Mutex::new(Slot::Pending(Arc::new(packet))),
         });
         let sent = worker
@@ -164,6 +170,12 @@ impl PrebuildingChunkPacket {
     #[must_use]
     pub fn assumed_sky(&self) -> bool {
         self.assumed_sky
+    }
+
+    /// The chunk data's size in bytes.
+    #[must_use]
+    pub(crate) fn data_bytes(&self) -> usize {
+        self.data_bytes
     }
 
     /// Background thread: unpack the columns unless the game thread already claimed the packet.

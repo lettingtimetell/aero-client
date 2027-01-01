@@ -152,7 +152,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; The tasks page is the last one before installing (no Ready page), so its button says Install.
 SelectTasksLabel2=Select the additional tasks you would like Setup to perform while installing [name], then click Install.
 ; The in-client updater writes to the folder, so it must be one this Windows user can change.
-SelectDirBrowseLabel=To continue, click Next. To choose another folder, click Browse. {#AppName} updates itself in this folder, so choose one you can change without administrator rights.
+; Setup gives a new folder to this Windows user alone (KeepFolderPrivate); the folders above it stay
+; as they are.
+SelectDirBrowseLabel=To continue, click Next. To choose another folder, click Browse. {#AppName} updates itself in this folder, so choose one you can change without administrator rights. If other people use this PC with their own Windows account, keep the suggested folder.
 ; Inno Setup's own text also suggests a network path, which AllowUNCPath=no refuses.
 InvalidPath=You must enter a full path with a drive letter; for example:%n%nD:\Games\{#AppName}
 
@@ -166,6 +168,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Type: filesandordirs; Name: "{app}\app"; Check: not ClientIsRunning
 ; Earlier packages started the game through this script; the package has none any more.
 Type: files; Name: "{app}\Play Aero Client.cmd"
+
+[Dirs]
+; Before any file is in it.
+Name: "{app}"; AfterInstall: KeepFolderPrivate
 
 [Files]
 ; What the updater swaps, nothing else (crates\mc-update\src\stage.rs extracts the same).
@@ -195,6 +201,10 @@ Type: dirifempty; Name: "{app}"
 [Code]
 const
   FolderNeedsAdmin = 'Choose a folder you can change without administrator rights, such as one in your user folder or on another drive. {#AppName} updates itself in that folder.';
+
+var
+  // Whether the folder held no copy of the client before this Setup (PrepareToInstall).
+  NewCopy: Boolean;
 
 // Whether a program runs from this file: Windows refuses to open a running program for writing
 // (the updater checks the same way). Opening it changes nothing.
@@ -282,6 +292,38 @@ begin
   end;
 end;
 
+// Run icacls on the folder Dir; whether it did all of it.
+function SetFolderRights(const Dir, Rights: String): Boolean;
+var
+  ExitCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\icacls.exe'), '"' + Dir + '" ' + Rights, '', SW_HIDE,
+    ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+end;
+
+// Give a new copy's folder to this Windows user, administrators and Windows alone, wherever it is,
+// as a folder in the user folder already is. A copy that was there before keeps its rights (people
+// may share it on purpose), and so does a Setup run as administrator, which may run as another user
+// than the player. Where the rights can't be set (a drive formatted exFAT has none), the folder
+// stays as Windows made it.
+procedure KeepFolderPrivate();
+var
+  Dir: String;
+begin
+  Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  if not NewCopy or IsAdmin() or IsInside(Dir, GetEnv('USERPROFILE')) then
+    Exit;
+  if SetFolderRights(Dir, '/inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" ' +
+      '"*S-1-5-32-544:(OI)(CI)F" "' + GetEnv('USERDOMAIN') + '\' + GetUserNameString() +
+      ':(OI)(CI)F"') and UserCanChange(Dir) then
+    Log('The folder is private to this user.')
+  else
+  begin
+    Log('The folder keeps the rights Windows gave it.');
+    SetFolderRights(Dir, '/reset');
+  end;
+end;
+
 // DisableReadyPage leaves the caption of the button on the page before it alone.
 procedure CurPageChanged(CurPageID: Integer);
 begin
@@ -302,6 +344,7 @@ var
 begin
   Result := '';
   Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  NewCopy := not FileExists(Dir + '\{#ClientExe}');
   if CompareText(ExtractFileName(Dir), '{#AppName}') <> 0 then
     Result := '{#AppName} installs only into a folder named "{#AppName}".'
   else if not UserCanChange(Dir) then

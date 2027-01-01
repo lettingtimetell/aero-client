@@ -44,8 +44,11 @@ impl Client {
     /// (`client/renderer/ActiveRenderInfo.java:73-82`); java17's adds the view entity's
     /// `getEyeHeight()` (`client/renderer/ActiveRenderInfo.java:53-62`), 0.12F for the 1.7.10
     /// player, whose camera is at its eye `posY`. So a 1.7.10 session samples 0.12 above the
-    /// camera, the height of its head-in-water test.
+    /// camera, the height of its head-in-water test. Both add the camera's offset to the entity's
+    /// `prevPos` lerp, which is ahead of the drawn camera between an S08 and the next tick
+    /// ([`Client::view_lead`]).
     pub(super) fn fog_medium_point(&self, camera_pos: DVec3) -> DVec3 {
+        let camera_pos = camera_pos + self.view_lead;
         if !self.plays_1_7_10() {
             return camera_pos;
         }

@@ -44,7 +44,7 @@ pub enum Presence {
 /// [`ResourceManager::reload`]. Consumers that would rather poll can read
 /// [`ResourceManager::generation`] instead.
 // java: IResourceManagerReloadListener.java
-pub trait ReloadListener {
+pub trait ReloadListener: Send {
     /// Called after the pack stack has been replaced, and once at registration time.
     fn on_reload(&mut self, manager: &ResourceManager);
 }
@@ -96,6 +96,10 @@ impl Default for ResourceManager {
     }
 }
 
+/// The most a text resource may hold ([`ResourceManager::load_string`]). The shipped ones are
+/// under 10 KiB.
+const MAX_TEXT_BYTES: u64 = 1 << 20;
+
 impl ResourceManager {
     /// Default per-resource read cap: 64 MiB.
     pub const DEFAULT_MAX_RESOURCE_SIZE: u64 = 64 * 1024 * 1024;
@@ -131,6 +135,13 @@ impl ResourceManager {
     /// This is the runtime pack-swap hook. Nothing in the client calls it yet; S21 will.
     // java: SimpleReloadableResourceManager.java:89 (reloadResources)
     pub fn reload(&mut self, packs: Vec<Box<dyn ResourcePack>>) {
+        crate::texture_size::forget_large_textures();
+        self.adopt(packs);
+    }
+
+    /// [`ResourceManager::reload`] with a stack whose large textures are counted already
+    /// ([`crate::texture_size::forget_large_textures`] came before the first of them was read).
+    pub fn adopt(&mut self, packs: Vec<Box<dyn ResourcePack>>) {
         mc_core::profile_scope!("assets.reload");
         self.packs.clear();
         self.namespaces.clear();
@@ -144,6 +155,11 @@ impl ResourceManager {
             "reloaded resource manager"
         );
         self.notify_listeners();
+    }
+
+    /// The packs of the stack, lowest first, for another manager to [`adopt`](Self::adopt).
+    pub fn into_packs(self) -> Vec<Box<dyn ResourcePack>> {
+        self.packs
     }
 
     /// Monotonic counter bumped by every [`reload`](ResourceManager::reload).
@@ -182,8 +198,8 @@ impl ResourceManager {
         self.packs.len()
     }
 
-    /// Where the stacked packs read from, bottom first, for a thread that opens them again: packs
-    /// are not `Send`. A pack that cannot be opened again ([`ResourcePack::source`]) is left out.
+    /// Where the stacked packs read from, bottom first, for a thread that opens them again
+    /// while this stack stays in use. A pack that cannot be opened again ([`ResourcePack::source`]) is left out.
     pub fn sources(&self) -> Vec<PackSource> {
         self.packs.iter().filter_map(|p| p.source()).collect()
     }
@@ -288,13 +304,23 @@ impl ResourceManager {
     /// [`AssetError::TooLarge`] when it exceeds the configured cap.
     // java: FallbackResourceManager.java:37 (getResource)
     pub fn load(&self, l: &ResourceLocation) -> Result<Vec<u8>, AssetError> {
+        self.load_within(l, self.max_resource_size)
+    }
+
+    /// [`ResourceManager::load`] with a smaller cap: a zip decompresses no more than `limit`
+    /// bytes, and one more to find a longer resource ([`ResourcePack::open_within`]).
+    ///
+    /// # Errors
+    /// As [`ResourceManager::load`]; [`AssetError::TooLarge`] past `limit`.
+    pub fn load_within(&self, l: &ResourceLocation, limit: u64) -> Result<Vec<u8>, AssetError> {
+        let limit = limit.min(self.max_resource_size);
         let idx = self
             .top_pack_index(l)
             .ok_or_else(|| AssetError::NotFound(l.clone()))?;
         let reader = self.packs[idx]
-            .open(l)
+            .open_within(l, limit)
             .ok_or_else(|| AssetError::NotFound(l.clone()))?;
-        read_capped(reader, self.max_resource_size, l.to_string())
+        read_capped(reader, limit, l.to_string())
     }
 
     /// Reads a resource and decodes it as UTF-8, replacing invalid sequences.
@@ -302,8 +328,11 @@ impl ResourceManager {
     /// Lossy on purpose: vanilla reads text assets through `IOUtils.readLines(.., UTF_8)`,
     /// which also substitutes rather than failing, and at least one shipped `.lang` file
     /// relies on that.
+    ///
+    /// Held to [`MAX_TEXT_BYTES`]: what is made of a text (a JSON tree, laid out lines) is many
+    /// times its size.
     pub fn load_string(&self, l: &ResourceLocation) -> Result<String, AssetError> {
-        Ok(String::from_utf8_lossy(&self.load(l)?).into_owned())
+        Ok(String::from_utf8_lossy(&self.load_within(l, MAX_TEXT_BYTES)?).into_owned())
     }
 
     /// Reads a resource and deserialises it as JSON, as vanilla's lenient Gson reads pack JSON
@@ -448,6 +477,13 @@ impl ResourceManager {
     /// list runs bottom-to-top a higher pack's key overwrites a lower one's.
     // java: FallbackResourceManager.java:73 (getAllResources)
     pub fn all_resources(&self, l: &ResourceLocation) -> Vec<Resource> {
+        self.all_resources_within(l, self.max_resource_size)
+    }
+
+    /// [`ResourceManager::all_resources`] with a smaller cap: a pack whose resource is longer
+    /// than `limit` bytes is skipped like one whose resource cannot be read.
+    pub fn all_resources_within(&self, l: &ResourceLocation, limit: u64) -> Vec<Resource> {
+        let limit = limit.min(self.max_resource_size);
         let meta_loc = l.with_suffix(".mcmeta");
         let mut out = Vec::new();
         for pack in &self.packs {
@@ -455,8 +491,8 @@ impl ResourceManager {
                 continue;
             }
             let Some(data) = pack
-                .open(l)
-                .and_then(|r| read_capped(r, self.max_resource_size, l.to_string()).ok())
+                .open_within(l, limit)
+                .and_then(|r| read_capped(r, limit, l.to_string()).ok())
             else {
                 tracing::warn!(pack = %pack.name(), location = %l, "skipping unreadable resource");
                 continue;

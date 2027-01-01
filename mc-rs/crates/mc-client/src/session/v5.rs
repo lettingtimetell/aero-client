@@ -38,6 +38,7 @@ use mc_protocol::v5::{s2c, S2CPlay5};
 use mc_version::GameVersion;
 
 use super::{Phase, Session};
+use crate::net::backlog::{message_bytes, MESSAGE_BYTES};
 use crate::net::{DisconnectReason, ToGame};
 use crate::sync::ClientEvent;
 
@@ -56,41 +57,15 @@ pub(crate) const INBOUND_V5_MAX_MESSAGES: usize = 64 * PACKETS_PER_DRAIN;
 /// to about 190 MB (961 x 196,864 bytes), and it arrives over many ticks.
 pub(crate) const INBOUND_V5_MAX_BYTES: usize = 512 << 20;
 
-/// What a queued message counts towards [`INBOUND_V5_MAX_BYTES`].
-const MESSAGE_BYTES: usize = 256;
-
-/// The bytes a queued 1.7.10 message stands for: a fixed amount per message, plus the payloads
-/// whose size the protocol does not bound by much: chunk data (by its converted 1.8.9 size once
-/// converted, its inflated and compressed size before), plugin message, map and block-change
-/// data, and the raw bytes kept for the replay recorder. Every other packet is small or bounded
-/// by the decoder's own limits, and the message count bounds how many there are.
+/// The bytes a queued 1.7.10 message stands for: a converted chunk packet by its chunk data's
+/// 1.8.9 size (and the raw bytes kept for the replay recorder), every other message by what it
+/// holds in memory ([`message_bytes`]).
 #[must_use]
 pub(crate) fn queued_bytes(message: &ToGame) -> usize {
-    MESSAGE_BYTES
-        + match message {
-            ToGame::PacketV5(packet) => packet_bytes(packet),
-            ToGame::RawPacketV5(tapped) => packet_bytes(&tapped.0) + tapped.1.len(),
-            ToGame::ChunkPacketV5(_, bytes) => *bytes,
-            ToGame::RawChunkPacketV5(_, bytes, raw) => bytes + raw.len(),
-            _ => 0,
-        }
-}
-
-fn packet_bytes(packet: &S2CPlay5) -> usize {
-    match packet {
-        S2CPlay5::ChunkData(chunk) => chunk.compressed.len() + chunk.data.len(),
-        S2CPlay5::MapChunkBulk(bulk) => {
-            bulk.compressed.len()
-                + bulk
-                    .columns
-                    .iter()
-                    .map(|column| column.data.len())
-                    .sum::<usize>()
-        }
-        S2CPlay5::PluginMessage(message) => message.data.len(),
-        S2CPlay5::Maps(map) => map.data.len(),
-        S2CPlay5::MultiBlockChange(change) => change.data.as_ref().map_or(0, Vec::len),
-        _ => 0,
+    match message {
+        ToGame::ChunkPacketV5(_, bytes) => MESSAGE_BYTES + bytes,
+        ToGame::RawChunkPacketV5(_, bytes, raw) => MESSAGE_BYTES + bytes + raw.len(),
+        other => message_bytes(other),
     }
 }
 
@@ -398,6 +373,25 @@ mod tests {
         assert_eq!(queue.bytes, half + MESSAGE_BYTES);
         assert!(queue.pop().is_some());
         assert_eq!(queue.bytes, 0);
+    }
+
+    /// A message counts for what it holds in memory, a tag for all its values.
+    #[test]
+    fn a_small_packet_that_holds_a_lot_counts_for_it() {
+        let mut nbt = mc_nbt::NbtCompound::new();
+        nbt.insert("a", mc_nbt::Nbt::list(vec![mc_nbt::Nbt::Byte(0); 200_000]));
+        let tile = ToGame::PacketV5(Box::new(S2CPlay5::UpdateTileEntity(
+            s2c::UpdateTileEntity {
+                x: 0,
+                y: 64,
+                z: 0,
+                action: 1,
+                nbt: Some(nbt),
+            },
+        )));
+        let holds = 200_000 * std::mem::size_of::<mc_nbt::Nbt>();
+        assert!(queued_bytes(&tile) >= holds);
+        assert_eq!(queued_bytes(&time_v5()), MESSAGE_BYTES);
     }
 
     /// Past the bound the session closes the connection with a reason saying why, and keeps

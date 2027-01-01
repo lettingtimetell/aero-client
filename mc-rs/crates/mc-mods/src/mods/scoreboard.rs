@@ -65,7 +65,7 @@ static ELEMENTS: [HudElementDescriptor; 1] = [HudElementDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "scoreboard",
     name: "Scoreboard",
-    category: Category::Hud,
+    category: Category::Interface,
     description: "Restyle or hide the sidebar, or drag and scale it in Edit HUD.",
     default_enabled: false,
     options: &OPTIONS,

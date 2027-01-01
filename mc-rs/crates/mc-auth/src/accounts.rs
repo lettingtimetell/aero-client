@@ -343,6 +343,17 @@ impl AccountStore {
     ///
     /// [`AuthError::Io`] when sealing or writing failed; nothing changed on disk then.
     pub fn add(&self, auth: &Authenticated) -> Result<StoredAccount, AuthError> {
+        // `new_too`: this always stores, so there is always an account to return.
+        self.store(auth, true)?.ok_or(AuthError::TokenRejected)
+    }
+
+    /// Store a completed sign-in. `new_too`: also when its account is not in the list; without
+    /// it such a sign-in is not stored and the answer is `None`.
+    fn store(
+        &self,
+        auth: &Authenticated,
+        new_too: bool,
+    ) -> Result<Option<StoredAccount>, AuthError> {
         let secrets = AccountSecrets {
             refresh_token: auth.credentials.msa_refresh_token.clone(),
             access_token: auth.credentials.mc_access_token.clone(),
@@ -357,6 +368,9 @@ impl AccountStore {
                 .accounts
                 .iter()
                 .position(|account| account.uuid == auth.profile.uuid);
+            if existing.is_none() && !new_too {
+                return None;
+            }
             let entry = StoredAccount {
                 uuid: auth.profile.uuid,
                 username: auth.profile.username.clone(),
@@ -371,25 +385,63 @@ impl AccountStore {
                 Some(i) => list.accounts[i] = entry.clone(),
                 None => list.accounts.push(entry.clone()),
             }
-            entry
+            Some(entry)
         })
     }
 
-    /// Remove an account and its sealed secrets. Returns whether it was there. If it was the
+    /// Remove an account and its sealed secrets, also from the copies of the list that lie beside
+    /// it (see [`AccountStore::delete_copies_with`]). Returns whether it was there. If it was the
     /// account in use, no account is in use afterwards.
     ///
     /// # Errors
     ///
     /// [`AuthError::Io`] when the list could not be written; the account is still there then.
     pub fn remove(&self, uuid: Uuid) -> Result<bool, AuthError> {
-        self.modify(|list| {
+        let removed = self.modify(|list| {
             let before = list.accounts.len();
             list.accounts.retain(|account| account.uuid != uuid);
             if list.active == Some(ActiveAccount::Stored { uuid }) {
                 list.active = None;
             }
             list.accounts.len() != before
-        })
+        })?;
+        self.delete_copies_with(uuid);
+        Ok(removed)
+    }
+
+    /// Delete the copies of the list that still hold `uuid`'s sealed sign-in: an unreadable list
+    /// kept aside, and the temporary file of a save that never finished (the PC or the client
+    /// went down in it). The player is told that the saved sign-in is gone from this PC.
+    fn delete_copies_with(&self, uuid: Uuid) {
+        /// A save takes moments; a temporary file younger than this can belong to another client
+        /// that is saving right now.
+        const UNFINISHED_SAVE_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let kept_aside = format!("{ACCOUNTS_FILE_NAME}.unreadable-");
+        let unfinished = format!(".{ACCOUNTS_FILE_NAME}.");
+        let needle = uuid.to_string().into_bytes();
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let old_save = name.starts_with(&unfinished)
+                && name.ends_with(".tmp")
+                && entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNFINISHED_SAVE_AGE));
+            if !old_save && !name.starts_with(&kept_aside) {
+                continue;
+            }
+            let path = entry.path();
+            let holds_it = std::fs::read(&path)
+                .is_ok_and(|text| text.windows(needle.len()).any(|part| part == needle));
+            if holds_it {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    tracing::warn!(%error, copy = %name, "a copy of the account list stayed");
+                }
+            }
+        }
     }
 
     /// Remember the account in use (and when an added account was last used).
@@ -412,7 +464,8 @@ impl AccountStore {
     /// The session for joining a server with an added account, refreshed first when its
     /// Minecraft token expires within [`REFRESH_SKEW`]. A refresh stores the rotated refresh
     /// token and the new access token **before** the session is handed out, so a crash right
-    /// after cannot leave a used-up refresh token on disk.
+    /// after cannot leave a used-up refresh token on disk. An account that was removed while its
+    /// refresh was on the way stays removed: the new tokens are dropped.
     ///
     /// # Errors
     ///
@@ -443,7 +496,7 @@ impl AccountStore {
             return Err(AuthError::TokenRejected);
         }
         let auth = client.refresh(&secrets.refresh_token).await?;
-        let account = self.add(&auth)?;
+        let account = self.store(&auth, false)?.ok_or(AuthError::TokenRejected)?;
         Ok(JoinSession {
             session: auth.session,
             account,

@@ -91,7 +91,7 @@ impl NamedSize {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Holder {
     index: usize,
     icon_name: Option<String>,
@@ -120,118 +120,95 @@ impl Holder {
     }
 }
 
+/// One piece of a [`Slot`]: free, or filled exactly by the tile it holds.
 #[derive(Debug)]
-enum Slot {
-    Leaf {
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        holder: Option<Holder>,
-    },
-    Split {
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        children: Vec<Slot>,
-    },
+struct Space {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    /// The tile's index and whether it lies rotated.
+    tile: Option<(usize, bool)>,
 }
 
-impl Slot {
-    fn leaf(x: u32, y: u32, w: u32, h: u32) -> Slot {
-        Slot::Leaf {
+impl Space {
+    fn free(x: u32, y: u32, w: u32, h: u32) -> Space {
+        Space {
             x,
             y,
             w,
             h,
-            holder: None,
+            tile: None,
+        }
+    }
+}
+
+/// One strip the sheet grew by.
+///
+/// java: `Stitcher.Slot`, a tree whose slots split into sub-slots. Kept here as the tree's leaves
+/// in the order `addSlot` visits them, which places every tile the same: the tree gets one level
+/// deeper for each tile of a column, and a list of leaves is as fast however deep it is.
+#[derive(Debug)]
+struct Slot {
+    spaces: Vec<Space>,
+}
+
+impl Slot {
+    fn new(x: u32, y: u32, w: u32, h: u32) -> Slot {
+        Slot {
+            spaces: vec![Space::free(x, y, w, h)],
         }
     }
 
-    fn dims(&self) -> (u32, u32, u32, u32) {
-        match self {
-            Slot::Leaf { x, y, w, h, .. } | Slot::Split { x, y, w, h, .. } => (*x, *y, *w, *h),
-        }
-    }
-
-    /// java: `Stitcher.Slot.addSlot` — tries to place `holder` in this slot, splitting it
-    /// (guillotine-style) if the holder doesn't exactly fill it.
+    /// java: `Stitcher.Slot.addSlot` — tries to place `holder` in the first free space it fits,
+    /// splitting that space (guillotine-style) if the holder doesn't exactly fill it.
     fn add(&mut self, holder: &Holder) -> bool {
-        let (sx, sy, sw, sh) = self.dims();
-        match self {
-            Slot::Split { children, .. } => {
-                for c in children.iter_mut() {
-                    if c.add(holder) {
-                        return true;
-                    }
-                }
-                false
-            }
-            Slot::Leaf {
-                holder: occupied, ..
-            } => {
-                if occupied.is_some() {
-                    return false;
-                }
-                let (iw, ih) = (holder.w(), holder.h());
-                if iw > sw || ih > sh {
-                    return false;
-                }
-                if iw == sw && ih == sh {
-                    *occupied = Some(holder.clone());
-                    return true;
-                }
-                let mut children = vec![Slot::leaf(sx, sy, iw, ih)];
-                let kw = sw - iw;
-                let kh = sh - ih;
-                if kh > 0 && kw > 0 {
-                    let a = sh.max(kw);
-                    let b = sw.max(kh);
-                    if a >= b {
-                        children.push(Slot::leaf(sx, sy + ih, iw, kh));
-                        children.push(Slot::leaf(sx + iw, sy, kw, sh));
-                    } else {
-                        children.push(Slot::leaf(sx + iw, sy, kw, ih));
-                        children.push(Slot::leaf(sx, sy + ih, sw, kh));
-                    }
-                } else if kw == 0 {
-                    children.push(Slot::leaf(sx, sy + ih, iw, kh));
-                } else if kh == 0 {
-                    children.push(Slot::leaf(sx + iw, sy, kw, ih));
-                }
-                let placed = children[0].add(holder);
-                debug_assert!(placed);
-                *self = Slot::Split {
-                    x: sx,
-                    y: sy,
-                    w: sw,
-                    h: sh,
-                    children,
-                };
-                true
-            }
+        let (iw, ih) = (holder.w(), holder.h());
+        let Some(at) = self
+            .spaces
+            .iter()
+            .position(|space| space.tile.is_none() && iw <= space.w && ih <= space.h)
+        else {
+            return false;
+        };
+        let space = &mut self.spaces[at];
+        let (sx, sy, sw, sh) = (space.x, space.y, space.w, space.h);
+        (space.w, space.h) = (iw, ih);
+        space.tile = Some((holder.index, holder.rotated));
+        let kw = sw - iw;
+        let kh = sh - ih;
+        if kh > 0 && kw > 0 {
+            let a = sh.max(kw);
+            let b = sw.max(kh);
+            let rest = if a >= b {
+                [
+                    Space::free(sx, sy + ih, iw, kh),
+                    Space::free(sx + iw, sy, kw, sh),
+                ]
+            } else {
+                [
+                    Space::free(sx + iw, sy, kw, ih),
+                    Space::free(sx, sy + ih, sw, kh),
+                ]
+            };
+            self.spaces.splice(at + 1..at + 1, rest);
+        } else if kh > 0 {
+            self.spaces.insert(at + 1, Space::free(sx, sy + ih, iw, kh));
+        } else if kw > 0 {
+            self.spaces.insert(at + 1, Space::free(sx + iw, sy, kw, ih));
         }
+        true
     }
 
     fn collect(&self, out: &mut Vec<Placement>) {
-        match self {
-            Slot::Leaf { x, y, holder, .. } => {
-                if let Some(h) = holder {
-                    out.push(Placement {
-                        index: h.index,
-                        x: *x,
-                        y: *y,
-                        rotated: h.rotated,
-                    });
-                }
-            }
-            Slot::Split { children, .. } => {
-                for c in children {
-                    c.collect(out);
-                }
-            }
-        }
+        out.extend(self.spaces.iter().filter_map(|space| {
+            space.tile.map(|(index, rotated)| Placement {
+                index,
+                x: space.x,
+                y: space.y,
+                rotated,
+            })
+        }));
     }
 }
 
@@ -471,7 +448,7 @@ fn expand_and_allocate(
         let Some(new_width) = cur_w.checked_add(holder.w()) else {
             return false;
         };
-        let mut slot = Slot::leaf(*cur_w, 0, holder.w(), *cur_h);
+        let mut slot = Slot::new(*cur_w, 0, holder.w(), *cur_h);
         *cur_w = new_width;
         let placed = slot.add(holder);
         debug_assert!(placed);
@@ -490,7 +467,7 @@ fn expand_and_allocate(
         let Some(new_height) = cur_h.checked_add(holder.h()) else {
             return false;
         };
-        let mut slot = Slot::leaf(0, *cur_h, *cur_w, holder.h());
+        let mut slot = Slot::new(0, *cur_h, *cur_w, holder.h());
         *cur_h = new_height;
         let placed = slot.add(holder);
         debug_assert!(placed);
@@ -747,6 +724,108 @@ mod tests {
             .collect::<Vec<_>>();
         coordinates.sort_by(|a, b| a.0.cmp(&b.0));
         coordinates
+    }
+
+    /// java's `Stitcher.Slot`, written as the tree it is there.
+    enum Tree {
+        Leaf {
+            at: (u32, u32, u32, u32),
+            tile: Option<(usize, bool)>,
+        },
+        Split(Vec<Tree>),
+    }
+
+    impl Tree {
+        fn free(x: u32, y: u32, w: u32, h: u32) -> Tree {
+            Tree::Leaf {
+                at: (x, y, w, h),
+                tile: None,
+            }
+        }
+
+        fn add(&mut self, holder: &Holder) -> bool {
+            let (x, y, w, h) = match self {
+                Tree::Split(children) => return children.iter_mut().any(|c| c.add(holder)),
+                Tree::Leaf { tile: Some(_), .. } => return false,
+                Tree::Leaf { at, .. } => *at,
+            };
+            let (iw, ih) = (holder.w(), holder.h());
+            if iw > w || ih > h {
+                return false;
+            }
+            let filled = Tree::Leaf {
+                at: (x, y, iw, ih),
+                tile: Some((holder.index, holder.rotated)),
+            };
+            let (kw, kh) = (w - iw, h - ih);
+            let mut children = vec![filled];
+            if kw > 0 && kh > 0 {
+                if h.max(kw) >= w.max(kh) {
+                    children.push(Tree::free(x, y + ih, iw, kh));
+                    children.push(Tree::free(x + iw, y, kw, h));
+                } else {
+                    children.push(Tree::free(x + iw, y, kw, ih));
+                    children.push(Tree::free(x, y + ih, w, kh));
+                }
+            } else if kh > 0 {
+                children.push(Tree::free(x, y + ih, iw, kh));
+            } else if kw > 0 {
+                children.push(Tree::free(x + iw, y, kw, ih));
+            }
+            *self = Tree::Split(children);
+            true
+        }
+
+        fn collect(&self, out: &mut Vec<Placement>) {
+            match self {
+                Tree::Split(children) => children.iter().for_each(|c| c.collect(out)),
+                Tree::Leaf {
+                    at,
+                    tile: Some((index, rotated)),
+                } => out.push(Placement {
+                    index: *index,
+                    x: at.0,
+                    y: at.1,
+                    rotated: *rotated,
+                }),
+                Tree::Leaf { .. } => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_slot_places_every_tile_where_javas_tree_does() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as u32 % below
+        };
+        let mut placed = 0;
+        for _ in 0..400 {
+            let (w, h) = (1 + next(96), 1 + next(96));
+            let mut slot = Slot::new(5, 7, w, h);
+            let mut tree = Tree::free(5, 7, w, h);
+            let largest = 1 + next(40);
+            for index in 0..60 {
+                let holder = Holder {
+                    index,
+                    icon_name: None,
+                    width: 1 + next(largest),
+                    height: 1 + next(largest),
+                    rotated: next(2) == 1,
+                };
+                let fits = tree.add(&holder);
+                assert_eq!(slot.add(&holder), fits, "{holder:?} into {w}x{h}");
+                placed += usize::from(fits);
+            }
+            let (mut ours, mut java) = (Vec::new(), Vec::new());
+            slot.collect(&mut ours);
+            tree.collect(&mut java);
+            assert_eq!(ours, java);
+        }
+        assert!(placed > 4000, "only {placed} tiles were placed");
     }
 
     fn assert_no_overlap(placements: &[Placement], sizes: &[(u32, u32)]) {

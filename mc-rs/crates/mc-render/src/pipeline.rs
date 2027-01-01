@@ -65,7 +65,6 @@
 //! opens its pass with [`DepthAttachment::None`](crate::DepthAttachment::None) and therefore
 //! never reads and writes it at once), and is available to every phase, opted in or not.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -78,7 +77,8 @@ use wgpu::util::DeviceExt;
 
 use crate::entity::anim::{AnimParams, EntityModel};
 use crate::entity::item::{
-    emit_baked_model_glint, emit_baked_model_tinted, item_glint_system_time_ms,
+    emit_baked_model_corners, emit_baked_model_glint, emit_baked_model_tinted,
+    item_glint_system_time_ms,
 };
 use crate::entity::models::biped::PlayerModel;
 use crate::entity::objects::item_transform_matrix;
@@ -95,10 +95,13 @@ use crate::{Camera, DepthAttachment, Gpu, DEPTH_FORMAT};
 pub mod panorama_blur;
 pub use panorama_blur::PanoramaBlur;
 // "1.7 Animations": the 1.7 held-item maths.
+mod hand_shape;
 pub mod old_animations;
 // "1.7 Animations": 1.7's held-item edges for older packs.
 pub mod old_item_edges;
 pub mod sealed_item;
+// The world drawn smaller than the window and stretched over it.
+pub mod world_scale;
 
 /// Sort key for the phase list. Lower values record first.
 ///
@@ -682,6 +685,25 @@ pub fn first_person_lit_color(
     ]
 }
 
+/// [`first_person_lit_color`] for every vertex of `vertices`. All corners of a face, and most
+/// faces next to each other, have one colour and one normal: the answer is kept until either
+/// changes, which is the same answer bit for bit.
+fn light_hand_vertices(vertices: &mut [EntityVertex], lights: [Vec3; 2], lightmap: [f32; 3]) {
+    let mut last: Option<([u32; 7], [f32; 4])> = None;
+    for vertex in vertices {
+        let ([r, g, b, a], [x, y, z]) = (vertex.color, vertex.normal);
+        let key = [r, g, b, a, x, y, z].map(f32::to_bits);
+        vertex.color = match last {
+            Some((lit, color)) if lit == key => color,
+            _ => {
+                let color = first_person_lit_color(vertex.color, vertex.normal, lights, lightmap);
+                last = Some((key, color));
+                color
+            }
+        };
+    }
+}
+
 /// `ItemRenderer.doItemUsedTransformations`'s three translations.
 #[must_use]
 pub fn first_person_used_transform(swing: f32) -> Mat4 {
@@ -1007,6 +1029,22 @@ pub trait RenderPhase {
         true
     }
 
+    /// This frame the phase draws text that belongs to the world but has to stay readable where
+    /// the world is drawn smaller than the window ([`PhaseList::set_world_scale`]): it is then
+    /// drawn at the window's size, right after the world has been stretched, hidden by whatever of
+    /// the world was drawn before the phase's own place in the order. It covers what the world
+    /// draws after that place (particles, water). Asked twice in such a frame, and never in
+    /// another. The default, `false`, leaves the phase with the rest of the world.
+    fn stays_sharp(&self) -> bool {
+        false
+    }
+
+    /// Where a phase that [`Self::stays_sharp`] has text, seen through `cam`: only there does it
+    /// find the world's depth. The default is the whole picture.
+    fn sharp_area(&self, _cam: &Camera, area: &mut world_scale::ScreenArea) {
+        area.add_all();
+    }
+
     /// Opt in to being handed a readable snapshot of the frame so far.
     ///
     /// Returning `true` makes [`PhaseList::render`] call [`RenderPhase::record_scene`] instead
@@ -1260,7 +1298,7 @@ struct FirstPersonTexture {
     width: u32,
     height: u32,
     /// Shared by the owners of the shared atlas.
-    source_levels: std::rc::Rc<RefCell<Vec<Vec<u8>>>>,
+    source_levels: std::rc::Rc<mc_assets::RawAtlasLevels>,
 }
 
 const FIRST_PERSON_WGSL: &str = r#"
@@ -1432,15 +1470,43 @@ fn make_first_person_pipeline_with_cull(
     depth_compare: wgpu::CompareFunction,
     cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
+    make_first_person_pipeline_from(
+        gpu,
+        layout,
+        shader,
+        label,
+        ("vs", ENTITY_VERTEX_LAYOUT),
+        fragment_entry,
+        blend,
+        depth_write_enabled,
+        depth_compare,
+        cull_mode,
+    )
+}
+
+/// [`make_first_person_pipeline_with_cull`] for another vertex shader and the vertices it reads.
+#[allow(clippy::too_many_arguments)]
+fn make_first_person_pipeline_from(
+    gpu: &Gpu,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &'static str,
+    (vertex_entry, vertices): (&'static str, wgpu::VertexBufferLayout<'static>),
+    fragment_entry: &'static str,
+    blend: wgpu::BlendState,
+    depth_write_enabled: bool,
+    depth_compare: wgpu::CompareFunction,
+    cull_mode: Option<wgpu::Face>,
+) -> wgpu::RenderPipeline {
     gpu.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: Some("vs"),
+                entry_point: Some(vertex_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(ENTITY_VERTEX_LAYOUT)],
+                buffers: &[Some(vertices)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1722,6 +1788,30 @@ fn make_first_person_texture_sampled(
         anaglyph,
     );
     upload_first_person_texture_levels(gpu, &texture, width, height, &source_levels, anaglyph);
+    // One raw shadow for every owner of the shared atlas (only the
+    // block atlas can hold it; every other texture keeps its own levels as before).
+    let source_levels = crate::atlas_transfer::share_atlas_shadow(&texture, source_levels);
+    bind_first_person_texture(
+        gpu,
+        layout,
+        label,
+        (texture, source_levels),
+        (width, height),
+        address_mode,
+        filter,
+    )
+}
+
+/// The view, the sampler and the bind group around a filled first-person texture.
+fn bind_first_person_texture(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    (texture, source_levels): (wgpu::Texture, crate::atlas_transfer::AtlasShadow),
+    (width, height): (u32, u32),
+    address_mode: wgpu::AddressMode,
+    filter: wgpu::FilterMode,
+) -> FirstPersonTexture {
     // java: the held item is drawn by `RenderItem.renderItemModelTransform`, which brackets it
     // with `setBlurMipmap(false, false)` (`RenderItem.java:319`, restored at `:340`): that is
     // `GL_TEXTURE_MIN_FILTER = GL_NEAREST` (`AbstractTexture.setBlurMipmapDirect`), the base
@@ -1755,9 +1845,6 @@ fn make_first_person_texture_sampled(
             },
         ],
     });
-    // One raw shadow for every owner of the shared atlas (only the
-    // block atlas can hold it; every other texture keeps its own levels as before).
-    let source_levels = crate::atlas_transfer::share_atlas_shadow(&texture, source_levels);
     FirstPersonTexture {
         _texture: texture,
         bind_group,
@@ -1799,7 +1886,7 @@ fn load_first_person_texture_with_address(
     let bytes = resources
         .load(&mc_assets::ResourceLocation::minecraft(path))
         .ok()?;
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let image = mc_assets::decode_texture_png(&bytes).ok()?.to_rgba8();
     let width = image.width();
     let height = image.height();
     // A pack texture with a side over the device's limit reads as
@@ -2159,6 +2246,14 @@ pub struct FirstPersonPhase {
     player_model: PlayerModel,
     item_vertices: Vec<EntityVertex>,
     item_glint_vertices: Vec<EntityVertex>,
+    /// Whether `item_vertices` and `item_glint_vertices` hold four corners per face, drawn through
+    /// `quad_indices`, instead of a triangle list.
+    item_indexed: bool,
+    /// The two triangles of every face of an indexed item, for as many faces as were needed so far.
+    quad_indices: Option<wgpu::Buffer>,
+    quad_index_capacity: u32,
+    /// The held item drawn from a shape the graphics card keeps, instead of `item_vertices`.
+    hand_shape: hand_shape::HandShape,
     arm_vertices: Vec<EntityVertex>,
     map_background_vertices: Vec<EntityVertex>,
     map_vertices: Vec<EntityVertex>,
@@ -2445,6 +2540,8 @@ impl FirstPersonPhase {
             anaglyph,
         );
 
+        let hand_shape = hand_shape::HandShape::new(gpu, &texture_layout, &item_transform_buffer);
+
         Self {
             render_state: FirstPersonRenderState::default(),
             partial_ticks: 0.0,
@@ -2508,6 +2605,10 @@ impl FirstPersonPhase {
             player_model: PlayerModel::new(0.0, false),
             item_vertices: Vec::new(),
             item_glint_vertices: Vec::new(),
+            item_indexed: false,
+            quad_indices: None,
+            quad_index_capacity: 0,
+            hand_shape,
             arm_vertices: Vec::new(),
             map_background_vertices: Vec::new(),
             map_vertices: Vec::new(),
@@ -2534,7 +2635,20 @@ impl FirstPersonPhase {
         // The 1.7-edged and sealed copies read the old atlas's texels.
         self.item_model_old = None;
         self.item_model_sealed = None;
+        self.hand_shape.forget();
         self.sealed_cache.clear();
+        if let Some(filled) = crate::atlas_transfer::ready_atlas(gpu, atlas, self.anaglyph) {
+            self.atlas = bind_first_person_texture(
+                gpu,
+                &self.texture_layout,
+                "first-person item atlas",
+                filled,
+                (atlas.w, atlas.h),
+                wgpu::AddressMode::ClampToEdge,
+                wgpu::FilterMode::Nearest,
+            );
+            return;
+        }
         let mut source_levels = Vec::with_capacity(1 + atlas.mipmaps.len());
         source_levels.push(atlas.texture.clone());
         source_levels.extend(atlas.mipmaps.iter().cloned());
@@ -2579,7 +2693,7 @@ impl FirstPersonPhase {
             || upload.height == 0
             || upload.rgba.len()
                 != (u64::from(upload.width) * u64::from(upload.height) * 4) as usize
-            || upload.mip_level as usize >= self.atlas.source_levels.borrow().len()
+            || upload.mip_level as usize >= self.atlas.source_levels.level_count()
             || upload.x.checked_add(upload.width).is_none_or(|end| {
                 end > first_person_mip_dimensions(
                     self.atlas.width,
@@ -2599,19 +2713,7 @@ impl FirstPersonPhase {
         {
             return false;
         }
-        let (level_width, _) =
-            first_person_mip_dimensions(self.atlas.width, self.atlas.height, upload.mip_level);
-        {
-            let mut source_levels = self.atlas.source_levels.borrow_mut();
-            let source = &mut source_levels[upload.mip_level as usize];
-            for row in 0..upload.height {
-                let src_start = (row * upload.width * 4) as usize;
-                let dst_start = (((upload.y + row) * level_width + upload.x) * 4) as usize;
-                let count = (upload.width * 4) as usize;
-                source[dst_start..dst_start + count]
-                    .copy_from_slice(&upload.rgba[src_start..src_start + count]);
-            }
-        }
+        self.atlas.source_levels.note(upload);
         sink(&self.atlas._texture, self.anaglyph);
         true
     }
@@ -2695,9 +2797,9 @@ impl FirstPersonPhase {
             self.partial_ticks,
         );
         let lightmap = self.eye_lightmap_color();
-        for vertex in self.item_vertices.iter_mut().chain(&mut self.arm_vertices) {
-            vertex.color = first_person_lit_color(vertex.color, vertex.normal, lights, lightmap);
-        }
+        self.hand_shape.light(lights, lightmap);
+        light_hand_vertices(&mut self.item_vertices, lights, lightmap);
+        light_hand_vertices(&mut self.arm_vertices, lights, lightmap);
         // java: `renderItemMap` sets `glNormal3f(0, 0, -1)` and its quads carry no normal, so GL
         // lights the sheet, the map image and the icons with that normal: the opposite of the
         // `+Z` the emitted quads store.
@@ -2861,6 +2963,7 @@ impl FirstPersonPhase {
         if !same {
             self.item_model_old = None;
             self.item_model_sealed = None;
+            self.hand_shape.forget();
         }
         self.item_model = model;
         self.item_gui_3d = gui_3d;
@@ -2883,6 +2986,7 @@ impl FirstPersonPhase {
         self.item_model = Some(model);
         self.item_model_old = None;
         self.item_model_sealed = None;
+        self.hand_shape.forget();
         self.item_gui_3d = true;
         self.item_translucent_block = false;
         self.item_tint_snapshot.clear();
@@ -3077,6 +3181,7 @@ impl FirstPersonPhase {
         self.item_model = None;
         self.item_model_old = None;
         self.item_model_sealed = None;
+        self.hand_shape.forget();
         self.item_translucent_block = false;
         self.item_tint_snapshot.clear();
         self.item_builtin = None;
@@ -3116,6 +3221,7 @@ impl FirstPersonPhase {
         self.item_model = held.item_model;
         self.item_model_old = None;
         self.item_model_sealed = None;
+        self.hand_shape.forget();
         self.item_builtin = held.item_builtin;
         self.item_builtin_texture = None;
         self.item_builtin_texture_key = None;
@@ -3175,6 +3281,8 @@ impl FirstPersonPhase {
 
         self.item_vertices.clear();
         self.item_glint_vertices.clear();
+        self.item_indexed = false;
+        self.hand_shape.begin();
         self.item_cull_face = None;
         // 1.7 item edges (off: one `bool`).
         self.item_solid = false;
@@ -3306,16 +3414,46 @@ impl FirstPersonPhase {
                     self.item_gui_3d,
                     &model.transforms.first_person,
                 );
-            emit_first_person_item_with_glint(
-                model,
-                model_transform,
-                &self.item_tint_snapshot,
-                self.item_glint_enabled.then_some(system_time_ms),
-                crate::w14_cpu::fp_glint_copy_enabled(),
-                &mut self.item_vertices,
-                &mut self.item_glint_vertices,
-            );
-            self.item_cull_face = Some(first_person_item_cull_face(&model.transforms.first_person));
+            let glint_time = self.item_glint_enabled.then_some(system_time_ms);
+            let cull_face = first_person_item_cull_face(&model.transforms.first_person);
+            self.item_cull_face = Some(cull_face);
+            let mesh = match (self.item_sealed, self.item_solid) {
+                (true, _) => hand_shape::HandMesh::Sealed,
+                (false, true) => hand_shape::HandMesh::OldEdges,
+                (false, false) => hand_shape::HandMesh::Vanilla,
+            };
+            let from_shape = cull_face == wgpu::Face::Back
+                && first_person_item_writes_depth(self.item_translucent_block, self.item_gui_3d)
+                && self.hand_shape.pose(
+                    model,
+                    mesh,
+                    model_transform,
+                    latched_tint(&self.item_tint_snapshot),
+                    glint_time,
+                );
+            self.item_indexed = !from_shape && crate::w14_cpu::hand_corners_enabled();
+            if from_shape {
+                // Nothing to work out corner by corner.
+            } else if self.item_indexed {
+                emit_first_person_item_corners(
+                    model,
+                    model_transform,
+                    &self.item_tint_snapshot,
+                    glint_time,
+                    &mut self.item_vertices,
+                    &mut self.item_glint_vertices,
+                );
+            } else {
+                emit_first_person_item_with_glint(
+                    model,
+                    model_transform,
+                    &self.item_tint_snapshot,
+                    glint_time,
+                    crate::w14_cpu::fp_glint_copy_enabled(),
+                    &mut self.item_vertices,
+                    &mut self.item_glint_vertices,
+                );
+            }
         } else if self.render_empty_arm {
             let arm_matrix = first_person_arm_matrix(equip, swing);
             let player = &self.player_model;
@@ -3417,12 +3555,35 @@ fn emit_first_person_item_model(
     tint_snapshot: &[u32],
     out: &mut Vec<EntityVertex>,
 ) {
-    emit_baked_model_tinted(model, transform, out, |index| {
+    emit_baked_model_tinted(model, transform, out, latched_tint(tint_snapshot));
+}
+
+/// The colour the latched stack gives a tint index ([`FirstPersonPhase::set_item_tint_snapshot`]);
+/// white for an index it has none for.
+fn latched_tint(tint_snapshot: &[u32]) -> impl Fn(u8) -> u32 + '_ {
+    move |index| {
         tint_snapshot
             .get(usize::from(index))
             .copied()
             .unwrap_or(0xFF_FF_FF)
-    });
+    }
+}
+
+/// [`emit_first_person_item_with_glint`] (which copies the foil) with four corners per face
+/// instead of six, for an indexed draw of the same triangles.
+fn emit_first_person_item_corners(
+    model: &BakedModel,
+    model_transform: Mat4,
+    tint_snapshot: &[u32],
+    glint_time_ms: Option<u64>,
+    out: &mut Vec<EntityVertex>,
+    glint_out: &mut Vec<EntityVertex>,
+) {
+    emit_baked_model_corners(model, model_transform, out, latched_tint(tint_snapshot));
+    if let Some(time) = glint_time_ms {
+        crate::entity::item::emit_item_glint_from_base(out, 1, time, glint_out);
+    }
+    apply_gl_rescale_normals(model_transform, out);
 }
 
 /// The held baked item: its base pass into `out` and, with `glint_time_ms`, both
@@ -3504,6 +3665,7 @@ impl FirstPersonPhase {
         if !self.old_item_edges {
             if self.item_model_old.is_some() || self.solid_item_pipelines.is_some() {
                 self.item_model_old = None;
+                self.hand_shape.forget();
                 self.solid_item_pipelines = None;
             }
             return;
@@ -3572,6 +3734,7 @@ impl FirstPersonPhase {
         if !self.seal_item_edges {
             if self.item_model_sealed.is_some() || !self.sealed_cache.is_empty() {
                 self.item_model_sealed = None;
+                self.hand_shape.forget();
                 self.sealed_cache.clear();
             }
             return;
@@ -3597,6 +3760,13 @@ impl FirstPersonPhase {
     #[must_use]
     pub fn item_drawn_with_sealed_edges(&self) -> bool {
         self.item_sealed
+    }
+
+    /// Whether the last recorded frame drew the held item from the shape the graphics card keeps
+    /// of it ([`crate::entity::item_shape`]).
+    #[must_use]
+    pub const fn item_drawn_from_kept_shape(&self) -> bool {
+        self.hand_shape.drawn()
     }
 
     /// How many held models' closed-mesh copies (or verdicts to keep the vanilla mesh) are
@@ -3637,6 +3807,7 @@ impl RenderPhase for FirstPersonPhase {
         self.rebuild_vertices(cam.pitch, glint_time_ms);
         self.apply_hand_lighting(cam);
         if self.item_vertices.is_empty()
+            && !self.hand_shape.drawn()
             && self.arm_vertices.is_empty()
             && self.map_background_vertices.is_empty()
         {
@@ -3714,6 +3885,18 @@ impl RenderPhase for FirstPersonPhase {
             self.map_texture_dirty = false;
         }
 
+        self.hand_shape.prepare(gpu, self.item_solid);
+        if self.item_indexed || self.hand_shape.drawn() {
+            // Two foil passes are the longest list drawn through these.
+            let corners = self.item_vertices.len().max(self.item_glint_vertices.len());
+            crate::entity::render::ensure_quad_indices(
+                gpu,
+                ((corners / 4) as u32).max(self.hand_shape.faces()),
+                &mut self.quad_indices,
+                &mut self.quad_index_capacity,
+            );
+        }
+
         // Model/arm poses are baked into their geometry. The camera's separate renderHand
         // projection and arm-rotation delta stay in this transform uniform, retaining proper
         // perspective interpolation in the vertex stage.
@@ -3747,7 +3930,7 @@ impl RenderPhase for FirstPersonPhase {
         // while resetting the shared depth so the base item can write its own surface for the
         // exact-equal foil replay.
         // 1.7 item edges: the no-blend pipelines, built on first use.
-        if self.item_solid && self.solid_item_pipelines.is_none() {
+        if self.item_solid && !self.hand_shape.drawn() && self.solid_item_pipelines.is_none() {
             self.solid_item_pipelines = Some(self.make_solid_item_pipelines(gpu));
         }
         let mut pass = gpu.begin_pass(enc, view, "first-person", DepthAttachment::Clear);
@@ -3778,6 +3961,19 @@ impl RenderPhase for FirstPersonPhase {
                 pass.draw(0..self.map_icon_vertices.len() as u32, 0..1);
             }
         } else {
+            if let Some(indices) = self
+                .quad_indices
+                .as_ref()
+                .filter(|_| self.hand_shape.drawn())
+            {
+                self.hand_shape.record(
+                    &mut pass,
+                    indices,
+                    &self.atlas.bind_group,
+                    &self.glint.bind_group,
+                    self.item_solid,
+                );
+            }
             if !self.item_vertices.is_empty() {
                 let culled = match self.item_cull_face {
                     Some(wgpu::Face::Back) => Some(&self.item_back_pipelines),
@@ -3804,13 +4000,21 @@ impl RenderPhase for FirstPersonPhase {
                 let item_texture = self.item_builtin_texture.as_ref().unwrap_or(&self.atlas);
                 pass.set_bind_group(2, &item_texture.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.item_vertex_buffer.slice(..));
-                pass.draw(0..self.item_vertices.len() as u32, 0..1);
+                let indices = self.quad_indices.as_ref().filter(|_| self.item_indexed);
+                if let Some(indices) = indices {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                }
+                let draw = |pass: &mut wgpu::RenderPass<'_>, vertices: usize| match indices {
+                    Some(_) => pass.draw_indexed(0..(vertices / 4 * 6) as u32, 0, 0..1),
+                    None => pass.draw(0..vertices as u32, 0..1),
+                };
+                draw(&mut pass, self.item_vertices.len());
                 if !self.item_glint_vertices.is_empty() {
                     pass.set_pipeline(culled.map_or(&self.glint_pipeline, |culled| &culled.glint));
                     pass.set_bind_group(1, &self.item_transform_group, &[]);
                     pass.set_bind_group(2, &self.glint.bind_group, &[]);
                     pass.set_vertex_buffer(0, self.item_glint_vertex_buffer.slice(..));
-                    pass.draw(0..self.item_glint_vertices.len() as u32, 0..1);
+                    draw(&mut pass, self.item_glint_vertices.len());
                 }
             }
             if !self.arm_vertices.is_empty() {
@@ -4369,6 +4573,8 @@ pub struct PhaseList {
     /// pass ([`RenderPhase::shares_depth_read_pass`]). From `MC_W18_OB_DEPTH_READ_PASS` (default
     /// on); tests and A/B tools set it with [`PhaseList::set_depth_read_pass`].
     depth_read_pass: bool,
+    /// How large the world is drawn, and what that needs below the window's size.
+    world_scale: world_scale::WorldScale,
 }
 
 /// The snapshot backing [`SceneTextures`], plus (only once a frame's target cannot be copied
@@ -4661,6 +4867,7 @@ impl PhaseList {
             shared_world_pass: shared_pass_enabled(),
             clear_fold: clear_fold_enabled(),
             depth_read_pass: depth_read_pass_enabled(),
+            world_scale: world_scale::WorldScale::new(),
         }
     }
 
@@ -4707,6 +4914,7 @@ impl PhaseList {
     pub fn insert(&mut self, order: PhaseOrder, phase: Box<dyn RenderPhase>) {
         let at = self.phases.partition_point(|(o, _)| *o <= order);
         self.phases.insert(at, (order, phase));
+        self.world_scale.phases_changed();
     }
 
     /// Remove every phase whose [`RenderPhase::name`] matches, returning how many went.
@@ -4760,6 +4968,7 @@ impl PhaseList {
         for (_, phase) in &mut self.phases {
             phase.resize(gpu, width, height);
         }
+        self.world_scale.told_window_size();
     }
 
     /// Whether any enabled phase asked for [`SceneTextures`] this frame. Exposed for tests and
@@ -4850,6 +5059,10 @@ impl PhaseList {
         cam: &Camera,
         partial_ticks: f32,
     ) -> (wgpu::CommandEncoder, Option<usize>) {
+        if self.draws_world_smaller(gpu) {
+            return self.record_scaled_frame(gpu, target, cam, partial_ticks);
+        }
+        self.tell_world_size(gpu, None);
         let seconds = self.created.elapsed().as_secs_f32();
         gpu.write_camera(&CameraUniform::new(cam, gpu, partial_ticks, seconds));
         // While TAA jitters the world, stage the unjittered camera too; it is
@@ -6150,7 +6363,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: [0u8, 255, 0, 23].repeat(2),
+            rgba: [0u8, 255, 0, 23].repeat(2).into(),
         };
         assert!(phase.upload_atlas_animation(&gpu, &animated));
 
@@ -6487,6 +6700,29 @@ mod tests {
                 assert_eq!(replay_foil.len(), 2 * 5 * 6);
                 assert_eq!(bits(&copy_base), bits(&replay_base), "base at {time}");
                 assert_eq!(bits(&copy_foil), bits(&replay_foil), "foil at {time}");
+                // Four corners per face, drawn through the shared indices, are the same triangles.
+                let (mut corners, mut corner_foil) = (Vec::new(), Vec::new());
+                emit_first_person_item_corners(
+                    &model,
+                    transform,
+                    &tints,
+                    Some(time),
+                    &mut corners,
+                    &mut corner_foil,
+                );
+                let triangles = |corners: &[EntityVertex]| -> Vec<EntityVertex> {
+                    corners
+                        .chunks_exact(4)
+                        .flat_map(|face| crate::entity::item::QUAD_TRIANGLES.map(|i| face[i]))
+                        .collect()
+                };
+                assert_eq!(corners.len(), 5 * 4);
+                assert_eq!(bits(&triangles(&corners)), bits(&replay_base), "at {time}");
+                assert_eq!(
+                    bits(&triangles(&corner_foil)),
+                    bits(&replay_foil),
+                    "at {time}"
+                );
                 for copy in [false, true] {
                     let (base, foil) = emit(None, copy);
                     assert_eq!(bits(&base), bits(&replay_base), "no foil, base at {time}");
@@ -6494,6 +6730,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lighting a face once and keeping the answer for its other corners changes no bit.
+    #[test]
+    fn hand_lighting_kept_per_face_matches_every_vertex_bit_for_bit() {
+        let lights = first_person_light_directions(12.0, 147.0, 10.0, 14.0, 140.0, 151.0, 0.3);
+        let lightmap = [0.31, 0.62, 0.93];
+        let mut vertices = Vec::new();
+        for i in 0..64_u32 {
+            let normal = Vec3::new(
+                (i % 5) as f32 - 2.0,
+                (i % 3) as f32 - 1.0,
+                0.5 - (i % 2) as f32,
+            )
+            .normalize_or_zero();
+            let normal = if i == 40 { Vec3::NAN } else { normal };
+            for _ in 0..4 {
+                vertices.push(EntityVertex {
+                    normal: normal.into(),
+                    // Signed zeros and one shade apart: each must be its own answer.
+                    color: [
+                        (i / 9) as f32 / 8.0,
+                        if i % 2 == 0 { 0.0 } else { -0.0 },
+                        1.0,
+                        1.0,
+                    ],
+                    ..EntityVertex::default()
+                });
+            }
+        }
+        let expected: Vec<[u32; 4]> = vertices
+            .iter()
+            .map(|v| first_person_lit_color(v.color, v.normal, lights, lightmap).map(f32::to_bits))
+            .collect();
+        light_hand_vertices(&mut vertices, lights, lightmap);
+        let lit: Vec<[u32; 4]> = vertices.iter().map(|v| v.color.map(f32::to_bits)).collect();
+        assert_eq!(lit, expected);
     }
 
     #[test]
@@ -6718,7 +6991,8 @@ mod atlas_batch_owner_contract_tests {
             height: 2,
             rgba: vec![
                 151, 13, 79, 23, 2, 173, 61, 37, 83, 7, 199, 47, 113, 157, 11, 59,
-            ],
+            ]
+            .into(),
         };
         let mip = mc_assets::AtlasAnimationUpload {
             mip_level: 1,
@@ -6726,7 +7000,7 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71],
+            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71].into(),
         };
         let tail = mc_assets::AtlasAnimationUpload {
             mip_level: 2,
@@ -6734,28 +7008,28 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![251, 101, 5, 83],
+            rgba: vec![251, 101, 5, 83].into(),
         };
         let mut short = base.clone();
-        short.rgba.pop();
+        std::sync::Arc::make_mut(&mut short.rgba).pop();
         let mut right = mip.clone();
         right.x = 2;
         let mut zero_width = base.clone();
         zero_width.width = 0;
-        zero_width.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_width.rgba).clear();
         let mut level = tail.clone();
         level.mip_level = 3;
         let mut overflow = tail.clone();
         overflow.x = u32::MAX;
         let mut overlap = base.clone();
-        overlap.rgba.reverse();
+        std::sync::Arc::make_mut(&mut overlap.rgba).reverse();
         let mut bottom = mip.clone();
         bottom.y = 1;
         let mut zero_height = base.clone();
         zero_height.height = 0;
-        zero_height.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_height.rgba).clear();
         let mut long = tail.clone();
-        long.rgba.push(1);
+        std::sync::Arc::make_mut(&mut long.rgba).push(1);
         vec![
             base,
             short,

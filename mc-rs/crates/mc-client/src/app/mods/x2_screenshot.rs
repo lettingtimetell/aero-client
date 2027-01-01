@@ -419,23 +419,32 @@ pub(crate) fn screenshot_message(result: &Result<PathBuf, String>) -> ChatCompon
             let value = path.to_string_lossy().into_owned();
             let linked = ChatComponent::text(name).with_style(ChatStyle {
                 underlined: Some(true),
-                click_event: Some(ClickEvent {
-                    action: ClickAction::OpenFile,
-                    value: value.clone(),
-                }),
+                click_event: Some(
+                    ClickEvent {
+                        action: ClickAction::OpenFile,
+                        value: value.clone(),
+                    }
+                    .into(),
+                ),
                 ..ChatStyle::default()
             });
             let copy = ChatComponent::text(COPY_LABEL).with_style(ChatStyle {
                 color: Some(TextFormat::Aqua),
                 bold: Some(true),
-                click_event: Some(ClickEvent {
-                    action: ClickAction::CopyImage,
-                    value,
-                }),
-                hover_event: Some(HoverEvent {
-                    action: HoverAction::ShowText,
-                    value: Box::new(ChatComponent::text(COPY_HOVER)),
-                }),
+                click_event: Some(
+                    ClickEvent {
+                        action: ClickAction::CopyImage,
+                        value,
+                    }
+                    .into(),
+                ),
+                hover_event: Some(
+                    HoverEvent {
+                        action: HoverAction::ShowText,
+                        value: Box::new(ChatComponent::text(COPY_HOVER)),
+                    }
+                    .into(),
+                ),
                 ..ChatStyle::default()
             });
             ChatComponent::translate("screenshot.success", vec![linked])
@@ -847,8 +856,8 @@ mod tests {
             .expect("the file name");
         assert!(name.style.underlined);
         assert_eq!(
-            name.style.click_event,
-            Some(ClickEvent {
+            name.style.click_event.as_deref(),
+            Some(&ClickEvent {
                 action: ClickAction::OpenFile,
                 value: path.to_string_lossy().into_owned(),
             })

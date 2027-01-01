@@ -92,6 +92,18 @@ pub fn quad_append_enabled() -> bool {
     *ON.get_or_init(|| switch_on(QUAD_APPEND_ENV))
 }
 
+/// `MC_HAND_CORNERS=0`: the held item's faces are worked out and sent with six corners each, as
+/// before. On (default): with four, drawn as the same two triangles through an index list (test
+/// `pipeline::tests::first_person_glint_copy_matches_the_replay_bit_for_bit`).
+pub const HAND_CORNERS_ENV: &str = "MC_HAND_CORNERS";
+
+/// Whether [`HAND_CORNERS_ENV`] is on (default). Read once.
+#[must_use]
+pub fn hand_corners_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(HAND_CORNERS_ENV))
+}
+
 /// A switch is on unless its variable is exactly `0` (surrounding whitespace ignored).
 #[must_use]
 pub fn switch_on(name: &str) -> bool {

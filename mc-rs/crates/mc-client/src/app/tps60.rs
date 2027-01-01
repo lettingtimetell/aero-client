@@ -138,8 +138,8 @@ impl Client {
     /// How far the player's own view and body are drawn from their interpolated point this
     /// frame, vertically, at the sub-tick partial `partial`: each kept move is shown a third at a
     /// time over the three sub-ticks from its own, in a straight line, as vanilla's tick draws
-    /// it. `None` (draw the point as it is) at the vanilla rate, with nothing kept, or when the
-    /// frame draws from no start point (a correction this frame).
+    /// it. `None` (draw the point as it is) at the vanilla rate, with nothing kept, without a
+    /// start point, or after a correction (the view then glides to the end of its sub-tick).
     ///
     /// With `e0` the newest sub-tick's move, `e1` and `e2` the two before, and `s` the partial,
     /// the frame shows `e0 * s / 3`, `e1 * (1 + s) / 3` and `e2 * (2 + s) / 3` of them, where the

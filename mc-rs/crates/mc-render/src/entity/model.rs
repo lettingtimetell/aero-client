@@ -35,7 +35,7 @@
 //! `-1.5078125` blocks (java: `RendererLivingEntity.doRender`). [`crate::entity::render`] owns
 //! that outer transform; everything in this module stays in raw model space.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 /// One vertex of a baked quad, in model units, with its texture coordinate already normalised
 /// into `0..1` against the model's texture size.
@@ -125,6 +125,9 @@ pub struct ModelBox {
     pub pos1: [f32; 3],
     /// Upper corner, excluding `delta`. java: `ModelBox.posX2/posY2/posZ2`
     pub pos2: [f32; 3],
+    /// Where the faces lie on the texture, if the box can be drawn as one
+    /// [`LimbBox`](super::limb::LimbBox).
+    pub skin: Option<super::limb::BoxSkin>,
 }
 
 impl ModelBox {
@@ -237,6 +240,13 @@ impl ModelBox {
             let idx = faces[i].0;
             core::array::from_fn(|k| idx[if mirror { 3 - k } else { k }] as u8)
         });
+        let skin = super::limb::BoxSkin::of(
+            [texture_width, texture_height],
+            [tx, ty],
+            [wi, hi, di],
+            mirror,
+            &normals,
+        );
 
         Self {
             quads,
@@ -245,6 +255,7 @@ impl ModelBox {
             corner_index,
             pos1,
             pos2,
+            skin,
         }
     }
 }
@@ -333,6 +344,32 @@ impl ModelPart {
             * Mat4::from_rotation_z(az)
             * Mat4::from_rotation_y(ay)
             * Mat4::from_rotation_x(ax)
+    }
+
+    /// Emits this part's own boxes under `m`, the part's finished matrix.
+    fn emit_boxes(&self, scale: f32, m: Mat4, out: &mut Vec<crate::entity::EntityVertex>) {
+        for cube in &self.cubes {
+            let corners: [Vec3; 8] = core::array::from_fn(|i| {
+                let v = cube.corners[i];
+                m.transform_point3(Vec3::new(v[0] * scale, v[1] * scale, v[2] * scale))
+            });
+            for ((quad, &n), index) in cube.quads.iter().zip(&cube.normals).zip(&cube.corner_index)
+            {
+                let n = m.transform_vector3(Vec3::from(n)).normalize_or_zero();
+                let p: [Vec3; 4] = core::array::from_fn(|i| corners[usize::from(index[i])]);
+                // GL_QUADS -> two triangles, matching the 0-1-2 / 0-2-3 fan wgpu wants.
+                let face: [crate::entity::EntityVertex; 4] = core::array::from_fn(|i| {
+                    crate::entity::EntityVertex {
+                        pos: p[i].into(),
+                        uv: quad.verts[i].uv,
+                        normal: n.into(),
+                        // Same untinted display-list vertices and triangle order.
+                        color: crate::entity::EntityVertex::WHITE,
+                    }
+                });
+                out.extend_from_slice(&[face[0], face[1], face[2], face[0], face[2], face[3]]);
+            }
+        }
     }
 
     /// Sets the pivot. java: `ModelRenderer.setRotationPoint`
@@ -505,36 +542,54 @@ impl Model {
         base: Mat4,
         out: &mut Vec<crate::entity::EntityVertex>,
     ) {
+        self.walk_part(id, scale, base, out);
+    }
+
+    /// Hands one part and its subtree to `out`, in the order they are drawn.
+    fn walk_part<S: PartSink>(&self, id: PartId, scale: f32, base: Mat4, out: &mut S) {
         let part = self.get(id);
         if part.is_hidden || !part.show_model {
             return;
         }
-        let m = base * part.local_matrix(scale);
-        for cube in &part.cubes {
-            let corners: [Vec3; 8] = core::array::from_fn(|i| {
-                let v = cube.corners[i];
-                m.transform_point3(Vec3::new(v[0] * scale, v[1] * scale, v[2] * scale))
-            });
-            for ((quad, &n), index) in cube.quads.iter().zip(&cube.normals).zip(&cube.corner_index)
-            {
-                let n = m.transform_vector3(Vec3::from(n)).normalize_or_zero();
-                let p: [Vec3; 4] = core::array::from_fn(|i| corners[usize::from(index[i])]);
-                // GL_QUADS -> two triangles, matching the 0-1-2 / 0-2-3 fan wgpu wants.
-                let face: [crate::entity::EntityVertex; 4] = core::array::from_fn(|i| {
-                    crate::entity::EntityVertex {
-                        pos: p[i].into(),
-                        uv: quad.verts[i].uv,
-                        normal: n.into(),
-                        // Same untinted display-list vertices and triangle order.
-                        color: crate::entity::EntityVertex::WHITE,
-                    }
-                });
-                out.extend_from_slice(&[face[0], face[1], face[2], face[0], face[2], face[3]]);
-            }
-        }
+        let m = out.part(part, scale, base);
         for &c in &part.children {
-            self.emit_part(c, scale, m, out);
+            self.walk_part(c, scale, m, out);
         }
+    }
+
+    /// [`Self::emit_some`] into any [`PartSink`].
+    pub(crate) fn walk_some<S: PartSink>(
+        &self,
+        ids: &[PartId],
+        scale: f32,
+        base: Mat4,
+        out: &mut S,
+    ) {
+        for &id in ids {
+            self.walk_part(id, scale, base, out);
+        }
+    }
+
+    /// Emits one part's own boxes as [`Self::emit_part`] does, but only turned and scaled.
+    ///
+    /// Returns the step that is left out: what the part's own matrix adds to the place of `turn`,
+    /// which must have no translation itself.
+    pub(super) fn emit_part_unmoved(
+        &self,
+        id: PartId,
+        scale: f32,
+        turn: Mat4,
+        out: &mut Vec<crate::entity::EntityVertex>,
+    ) -> Vec3 {
+        let part = self.get(id);
+        if part.is_hidden || !part.show_model {
+            return Vec3::ZERO;
+        }
+        let mut m = turn * part.local_matrix(scale);
+        let step = m.w_axis.truncate();
+        m.w_axis = Vec4::W;
+        part.emit_boxes(scale, m, out);
+        step
     }
 
     /// Emits every root part and its subtree — the default `ModelBase.render` body.
@@ -555,9 +610,21 @@ impl Model {
         base: Mat4,
         out: &mut Vec<crate::entity::EntityVertex>,
     ) {
-        for &id in ids {
-            self.emit_part(id, scale, base, out);
-        }
+        self.walk_some(ids, scale, base, out);
+    }
+}
+
+/// Where the parts of a posed model go: its vertices, or its boxes for the graphics card.
+pub(crate) trait PartSink {
+    /// Takes `part`'s own boxes under `base` and returns the matrix its children hang from.
+    fn part(&mut self, part: &ModelPart, scale: f32, base: Mat4) -> Mat4;
+}
+
+impl PartSink for Vec<crate::entity::EntityVertex> {
+    fn part(&mut self, part: &ModelPart, scale: f32, base: Mat4) -> Mat4 {
+        let m = base * part.local_matrix(scale);
+        part.emit_boxes(scale, m, self);
+        m
     }
 }
 

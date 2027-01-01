@@ -369,6 +369,14 @@ impl Client {
             && starting_pack(&self.mods.settings).is_some_and(PackId::ray_traced)
     }
 
+    /// Whether a shader pack draws this frame or may start to ([`Self::shader_packs_frame`] reads
+    /// changed settings only after the entities were collected).
+    pub(crate) fn a_shader_pack_may_run(&self) -> bool {
+        self.tw_shaders.active.is_some()
+            || self.tw_shaders.was_running
+            || self.tw_shaders.seen != self.mods.settings.generation()
+    }
+
     /// Register the core's phases (shadow map before the sky, bloom and tone
     /// map at `POST`) and attach the core to the terrain renderer. Runs from `Client::install`,
     /// so also after a resource-pack reload; the next frame re-syncs everything.
@@ -992,11 +1000,14 @@ mod tests {
         assert_eq!(starting_pack(&settings), None, "a new player's settings");
         settings.set_enabled("shaders_dreamy", true);
         assert_eq!(starting_pack(&settings), Some(PackId::Dreamy));
-        // Two on in one settings file: the first one runs, so nothing would trace.
+        // One pack at a time: switching another on takes its place.
         settings.set_enabled(id, true);
-        assert_eq!(starting_pack(&settings), Some(PackId::Dreamy));
-        settings.set_enabled("shaders_dreamy", false);
         assert_eq!(starting_pack(&settings), Some(PackId::RayTraced));
+        // Two on in an earlier build's settings file: the first one runs, so nothing would trace.
+        let (two_on, _) = mc_mods::ModSettings::from_json_str(
+            r#"{"format":1,"mods":{"shaders_dreamy":{"enabled":true},"shaders_raytraced":{"enabled":true}}}"#,
+        );
+        assert_eq!(starting_pack(&two_on), Some(PackId::Dreamy));
 
         let Some((mut client, _dir)) = offline_client() else {
             return;

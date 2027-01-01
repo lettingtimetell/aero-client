@@ -24,7 +24,7 @@
 //! nothing. The game comes in through a few guarded calls ([`Client::voice_guarded`]): a bug costs
 //! the voice chat until the next server, never the game.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mc_audio::WorldEffects;
@@ -77,6 +77,41 @@ const LOUDER: Duration = Duration::from_millis(500);
 /// How long voices may have no way before the HUD says so: finding one takes up to 3 seconds.
 const PATIENCE: Duration = Duration::from_secs(4);
 
+/// How many lines the log gets about a server's voice chat in one go, and how long it takes until
+/// there may be one more. A player who changes servers all evening needs a few lines a minute.
+const MOST_LINES: u32 = 50;
+const NEXT_LINE: Duration = Duration::from_secs(10);
+
+/// Which lines about the voice chat still go to the log.
+#[derive(Debug)]
+struct LogLines {
+    left: u32,
+    /// Since when the next line is on its way.
+    since: Instant,
+}
+
+impl LogLines {
+    fn new(now: Instant) -> LogLines {
+        LogLines {
+            left: MOST_LINES,
+            since: now,
+        }
+    }
+
+    /// Whether one more line may be written now.
+    fn allow(&mut self, now: Instant) -> bool {
+        let passed = now.saturating_duration_since(self.since);
+        let more = (passed.as_secs() / NEXT_LINE.as_secs()).min(MOST_LINES.into()) as u32;
+        if more > 0 {
+            self.left = (self.left + more).min(MOST_LINES);
+            self.since = now;
+        }
+        let allowed = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        allowed
+    }
+}
+
 /// The voice chat's side of the client (`Client::voice`).
 pub(crate) struct VoiceState {
     /// The voice chat. Idle while the mod is off.
@@ -127,6 +162,8 @@ pub(crate) struct VoiceState {
     places: Vec<Place>,
     /// The servers whose voice chat the chat already mentioned in this run.
     mentioned: Vec<String>,
+    /// How much of all this still goes to the log.
+    log: LogLines,
     /// The Voice screen's side of it.
     screen: Screen,
 }
@@ -137,7 +174,7 @@ impl VoiceState {
         VoiceState {
             chat: VoiceChat::new(devices()),
             broke: false,
-            kept: Kept::load(game_dir),
+            kept: Kept::load(game_dir, own_dir(game_dir).as_deref()),
             setup: Setup::read(&ModSettings::new(), false, None),
             seen: (0, 0),
             keys: Keys::default(),
@@ -158,6 +195,7 @@ impl VoiceState {
             game_sounds: GameSounds::default(),
             places: Vec::new(),
             mentioned: Vec::new(),
+            log: LogLines::new(Instant::now()),
             screen: Screen::default(),
         }
     }
@@ -225,7 +263,7 @@ impl VoiceState {
             voice.heard_last = Some(now);
         }
         let transport = voice.chat.transport();
-        if std::mem::replace(&mut voice.transport, transport) != transport {
+        if std::mem::replace(&mut voice.transport, transport) != transport && voice.log.allow(now) {
             tracing::info!("voice chat: transport {transport:?}");
         }
         let no_way = voice.is_connected() && transport == Transport::None;
@@ -273,6 +311,15 @@ fn devices() -> Devices {
         None if cfg!(test) => Devices::Test(TestDevices::default()),
         None => Devices::System,
     }
+}
+
+/// The player's own folder on this computer. A unit test's is in its game folder: it never touches
+/// the real one.
+fn own_dir(game_dir: &Path) -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(game_dir.join("own"));
+    }
+    mc_auth::config::config_dir().ok()
 }
 
 /// The mod's settings, as the client uses them.
@@ -388,13 +435,14 @@ impl Client {
             setup,
             focused,
             mentioned,
+            log,
             ..
         } = *std::mem::replace(&mut self.voice, fresh);
         let voice = &mut self.voice;
         voice.broke = true;
         voice.ended = Some(Instant::now());
         (voice.kept, voice.setup) = (kept, setup);
-        (voice.focused, voice.mentioned) = (focused, mentioned);
+        (voice.focused, voice.mentioned, voice.log) = (focused, mentioned, log);
         voice.screen.view.on = voice.setup.voice.enabled;
         voice.screen.view.status = words::status(&Status::Failed).to_owned();
         voice.screen.view.help = words::help(&Status::Failed).to_owned();
@@ -580,20 +628,31 @@ impl Client {
     }
 
     fn voice_happened(&mut self, event: &Event) {
+        let is_news = matches!(
+            event,
+            Event::Connected | Event::Refused { .. } | Event::Ended { .. }
+        );
+        let log = is_news && self.voice.log.allow(Instant::now());
         match event {
             Event::Offered => self.voice_mention(),
             Event::Connected => {
-                tracing::info!("voice chat: connected");
+                if log {
+                    tracing::info!("voice chat: connected");
+                }
                 self.voice.ended = None;
                 self.voice.screen.new_session();
             }
             // The server's own words stay out of the log: they may name somebody.
             Event::Refused { reason, .. } => {
-                tracing::info!("voice chat: refused, {reason:?}");
+                if log {
+                    tracing::info!("voice chat: refused, {reason:?}");
+                }
                 self.voice.ended = Some(Instant::now());
             }
             Event::Ended { reason, .. } => {
-                tracing::info!("voice chat: ended, {reason:?}");
+                if log {
+                    tracing::info!("voice chat: ended, {reason:?}");
+                }
                 self.voice.ended = Some(Instant::now());
             }
             Event::Result {

@@ -225,6 +225,18 @@ impl Finder {
         None
     }
 
+    /// Nobody waits for an answer any more. The question on its way can't be called back; until it
+    /// ends there is no other one.
+    pub(crate) fn forget(&mut self) {
+        self.next = None;
+    }
+
+    /// The number of the session that the question on its way is for.
+    #[cfg(test)]
+    pub(crate) fn looks_for(&self) -> Option<u64> {
+        self.running.as_ref().map(|(number, _)| *number)
+    }
+
     fn start(&mut self) {
         if self.running.is_some() {
             return;

@@ -268,6 +268,12 @@ impl Client {
         })
     }
 
+    /// Whether the game is closing because of its memory limit.
+    #[must_use]
+    pub fn memory_limit_closing(&self) -> bool {
+        self.memory_limit.closing.is_some()
+    }
+
     /// The game loop has ended normally (`main`). When the game closed itself because of its memory
     /// and the caller shows messages, this is what to say. The next start says it too, unless the
     /// player has read it here ([`Self::memory_limit_told`]).

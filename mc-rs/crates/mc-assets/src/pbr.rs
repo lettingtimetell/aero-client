@@ -581,9 +581,11 @@ fn decode_cost(bytes: &[u8], width: u32, height: u32) -> Option<u64> {
 /// A map at the sprite's size: the PNG itself, its first frame (an animation strip), or a resize.
 /// `codes`: its green channel holds codes ([`resized`]).
 fn decode_to(bytes: &[u8], width: u32, height: u32, codes: bool) -> Option<Vec<u8>> {
-    let mut image = crate::texture_size::decode_texture_png(bytes)
-        .ok()?
-        .into_rgba8();
+    // Not a texture of its own: `decode_cost` is held against the maps' own budget.
+    let mut image =
+        crate::texture_size::decode_png_within(bytes, crate::texture_size::texture_side_limit())
+            .ok()?
+            .into_rgba8();
     let (w, h) = image.dimensions();
     // A strip of square frames, like the colour texture's animation: the first frame.
     if (w, h) != (width, height) && w > 0 && h > w && h % w == 0 {

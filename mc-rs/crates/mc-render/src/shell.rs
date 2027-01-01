@@ -40,6 +40,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mc_core::frame_parts::{self, FramePart};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
@@ -347,6 +348,11 @@ pub trait ShellApp {
     fn background_frame_cap(&self, _minimized: bool) -> Option<u32> {
         None
     }
+    /// Whether a frame that takes much longer than usual is worth a line in the log now: a game
+    /// runs, and nothing is loading. The default never asks for one.
+    fn slow_frames_matter(&self) -> bool {
+        false
+    }
     /// Called once per rendered frame, before phases record.
     fn frame(&mut self, _ctx: &mut FrameCtx<'_>) {}
     /// Label the current application state for an explicitly enabled frame trace.
@@ -570,6 +576,7 @@ impl Shell {
             stats: FrameStats::new(),
             limiter: FrameLimiter::new(),
             focused: true,
+            priority: crate::priority::GamePriority::default(),
             background_window: background_window_requested(),
             background_input: background_input_requested(),
             phases: PhaseList::new(),
@@ -588,6 +595,8 @@ impl Shell {
             pipelined_submit: false,
             decouple_target: None,
             drew_frame: false,
+            wait_part: FramePart::Card,
+            slow_frames: crate::slow_frames::SlowFrames::default(),
             input_to_present: InputToPresent::new(),
             // The first frame reports the monitor the window opened on.
             monitor_dirty: true,
@@ -857,6 +866,7 @@ struct Runner<'a, A: ShellApp> {
     /// See [`BACKGROUND_INPUT_ENV`]: only read while `background_window` is set.
     background_input: bool,
     focused: bool,
+    priority: crate::priority::GamePriority,
     phases: PhaseList,
     state: Option<Live>,
     /// One receipt-order counter shared by keyboard, mouse-button, and wheel ingress.
@@ -883,6 +893,9 @@ struct Runner<'a, A: ShellApp> {
     /// The last `draw` presented (or, offscreen, completed) a frame: the
     /// next one may be drawn from `about_to_wait` ([`W18_OB_DIRECT_DRAW_ENV`]).
     drew_frame: bool,
+    /// What a wait for the present thread or the swap chain is for in this frame.
+    wait_part: FramePart,
+    slow_frames: crate::slow_frames::SlowFrames,
     /// See [`RunSummary::input_to_present`] (and its per-phase samples).
     input_to_present: InputToPresent,
     /// The window's monitor may have changed (start, a move, a DPI change, a resize, a fullscreen
@@ -1092,6 +1105,7 @@ impl<A: ShellApp> Runner<'_, A> {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        frame_parts::expect_a_long_frame();
         // `configure` panics while a surface texture is alive; take back any pre-acquired one
         // (only when this size configures the swap chain).
         // If the present thread has not answered yet, keep the size for the next frame.
@@ -1245,11 +1259,18 @@ impl<A: ShellApp> Runner<'_, A> {
     /// amount of instrumenting the client would have found that.
     fn draw(&mut self) {
         mc_core::profile_scope!("shell.draw");
+        frame_parts::switch(FramePart::Other);
+        // The time since the last frame that was shown says nothing if one in between wasn't.
+        if !self.drew_frame {
+            frame_parts::expect_a_long_frame();
+        }
         // Set again once this call presents a frame.
         self.drew_frame = false;
         // The start of the input-to-present span (`RunSummary::input_to_present`): ticks and the
         // frame build below read input after this point.
         let iteration_started = Instant::now();
+        self.priority
+            .follow(self.focused && !self.background_window);
         // Before the timer and every app hook, exactly where the eager `Resized` handler used to
         // have run by this point (window events are delivered before `RedrawRequested`).
         self.apply_pending_resize();
@@ -1361,11 +1382,13 @@ impl<A: ShellApp> Runner<'_, A> {
         }
         {
             mc_core::profile_scope!("shell.before_ticks");
+            frame_parts::switch(FramePart::Packets);
             self.app.before_ticks(&mut self.camera);
         }
         trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::BeforeTicks);
         {
             mc_core::profile_scope!("shell.ticks");
+            frame_parts::switch(FramePart::Tick);
             // One tick per due tick, a sub-tick each in the 60 TPS mode. The app picks the rate
             // only where a world tick starts; the ticks still due are converted there.
             let mut due = self.timer.elapsed_ticks();
@@ -1391,6 +1414,7 @@ impl<A: ShellApp> Runner<'_, A> {
         self.app.sub_tick_partial(self.timer.sub_tick_partial());
         {
             mc_core::profile_scope!("shell.app_frame");
+            frame_parts::switch(FramePart::Scene);
             self.app.frame(&mut FrameCtx {
                 gpu: &state.gpu,
                 // Disjoint fields of `self`, so the borrow checker splits this cleanly: `state`
@@ -1404,6 +1428,7 @@ impl<A: ShellApp> Runner<'_, A> {
             });
         }
         trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::AppFrame);
+        frame_parts::switch(FramePart::Other);
         self.app.finalize_camera(&mut self.camera);
 
         if !self.background_window {
@@ -1420,6 +1445,7 @@ impl<A: ShellApp> Runner<'_, A> {
         apply_fullscreen(state, self.app.wants_fullscreen(), exclusive);
         if (state.applied_fullscreen, state.applied_exclusive) != fullscreen_before {
             self.monitor_dirty = true;
+            frame_parts::expect_a_long_frame();
         }
         // After the grab and the fullscreen switch, which move the window and set
         // the clip, so the check sees this frame's client area.
@@ -1432,6 +1458,7 @@ impl<A: ShellApp> Runner<'_, A> {
         {
             // With a present thread, configure only once it holds no image (else: next frame).
             // A request that configures nothing keeps the image.
+            frame_parts::expect_a_long_frame();
             if let Some(mode) = apply_present(state, self.present_thread.as_mut(), want) {
                 self.present_mode = Some(mode);
             } else {
@@ -1447,6 +1474,11 @@ impl<A: ShellApp> Runner<'_, A> {
         let offscreen = state.gpu.render_override().is_some();
         // While the GPU sets the frame rate, the image path (see `GPU_BOUND_IMAGE_PATH_ENV`).
         let refresh_wait = present_mode_waits_for_refresh(state.gpu.config.present_mode);
+        self.wait_part = if refresh_wait {
+            FramePart::Screen
+        } else {
+            FramePart::Card
+        };
         let gpu_bound = !offscreen
             && self
                 .present_thread
@@ -1475,6 +1507,7 @@ impl<A: ShellApp> Runner<'_, A> {
             };
             {
                 mc_core::profile_scope!("shell.phases_render");
+                let _drawing = frame_parts::within(FramePart::Drawing);
                 early = self.phases.record_unsubmitted(
                     &state.gpu,
                     &target.view,
@@ -1520,6 +1553,7 @@ impl<A: ShellApp> Runner<'_, A> {
                 trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::AfterRender);
                 let handed = {
                     mc_core::profile_scope!("shell.present");
+                    let _wait = frame_parts::within(self.wait_part);
                     thread.hand_off(
                         &mut state.gpu,
                         &target.texture,
@@ -1562,6 +1596,7 @@ impl<A: ShellApp> Runner<'_, A> {
         }
         let acquired = {
             mc_core::profile_scope!("shell.acquire");
+            let _wait = frame_parts::within(self.wait_part);
             match self.present_thread.as_mut() {
                 Some(thread) if !offscreen => thread.take_frame(
                     &mut state.gpu,
@@ -1663,6 +1698,7 @@ impl<A: ShellApp> Runner<'_, A> {
         if !recorded {
             {
                 mc_core::profile_scope!("shell.phases_render");
+                let _drawing = frame_parts::within(FramePart::Drawing);
                 if pipelined_submit {
                     self.phases.render_deferred(
                         &state.gpu,
@@ -1696,6 +1732,7 @@ impl<A: ShellApp> Runner<'_, A> {
             drop(frame);
         } else {
             mc_core::profile_scope!("shell.present");
+            let _wait = frame_parts::within(self.wait_part);
             match self.present_thread.as_mut() {
                 // #14 step 1a: the thread presents and pre-acquires the next image while this
                 // thread runs the next iteration's ticks and frame build. Step 1b: it first
@@ -1746,11 +1783,13 @@ impl<A: ShellApp> Runner<'_, A> {
         // java: Minecraft.runGameLoop — Display.sync(getLimitFramerate()). See `frame_cap`.
         {
             mc_core::profile_scope!("shell.limiter");
+            frame_parts::switch(FramePart::Limit);
             // Or the event loop's wait, for a window in the background.
             if !self.pace_in_background() {
                 self.limiter
                     .wait(self.app.effective_frame_cap(&self.settings, self.focused));
             }
+            frame_parts::switch(self.wait_part);
             // Step 1b pacing, after the cap: hold this iteration's end until the present thread
             // is nearly done, so the event loop pumps the input that arrives meanwhile and the
             // next iteration reads it, instead of reading older input and waiting for the image.
@@ -1765,6 +1804,7 @@ impl<A: ShellApp> Runner<'_, A> {
             }
         }
         trace_phase_boundary(&mut trace_clock, &mut trace_phases, FramePhase::Limiter);
+        self.watch_for_slow_frames();
         if let (Some(trace), Some(presented_at)) = (self.trace.as_mut(), completed_present) {
             if let Err(error) = trace.record_present_with_work(
                 presented_at,
@@ -1775,6 +1815,30 @@ impl<A: ShellApp> Runner<'_, A> {
                 trace.record_failure("invalid shell timing sequence");
                 self.failure = Some(RenderError::FrameTrace(error.to_string()));
             }
+        }
+    }
+
+    /// The end of a frame for the log line about slow ones ([`crate::slow_frames`]); the time
+    /// until the next call of [`Self::draw`] is the system's.
+    fn watch_for_slow_frames(&mut self) {
+        let Some(times) = frame_parts::take(FramePart::Window) else {
+            frame_parts::start(FramePart::Window);
+            return;
+        };
+        // A test's window is never in front.
+        let in_front = self.focused || self.background_window;
+        let offscreen = self
+            .state
+            .as_ref()
+            .is_none_or(|state| state.gpu.render_override().is_some());
+        let line = self.slow_frames.frame(
+            Instant::now(),
+            &times,
+            in_front && !offscreen && self.app.slow_frames_matter(),
+            crate::thread_cycles::current_thread_cycles(),
+        );
+        if let Some(line) = line {
+            tracing::info!("{line}");
         }
     }
 
@@ -3266,6 +3330,14 @@ fn direct_draw_requested() -> bool {
     *ON.get_or_init(|| std::env::var_os(W18_OB_DIRECT_DRAW_ENV).is_none_or(|value| value != "0"))
 }
 
+/// Set to `0` to read a frame's input before the wait for its image, not after, while the GPU sets
+/// the frame rate ([`PresentThread::wait_for_input_time`]). Read once.
+pub const LATE_INPUT_ENV: &str = "MC_LATE_INPUT";
+
+fn late_input_requested() -> bool {
+    std::env::var_os(LATE_INPUT_ENV).is_none_or(|value| value != "0")
+}
+
 /// Set to `0` to have the main thread wait for each pipelined frame's
 /// swap-chain image again. Read once.
 ///
@@ -3640,6 +3712,11 @@ struct Answer {
 struct PresentThread {
     cmd: std::sync::mpsc::Sender<PresentCmd>,
     ready: std::sync::mpsc::Receiver<Answer>,
+    /// An answer received while waiting for the time to read input ([`Self::wait_for_input_time`]):
+    /// the next one to be taken.
+    early_answer: Option<Answer>,
+    /// The thread rings it after each answer (`None`: [`LATE_INPUT_ENV`] is off, or no such timer).
+    alarm: Option<crate::alarm::Alarm>,
     outstanding: bool,
     /// Hand-offs and releases sent and not yet answered.
     in_flight: u8,
@@ -3690,6 +3767,10 @@ impl PresentThread {
         let (cmd, commands) = std::sync::mpsc::channel::<PresentCmd>();
         // Room for the answers of two hand-offs in flight.
         let (answers, ready) = std::sync::mpsc::sync_channel::<Answer>(2);
+        let alarm = late_input_requested()
+            .then(crate::alarm::Alarm::new)
+            .flatten();
+        let bell = alarm.clone();
         let join = std::thread::Builder::new()
             .name("mc-render present".into())
             .spawn(move || {
@@ -3859,11 +3940,16 @@ impl PresentThread {
                     if answers.send(answer).is_err() {
                         break;
                     }
+                    if let Some(bell) = &bell {
+                        bell.ring();
+                    }
                 }
             })?;
         Ok(Self {
             cmd,
             ready,
+            early_answer: None,
+            alarm,
             outstanding: false,
             in_flight: 0,
             holds_image: false,
@@ -3905,7 +3991,8 @@ impl PresentThread {
     /// The thread is expected to finish `busy` after the hand-off, and the next iteration needs
     /// `lead` from its start to its `take_frame`; both are running means, plus a feedback term.
     /// A busy-wait: the delays are tens to hundreds of microseconds, far below the OS sleep
-    /// granularity, and longer ones ([`Self::PACE_LIMIT`]) are not paced.
+    /// granularity. Longer ones ([`Self::PACE_LIMIT`]) while the GPU sets the frame rate are
+    /// [`Self::wait_for_input_time`]'s; with vsync they are not paced.
     fn pace(&mut self) {
         // A hand-off in flight counts like an outstanding present.
         if !self.pacing || (!self.outstanding && self.in_flight == 0) {
@@ -3916,6 +4003,13 @@ impl PresentThread {
         else {
             return;
         };
+        if let (Some(alarm), true) = (
+            self.alarm.clone(),
+            self.gpu_bound.as_ref().is_some_and(|gate| gate.on),
+        ) {
+            self.wait_for_input_time(&alarm, handed_at, busy, lead);
+            return;
+        }
         let delay = Duration::from_secs_f64((busy - lead + self.pace_correction).max(0.0));
         let Some(delay) = delay.checked_sub(Self::PACE_MARGIN) else {
             return;
@@ -3936,6 +4030,57 @@ impl PresentThread {
         mc_core::profile_scope!("shell.pace");
         while Instant::now() < start {
             std::hint::spin_loop();
+        }
+    }
+
+    /// How much earlier than needed [`Self::wait_for_input_time`] ends: the timer's lateness, and
+    /// the thread's answers that come a little before the usual time.
+    const INPUT_MARGIN: Duration = Duration::from_micros(500);
+    /// Its longest wait. A present thread that takes longer than this is no steady frame rate.
+    const INPUT_WAIT_LIMIT: Duration = Duration::from_millis(100);
+
+    /// [`Self::pace`] where the present thread waits long for each frame's image, for a GPU that
+    /// sets the frame rate. Without it the next frame reads its input right after the hand-off, is
+    /// recorded, and then waits for that image, up to a whole frame with old input. With it the
+    /// same wait comes first.
+    ///
+    /// The wait keeps no core busy, and it ends when the thread answers early. The GPU still works
+    /// on the frame before when the image comes, so a hand-off that is a little late costs nothing.
+    fn wait_for_input_time(
+        &mut self,
+        alarm: &crate::alarm::Alarm,
+        handed_at: Instant,
+        busy: f64,
+        lead: f64,
+    ) {
+        let delay = Duration::from_secs_f64((busy - lead).max(0.0))
+            .min(Self::INPUT_WAIT_LIMIT)
+            .saturating_sub(Self::INPUT_MARGIN);
+        let until = handed_at + delay;
+        mc_core::profile_scope!("shell.wait_for_input_time");
+        while self.early_answer.is_none() && Instant::now() < until {
+            self.early_answer = self.ready.try_recv().ok();
+            if self.early_answer.is_none() {
+                alarm.wait_until(until);
+            }
+        }
+    }
+
+    /// The thread's next answer, if it is there.
+    fn answer_now(&mut self) -> Option<Answer> {
+        self.early_answer
+            .take()
+            .or_else(|| self.ready.try_recv().ok())
+    }
+
+    /// The thread's next answer, waiting for it up to `limit`.
+    fn answer_within(
+        &mut self,
+        limit: Duration,
+    ) -> Result<Answer, std::sync::mpsc::RecvTimeoutError> {
+        match self.early_answer.take() {
+            Some(answer) => Ok(answer),
+            None => self.ready.recv_timeout(limit),
         }
     }
 
@@ -3998,7 +4143,7 @@ impl PresentThread {
             self.outstanding = true;
         }
         let asked = Instant::now();
-        let answer = match self.ready.recv_timeout(Self::ANSWER_TIMEOUT) {
+        let answer = match self.answer_within(Self::ANSWER_TIMEOUT) {
             Ok(answer) => answer,
             // Still outstanding: skip this frame and collect the answer next time.
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -4123,13 +4268,13 @@ impl PresentThread {
         keep: u8,
     ) -> bool {
         while self.in_flight > 0 {
-            match self.ready.try_recv() {
-                Ok(answer) => self.absorb(answer, gpu, input_to_present),
-                Err(_) => break,
+            match self.answer_now() {
+                Some(answer) => self.absorb(answer, gpu, input_to_present),
+                None => break,
             }
         }
         while self.in_flight > keep {
-            match self.ready.recv_timeout(Self::ANSWER_TIMEOUT) {
+            match self.answer_within(Self::ANSWER_TIMEOUT) {
                 Ok(answer) => self.absorb(answer, gpu, input_to_present),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -4164,7 +4309,7 @@ impl PresentThread {
         let mut image = None;
         if self.outstanding {
             let asked = Instant::now();
-            let answer = match self.ready.recv_timeout(Self::ANSWER_TIMEOUT) {
+            let answer = match self.answer_within(Self::ANSWER_TIMEOUT) {
                 Ok(answer) => answer,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -4312,7 +4457,7 @@ impl PresentThread {
         // next frame takes the image path.
         loop {
             while self.in_flight > 0 {
-                match self.ready.recv_timeout(Self::ANSWER_TIMEOUT) {
+                match self.answer_within(Self::ANSWER_TIMEOUT) {
                     Ok(answer) => {
                         self.in_flight -= 1;
                         self.image_ok = false;
@@ -4344,7 +4489,7 @@ impl PresentThread {
         if !self.outstanding {
             return true;
         }
-        match self.ready.recv_timeout(Self::ANSWER_TIMEOUT) {
+        match self.answer_within(Self::ANSWER_TIMEOUT) {
             // Dropping an unpresented image discards it, which wgpu allows. The answer's latency
             // sample goes with it: one sample lost around a reconfigure.
             Ok(answer) => {
@@ -4378,7 +4523,7 @@ impl Drop for PresentThread {
         let owed =
             u8::from(std::mem::take(&mut self.outstanding)) + std::mem::take(&mut self.in_flight);
         for _ in 0..owed {
-            if self.ready.recv_timeout(Duration::from_secs(1)).is_err() {
+            if self.answer_within(Duration::from_secs(1)).is_err() {
                 return;
             }
         }
@@ -6276,6 +6421,8 @@ mod tests {
         PresentThread {
             cmd,
             ready,
+            early_answer: None,
+            alarm: None,
             outstanding: false,
             in_flight: 0,
             holds_image: false,
@@ -6294,6 +6441,67 @@ mod tests {
             gpu_bound: None,
             refresh_wait: false,
         }
+    }
+
+    /// With long frames, the time to read input comes shortly before the image is expected; an
+    /// image that comes earlier ends the wait and is still the next frame's.
+    #[test]
+    fn input_is_read_shortly_before_the_image_is_expected() {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut thread = fake_present_thread(|_| Acquired::Unavailable, sent);
+        let Some(alarm) = crate::alarm::Alarm::new() else {
+            return;
+        };
+        thread.alarm = Some(alarm.clone());
+        thread.pacing = true;
+        thread.outstanding = true;
+        thread.busy_mean = Some(0.030);
+        thread.lead_mean = Some(0.002);
+        let (answers, ready) = std::sync::mpsc::sync_channel::<Answer>(2);
+        thread.ready = ready;
+
+        // A GPU that keeps up: the wait stays where it was.
+        let started = Instant::now();
+        thread.handed_at = Some(started);
+        thread.pace();
+        assert!(started.elapsed() < Duration::from_millis(10));
+
+        // A slow GPU: the usual lead and the margin before the image.
+        thread.gpu_bound = Some(GpuBoundGate {
+            on: true,
+            ..GpuBoundGate::default()
+        });
+        let started = Instant::now();
+        thread.handed_at = Some(started);
+        thread.pace();
+        assert!(started.elapsed() >= Duration::from_micros(27_500));
+        assert!(thread.early_answer.is_none());
+
+        // The answer comes early.
+        thread.busy_mean = Some(0.090);
+        let started = Instant::now();
+        thread.handed_at = Some(started);
+        let answering = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            let reply = Answer {
+                next: Acquired::Unavailable,
+                presented: None,
+                busy: Duration::from_millis(7),
+                blocked: Duration::ZERO,
+                answered: Instant::now(),
+                queue_error: None,
+                skipped: false,
+            };
+            answers.send(reply).expect("the main thread listens");
+            alarm.ring();
+            answers
+        });
+        thread.pace();
+        assert!(started.elapsed() < Duration::from_millis(80));
+        let _answers = answering.join().expect("the answering thread");
+        let answer = thread.answer_within(Duration::ZERO).expect("not lost");
+        assert_eq!(answer.busy, Duration::from_millis(7));
+        thread.outstanding = false;
     }
 
     /// The GPU-bound gate switches only after a full run of frames past its line, holds between

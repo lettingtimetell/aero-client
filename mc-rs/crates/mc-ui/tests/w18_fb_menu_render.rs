@@ -1,6 +1,6 @@
 //! Where the two new options sit in the mod menu, rendered for real
 //! (wgpu, the vanilla font from the jar) at 1280x720: Nametags' settings with **Always show mob
-//! names** on, **Confirm Disconnect** selected in Chat & Menus, and a search for "disconnect".
+//! names** on, **Confirm Disconnect** selected in Interface, and a search for "disconnect".
 //! The
 //! harness is `nw_mods_menu_render.rs`'s, trimmed.
 //!
@@ -17,6 +17,7 @@ use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
 use mc_ui::font::FontRenderer;
 use mc_ui::modhud::ModHud;
 use mc_ui::screens::modmenu::glass::{GlassFrame, ModMenuPhase};
+use mc_ui::screens::modmenu::lens::GlassKind;
 use mc_ui::screens::modmenu::text::{MenuText, ATLAS_SIZE};
 use mc_ui::screens::modmenu::{MenuEnv, MenuInput, ModMenuScreen, View};
 use mc_ui::widget::{DrawList, UiPhase};
@@ -172,13 +173,14 @@ impl Menu {
     /// home category in window 1.
     fn open_mod(&mut self, mod_id: &str, ms: u64) {
         let m = self.settings.index_of(mod_id).expect("mod");
+        let listed = mc_mods::groups::home_id(mod_id);
         let home = mc_mods::menu_layout::CATEGORIES
             .iter()
             .position(|category| {
                 category
                     .sections
                     .iter()
-                    .any(|section| section.mods.contains(&mod_id))
+                    .any(|section| section.mods.contains(&listed))
             })
             .and_then(|c| u8::try_from(c).ok())
             .expect("placed in a category");
@@ -190,7 +192,8 @@ impl Menu {
         self.key(1, None, ms);
         self.build(ms);
         self.open_view(View::Category(home), ms);
-        assert_eq!(self.screen.selected(), Some(m), "{mod_id} open");
+        let selected = self.settings.index_of(listed);
+        assert_eq!(self.screen.selected(), selected, "{mod_id} open");
     }
 
     /// Frames from `from` to `to` ms (animations and eased scrolling), returning the last.
@@ -235,12 +238,23 @@ fn render(
     gpu.read_pixels().expect("readback")
 }
 
-/// The first window must show near-white title text (the frame was really drawn); the frame is
+/// The panes of the open menu: the search field, the wheel, the dock and the two windows.
+fn panes(frame: &GlassFrame) -> Vec<[f32; 4]> {
+    let panes: Vec<_> = frame
+        .elements
+        .iter()
+        .filter(|e| e.kind == GlassKind::Panel)
+        .map(|e| [e.rect.x, e.rect.y, e.rect.w, e.rect.h])
+        .collect();
+    assert_eq!(panes.len(), 5, "search, wheel, dock, two windows");
+    panes
+}
+
+/// The second window must show near-white title text (the frame was really drawn); the frame is
 /// saved when `MC_W18_FB_PNG` is set.
 fn check_and_save(px: &[u8], frame: &GlassFrame, state: &str) {
     let (w, h) = SIZE;
-    assert_eq!(frame.rects.len(), 4, "{state}: three windows and Edit HUD");
-    let [x0, y0, _, _] = frame.rects[0].rect;
+    let [x0, y0, _, _] = panes(frame)[3];
     let mut brightest = 0u8;
     for y in (y0 as u32 + 6)..(y0 as u32 + (h / 18).max(30)) {
         for x in (x0 as u32 + 6)..(x0 as u32 + (w / 16).max(80)) {

@@ -52,7 +52,8 @@ impl PacketFuzzer {
         }
     }
 
-    /// A motion-feeding `f32`: anything in dispatch-only mode, bounded in [`Self::physical`].
+    /// A motion-feeding `f32`: anything in dispatch-only mode, mostly an ordinary one in
+    /// [`Self::physical`].
     fn motion_f32(&mut self) -> f32 {
         if !self.physical {
             return self.float();
@@ -60,6 +61,7 @@ impl PacketFuzzer {
         match self.below(8) {
             0 => f32::NAN,
             1 => 0.0,
+            2 => self.float(),
             _ => (self.below(161) as f32 - 80.0) / 10.0,
         }
     }
@@ -781,8 +783,7 @@ impl PacketFuzzer {
                     y: self.float(),
                     z: self.float(),
                     // Offsets and speed become particle velocities. Some constructors (crit,
-                    // magic crit) call `onUpdate` at once, so a huge one sweeps an
-                    // `Integer.MAX_VALUE`-wide collision box in vanilla as well (a freeze).
+                    // magic crit) call `onUpdate` at once, and so sweep the particle.
                     offset_x: self.motion_f32(),
                     offset_y: self.motion_f32(),
                     offset_z: self.motion_f32(),

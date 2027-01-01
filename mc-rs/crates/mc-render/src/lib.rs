@@ -57,6 +57,7 @@
 //! # }
 //! ```
 
+mod alarm;
 pub mod atlas_transfer;
 // The frame pacing of a window in the background.
 mod background_wait;
@@ -85,6 +86,8 @@ pub mod menu_scene;
 pub mod particle;
 pub mod pipeline;
 pub mod post;
+// The game's place among the programs that want the processor.
+pub mod priority;
 // How fast the graphics card's ray tracing is, and whether it works at all.
 mod ray_probe;
 // Hardware ray tracing on the device: asked for only by a start that wants it.
@@ -95,8 +98,12 @@ pub mod settings;
 mod shader_check;
 // Shader packs.
 pub mod shaderpack;
+// Pipelines that several renderers of one kind draw with, made once.
+pub mod shared_parts;
 pub mod shell;
+// The log line about a frame that took much longer than usual.
 pub mod sky;
+mod slow_frames;
 pub mod terrain;
 // A thread's CPU cycles, for frame-time measurements on a busy machine.
 pub mod thread_cycles;

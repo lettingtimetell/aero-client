@@ -21,7 +21,10 @@ use super::layout::Area;
 use super::paint::{self, css, white, Fill, Painter, Rect};
 use super::state::{NavRow, Pane, Target};
 use super::text::{TextStyle, Weight};
-use super::widgets::{draw_checker, draw_focus_ring, draw_wrapped, shadowed};
+use super::widgets::{
+    draw_checker, draw_chip, draw_focus_ring, draw_note, draw_row_pill, draw_well, draw_wrapped,
+    shadowed, RowLook, LIT_TINT,
+};
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 
 /// The extras' own hit targets (`Target::Extras`). Must stay `Copy` and `PartialEq`.
@@ -69,10 +72,12 @@ pub(super) fn live_warning(id: &str, options: &GameSettings) -> Option<String> {
              to 1 or more."
                 .to_owned(),
         ),
-        "anti_aliasing" | "motion_blur" | "color_grading" if msaa > 1 => Some(format!(
-            "Does nothing while MSAA is on (yours: {msaa}x, msaaSamples in options.txt). Set \
+        "anti_aliasing" | "motion_blur" | "color_grading" | "render_scale" if msaa > 1 => {
+            Some(format!(
+                "Does nothing while MSAA is on (yours: {msaa}x, msaaSamples in options.txt). Set \
              msaaSamples to 1 and restart to use it."
-        )),
+            ))
+        }
         "shaders_classic" | "shaders_dreamy" | "shaders_underwater" | "shaders_raytraced"
             if msaa > 1 =>
         {
@@ -108,6 +113,14 @@ pub(super) fn window_system_warning(
         ),
         _ => None,
     }
+}
+
+/// Why 3D Resolution does nothing although it is on, for its own page; `None` for every other mod
+/// and while no shader pack is on.
+#[must_use]
+pub(super) fn render_scale_warning(id: &str, settings: &ModSettings) -> Option<&'static str> {
+    (id == "render_scale" && settings.enabled("shaders"))
+        .then_some("Does nothing while a shader pack is on: Shaders need full resolution.")
 }
 
 /// Why the Ray Traced shader pack does not ray trace on this device, and what to do about it;
@@ -226,6 +239,7 @@ impl ModMenuScreen {
             .or_else(|| {
                 window_system_warning(descriptor.id, env.game.window_system).map(str::to_owned)
             })
+            .or_else(|| render_scale_warning(descriptor.id, env.settings).map(str::to_owned))
             .or_else(|| {
                 let on = env.settings.enabled(descriptor.id);
                 let state = env.game.ray_tracing;
@@ -262,8 +276,7 @@ impl ModMenuScreen {
         }
         let h = lines.max(1) as f32 * (lh + 2.0 * s) + 14.0 * s;
         let r = Rect::new(area.x, y, area.w, h);
-        painter.round_rect(r, 10.0 * s, Fill::Solid(css(255, 196, 82, 0.10)));
-        painter.round_rect_stroke(r, 10.0 * s, 1.0, 0.5, css(255, 196, 82, 0.55));
+        draw_note(painter, r, 10.0 * s, css(255, 176, 52, 0.20), s);
         draw_warn_mark(
             painter,
             area.x + 13.0 * s,
@@ -315,8 +328,7 @@ impl ModMenuScreen {
             .collect();
         let total: f32 = widths.iter().sum();
         let bar = Rect::new(x0, y + 2.0 * s, total, seg_h);
-        painter.round_rect(bar, seg_h * 0.5, Fill::Solid(css(0, 0, 0, 0.22)));
-        painter.round_rect_stroke(bar, seg_h * 0.5, 1.0, 0.5, white(0.22));
+        draw_well(painter, bar, seg_h * 0.5, false, s);
         let mut x = x0;
         let index = self.nav[details].len();
         let focused =
@@ -330,10 +342,9 @@ impl ModMenuScreen {
             let hit = area.hit(painter, seg);
             let hover = hit.is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
             if on {
-                painter.round_rect(seg, seg_h * 0.5, Fill::Solid(white(0.26)));
-                painter.round_rect_stroke(seg, seg_h * 0.5, 1.0, 0.5, white(0.62));
+                draw_chip(painter, seg.inset(2.0 * s), seg_h * 0.5, LIT_TINT, hover, s);
             } else if hover {
-                painter.round_rect(seg, seg_h * 0.5, Fill::Solid(white(0.10)));
+                draw_row_pill(painter, seg.inset(2.0 * s), seg_h * 0.5, RowLook::Hover, s);
             }
             let tw = env.text.measure(label, style, env.mc_font);
             let (_, lh) = env.text.metrics(style);
@@ -389,18 +400,19 @@ impl ModMenuScreen {
             return StyleBlock::Rows(y);
         }
         // On the HUD style: a summary row with swatches; a click unfolds the shared rows.
-        let flashed = self.flash_options.iter().any(|&o| {
-            settings.catalog()[m]
-                .options
-                .get(o)
-                .is_some_and(|option| hud_style::slot(option.id).is_some())
+        let flashed = self.flash_options.iter().any(|&(of, o)| {
+            of == m
+                && settings.catalog()[m]
+                    .options
+                    .get(o)
+                    .is_some_and(|option| hud_style::slot(option.id).is_some())
         });
         let open = self.extras.style_open || flashed;
         let row = Rect::new(area.x, y, area.w, 30.0 * s);
         let hit = area.hit(painter, row);
         let hover = hit.is_some_and(|r| r.contains(self.cursor.0, self.cursor.1));
         if hover {
-            painter.round_rect(row, 8.0 * s, Fill::Solid(white(0.07)));
+            draw_row_pill(painter, row, 9.0 * s, RowLook::Hover, s);
         }
         let users = settings.hud_style_users();
         let mut sx = x0;
@@ -526,6 +538,20 @@ impl ModMenuScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shader_pack_says_that_3d_resolution_does_nothing() {
+        let mut settings = ModSettings::new();
+        settings.set_enabled("render_scale", true);
+        assert_eq!(render_scale_warning("render_scale", &settings), None);
+        settings.set_enabled("shaders_dreamy", true);
+        assert!(render_scale_warning("render_scale", &settings)
+            .unwrap()
+            .contains("shader pack"));
+        assert_eq!(render_scale_warning("anti_aliasing", &settings), None);
+        settings.set_enabled("shaders", false);
+        assert_eq!(render_scale_warning("render_scale", &settings), None);
+    }
 
     #[test]
     fn warnings_show_only_while_true() {

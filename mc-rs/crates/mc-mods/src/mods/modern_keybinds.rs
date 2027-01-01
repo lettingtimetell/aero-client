@@ -5,8 +5,8 @@
 //! menu lists it (a test keeps the two in step).
 //!
 //! 1.8.9 releases every key binding when a screen opens and never re-reads the keyboard when it
-//! closes, so W held through the inventory does nothing until it is pressed again. With this on
-//! (the default, and vanilla's behaviour since 1.13) the held-type
+//! closes, so W held through the inventory does nothing until it is pressed again. With this
+//! (always on, [`crate::groups::BUILT_IN`], and vanilla's behaviour since 1.13) the held-type
 //! bindings (movement, jump, sneak, sprint, player list) read as held again at the first tick
 //! back in game. Edge bindings (inventory, drop, chat, hotbar, perspective) never fire from it.
 //! The client half is `mc-client/src/app/mods/x4_input.rs`.

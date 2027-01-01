@@ -17,6 +17,7 @@ use mc_render::{Camera, Gpu, GpuOptions, PhaseList, PhaseOrder, RenderError};
 use mc_ui::font::FontRenderer;
 use mc_ui::modhud::ModHud;
 use mc_ui::screens::modmenu::glass::{GlassFrame, ModMenuPhase};
+use mc_ui::screens::modmenu::lens::GlassKind;
 use mc_ui::screens::modmenu::text::{MenuText, ATLAS_SIZE};
 use mc_ui::screens::modmenu::{MenuEnv, MenuInput, ModMenuScreen, View};
 use mc_ui::widget::{DrawList, UiPhase};
@@ -203,13 +204,14 @@ impl Menu {
     /// in window 1 (window 2 scrolls to the selected row).
     fn open_mod(&mut self, mod_id: &str, ms: u64) {
         let m = self.settings.index_of(mod_id).expect("mod");
+        let listed = mc_mods::groups::home_id(mod_id);
         let home = mc_mods::menu_layout::CATEGORIES
             .iter()
             .position(|category| {
                 category
                     .sections
                     .iter()
-                    .any(|section| section.mods.contains(&mod_id))
+                    .any(|section| section.mods.contains(&listed))
             })
             .and_then(|c| u8::try_from(c).ok())
             .expect("placed in a category");
@@ -221,7 +223,8 @@ impl Menu {
         self.key(1, None, ms);
         self.build(ms);
         self.open_view(View::Category(home), ms);
-        assert_eq!(self.screen.selected(), Some(m), "{mod_id} open");
+        let selected = self.settings.index_of(listed);
+        assert_eq!(self.screen.selected(), selected, "{mod_id} open");
     }
 
     /// Frames from `from` to `to` ms (animations and eased scrolling), returning the last.
@@ -268,17 +271,24 @@ fn render(
     gpu.read_pixels().expect("readback")
 }
 
+/// The panes of the open menu: the search field, the wheel, the dock and the two windows.
+fn panes(frame: &GlassFrame) -> Vec<[f32; 4]> {
+    let panes: Vec<_> = frame
+        .elements
+        .iter()
+        .filter(|e| e.kind == GlassKind::Panel)
+        .map(|e| [e.rect.x, e.rect.y, e.rect.w, e.rect.h])
+        .collect();
+    assert_eq!(panes.len(), 5, "search, wheel, dock, two windows");
+    panes
+}
+
 /// `window`: a window whose title must be near white (a search dims the windows without a
 /// match, so the "search" state checks the window that holds Zoom).
 fn check_and_save(px: &[u8], size: (u32, u32), frame: &GlassFrame, state: &str, window: usize) {
     let (w, h) = size;
-    assert_eq!(
-        frame.rects.len(),
-        4,
-        "{state}: three windows and the taskbar's Edit HUD"
-    );
-    // Near-white title text inside that window's title bar.
-    let [x0, y0, _, _] = frame.rects[window].rect;
+    // Near-white text inside that window's title bar (window 1: the search field).
+    let [x0, y0, _, _] = panes(frame)[[0, 3, 4][window]];
     let mut brightest = 0u8;
     for y in (y0 as u32 + 6)..(y0 as u32 + (h / 18).max(30)) {
         for x in (x0 as u32 + 6)..(x0 as u32 + (w / 16).max(80)) {
@@ -601,13 +611,14 @@ impl McMenu {
     /// As `Menu::open_mod`: search its name, click the result, Esc, then its home category.
     fn open_mod(&mut self, mod_id: &str, ms: u64) {
         let m = self.settings.index_of(mod_id).expect("mod");
+        let listed = mc_mods::groups::home_id(mod_id);
         let home = mc_mods::menu_layout::CATEGORIES
             .iter()
             .position(|category| {
                 category
                     .sections
                     .iter()
-                    .any(|section| section.mods.contains(&mod_id))
+                    .any(|section| section.mods.contains(&listed))
             })
             .and_then(|c| u8::try_from(c).ok())
             .expect("placed in a category");
@@ -621,7 +632,8 @@ impl McMenu {
         self.key(1, None, ms);
         self.build(ms);
         self.open_view(View::Category(home), ms);
-        assert_eq!(self.screen.selected(), Some(m), "{mod_id} open");
+        let selected = self.settings.index_of(listed);
+        assert_eq!(self.screen.selected(), selected, "{mod_id} open");
     }
 
     fn settle(&mut self, from: u64, to: u64) -> (DrawList, GlassFrame) {
@@ -762,9 +774,8 @@ fn the_menu_extras_render_at_720p_1080p_and_1440p() {
         menu.open_view(View::Keybinds, 900);
         let (list, frame) = menu.settle(916, 1400);
         let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
-        assert_eq!(frame.rects.len(), 4);
         assert!(
-            amber_pixels(&px, size, frame.rects[0].rect) > 10,
+            amber_pixels(&px, size, panes(&frame)[2]) > 10,
             "window 1's Keybinds entry warns"
         );
         save_mc(&px, size, "keybinds");
@@ -812,7 +823,7 @@ fn the_menu_extras_render_at_720p_1080p_and_1440p() {
         let (list, frame) = menu.settle(2816, 3200);
         let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
         assert!(
-            amber_pixels(&px, size, frame.rects[2].rect) > 50,
+            amber_pixels(&px, size, panes(&frame)[4]) > 50,
             "window 3 shows the warning"
         );
         save_mc(&px, size, "warning");
@@ -824,7 +835,7 @@ fn the_menu_extras_render_at_720p_1080p_and_1440p() {
         let (list, frame) = menu.settle(3216, 3600);
         let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
         assert!(
-            amber_pixels(&px, size, frame.rects[2].rect) > 50,
+            amber_pixels(&px, size, panes(&frame)[4]) > 50,
             "window 3 says why the pack does not ray trace"
         );
         save_mc(&px, size, "raytracing");
@@ -832,16 +843,16 @@ fn the_menu_extras_render_at_720p_1080p_and_1440p() {
         let (list, frame) = menu.settle(3616, 3650);
         let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
         assert!(
-            amber_pixels(&px, size, frame.rects[2].rect) > 50,
+            amber_pixels(&px, size, panes(&frame)[4]) > 50,
             "window 3 says why the game switched the pack off"
         );
         save_mc(&px, size, "raytracing-lost");
         menu.ray_tracing = Some(mc_render::RayTracing::On);
         let (list, frame) = menu.settle(3666, 3700);
         let px = render_mc(&mut gpu, &rm, &mut menu, list, frame.clone());
-        assert_eq!(
-            amber_pixels(&px, size, frame.rects[2].rect),
-            0,
+        // The "Off" note's letters are a paler yellow; a few of their edges count.
+        assert!(
+            amber_pixels(&px, size, panes(&frame)[4]) < 25,
             "nothing to say where the pack ray traces"
         );
         save_mc(&px, size, "raytracing-on");

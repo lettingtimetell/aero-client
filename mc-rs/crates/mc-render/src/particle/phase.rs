@@ -18,7 +18,6 @@
 // ordinary non-negative ages, but keeping `%` preserves the exact source semantics at boundaries.
 #![allow(clippy::manual_is_multiple_of)]
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::context::{Gpu, DEPTH_FORMAT};
@@ -164,7 +163,7 @@ struct TextureEntry {
     /// the temporary upload buffer, so retaining these source levels lets a live toggle replay
     /// every GPU copy without applying the integer transform twice.
     /// Shared by the owners of the shared atlas.
-    source_levels: std::rc::Rc<RefCell<Vec<Vec<u8>>>>,
+    source_levels: std::rc::Rc<mc_assets::RawAtlasLevels>,
 }
 
 fn mip_dimensions(width: u32, height: u32, mip_level: u32) -> (u32, u32) {
@@ -1001,6 +1000,24 @@ impl ParticlePhase {
                 },
             );
         }
+        // One raw shadow for every owner of the shared atlas (only the
+        // block atlas slot can hold it; every other slot keeps its own levels as before).
+        let source_levels = crate::atlas_transfer::share_atlas_shadow(&texture, source_levels);
+        self.bind_levels(gpu, slot, label, texture, source_levels, width, height);
+    }
+
+    /// Put a filled texture into its slot.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_levels(
+        &mut self,
+        gpu: &Gpu,
+        slot: TextureSlot,
+        label: &str,
+        texture: wgpu::Texture,
+        source_levels: crate::atlas_transfer::AtlasShadow,
+        width: u32,
+        height: u32,
+    ) {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
@@ -1016,9 +1033,6 @@ impl ParticlePhase {
                 },
             ],
         });
-        // One raw shadow for every owner of the shared atlas (only the
-        // block atlas slot can hold it; every other slot keeps its own levels as before).
-        let source_levels = crate::atlas_transfer::share_atlas_shadow(&texture, source_levels);
         self.textures.insert(
             slot,
             TextureEntry {
@@ -1121,13 +1135,21 @@ impl ParticlePhase {
     /// caller supplies the finished atlas here and resolves each particle's [`super::types::ParticleIcon`]
     /// separately (see [`super::packet::IconLookup`]).
     pub fn install_block_atlas(&mut self, gpu: &Gpu, atlas: &mc_assets::Atlas) {
+        const LABEL: &str = "mc-render particle block atlas";
+        if let Some((texture, levels)) =
+            crate::atlas_transfer::ready_atlas(gpu, atlas, self.anaglyph)
+        {
+            let slot = TextureSlot::Terrain;
+            self.bind_levels(gpu, slot, LABEL, texture, levels, atlas.w, atlas.h);
+            return;
+        }
         let mut source_levels = Vec::with_capacity(1 + atlas.mipmaps.len());
         source_levels.push(atlas.texture.clone());
         source_levels.extend(atlas.mipmaps.iter().cloned());
         self.install_levels(
             gpu,
             TextureSlot::Terrain,
-            "mc-render particle block atlas",
+            LABEL,
             source_levels,
             atlas.w,
             atlas.h,
@@ -1179,21 +1201,11 @@ impl ParticlePhase {
         let Some(entry) = self.textures.get(&TextureSlot::Terrain) else {
             return false;
         };
-        let mip_level_count = entry.source_levels.borrow().len() as u32;
+        let mip_level_count = entry.source_levels.level_count() as u32;
         if !atlas_animation_rect_valid(upload, entry.width, entry.height, mip_level_count) {
             return false;
         }
-        let (level_width, _) = mip_dimensions(entry.width, entry.height, upload.mip_level);
-        let mut source_levels = entry.source_levels.borrow_mut();
-        let source = &mut source_levels[upload.mip_level as usize];
-        for row in 0..upload.height {
-            let src_start = (row * upload.width * 4) as usize;
-            let dst_start = (((upload.y + row) * level_width + upload.x) * 4) as usize;
-            let count = (upload.width * 4) as usize;
-            source[dst_start..dst_start + count]
-                .copy_from_slice(&upload.rgba[src_start..src_start + count]);
-        }
-        drop(source_levels);
+        entry.source_levels.note(upload);
         sink(&entry.texture, self.anaglyph);
         true
     }
@@ -1647,7 +1659,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: vec![0xAB; 8],
+            rgba: vec![0xAB; 8].into(),
         };
         assert!(atlas_animation_rect_valid(&valid, 4, 4, 2));
 
@@ -1658,7 +1670,7 @@ mod tests {
         wrong_level.mip_level = 2;
         assert!(!atlas_animation_rect_valid(&wrong_level, 4, 4, 2));
         let mut wrong_payload = valid;
-        wrong_payload.rgba.pop();
+        std::sync::Arc::make_mut(&mut wrong_payload.rgba).pop();
         assert!(!atlas_animation_rect_valid(&wrong_payload, 4, 4, 2));
     }
 
@@ -1685,7 +1697,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![0, 255, 0, 23],
+            rgba: vec![0, 255, 0, 23].into(),
         };
         assert!(phase.upload_atlas_animation(&gpu, &animated));
         let expected_mip = {
@@ -2226,7 +2238,8 @@ mod atlas_batch_owner_contract_tests {
             height: 2,
             rgba: vec![
                 151, 13, 79, 23, 2, 173, 61, 37, 83, 7, 199, 47, 113, 157, 11, 59,
-            ],
+            ]
+            .into(),
         };
         let mip = mc_assets::AtlasAnimationUpload {
             mip_level: 1,
@@ -2234,7 +2247,7 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 2,
-            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71],
+            rgba: vec![3, 211, 41, 67, 227, 17, 89, 71].into(),
         };
         let tail = mc_assets::AtlasAnimationUpload {
             mip_level: 2,
@@ -2242,28 +2255,28 @@ mod atlas_batch_owner_contract_tests {
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![251, 101, 5, 83],
+            rgba: vec![251, 101, 5, 83].into(),
         };
         let mut short = base.clone();
-        short.rgba.pop();
+        std::sync::Arc::make_mut(&mut short.rgba).pop();
         let mut right = mip.clone();
         right.x = 2;
         let mut zero_width = base.clone();
         zero_width.width = 0;
-        zero_width.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_width.rgba).clear();
         let mut level = tail.clone();
         level.mip_level = 3;
         let mut overflow = tail.clone();
         overflow.x = u32::MAX;
         let mut overlap = base.clone();
-        overlap.rgba.reverse();
+        std::sync::Arc::make_mut(&mut overlap.rgba).reverse();
         let mut bottom = mip.clone();
         bottom.y = 1;
         let mut zero_height = base.clone();
         zero_height.height = 0;
-        zero_height.rgba.clear();
+        std::sync::Arc::make_mut(&mut zero_height.rgba).clear();
         let mut long = tail.clone();
-        long.rgba.push(1);
+        std::sync::Arc::make_mut(&mut long.rgba).push(1);
         vec![
             base,
             short,

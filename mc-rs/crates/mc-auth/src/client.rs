@@ -144,6 +144,7 @@ impl AuthClient {
         let http = builder
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
+            .redirect(redirects_within_the_service())
             .build()
             .map_err(AuthError::HttpClientInit)?;
         Ok(Self {
@@ -186,6 +187,32 @@ impl AuthClient {
     pub fn client_id(&self) -> Result<&str, AuthError> {
         self.config.require_client_id()
     }
+}
+
+/// Follow a redirect only within the service that was asked (same scheme, host and port), and fail
+/// the request otherwise. Nearly every request here carries a token in its body, and a 307 or 308
+/// sends that body again wherever the answer points. The real services answer directly.
+///
+/// An error and not `stop()`: an unfollowed redirect has no body, which the session server's join
+/// would read as success.
+fn redirects_within_the_service() -> reqwest::redirect::Policy {
+    /// As many as reqwest itself allows.
+    const MAX_REDIRECTS: usize = 10;
+    reqwest::redirect::Policy::custom(|attempt| {
+        let to = attempt.url();
+        let same_service = attempt.previous().last().is_some_and(|from| {
+            from.scheme() == to.scheme()
+                && from.host_str() == to.host_str()
+                && from.port_or_known_default() == to.port_or_known_default()
+        });
+        if !same_service {
+            attempt.error("the answer points to another server")
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 /// Read a response body as text, mapping transport failures onto `endpoint`.

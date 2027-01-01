@@ -168,6 +168,7 @@ impl RecordStore {
     /// A damaged block, as [`Reader::records`] reports it, or [`ReplayError::TooLarge`] once the
     /// budget is spent.
     pub fn read_all(reader: &Reader) -> Result<RecordStore, ReplayError> {
+        reader.check_unpacked()?;
         let budget = budget(reader);
         let (records, raw) = claimed(reader, budget);
         let payload = raw.saturating_sub(records.saturating_mul(MIN_RECORD_HEADER));
@@ -197,6 +198,7 @@ impl RecordStore {
     ///
     /// As [`Self::read_all`].
     pub fn read_all_in_file(reader: Reader, min_len: usize) -> Result<RecordStore, ReplayError> {
+        reader.check_unpacked()?;
         let budget = budget(&reader);
         let (records, _) = claimed(&reader, budget);
         let mut store =

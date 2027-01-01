@@ -478,7 +478,7 @@ static ELEMENTS: [HudElementDescriptor; 2] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: ID,
     name: "Voice Chat",
-    category: Category::Interface,
+    category: Category::Chat,
     description: "Talk to players near you and in groups, on servers with voice chat. Other \
                   players can hear you and can record what you say, for example in their \
                   replays.",

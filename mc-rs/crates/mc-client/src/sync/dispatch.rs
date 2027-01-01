@@ -25,6 +25,7 @@
 //!    reported as an event and otherwise ignored, exactly as an unmodded client with those
 //!    screens absent would behave.
 
+use mc_core::frame_parts::{self, FramePart};
 use mc_data::{BlockState, EntityType};
 use mc_math::{Aabb, BlockPos, ChunkPos, DVec3, JavaRandom};
 use mc_protocol::play::{s2c, S2CPlay};
@@ -362,6 +363,7 @@ pub fn apply_prebuilt_chunks(
     columns: Vec<mc_world::Chunk>,
     events: &mut Vec<ClientEvent>,
 ) -> Result<(), ClientError> {
+    let _chunks = frame_parts::within(FramePart::Chunks);
     match packet {
         S2CPlay::ChunkData(chunk)
             if chunk.ground_up_continuous
@@ -410,6 +412,15 @@ pub fn apply(
     packet: S2CPlay,
     events: &mut Vec<ClientEvent>,
 ) -> Result<(), ClientError> {
+    // The packets that can take a while, for the log line about a slow frame.
+    let _part = match packet {
+        S2CPlay::ChunkData(_) | S2CPlay::MapChunkBulk(_) => Some(FramePart::Chunks),
+        S2CPlay::BlockChange(_) | S2CPlay::MultiBlockChange(_) | S2CPlay::Explosion(_) => {
+            Some(FramePart::Light)
+        }
+        _ => None,
+    }
+    .map(frame_parts::within);
     match packet {
         // ---- 0x00 / 0x40 / 0x46: normally consumed by the connection task ----
         S2CPlay::KeepAlive(_) => {}

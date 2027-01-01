@@ -10,7 +10,7 @@ use mc_protocol::v5::{s2c as s2c5, C2SPlay5, S2CPlay5};
 use mc_render::{Camera, ShellApp, TickCtx};
 use mc_version::GameVersion;
 use mc_voice::wire::{ClientMessage, Falloff, ListChange, ServerMessage, Welcome};
-use mc_voice::{Group, GroupOptions, Rules, State, Talk};
+use mc_voice::{ByeReason, Group, GroupOptions, Rules, State, Talk};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use winit::keyboard::KeyCode;
 
@@ -613,6 +613,71 @@ fn a_bug_is_the_end_of_the_voice_chat_and_not_of_the_game() {
         rig.tick();
         assert!(rig.client.voice.said.pressed, "{version:?}");
     }
+}
+
+/// However often a voice chat starts and ends, the log gets a few lines about it.
+#[test]
+fn a_restless_server_does_not_fill_the_log() {
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let Some(mut rig) = Rig::connected(GameVersion::V1_8_9) else {
+        return;
+    };
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..100 {
+            for _ in 0..5 {
+                rig.server(&ServerMessage::Bye {
+                    reason: ByeReason::Stopped,
+                    text: String::new(),
+                });
+                rig.server(&ServerMessage::Ready);
+                rig.server(&welcome());
+            }
+            // The same goes after another join.
+            rig.join();
+            rig.plugin(REGISTER, ANNOUNCEMENT);
+            rig.server(&welcome());
+            rig.tick();
+        }
+    });
+    assert!(rig.client.voice.is_connected(), "it still follows");
+    let text = String::from_utf8(log.0.lock().expect("the log").clone()).expect("text");
+    let lines = text
+        .lines()
+        .filter(|line| line.contains("voice chat:"))
+        .count();
+    let most = MOST_LINES as usize;
+    assert!((2..=most + 10).contains(&lines), "{lines} lines");
+}
+
+/// Lines that nobody wrote for a while may be written later, but never more than so many at once.
+#[test]
+fn the_log_has_room_again_later() {
+    let start = Instant::now();
+    let mut log = LogLines::new(start);
+    let mut written = |now: Instant| (0..1000).filter(|_| log.allow(now)).count();
+    let most = MOST_LINES as usize;
+    assert_eq!(written(start), most);
+    assert_eq!(written(start + NEXT_LINE / 2), 0);
+    assert_eq!(written(start + NEXT_LINE), 1);
+    assert_eq!(written(start + NEXT_LINE * 4), 3);
+    assert_eq!(written(start + NEXT_LINE * 100_000), most);
 }
 
 /// Behind a proxy a respawn may be another server: silence until this one says something.

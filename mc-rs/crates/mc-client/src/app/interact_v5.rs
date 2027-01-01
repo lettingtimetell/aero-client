@@ -2063,7 +2063,7 @@ mod tests {
             client
                 .mods
                 .settings
-                .set_enabled(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
+                .set_built_in(mc_mods::mods::aim_delay_fix::DESCRIPTOR.id, false);
             // The player faces the stone at (3, 65, 4) this frame (yaw 0, +Z) with its eye on
             // the block's lower edge, while last tick's head yaw still points the other way.
             if let Some(session) = client.session.as_mut() {
@@ -2107,7 +2107,7 @@ mod tests {
             }
             let mut seen = Vec::new();
             for on in [true, false] {
-                client.mods.settings.set_enabled(aim_delay_fix, on);
+                client.mods.settings.set_built_in(aim_delay_fix, on);
                 client.update_hit_result();
                 client.update_render_hit_result(1.0);
                 seen.push((client.hit, client.render_hit));
@@ -2166,7 +2166,7 @@ mod tests {
             client.place_camera(&mut camera, partial_ticks);
             assert_ne!(head_lerp, camera.yaw, "precondition: the two yaws differ");
             for on in [true, false] {
-                client.mods.settings.set_enabled(aim_delay_fix, on);
+                client.mods.settings.set_built_in(aim_delay_fix, on);
                 let camera_aim = version.is_1_7_10() || on;
                 let aim = client.outline_aim();
                 let (_, yaw, _) = client

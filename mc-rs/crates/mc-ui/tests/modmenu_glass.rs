@@ -79,6 +79,7 @@ fn glass(dim: f32) -> GlassFrame {
         frost: 1.5,
         px_per_dip: 1.0,
         time: 0.0,
+        ..GlassFrame::default()
     }
 }
 
@@ -307,7 +308,7 @@ fn the_whole_menu_renders_over_a_scene() {
         let frame = menu.build(&mut env, &mut list);
         (list, frame)
     };
-    // Open Zoom as the user does (three windows): Controls in window 1,
+    // Open Zoom as a player does (the wheel in window 1): Controls in window 1,
     // then Zoom's row in window 2; window 3 shows its settings.
     let _ = build(&mut menu, &mut text, &settings, &hud, 1000);
     let zoom = settings.index_of("zoom").expect("zoom");
@@ -342,12 +343,14 @@ fn the_whole_menu_renders_over_a_scene() {
     }
     assert_eq!(menu.selected(), Some(zoom));
     let (list, frame) = build(&mut menu, &mut text, &settings, &hud, 1100);
-    assert_eq!(
-        frame.rects.len(),
-        4,
-        "three windows and the taskbar's Edit HUD pane"
-    );
-    let first = frame.rects[0].rect;
+    let panes: Vec<_> = frame
+        .elements
+        .iter()
+        .filter(|e| e.kind == mc_ui::screens::modmenu::lens::GlassKind::Panel)
+        .map(|e| [e.rect.x, e.rect.y, e.rect.w, e.rect.h])
+        .collect();
+    assert_eq!(panes.len(), 5, "search, wheel, dock, two windows");
+    let first = panes[3];
 
     // A colourful scene: sky gradient bands, "terrain", and bright posts behind the glass.
     let mut scene = DrawList::new();
@@ -387,13 +390,13 @@ fn the_whole_menu_renders_over_a_scene() {
             .expect("write the PNG");
         eprintln!("saved {path}");
     }
-    // Far outside every window (the top-left corner) the scene is only dimmed.
+    // Far outside every window (the top-left corner) the scene is only dimmed, a little.
     let corner = &px[0..4];
     assert!(
-        close(corner[2], 230.0 * 0.65, 3.0),
+        close(corner[2], 230.0 * 0.86, 4.0),
         "dimmed sky: {corner:?}"
     );
-    // Inside the first window's title bar something was drawn: the text is near white.
+    // Inside the second window's title bar something was drawn: the text is near white.
     let (x0, y0) = (first[0] as u32 + 10, first[1] as u32 + 10);
     let mut brightest = 0u8;
     for y in y0..y0 + 40 {

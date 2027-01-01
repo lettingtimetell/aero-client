@@ -1814,6 +1814,10 @@ impl ShellApp for Bench {
         ShellApp::effective_frame_cap(&self.client, settings, focused)
     }
 
+    fn slow_frames_matter(&self) -> bool {
+        ShellApp::slow_frames_matter(&self.client)
+    }
+
     fn frame(&mut self, ctx: &mut FrameCtx<'_>) {
         if self.draw_is_step && self.failure.is_none() {
             if let Some(local) = self.recipe.local.as_ref() {

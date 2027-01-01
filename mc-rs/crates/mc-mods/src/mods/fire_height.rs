@@ -49,7 +49,7 @@ static OPTIONS: [OptionDescriptor; 3] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "fire_height",
     name: "Fire Height",
-    category: Category::Pvp,
+    category: Category::Visuals,
     description: "Lowers the fire overlay while you are burning.",
     default_enabled: false,
     options: &OPTIONS,

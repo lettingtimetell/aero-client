@@ -110,7 +110,7 @@ static OPTIONS: [OptionDescriptor; 8] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "markers",
     name: "Markers",
-    category: Category::Players,
+    category: Category::World,
     description: "Press a key to mark the spot you look at. Only you see it: through walls, \
                   with its distance, for a few minutes.",
     default_enabled: false,

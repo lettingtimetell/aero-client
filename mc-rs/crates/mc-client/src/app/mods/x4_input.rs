@@ -578,7 +578,7 @@ mod tests {
             "Modern Keybinds is on by default"
         );
         for modern in [true, false] {
-            client.mods.settings.set_enabled(MODERN_KEYBINDS, modern);
+            client.mods.settings.set_built_in(MODERN_KEYBINDS, modern);
             client.ui = Ui::InGame;
             let mut keys = client.settings.keys.clone();
             let mut raw = InputState::new();
@@ -647,7 +647,7 @@ mod tests {
             .settings
             .set_bool("toggle_sprint", "toggle_sneak", true);
         for modern in [true, false] {
-            client.mods.settings.set_enabled(MODERN_KEYBINDS, modern);
+            client.mods.settings.set_built_in(MODERN_KEYBINDS, modern);
             client.ui = Ui::InGame;
             let mut keys = client.settings.keys.clone();
             let mut raw = InputState::new();
@@ -2023,7 +2023,7 @@ mod tests {
             };
             client.mods.settings.set_enabled(OLD_ANIMATIONS, false);
             assert!(client.mods.settings.bool(OLD_ANIMATIONS, USE_STOPS_MINING));
-            client.mods.settings.set_enabled(MODERN_KEYBINDS, modern);
+            client.mods.settings.set_built_in(MODERN_KEYBINDS, modern);
             let mut keys = client.settings.keys.clone();
             keys.set_state(Input::MOUSE_LEFT, true);
             let _ = tick(&mut client, &mut keys, &mut to_net);

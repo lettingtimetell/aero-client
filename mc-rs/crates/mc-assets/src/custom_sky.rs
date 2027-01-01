@@ -46,6 +46,13 @@ const SKY_ROOTS: [&str; 2] = ["optifine/", "mcpatcher/"];
 /// The layer numbers the format allows: `sky1` .. `sky999`.
 const MAX_LAYER_NUMBER: u32 = 999;
 
+/// The largest layer file read, and what all of them may be together. A real one is a dozen
+/// lines, well under a kilobyte; its biome and height lists are kept and looked through while the
+/// sky draws.
+const MAX_LAYER_FILE_BYTES: u64 = 64 << 10;
+/// See [`MAX_LAYER_FILE_BYTES`].
+const MAX_LAYER_FILES_BYTES: u64 = 4 << 20;
+
 /// How a layer is combined with what is already drawn: the vanilla sky, then earlier layers.
 ///
 /// The GL blend factors each mode stands for are the format's published blend table;
@@ -299,10 +306,14 @@ impl CustomSkyFiles {
     #[must_use]
     pub fn load(rm: &ResourceManager) -> CustomSkyFiles {
         let mut out = CustomSkyFiles::default();
+        let mut left = MAX_LAYER_FILES_BYTES;
         for world in SKY_WORLDS {
             for (number, file) in layer_files(rm, world) {
-                let text = match rm.load(&file) {
-                    Ok(bytes) => latin1(&bytes),
+                let text = match rm.load_within(&file, left.min(MAX_LAYER_FILE_BYTES)) {
+                    Ok(bytes) => {
+                        left -= bytes.len() as u64;
+                        latin1(&bytes)
+                    }
                     Err(error) => {
                         out.skipped.push((file, format!("unreadable: {error}")));
                         continue;

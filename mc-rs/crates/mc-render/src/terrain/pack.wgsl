@@ -383,7 +383,9 @@ fn water_shade(in: VsOutPack, texel: vec4<f32>, n_geo: vec3<f32>) -> vec4<f32> {
     // Thickness of water along the view ray, from the opaque depth behind it.
     let ipx = vec2<i32>(in.clip.xy);
     let behind = textureLoad(scene_depth, ipx, 0);
-    let surface_dist = in.clip.w;
+    // From the depth, like what lies behind: the position's own w is w on DirectX 12 but 1 / w on
+    // Vulkan.
+    let surface_dist = linear_depth(in.clip.z);
     var thickness = 64.0;
     if (behind < 1.0) {
         thickness = max(linear_depth(behind) - surface_dist, 0.0);

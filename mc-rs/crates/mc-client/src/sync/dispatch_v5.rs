@@ -48,7 +48,7 @@ mod world;
 #[cfg(test)]
 mod captures;
 #[cfg(test)]
-mod fuzz;
+pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests;
 

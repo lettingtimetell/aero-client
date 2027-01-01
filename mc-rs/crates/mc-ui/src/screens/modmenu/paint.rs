@@ -7,6 +7,7 @@
 //! (Sutherland–Hodgman), which is how a scrolled window body is cut off at its edges without a
 //! scissor in the shared UI renderer.
 
+use super::lens::GlassElement;
 use crate::widget::{DrawList, UiTexture};
 
 /// Most outline points one rounded rectangle can produce (4 corners × 13 points).
@@ -198,6 +199,9 @@ pub struct Painter<'a> {
     pub alpha: f32,
     /// Added to every position (window slide).
     pub offset: (f32, f32),
+    /// The glass pushed so far ([`Painter::glass`]), for the frame's
+    /// [`elements`](super::glass::GlassFrame::elements).
+    pub elements: Vec<GlassElement>,
 }
 
 impl<'a> Painter<'a> {
@@ -208,12 +212,35 @@ impl<'a> Painter<'a> {
             clip: None,
             alpha: 1.0,
             offset: (0.0, 0.0),
+            elements: Vec::new(),
         }
     }
 
     /// Clip subsequent shapes to `rect` (in un-offset coordinates), or stop clipping.
     pub fn set_clip(&mut self, rect: Option<Rect>) {
         self.clip = rect;
+    }
+
+    /// A piece of glass over everything painted so far, under this painter's alpha, offset and
+    /// clip. Only the mod menu draws these (it hands [`Painter::elements`] to its glass phase).
+    pub fn glass(&mut self, element: GlassElement) {
+        let (dx, dy) = self.offset;
+        let clip = match (element.clip, self.clip) {
+            (Some(a), Some(b)) => Some(a.intersect(&b)),
+            (a, b) => a.or(b),
+        };
+        let alpha = element.alpha * self.alpha;
+        let hidden = clip.is_some_and(|c| c.w <= 0.0 || c.h <= 0.0);
+        if alpha <= 0.0 || hidden || element.rect.w <= 0.0 || element.rect.h <= 0.0 {
+            return;
+        }
+        self.elements.push(GlassElement {
+            rect: element.rect.offset(dx, dy),
+            clip: clip.map(|c| c.offset(dx, dy)),
+            alpha,
+            at: self.list.vertices().len(),
+            ..element
+        });
     }
 
     /// The clip in force.
@@ -263,6 +290,16 @@ impl<'a> Painter<'a> {
                 [tri[0].uv, tri[1].uv, tri[2].uv],
                 [tri[0].color, tri[1].color, tri[2].color],
             );
+            return;
+        }
+        // Beyond one edge of the clip altogether: nothing would be left (a list's rows above and
+        // below its window).
+        let beyond = |out: &dyn Fn(&Vert) -> bool| tri.iter().all(out);
+        if beyond(&|v| v.pos[0] < clip.x)
+            || beyond(&|v| v.pos[0] > clip.right())
+            || beyond(&|v| v.pos[1] < clip.y)
+            || beyond(&|v| v.pos[1] > clip.bottom())
+        {
             return;
         }
         // Sutherland–Hodgman against the four clip planes.
@@ -333,6 +370,9 @@ impl<'a> Painter<'a> {
     /// A textured quad with UVs `(u0, v0, u1, v1)`.
     pub fn textured(&mut self, texture: &UiTexture, rect: Rect, uv: [f32; 4], color: Rgba) {
         let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+        if color[3] * self.alpha <= 0.0 {
+            return;
+        }
         let v = |x: f32, y: f32, u: f32, w: f32| Vert {
             pos: [x, y],
             uv: [u, w],
@@ -344,6 +384,32 @@ impl<'a> Painter<'a> {
         let d = v(x1, y1, uv[2], uv[3]);
         self.emit(texture, [a, b, c]);
         self.emit(texture, [b, d, c]);
+    }
+
+    /// [`Painter::textured`] for the letters of a line, each its corners `[x0, y0, x1, y1]`, their
+    /// texture coordinates in the same order and its colour. A line that needs no cutting, nearly
+    /// every one, goes to the list as it is.
+    pub fn letters(&mut self, texture: &UiTexture, letters: &mut [([f32; 4], [f32; 4], Rgba)]) {
+        let whole = self.clip.is_none_or(|c| {
+            letters.iter().all(|([x0, y0, x1, y1], ..)| {
+                *x0 >= c.x && *x1 <= c.right() && *y0 >= c.y && *y1 <= c.bottom()
+            })
+        });
+        if !whole {
+            for &mut ([x0, y0, x1, y1], uv, color) in letters {
+                self.textured(texture, Rect::new(x0, y0, x1 - x0, y1 - y0), uv, color);
+            }
+            return;
+        }
+        let (dx, dy) = self.offset;
+        for ([x0, y0, x1, y1], _, color) in &mut *letters {
+            *x0 += dx;
+            *x1 += dx;
+            *y0 += dy;
+            *y1 += dy;
+            color[3] *= self.alpha;
+        }
+        self.list.quad_run(texture, letters);
     }
 
     /// An axis-aligned solid rectangle (no anti-aliasing; for hairlines on the pixel grid).
@@ -523,6 +589,39 @@ impl<'a> Painter<'a> {
         );
     }
 
+    /// An anti-aliased arc `width` pixels wide along radius `r` around `(cx, cy)`, from angle
+    /// `a0` to `a1` in radians (y points down, so a growing angle turns clockwise on screen).
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, width: f32, color: Rgba) {
+        let steps = arc_steps(a0, a1, r);
+        let half = (width * 0.5).max(0.5);
+        let clear = [color[0], color[1], color[2], 0.0];
+        let core = [color[0], color[1], color[2], color[3] * width.min(1.0)];
+        // Across the stroke: clear, full, full, clear.
+        let bands = [
+            (r - half - 0.5, r - half + 0.5, clear, core),
+            (r - half + 0.5, r + half - 0.5, core, core),
+            (r + half - 0.5, r + half + 0.5, core, clear),
+        ];
+        for k in 0..steps {
+            let turn = |i: usize| {
+                let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+                (a.cos(), a.sin())
+            };
+            let (from, to) = (turn(k), turn(k + 1));
+            let at = |(x, y): (f32, f32), r: f32| [cx + x * r, cy + y * r];
+            for (inner, outer, ci, co) in bands {
+                if outer <= inner {
+                    continue;
+                }
+                let (i0, i1) = (at(from, inner), at(to, inner));
+                let (o0, o1) = (at(from, outer), at(to, outer));
+                self.solid_tri([i0, o0, o1], [ci, co, co]);
+                self.solid_tri([i0, o1, i1], [ci, co, ci]);
+            }
+        }
+    }
+
     /// An anti-aliased line segment `width` pixels wide.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Rgba) {
         let (dx, dy) = (x1 - x0, y1 - y0);
@@ -562,6 +661,18 @@ impl<'a> Painter<'a> {
             let tint = |k: usize| [color[0], color[1], color[2], color[3] * t[k].1];
             self.solid_tri([at(0), at(1), at(2)], [tint(0), tint(1), tint(2)]);
         }
+    }
+}
+
+/// How many straight pieces an arc from `a0` to `a1` at radius `r` is drawn with: about one per
+/// 4 pixels of its length.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn arc_steps(a0: f32, a1: f32, r: f32) -> usize {
+    let n = ((a1 - a0).abs() * r.abs() / 4.0).ceil();
+    if n.is_finite() {
+        (n as usize).clamp(4, 64)
+    } else {
+        4
     }
 }
 
@@ -800,6 +911,34 @@ mod tests {
         // The fringe fades to zero alpha.
         assert!(list.vertices().iter().any(|v| v.color[3] == 0.0));
         assert!(list.vertices().iter().any(|v| v.color[3] == 1.0));
+    }
+
+    #[test]
+    fn a_line_of_letters_is_cut_faded_and_moved_like_each_letter_alone() {
+        let sheet = UiTexture::icons();
+        let letters = [0.0, 30.0, 60.0].map(|x| {
+            let uv = [0.1, 0.2, 0.3, 0.4];
+            ([x, 5.0, x + 20.0, 25.0], uv, white(0.8))
+        });
+        // No clip, one around the line, one through its middle letter, and one beside it.
+        for clip in [None, Some(90.0), Some(40.0), Some(-1.0)] {
+            let mut lists = [DrawList::new(), DrawList::new()];
+            for (list, line) in lists.iter_mut().zip([true, false]) {
+                let mut p = Painter::new(list);
+                p.set_clip(clip.map(|right| Rect::new(-5.0, 0.0, right + 5.0, 50.0)));
+                p.alpha = 0.5;
+                p.offset = (3.0, 7.0);
+                if line {
+                    p.letters(sheet, &mut letters.clone());
+                } else {
+                    for ([x0, y0, x1, y1], uv, color) in letters {
+                        p.textured(sheet, Rect::new(x0, y0, x1 - x0, y1 - y0), uv, color);
+                    }
+                }
+            }
+            assert_eq!(lists[0], lists[1], "{clip:?}");
+            assert_eq!(lists[0].is_empty(), clip == Some(-1.0));
+        }
     }
 
     #[test]

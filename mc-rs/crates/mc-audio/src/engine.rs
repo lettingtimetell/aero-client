@@ -411,6 +411,15 @@ const MAX_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
 /// Worker results taken in per drain (per tick or play), so a burst costs a tick ~0.1 ms at most.
 const MAX_RESULTS_PER_DRAIN: usize = 64;
 
+/// What one prewarm reads out of zip packs ahead of a first play: ten times all of vanilla's
+/// effects. The rest is read when it is first played. (A plain file is read by the worker, one
+/// at a time.)
+const MAX_PREWARM_ZIP_BYTES: u64 = 64 << 20;
+
+/// How many finished files the worker may be ahead of the game thread. A decoded one is up to
+/// 10 MB, and while a pack loads nothing takes them.
+const MAX_WAITING_RESULTS: usize = 32;
+
 /// Short effects, decoded once.
 ///
 /// Re-reading and re-decoding on every play costs about a millisecond of game-thread time per hit
@@ -524,7 +533,7 @@ impl DecodeWorker {
     /// `None` if the thread could not be started; callers then decode inline, as before.
     fn start() -> Option<Self> {
         let (jobs, queue) = std::sync::mpsc::channel::<DecodeJob>();
-        let (finished, done) = std::sync::mpsc::channel::<DecodeOutcome>();
+        let (finished, done) = std::sync::mpsc::sync_channel::<DecodeOutcome>(MAX_WAITING_RESULTS);
         std::thread::Builder::new()
             .name("mc-sound-decode".to_owned())
             .spawn(move || {
@@ -1886,6 +1895,7 @@ where
             }
         }
         let mut queued = 0;
+        let mut zip_bytes_left = MAX_PREWARM_ZIP_BYTES;
         for file in files {
             // A plain file (the asset store, a folder pack) is
             // read by the worker, so start-up does not wait on the disk here: 142 vanilla files
@@ -1893,8 +1903,15 @@ where
             // here (the archive is open in memory, and packs are not `Send`).
             let source = match resources.file_path(&file) {
                 Some(path) => Source::File { path, cap },
-                None => match resources.load(&file) {
-                    Ok(bytes) => Source::Bytes(Arc::from(bytes)),
+                None => match resources.load_within(&file, zip_bytes_left) {
+                    Ok(bytes) => {
+                        zip_bytes_left -= bytes.len() as u64;
+                        Source::Bytes(Arc::from(bytes))
+                    }
+                    Err(mc_assets::AssetError::TooLarge { .. }) => {
+                        zip_bytes_left = 0;
+                        continue;
+                    }
                     Err(error) => {
                         // Missing: out of the pools, as vanilla's load-time open would have
                         // left it. Unreadable: the play path reports it if it is ever used.
@@ -3425,6 +3442,69 @@ mod tests {
             assert!(Arc::ptr_eq(&streamed, &song));
         }
         assert!(cache.sounds.is_empty() && cache.worker.is_none());
+    }
+
+    /// A zip pack: hundreds of 4 MiB sounds, none of them a plain file.
+    struct ManySoundsPack {
+        json: String,
+        read: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl mc_assets::ResourcePack for ManySoundsPack {
+        fn open(&self, l: &ResourceLocation) -> Option<Box<dyn std::io::Read>> {
+            self.open_within(l, u64::MAX)
+        }
+        fn open_within(&self, l: &ResourceLocation, limit: u64) -> Option<Box<dyn std::io::Read>> {
+            if !self.contains(l) {
+                return None;
+            }
+            if l.path == "sounds.json" {
+                return Some(Box::new(std::io::Cursor::new(
+                    self.json.clone().into_bytes(),
+                )));
+            }
+            let size = limit.saturating_add(1).min(4 << 20);
+            self.read
+                .fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            Some(Box::new(std::io::Read::take(std::io::repeat(0), size)))
+        }
+        fn contains(&self, l: &ResourceLocation) -> bool {
+            l.path == "sounds.json" || l.path.ends_with(".ogg")
+        }
+        fn lists(&self, l: &ResourceLocation) -> Option<bool> {
+            Some(self.contains(l))
+        }
+        fn namespaces(&self) -> Vec<String> {
+            vec!["minecraft".to_owned()]
+        }
+    }
+
+    /// The prewarm reads a zip pack's sounds on the game thread and holds them until they are
+    /// decoded, so it reads only so many ahead.
+    #[test]
+    fn the_prewarm_reads_a_bounded_part_of_a_zip_pack() {
+        let sounds: Vec<String> = (0..60).map(|n| format!(r#""mob/s{n}""#)).collect();
+        let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut rm = ResourceManager::new();
+        rm.push_pack(Box::new(ManySoundsPack {
+            json: format!(
+                r#"{{"mob.many": {{"category": "hostile", "sounds": [{}]}}}}"#,
+                sounds.join(",")
+            ),
+            read: Arc::clone(&read),
+        }));
+        let mut engine = AudioEngine::<MockBackend>::new(SoundRegistry::load(&rm).unwrap(), 7);
+        let queued = engine.prewarm_static_sounds(&rm, |_| true);
+        let held: usize = engine
+            .decoded_sounds
+            .pending
+            .values()
+            .filter_map(|pending| pending.bytes.as_ref())
+            .map(|bytes| bytes.len())
+            .sum();
+        let read = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((queued, held), (16, 64 << 20), "of 60 files of 4 MiB");
+        assert!(read < 65 << 20, "{read} bytes read");
     }
 
     /// An effect a resource pack supplies itself is prewarmed

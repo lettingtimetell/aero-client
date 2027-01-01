@@ -40,6 +40,7 @@
 use mc_math::DVec3;
 use mc_mods::mods::markers::set::{Marker, MarkerSet};
 use mc_render::entity::NameplatePhase;
+use mc_render::pipeline::world_scale::ScreenArea;
 use mc_render::{Camera, Gpu, Input, InputState, PhaseList, RenderPhase};
 use mc_ui::font::FontTexture;
 use mc_ui::marker_label::{self, MarkerLabel};
@@ -133,6 +134,17 @@ impl RenderPhase for MarkerPhase {
 
     fn name(&self) -> &'static str {
         "markers/labels"
+    }
+
+    // Already after the world, so at the window's size: this asks for the world's depth there.
+    fn stays_sharp(&self) -> bool {
+        self.enabled()
+    }
+
+    fn sharp_area(&self, cam: &Camera, area: &mut ScreenArea) {
+        if let Some(inner) = &self.inner {
+            inner.sharp_area(cam, area);
+        }
     }
 
     fn enabled(&self) -> bool {

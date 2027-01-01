@@ -863,7 +863,7 @@ mod tests {
         let mut state = M3State::new(&settings);
         // Every switch away from its default.
         settings.set_enabled(RAW_INPUT, true);
-        settings.set_enabled(AIM_DELAY_FIX, false);
+        settings.set_built_in(AIM_DELAY_FIX, false);
         settings.set_enabled(BORDERLESS_FULLSCREEN, false);
         settings.set_enabled(DYNAMIC_FOV, true);
         settings.set_f32(DYNAMIC_FOV, "strength", 25.0);
@@ -1393,12 +1393,12 @@ mod tests {
         assert!(!raw_input_after_load(Some(false)), "saved off: off");
     }
 
-    /// Aim Delay Fix through the client's own loader and hook: a first start, and a settings file
-    /// an earlier build wrote (it has no entry for the mod), aim with the camera's yaw; a saved
-    /// off aims with vanilla's head yaw, a saved on with the camera's.
+    /// Aim Delay Fix through the client's own loader and hook: a first start, a settings file
+    /// without an entry for it, and one that says off (an earlier build had a switch for it) all
+    /// aim with the camera's yaw: it is always on.
     #[test]
-    fn a_saved_aim_delay_fix_switch_is_kept_and_a_first_start_is_on() {
-        let aim_after_load = |file: Option<String>| {
+    fn every_start_aims_with_the_cameras_yaw() {
+        let aim_after_load = |file: Option<&str>| {
             let dir = tempfile::tempdir().expect("tempdir");
             if let Some(file) = file {
                 std::fs::write(dir.path().join(mc_mods::SETTINGS_FILE_NAME), file)
@@ -1407,20 +1407,14 @@ mod tests {
             let runtime = super::super::ModRuntime::load(dir.path());
             M3State::new(&runtime.settings).aim_with_camera_yaw
         };
-        let saved = |on: bool| {
-            let mut settings = ModSettings::new();
-            settings.set_enabled(AIM_DELAY_FIX, on);
-            Some(settings.to_json_string())
-        };
-        assert!(aim_after_load(None), "no file: on");
-        assert!(
-            aim_after_load(Some(
-                r#"{"format":1,"mods":{"raw_input":{"enabled":true}}}"#.to_owned()
-            )),
-            "an earlier build's file, without the entry: on"
-        );
-        assert!(!aim_after_load(saved(false)), "saved off: off");
-        assert!(aim_after_load(saved(true)), "saved on: on");
+        assert!(aim_after_load(None), "no file");
+        for file in [
+            r#"{"format":1,"mods":{"raw_input":{"enabled":true}}}"#,
+            r#"{"format":1,"mods":{"aim_delay_fix":{"enabled":false}}}"#,
+            r#"{"format":1,"mods":{"aim_delay_fix":{"enabled":true}}}"#,
+        ] {
+            assert!(aim_after_load(Some(file)), "{file}");
+        }
     }
 
     /// Follows the switch at once, with no frame in between.
@@ -1429,14 +1423,10 @@ mod tests {
         let Some((mut client, _dir)) = offline_client() else {
             return;
         };
-        assert_eq!(
-            client.m3_local_aim_yaw(),
-            LocalAimYaw::Camera,
-            "on by default"
-        );
-        client.mods.settings.set_enabled(AIM_DELAY_FIX, false);
+        assert_eq!(client.m3_local_aim_yaw(), LocalAimYaw::Camera, "on");
+        client.mods.settings.set_built_in(AIM_DELAY_FIX, false);
         assert_eq!(client.m3_local_aim_yaw(), LocalAimYaw::Head);
-        client.mods.settings.set_enabled(AIM_DELAY_FIX, true);
+        client.mods.settings.set_built_in(AIM_DELAY_FIX, true);
         assert_eq!(client.m3_local_aim_yaw(), LocalAimYaw::Camera);
     }
 

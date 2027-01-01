@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use mc_mods::groups;
 use mc_mods::menu_layout::CATEGORIES;
 use mc_mods::menu_rules::{self, Cond, Heading, OptionState, Unmet};
 use mc_mods::{HudPlacement, OptionKind, OptionValue, RowButton, RowIcon};
@@ -18,10 +19,12 @@ use super::input::{
     KEY_BACK, KEY_DOWN, KEY_ESCAPE, KEY_LEFT, KEY_RETURN, KEY_RIGHT, KEY_SPACE, KEY_TAB,
     SEARCH_MAX_CHARS,
 };
-use super::layout::{EDIT_W, MENU_DIM, SIDE_MARGIN, WINDOW_GAP};
+use super::layout::{MENU_DIM, SIDE_MARGIN, WINDOW_GAP};
+use super::lens::{GlassElement, GlassKind};
 use super::list::MenuOrder;
 use super::paint::{css, Rect};
 use super::state::{Mode, Pane, Target, View};
+use super::widgets::SELECTED_TINT;
 use super::*;
 use crate::widget::keys::{self, Clipboard, Modifiers};
 use crate::widget::test_support::uniform_font;
@@ -38,6 +41,21 @@ fn category(id: &str) -> View {
         .position(|category| category.id == id)
         .expect("a category with this id");
     View::Category(u8::try_from(c).unwrap())
+}
+
+/// The panes of a frame: the search field, the wheel, the dock and the two windows.
+fn panes(glass: &GlassFrame) -> Vec<GlassElement> {
+    let pane = |e: &&GlassElement| e.kind == GlassKind::Panel;
+    glass.elements.iter().filter(pane).copied().collect()
+}
+
+/// The three windows: the column from the search field to the dock, and the two beside it.
+fn windows(glass: &GlassFrame) -> [Rect; 3] {
+    let panes = panes(glass);
+    assert_eq!(panes.len(), 5, "search, wheel, dock, two windows");
+    let (search, dock) = (panes[0].rect, panes[2].rect);
+    let column = Rect::new(search.x, search.y, search.w, dock.bottom() - search.y);
+    [column, panes[3].rect, panes[4].rect]
 }
 
 struct Harness {
@@ -165,12 +183,20 @@ impl Harness {
         }
     }
 
-    /// The first hit region matching `pick`, from the last build.
+    /// The first hit region matching `pick`, from the last build (a category: the middle of its
+    /// slice of the wheel).
     fn hit_where(&self, pick: impl Fn(&Target) -> bool) -> Option<Rect> {
+        let slices = 0..u8::try_from(CATEGORIES.len()).unwrap();
         self.screen
             .hits
             .iter()
             .find_map(|(rect, target)| pick(target).then_some(*rect))
+            .or_else(|| {
+                slices
+                    .map(View::Category)
+                    .find(|view| pick(&Target::Nav(*view)))
+                    .and_then(|view| self.screen.nav_rect(view))
+            })
     }
 
     fn click_target(&mut self, pick: impl Fn(&Target) -> bool, ms: u64) {
@@ -208,48 +234,63 @@ fn paste(h: &mut Harness, text: &str, ms: u64) -> bool {
 // ---- the windows and the animation ---------------------------------------------------------
 
 #[test]
-fn three_glass_windows_and_the_taskbar_once_open_and_the_dim_ramps_with_the_animation() {
+fn the_wheel_and_two_windows_once_open_and_the_dim_ramps_with_the_animation() {
     let mut h = Harness::new();
     let (_, start) = h.build(0);
     assert!(start.dim < 0.01, "the dim starts at zero: {}", start.dim);
-    assert!(start.rects.iter().all(|r| r.alpha < 0.05));
+    assert!(start.elements.iter().all(|e| e.alpha < 0.05));
     let (list, open) = h.build(1000);
     assert!(!list.is_empty());
-    // Three windows (Where, What, How) plus the taskbar's "Edit HUD".
-    assert_eq!(open.rects.len(), 4, "{:?}", open.rects);
-    assert!(
-        (open.dim - 0.35).abs() < 1e-4,
-        "glass.js uDim: {}",
-        open.dim
-    );
+    assert!(open.sharp && open.rects.is_empty());
+    assert!((open.dim - MENU_DIM).abs() < 1e-4, "{}", open.dim);
     assert!((open.strength - 1.0).abs() < 1e-4);
-    assert_eq!(open.frost, 1.5);
-    // Windows sit side by side, left to right, without overlapping, inside the screen; each is
-    // wider than the one before (220, 330, 440 design px).
-    let windows: Vec<_> = open.rects.iter().take(3).map(|r| r.rect).collect();
-    for pair in windows.windows(2) {
-        assert!(pair[0][0] + pair[0][2] <= pair[1][0], "{pair:?}");
-        assert!(pair[0][2] < pair[1][2], "wider to the right: {pair:?}");
+    // The windows sit side by side, left to right, without overlapping, inside the screen.
+    let at = windows(&open);
+    for pair in at.windows(2) {
+        assert!(pair[0].right() <= pair[1].x, "{pair:?}");
     }
-    assert!(windows[0][0] >= 0.0 && windows[2][0] + windows[2][2] <= SCREEN.0);
+    assert!(at[0].x >= 0.0 && at[2].right() <= SCREEN.0);
+    // The wheel is round, between the search field and the dock, and touches neither.
+    let all = panes(&open);
+    let wheel = all[1].rect;
+    assert!((wheel.w - wheel.h).abs() < 0.01 && (all[1].radius - wheel.w * 0.5).abs() < 0.01);
+    assert!(wheel.y > all[0].rect.bottom() && wheel.bottom() < all[2].rect.y);
+    assert!(wheel.x >= at[0].x - 0.01 && wheel.right() <= at[0].right() + 0.01);
     // Mid-animation (50 ms): windows start 35 ms apart, so 0 and 1 are on their way and 2 has
     // not started (it is not drawn at all); the later one lags the first.
     let (_, mid) = h.build(50);
-    assert_eq!(
-        mid.rects.len(),
-        2 + 1,
-        "two windows plus the taskbar: {:?}",
-        mid.rects
-    );
-    assert!(mid.rects[0].alpha > mid.rects[1].alpha);
-    assert!(
-        mid.rects[1].rect[1] > open.rects[1].rect[1],
-        "still sliding up"
-    );
-    assert_eq!(
-        mid.rects[1].rect[0], open.rects[1].rect[0],
-        "the slide is vertical only"
-    );
+    let mid = panes(&mid);
+    assert_eq!(mid.len(), 4, "window 1's three panes and window 2: {mid:?}");
+    assert!(mid[0].alpha > mid[3].alpha);
+    assert!(mid[3].rect.y > at[1].y, "still sliding up");
+    assert_eq!(mid[3].rect.x, at[1].x, "the slide is vertical only");
+}
+
+/// A click on the wheel opens the slice under it, on the hub All mods, and between the wheel's
+/// rim and its square bounds nothing.
+#[test]
+fn a_click_on_the_wheel_opens_the_slice_under_it() {
+    let mut h = Harness::new();
+    let (_, glass) = h.build(1000);
+    let wheel = panes(&glass)[1].rect;
+    let (cx, cy) = wheel.center();
+    let r = wheel.w * 0.5;
+    for (i, category) in CATEGORIES.iter().enumerate() {
+        let a = std::f32::consts::TAU * i as f32 / CATEGORIES.len() as f32;
+        // Clockwise from the top; near the rim as well as near the hub.
+        for share in [0.35, 0.65, 0.97] {
+            h.click(cx, cy, 0, 1000);
+            assert_eq!(h.screen.view(), Some(View::AllMods));
+            let (x, y) = (cx + a.sin() * r * share, cy - a.cos() * r * share);
+            h.click(x, y, 0, 1000);
+            let opened = Some(View::Category(u8::try_from(i).unwrap()));
+            assert_eq!(h.screen.view(), opened, "{} at {share}", category.title);
+        }
+    }
+    let open = h.screen.view();
+    h.click(wheel.x + 3.0, wheel.y + 3.0, 0, 1000);
+    h.click(wheel.right() - 3.0, wheel.bottom() - 3.0, 0, 1000);
+    assert_eq!(h.screen.view(), open, "outside the rim");
 }
 
 /// Item 11: Esc and the menu key (Right Shift) close; Tab does not (it moves the keyboard
@@ -265,15 +306,16 @@ fn escape_and_the_menu_key_close_but_tab_does_not_and_the_close_animation_finish
     h.screen.begin_close(close_at);
     assert!(!h.screen.finished(close_at));
     let (_, closing) = h.build(650);
-    assert!(closing.dim < 0.35 && closing.dim > 0.0);
+    assert!(closing.dim < MENU_DIM && closing.dim > 0.0);
     assert!(h.screen.finished(h.at(600 + 250)));
 }
 
 #[test]
 fn the_menu_scale_fits_three_windows_and_the_height_decides_at_16_9() {
+    let widths: f32 = WINDOW_WIDTHS.iter().sum();
     assert_eq!(
         design_width(),
-        220.0 + 330.0 + 440.0 + 2.0 * 16.0 + 2.0 * 32.0
+        widths + 2.0 * WINDOW_GAP + 2.0 * SIDE_MARGIN
     );
     for (size, s) in [
         ((1280.0, 720.0), 0.8),
@@ -289,9 +331,9 @@ fn the_menu_scale_fits_three_windows_and_the_height_decides_at_16_9() {
     assert!(px_per_dip((3840.0, 2160.0)) > 1.9);
 }
 
-/// The layout at 1280x720, 1920x1080 and 2560x1440: three windows of 220, 330 and 440 design
-/// pixels, equal gaps, the same margin on both sides, inside the screen; the taskbar pane under
-/// them, centred and on screen; the same design-pixel layout at every 16:9 size.
+/// The layout at 1280x720, 1920x1080 and 2560x1440: three windows of [`WINDOW_WIDTHS`] design
+/// pixels, equal gaps, the same margin on both sides, inside the screen; the same design-pixel
+/// layout at every 16:9 size.
 #[test]
 fn the_three_window_layout_is_the_same_design_at_720p_1080p_and_1440p() {
     let mut layouts = Vec::new();
@@ -299,40 +341,34 @@ fn the_three_window_layout_is_the_same_design_at_720p_1080p_and_1440p() {
         let mut h = Harness::new();
         h.size = size;
         let (_, glass) = h.build(1000);
-        assert_eq!(glass.rects.len(), 4, "{size:?}");
         let s = px_per_dip(size);
-        let windows: Vec<[f32; 4]> = glass.rects[..3].iter().map(|r| r.rect).collect();
-        let taskbar = glass.rects[3].rect;
-        let left = windows[0][0];
-        let right = size.0 - (windows[2][0] + windows[2][2]);
+        let at = windows(&glass);
+        let left = at[0].x;
+        let right = size.0 - at[2].right();
         assert!(
             (left - right).abs() < 1.0,
             "{size:?}: margins {left} vs {right}"
         );
         assert!(left >= SIDE_MARGIN * s - 1.0, "{size:?}: a margin");
-        for (w, rect) in windows.iter().enumerate() {
+        for (w, rect) in at.iter().enumerate() {
             assert!(
-                (rect[2] - WINDOW_WIDTHS[w] * s).abs() < 0.01,
+                (rect.w - WINDOW_WIDTHS[w] * s).abs() < 0.01,
                 "{size:?}: width"
             );
+            assert!((rect.y - at[0].y).abs() < 0.01 && (rect.h - at[0].h).abs() < 0.01);
+            assert!(
+                rect.y > 0.0 && rect.bottom() < size.1,
+                "{size:?}: on screen"
+            );
         }
-        for pair in windows.windows(2) {
-            let gap = pair[1][0] - (pair[0][0] + pair[0][2]);
+        for pair in at.windows(2) {
+            let gap = pair[1].x - pair[0].right();
             assert!((gap - WINDOW_GAP * s).abs() < 0.01, "{size:?}: gap {gap}");
         }
-        let windows_bottom = windows[0][1] + windows[0][3];
-        assert!(
-            taskbar[1] > windows_bottom,
-            "{size:?}: the taskbar is below"
-        );
-        assert!(taskbar[1] + taskbar[3] <= size.1, "{size:?}: on screen");
-        let centre = taskbar[0] + taskbar[2] * 0.5;
-        assert!((centre - size.0 * 0.5).abs() < 1.0, "{size:?}: centred");
         layouts.push(
-            windows
+            panes(&glass)
                 .iter()
-                .chain(std::iter::once(&taskbar))
-                .map(|r| [r[0] / s, r[1] / s, r[2] / s, r[3] / s])
+                .map(|e| [e.rect.x / s, e.rect.y / s, e.rect.w / s, e.rect.h / s])
                 .collect::<Vec<_>>(),
         );
         // Readable: a mod's name is at least 10 px even at 720p (it was 9 in seven windows).
@@ -362,27 +398,35 @@ fn colour_conversions_round_trip() {
 
 // ---- views, selection and the last place ---------------------------------------------------
 
-/// Every catalog mod is in the menu order exactly once, at home in the first category that
-/// lists it; HUD comes first with FPS at its top; All mods is A to Z.
+/// Every mod of the menu is in the menu order exactly once, at home where window 3 says it is (a
+/// category that lists it under "Also here" is not its home); a part of one and what is always on
+/// is not, and a part leads to its mod. HUD comes first with FPS at its top; All mods is A to Z.
 #[test]
-fn every_mod_is_in_the_menu_order_once_at_home_in_its_first_category() {
+fn every_mod_is_in_the_menu_order_once_at_its_one_home() {
     let catalog = mc_mods::catalog::all();
     let order = MenuOrder::new(catalog);
     let mut seen = vec![0; catalog.len()];
     for &(m, home) in &order.mods {
         seen[m] += 1;
-        let first = CATEGORIES
-            .iter()
-            .position(|category| {
-                category
-                    .sections
-                    .iter()
-                    .any(|section| section.mods.contains(&catalog[m].id))
-            })
-            .map(|c| u8::try_from(c).unwrap());
-        assert_eq!(Some(home), first, "{}", catalog[m].id);
+        let id = catalog[m].id;
+        let title = mc_mods::menu_layout::home_category(id).map(|category| category.title);
+        assert_eq!(Some(order.category_title(m)), title, "{id}");
+        assert_eq!(
+            CATEGORIES.get(usize::from(home)).map(|c| c.title),
+            title,
+            "{id}"
+        );
     }
-    assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
+    for (m, descriptor) in catalog.iter().enumerate() {
+        let id = descriptor.id;
+        assert_eq!(seen[m], usize::from(groups::is_listed(id)), "{id}");
+        let host = order.host_of(m);
+        assert_eq!(catalog[host].id, groups::home_id(id), "{id}");
+        if !groups::is_built_in(id) {
+            assert_eq!(order.category_title(m), order.category_title(host), "{id}");
+        }
+    }
+    assert_eq!(order.by_name.len(), order.mods.len());
     assert_eq!(catalog[order.mods[0].0].id, "fps");
     let names: Vec<String> = order
         .by_name
@@ -474,6 +518,103 @@ fn clicking_the_row_selects_the_switch_toggles_and_a_right_click_pins() {
     assert!(!h.settings.pinned_at(zoom), "and again unpins");
 }
 
+/// The blue glass under the picked row of window 2.
+fn picked_row_glass(glass: &GlassFrame) -> Rect {
+    let list = windows(glass)[1];
+    let picked: Vec<Rect> = glass
+        .elements
+        .iter()
+        .filter(|e| e.kind == GlassKind::Raised && e.tint == SELECTED_TINT)
+        .map(|e| e.rect)
+        .filter(|r| r.x >= list.x && r.right() <= list.right())
+        .collect();
+    assert_eq!(picked.len(), 1, "one row is picked: {picked:?}");
+    picked[0]
+}
+
+#[test]
+fn the_highlight_glides_to_the_picked_row_while_the_click_works_at_once() {
+    let mut h = Harness::new();
+    h.screen.view = Some(category("hud"));
+    let first = h.open("fps", 0);
+    settle(&mut h, 0);
+    let last = h.settings.index_of("coordinates").unwrap();
+    let row = |h: &Harness, m| h.hit_where(|t| *t == Target::ModRow(m)).unwrap();
+    let (from, to) = (row(&h, first), row(&h, last));
+    assert!(to.y > from.y + from.h * 2.0, "rows apart");
+    let (_, glass) = h.build(1000);
+    assert!((picked_row_glass(&glass).y - from.y).abs() < 0.5);
+    h.click_target(|t| *t == Target::ModRow(last), 1000);
+    assert_eq!(h.screen.selected, Some(last), "no waiting for the glass");
+    let mut y = from.y;
+    let mut between = 0;
+    for frame in 1..=60 {
+        let (_, glass) = h.build(1000 + frame * 16);
+        let now = picked_row_glass(&glass).y;
+        assert!(now >= y - 0.01, "always towards it: {y} to {now}");
+        between += usize::from(now > from.y + 1.0 && now < to.y - 1.0);
+        y = now;
+    }
+    assert!(between >= 5, "it was seen on its way: {between} frames");
+    assert!((y - to.y).abs() < 0.5, "it arrives: {y}, not {}", to.y);
+}
+
+#[test]
+fn the_wheels_highlight_turns_to_the_picked_category() {
+    let mut h = Harness::new();
+    h.screen.view = Some(View::Category(0));
+    let lit = |glass: &GlassFrame| {
+        let blue = |e: &&GlassElement| e.slice.is_some() && e.tint == SELECTED_TINT;
+        glass.elements.iter().find(blue).and_then(|e| e.slice)
+    };
+    settle(&mut h, 0);
+    // How far the lit slice is turned from straight up, clockwise.
+    let turned = |glass: &GlassFrame| {
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+        let mid = lit(glass).expect("a lit slice").mid;
+        (mid + FRAC_PI_2 + PI).rem_euclid(TAU) - PI
+    };
+    let (_, glass) = h.build(1000);
+    assert!(turned(&glass).abs() < 1e-3);
+    // The last category is one slice back from the first.
+    let step = std::f32::consts::TAU / CATEGORIES.len() as f32;
+    let last = View::Category(u8::try_from(CATEGORIES.len() - 1).unwrap());
+    h.click_target(|t| *t == Target::Nav(last), 1000);
+    assert_eq!(h.screen.view, Some(last));
+    h.build(1000);
+    let (_, glass) = h.build(1030);
+    let on_its_way = turned(&glass);
+    assert!(
+        on_its_way < 0.0 && on_its_way > -step,
+        "the short way: {on_its_way}"
+    );
+    settle(&mut h, 1030);
+    let (_, glass) = h.build(1600);
+    assert!((turned(&glass) + step).abs() < 1e-2);
+    // My setup is no slice: the light on the wheel goes out.
+    h.click_target(|t| *t == Target::Nav(View::MySetup), 1600);
+    settle(&mut h, 1600);
+    let (_, glass) = h.build(2200);
+    assert!(lit(&glass).is_none());
+}
+
+#[test]
+fn the_glass_light_follows_the_pointer_smoothly() {
+    let mut h = Harness::new();
+    h.screen.cursor = (200.0, 300.0);
+    let (_, glass) = h.build(0);
+    assert_eq!(glass.light, [200.0, 300.0], "there from the first frame");
+    h.screen.cursor = (1200.0, 700.0);
+    let (_, glass) = h.build(16);
+    let [x, y] = glass.light;
+    assert!(x > 210.0 && x < 700.0 && y > 304.0 && y < 500.0, "{x} {y}");
+    for frame in 2..90 {
+        h.build(frame * 16);
+    }
+    let (_, glass) = h.build(1500);
+    assert!((glass.light[0] - 1200.0).abs() < 1.0 && (glass.light[1] - 700.0).abs() < 1.0);
+}
+
 #[test]
 fn clicking_a_mods_switch_flips_the_setting() {
     let mut h = Harness::new();
@@ -508,16 +649,16 @@ fn the_title_screen_has_no_switch_and_nothing_in_the_menu_switches_it_off() {
             h.settings.set_enabled_at(title, true);
         }
     };
-    h.click_target(|t| *t == Target::Nav(category("chat_menus")), 1000);
+    h.click_target(|t| *t == Target::Nav(category("interface")), 1000);
     h.build(1016);
-    // Chat & Menus is longer than its window: scroll the title screen's row into view the way
+    // Interface is longer than its window: scroll the title screen's row into view the way
     // the menu reveals a row, without waiting for the eased scroll.
     let list = Pane::List.index();
     h.screen.reveal = Some(title);
     h.build(1016);
     h.screen.scroll[list] = h.screen.scroll_target[list];
     h.build(1016);
-    let row = h.screen.row_rect(title).expect("its row in Chat & Menus");
+    let row = h.screen.row_rect(title).expect("its row in Interface");
     let beside = h.screen.switch_rect(above).expect("the row above's switch");
     let row_switch = h.screen.switch_rect(title).is_some();
     h.click(beside.center().0, row.y + row.h * 0.5, 0, 1016);
@@ -801,8 +942,9 @@ fn open_every_group(h: &mut Harness, m: usize) {
     h.screen.extras.style_open = true;
 }
 
-/// Window 3 draws every setting the layout places (MB's tests check that the layout holds
-/// every visible setting once), unless a rule hides it right now: nothing is silently dropped.
+/// Window 3 draws every setting the layout places (`menu_rules`' tests check that the layout holds
+/// every visible setting once), unless a rule hides it right now: nothing is silently dropped, and
+/// a part of a mod shows all of its own.
 /// Keys go under KEYS and the shared HUD text style under STYLE.
 #[test]
 fn window_three_draws_every_setting_the_layout_places() {
@@ -875,7 +1017,7 @@ fn rules_hide_or_dim_settings_whose_condition_is_unmet() {
         h.open(rule.mod_id, 1000);
         let shown = h.screen.nav[Pane::Details.index()]
             .iter()
-            .any(|row| nav_option(row.enter).is_some_and(|(_, opt)| opt == o));
+            .any(|row| nav_option(row.enter) == Some((m, o)));
         let state = menu_rules::option_state(&h.settings, m, o);
         assert_ne!(
             state,
@@ -1116,7 +1258,7 @@ fn color_grading_open_fades_the_dim_out_and_another_mod_fades_it_back() {
     }
     assert_eq!(last, 0.0, "fully undimmed");
     let (_, frame) = h.build(1316);
-    assert_eq!(frame.rects.len(), 4, "the windows and the taskbar stay");
+    assert_eq!(panes(&frame).len(), 5, "the windows stay");
     assert_eq!(frame.strength, 1.0);
 
     // Another mod: the dim comes back.
@@ -1151,6 +1293,149 @@ fn color_grading_open_fades_the_dim_out_and_another_mod_fades_it_back() {
     assert!((reopened.dim - MENU_DIM).abs() < 1e-4);
 }
 
+// ---- mods made of parts ---------------------------------------------------------------------
+
+/// Image Quality: a row per part with its own switch; turning one on opens its settings, its
+/// heading folds them, and the mod's switch in the list turns off what was on and on again.
+#[test]
+fn a_mod_made_of_parts_shows_a_row_and_a_switch_for_each() {
+    let mut h = Harness::new();
+    let host = h.open("image_quality", 1000);
+    let parts: Vec<usize> = h.settings.parts_at(host).collect();
+    assert_eq!(parts.len(), 5);
+    let settings_shown = |h: &Harness, part: usize| {
+        let rows = h.screen.nav[Pane::Details.index()].iter();
+        rows.filter(|row| nav_option(row.enter).is_some_and(|(m, _)| m == part))
+            .count()
+    };
+    for &part in &parts {
+        assert!(h.hit_where(|t| *t == Target::Part(part)).is_some());
+        assert!(h.hit_where(|t| *t == Target::Switch(part)).is_some());
+        assert_eq!(settings_shown(&h, part), 0, "off: folded");
+        assert!(h.screen.row_rect(part).is_none(), "no row of its own");
+    }
+    let (smooth, sharp) = (parts[0], parts[1]);
+    h.click_target(|t| *t == Target::Switch(smooth), 1000);
+    h.build(1016);
+    assert!(h.settings.enabled_at(smooth) && h.settings.enabled_at(host));
+    assert!(!h.settings.enabled_at(sharp));
+    assert!(settings_shown(&h, smooth) > 0, "on: open");
+    h.click_target(|t| *t == Target::Part(smooth), 1016);
+    h.build(1032);
+    assert_eq!(settings_shown(&h, smooth), 0, "folded while on");
+    h.click_target(|t| *t == Target::Part(sharp), 1032);
+    h.build(1048);
+    assert!(settings_shown(&h, sharp) > 0, "open while off");
+    assert!(!h.settings.enabled_at(sharp), "opening switches nothing");
+    // The mod's own switch, on its page and in the list.
+    for off in [true, false] {
+        h.click_target(|t| *t == Target::Switch(host), 1048);
+        h.build(1064);
+        assert_eq!(h.settings.enabled_at(host), !off);
+        assert_eq!(h.settings.enabled_at(smooth), !off, "what was on");
+        assert!(!h.settings.enabled_at(sharp), "and nothing else");
+    }
+}
+
+/// Shaders: one bar with "Off" and the packs. One runs at a time, its settings show, and they
+/// stay on the page when the shaders are off; the arrow keys step along the bar.
+#[test]
+fn shaders_runs_the_pack_picked_on_the_bar() {
+    let mut h = Harness::new();
+    let host = h.open("shaders", 1000);
+    let packs: Vec<usize> = h.settings.parts_at(host).collect();
+    let on = |h: &Harness| -> Vec<usize> {
+        let packs = packs.iter().copied();
+        packs.filter(|&pack| h.settings.enabled_at(pack)).collect()
+    };
+    let shown = |h: &Harness| -> Vec<usize> {
+        let rows = h.screen.nav[Pane::Details.index()].iter();
+        let mut of: Vec<usize> = rows
+            .filter_map(|row| nav_option(row.enter).map(|(m, _)| m))
+            .collect();
+        of.dedup();
+        of
+    };
+    for &pack in &packs {
+        h.click_target(|t| *t == Target::Pick(host, Some(pack)), 1000);
+        h.build(1016);
+        assert_eq!(on(&h), [pack]);
+        assert_eq!(shown(&h), [pack], "its settings, and no other pack's");
+        assert!(h.settings.enabled_at(host));
+    }
+    let last = packs[packs.len() - 1];
+    h.click_target(|t| *t == Target::Pick(host, None), 1016);
+    h.build(1032);
+    assert!(on(&h).is_empty() && !h.settings.enabled_at(host));
+    assert_eq!(shown(&h), [last], "off keeps the pick");
+    h.click_target(|t| *t == Target::Switch(host), 1032);
+    assert_eq!(on(&h), [last], "the switch brings it back");
+    // The bar is one row for the keyboard, with an end on both sides.
+    h.click_target(|t| *t == Target::Pick(host, Some(packs[1])), 1032);
+    let bar = h.screen.nav[Pane::Details.index()]
+        .iter()
+        .position(|row| matches!(row.enter, Target::Pick(..)));
+    h.screen.pane = Pane::Details;
+    h.screen.cursors[Pane::Details.index()] = bar;
+    h.screen.keyboard = true;
+    h.build(1048);
+    h.key(KEY_LEFT, 1048);
+    assert_eq!(on(&h), [packs[0]]);
+    h.key(KEY_LEFT, 1048);
+    h.key(KEY_LEFT, 1048);
+    assert!(on(&h).is_empty(), "off is the first segment, and the end");
+    h.key(KEY_RIGHT, 1048);
+    assert_eq!(on(&h), [packs[0]]);
+}
+
+/// "rtx" finds the Ray Traced pack: its row has a switch that works at once, and a click opens
+/// Shaders with that pack's settings, though another pack is the one in use.
+#[test]
+fn a_search_finds_a_part_of_a_mod_by_what_players_call_it() {
+    let mut h = Harness::new();
+    let index = |h: &Harness, id: &str| h.settings.index_of(id).unwrap();
+    let (host, rt) = (index(&h, "shaders"), index(&h, "shaders_raytraced"));
+    let dreamy = index(&h, "shaders_dreamy");
+    h.settings.set_enabled_at(dreamy, true);
+    h.build(1000);
+    h.type_text("rtx", 1000);
+    h.build(1016);
+    assert!(h.screen.row_rect(rt).is_some(), "a row of its own");
+    assert!(h.screen.row_rect(host).is_none());
+    h.click_target(|t| *t == Target::ModRow(rt), 1016);
+    h.build(1032);
+    assert_eq!(h.screen.selected(), Some(host));
+    assert!(h.settings.enabled_at(dreamy), "a look changes nothing");
+    let details = &h.screen.nav[Pane::Details.index()];
+    let of = |m: usize| {
+        details
+            .iter()
+            .any(|row| nav_option(row.enter).is_some_and(|(of, _)| of == m))
+    };
+    assert!(of(rt) && !of(dreamy));
+    h.click_target(|t| *t == Target::Switch(rt), 1032);
+    assert!(h.settings.enabled_at(rt) && !h.settings.enabled_at(dreamy));
+}
+
+/// What is always on has no row; a search for it says so instead of finding nothing.
+#[test]
+fn a_search_for_something_always_on_says_so() {
+    let mut h = Harness::new();
+    h.build(1000);
+    h.type_text("aim delay", 1000);
+    h.build(1016);
+    let found = h.screen.found.results().expect("a search");
+    let fix = h.settings.index_of("aim_delay_fix").unwrap();
+    assert_eq!(found.built_in.first().map(|hit| hit.mod_index), Some(fix));
+    assert!(h.screen.row_rect(fix).is_none());
+    h.screen.select(fix);
+    h.build(1032);
+    assert!(
+        h.hit_where(|t| *t == Target::Switch(fix)).is_none(),
+        "nothing to switch"
+    );
+}
+
 // ---- the search -------------------------------------------------------------------------------
 
 /// Item 45: typing goes to the search; window 2 lists the results instead of its list; the
@@ -1170,7 +1455,7 @@ fn typing_searches_lists_results_and_esc_clears_before_closing() {
     assert!(h.screen.searching());
     assert!(h.screen.wants_key_repeat(), "held Backspace repeats");
     let (_, glass) = h.build(1016);
-    assert_eq!(glass.rects.len(), 4, "every window and the taskbar stay");
+    assert_eq!(panes(&glass).len(), 5, "every window stays");
     assert!(
         h.screen.row_rect(zoom).is_some(),
         "Zoom is a result (any case)"
@@ -1186,7 +1471,7 @@ fn typing_searches_lists_results_and_esc_clears_before_closing() {
     // Nothing matches: no rows, the windows still draw.
     h.type_text("qqqxx", 1016);
     let (_, glass) = h.build(1032);
-    assert_eq!(glass.rects.len(), 4);
+    assert_eq!(panes(&glass).len(), 5);
     assert_eq!(h.screen.search_found, 0);
     assert!(h.screen.row_rect(zoom).is_none() && h.screen.row_rect(fps).is_none());
     // Esc clears, then closes.
@@ -1213,7 +1498,10 @@ fn a_settings_result_opens_its_mod_at_the_setting() {
     );
     h.click_target(|t| *t == Target::Found(zoom), 1016);
     assert_eq!(h.screen.selected(), Some(zoom));
-    assert!(h.screen.flash_options.contains(&key), "the key is flashed");
+    assert!(
+        h.screen.flash_options.contains(&(zoom, key)),
+        "the key is flashed"
+    );
     h.build(1032);
     // The badge works like any other: click, press a key.
     h.click_target(|t| *t == Target::Key(zoom, key), 1032);
@@ -1638,44 +1926,31 @@ fn tab_moves_between_the_windows_and_window_one_follows_the_arrows() {
 
 // ---- no world, the HUD editor ---------------------------------------------------------------
 
-/// The title screen (no world): Edit HUD is greyed out and does nothing; everything else
-/// works.
+/// The title screen (no world): Edit HUD is greyed out, does nothing and says why; everything
+/// else works.
 #[test]
-fn without_a_world_edit_hud_is_greyed_out() {
+fn without_a_world_edit_hud_is_greyed_out_and_says_why() {
+    let mut h = Harness::new();
+    h.build(1000);
+    let (x, y) = h.screen.edit_hud_rect().expect("in the dock").center();
     let mut h = Harness::new();
     h.no_world = true;
     let (_, glass) = h.build(1000);
-    assert_eq!(glass.rects.len(), 4, "the pill's glass still shows");
     assert!(h.screen.edit_hud_rect().is_none(), "no click target");
-    let [x, y, w, hh] = glass.rects[3].rect;
-    h.click(x + w * 0.5, y + hh * 0.5, 0, 1000);
+    let blue = |e: &GlassElement| e.kind == GlassKind::Raised && e.rect.contains(x, y);
+    assert!(!glass.elements.iter().any(blue), "no button either");
+    h.click(x, y, 0, 1000);
     assert!(!h.screen.hud_editing());
+    let mut screen = std::mem::replace(&mut h.screen, ModMenuScreen::new(&[], h.t0));
+    screen.pointer_moved(x, y, &mut h.input(1000));
+    h.screen = screen;
+    h.build(1016);
+    let tip = h.screen.tooltip.clone();
+    assert!(tip.contains("needs a world"), "{tip:?}");
     let fps = h.settings.index_of("fps").unwrap();
     let switch = h.screen.switch_rect(fps).unwrap();
-    h.click(switch.center().0, switch.center().1, 0, 1000);
+    h.click(switch.center().0, switch.center().1, 0, 1016);
     assert!(h.settings.enabled("fps"), "the rest works");
-}
-
-/// Without a world the greyed-out Edit HUD pill widens to say why ("join a world"), centred on
-/// the same row; with a world it keeps its usual width.
-#[test]
-fn without_a_world_the_edit_hud_pill_says_why() {
-    let s = px_per_dip(SCREEN);
-    let mut h = Harness::new();
-    let (_, glass) = h.build(1000);
-    let with_world = glass.rects[3].rect;
-    assert!((with_world[2] - EDIT_W * s).abs() < 1e-3, "{with_world:?}");
-
-    let mut h = Harness::new();
-    h.no_world = true;
-    let (_, glass) = h.build(1000);
-    let [x, y, w, hh] = glass.rects[3].rect;
-    assert!(w > EDIT_W * s + 20.0 * s, "room for the reason: {w}");
-    assert!(
-        (x + w * 0.5 - SCREEN.0 * 0.5).abs() < 1e-3,
-        "centred: {x} {w}"
-    );
-    assert_eq!((y, hh), (with_world[1], with_world[3]), "the same row");
 }
 
 #[test]
@@ -1687,7 +1962,8 @@ fn the_hud_editor_opens_from_the_pill_and_esc_returns() {
     h.click(x, y, 0, 1000);
     assert!(h.screen.hud_editing());
     let (_, glass) = h.build(1300);
-    assert!(glass.rects.is_empty(), "windows hidden in the editor");
+    let menu = panes(&glass);
+    assert_eq!(menu.len(), 3, "only the editor's three buttons: {menu:?}");
     assert_eq!(glass.dim, 0.0);
     assert_eq!(h.key(KEY_ESCAPE, 1300), KeyOutcome::Handled);
     assert!(!h.screen.hud_editing());

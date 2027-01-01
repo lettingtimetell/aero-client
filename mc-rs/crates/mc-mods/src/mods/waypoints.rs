@@ -65,7 +65,7 @@ static OPTIONS: [OptionDescriptor; 5] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "waypoints",
     name: "Waypoints",
-    category: Category::Players,
+    category: Category::World,
     description: "Mark places in the world and see them from anywhere.",
     default_enabled: false,
     options: &OPTIONS,

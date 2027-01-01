@@ -67,7 +67,7 @@ static ELEMENTS: [HudElementDescriptor; 1] = [HudElementDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "reach_display",
     name: "Reach Display",
-    category: Category::Hud,
+    category: Category::Pvp,
     description: "Shows how far away your last hit landed. Distance HUDs may not be allowed \
                   on some servers, including large ones.",
     default_enabled: false,

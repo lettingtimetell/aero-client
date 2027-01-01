@@ -11,7 +11,7 @@ use mc_nbt::{Nbt, NbtCompound, TagType};
 use mc_protocol::item::ItemStack;
 use mc_version::GameVersion;
 
-use crate::font::component::{ChatComponent, ClickAction, ResolvedStyle, Span};
+use crate::font::component::{ChatComponent, ClickAction, PendingSpans, ResolvedStyle};
 use crate::font::FontRenderer;
 use crate::screen_stack::{Screen, ScreenCtx};
 use crate::widget::draw::{DrawList, UiTexture};
@@ -186,6 +186,8 @@ pub struct BookScreen {
     actions: Vec<BookAction>,
     /// Whose page rules the screen follows (`book_v5.rs`); 1.8.9 unless set.
     version: GameVersion,
+    /// The style of the text the cursor was on in the last [`Self::draw`].
+    hovered: Option<ResolvedStyle>,
 }
 
 impl BookScreen {
@@ -233,6 +235,7 @@ impl BookScreen {
             width: 0,
             actions: Vec::new(),
             version: GameVersion::V1_8_9,
+            hovered: None,
         }
     }
 
@@ -661,6 +664,18 @@ impl BookScreen {
         lang: &Language,
     ) -> Option<ResolvedStyle> {
         let lines = self.parsed_lines(font, lang)?;
+        self.style_in(&lines, x, y, font)
+    }
+
+    /// The style of the text at a place on the page made of `lines`.
+    // java: GuiScreenBook.func_175385_b
+    fn style_in(
+        &self,
+        lines: &[Vec<WrappedSpan>],
+        x: i32,
+        y: i32,
+        font: &FontRenderer,
+    ) -> Option<ResolvedStyle> {
         let local_x = x - (self.width - BOOK_WIDTH) / 2 - PAGE_LEFT;
         let local_y = y - PAGE_TOP;
         if !(0..=PAGE_WIDTH).contains(&local_x) || local_y < 0 {
@@ -683,6 +698,13 @@ impl BookScreen {
         None
     }
 
+    /// The style of the page's text the cursor was on in the last [`Self::draw`], for its
+    /// tooltip. `None` on a page of plain text.
+    #[must_use]
+    pub fn hovered(&self) -> Option<&ResolvedStyle> {
+        self.hovered.as_ref()
+    }
+
     /// Draw the book page, text, navigation arrows, and current button set.
     pub fn draw(
         &mut self,
@@ -694,6 +716,7 @@ impl BookScreen {
     ) {
         let texture = UiTexture::gui(BOOK_TEXTURE);
         let left = (ctx.width - BOOK_WIDTH) / 2;
+        self.hovered = None;
         d.blit(&texture, left, 2, 0, 0, BOOK_WIDTH, BOOK_HEIGHT);
         if self.signing {
             let cursor = if self.update_count / 6 % 2 == 0 {
@@ -762,6 +785,7 @@ impl BookScreen {
                     0,
                 );
             } else if let Some(lines) = self.parsed_lines(font, lang) {
+                self.hovered = self.style_in(&lines, mouse.0, mouse.1, font);
                 for (row, line) in lines
                     .iter()
                     .take((MAX_PAGE_HEIGHT / font.font_height()) as usize)
@@ -908,35 +932,22 @@ fn split_component(
     font: &FontRenderer,
     lang: &Language,
 ) -> Vec<Vec<WrappedSpan>> {
-    let mut pending = component.spans(lang);
+    let mut pending = PendingSpans::new(component.spans(lang));
     let mut out = Vec::new();
     let mut line = Vec::new();
     let mut line_width = 0;
-    let mut index = 0;
-    while index < pending.len() {
-        let source = pending[index].clone();
-        let mut raw = source.text;
-        let mut line_break = false;
-        if let Some(newline) = raw.find('\n') {
-            let remainder = raw[newline + 1..].to_owned();
-            raw.truncate(newline + 1);
-            pending.insert(
-                index + 1,
-                Span {
-                    text: remainder,
-                    style: source.style.clone(),
-                },
-            );
-            line_break = true;
-        }
-        let rendered = format!("{}{}", source.style.formatting_code(), raw);
+    while let Some((source, mut line_break)) = pending.next_part() {
+        let rendered = format!("{}{}", source.style.formatting_code(), source.text);
         let without_newline = rendered.strip_suffix('\n').unwrap_or(&rendered);
         let mut piece = without_newline.to_owned();
         let mut piece_width = font.string_width(&piece);
         if line_width + piece_width > wrap_width {
             piece = font.trim_to_width(&rendered, wrap_width - line_width);
-            let cut = piece.len();
-            let mut remainder = (cut < rendered.len()).then(|| rendered[cut..].to_owned());
+            // Counted in UTF-16 units, as the page's own offsets are.
+            let cut_units = piece.encode_utf16().count();
+            let rendered_units: Vec<u16> = rendered.encode_utf16().collect();
+            let mut remainder = (cut_units < rendered_units.len())
+                .then(|| String::from_utf16_lossy(&rendered_units[cut_units..]));
             if let Some(rest) = remainder.as_mut().filter(|rest| !rest.is_empty()) {
                 if let Some(space) = piece.rfind(' ') {
                     if font.string_width(&rendered[..space]) > 0 {
@@ -949,13 +960,7 @@ fn split_component(
                     piece.clear();
                     *rest = rendered.clone();
                 }
-                pending.insert(
-                    index + 1,
-                    Span {
-                        text: rest.clone(),
-                        style: source.style.clone(),
-                    },
-                );
+                pending.put_back(rest, source.style.clone());
             }
             piece_width = font.string_width(&piece);
             line_break = true;
@@ -973,7 +978,6 @@ fn split_component(
             out.push(std::mem::take(&mut line));
             line_width = 0;
         }
-        index += 1;
     }
     out.push(line);
     out
@@ -1010,6 +1014,54 @@ mod tests {
             &MemoryClipboard::default(),
             font,
         );
+    }
+
+    /// A page of any characters in any style is drawn and can be pointed at.
+    #[test]
+    fn a_line_break_inside_a_wide_character_keeps_the_page() {
+        let font = uniform_font();
+        for style in ["", "\u{a7}l"] {
+            for start in 0..30 {
+                let text = format!(
+                    "{}{style}{}{}",
+                    "a".repeat(start),
+                    "\u{1f600}".repeat(40),
+                    "b".repeat(60)
+                );
+                let lines = split_component(
+                    &ChatComponent::text(text),
+                    PAGE_WIDTH,
+                    &font,
+                    &Language::new("en_US"),
+                );
+                let shown: String = lines
+                    .iter()
+                    .flatten()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(shown.matches('a').count(), start);
+                assert!(shown.matches('\u{1f600}').count() >= 38);
+                assert_eq!(shown.matches('b').count(), 60);
+            }
+        }
+    }
+
+    /// A page of line breaks costs time linear in them.
+    #[test]
+    fn many_line_breaks_split_in_linear_time() {
+        let font = uniform_font();
+        let json = format!(
+            r#"{{"translate":"{}","with":["{}"]}}"#,
+            "%1$s".repeat(300),
+            "\\n".repeat(5_000)
+        );
+        let component = ChatComponent::from_json(&json).expect("valid JSON");
+        let started = std::time::Instant::now();
+        let lines = split_component(&component, 116, &font, &Language::new("en_US"));
+        let elapsed = started.elapsed();
+        println!("book: {} lines, {elapsed:?}", lines.len());
+        assert!(lines.len() > 100_000, "{} lines", lines.len());
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
     }
 
     #[test]
@@ -1400,10 +1452,13 @@ mod tests {
         let mut screen = writable();
         screen.add_new_page();
         let page = ResolvedStyle {
-            click_event: Some(crate::font::component::ClickEvent {
-                action: ClickAction::ChangePage,
-                value: "2".into(),
-            }),
+            click_event: Some(
+                crate::font::component::ClickEvent {
+                    action: ClickAction::ChangePage,
+                    value: "2".into(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert!(screen.handle_component_click(&page));
@@ -1414,10 +1469,13 @@ mod tests {
         );
 
         let run = ResolvedStyle {
-            click_event: Some(crate::font::component::ClickEvent {
-                action: ClickAction::RunCommand,
-                value: "/say hi".into(),
-            }),
+            click_event: Some(
+                crate::font::component::ClickEvent {
+                    action: ClickAction::RunCommand,
+                    value: "/say hi".into(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         };
         assert!(screen.handle_component_click(&run));

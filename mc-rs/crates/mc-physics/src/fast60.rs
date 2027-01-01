@@ -57,10 +57,17 @@
 //!   so a held jump would repeat sooner. [`Landing::TickAligned`] waits for the tick boundary
 //!   counted from the take-off before the ground regime and the next jump; [`Landing::Free`]
 //!   does not.
+//! - **Knockback starts a tick**, as a jump does. Vanilla assigns the server's motion between two
+//!   ticks, so a whole tick begins with it: a player who has landed keeps the ground's friction
+//!   for that tick, and the landing after the arc falls on vanilla's tick. The landing itself
+//!   counts from the last sub-tick of its tick on. See [`start_tick`].
 //! - **The sink over an unloaded column** is not kept: the height is held until the column
 //!   arrives. A third of vanilla's sink per sub-tick is less than the 1/16 of a block the server
 //!   lets a box overlap a block, so the server would accept points inside a block the client
 //!   cannot see yet and set the player back to them (see `travel`).
+//! - **A block that comes back** (its break was refused) or a set-back can leave the box inside a
+//!   block by that same 1/16, where vanilla's tick would have been refused at once and set back
+//!   beside or on top of it. [`leave_overlap`] takes the box out again.
 //! - **Values assigned every tick** (a cobweb's zeroed motion, a ladder's climb, the clamps on a
 //!   ladder, the jump out of a liquid at its edge) are not a drag at all. A web uses the `d = 0`
 //!   cube root ([`PINNED`]), which moves the remaining motion first and then a third of the
@@ -76,13 +83,14 @@
 //!   Walking on slime alternates, as in vanilla, between a tick that rests on the surface (the
 //!   ground regime, undamped) and one that presses into it (the air regime, damped).
 //! - The vanilla velocity cut-off (`|motion| < 0.005` becomes 0) runs at the start of every
-//!   third sub-tick, counted from the last take-off or landing ([`PhysicsState::tick_phase`]).
+//!   third sub-tick, counted from the last take-off, landing or knockback
+//!   ([`PhysicsState::tick_phase`]).
 
 use mc_data::{block_info, block_props, BlockState};
-use mc_math::{cos, floor_f64, sin, sqrt_f, BlockPos, DVec3};
+use mc_math::{cos, floor_f64, sin, sqrt_f, Aabb, BlockPos, DVec3};
 use mc_world::World;
 
-use crate::collision::{CollisionBorder, EntityCollisionCandidate};
+use crate::collision::{collision_boxes_in, CollisionBorder, EntityCollisionCandidate};
 use crate::fluid;
 use crate::movement::{move_entity_full_with_context, xz_reach_sq, y_sweep};
 use crate::player::{
@@ -718,6 +726,108 @@ fn tick_y_first(
 /// column next door.
 fn own_column_is_loaded(w: &World, pos: DVec3) -> bool {
     w.is_chunk_loaded(BlockPos::new(floor_f64(pos.x), 0, floor_f64(pos.z)).chunk_pos())
+}
+
+/// Starts a tick with the motion the server has just assigned, ending what the tick before it
+/// still held back.
+///
+/// Counting on in the old tick would delay the ground regime of a player hit between a landing
+/// and the end of that tick: the hit would take them off the ground without its friction, half as
+/// far again. Two hits of a combo are 10 ticks apart, about as long as the arc of one, so that
+/// moment comes up often.
+///
+/// Vanilla's player is in the air until the tick of the landing runs, on average in the middle of
+/// what is left of the tick here. So a hit in the first of two sub-ticks left still meets a player
+/// in the air, and a hit in the last one a player on the ground.
+pub(crate) fn start_tick(s: &mut PhysicsState) {
+    if s.landing == Landing::TickAligned && s.ground_window == 0 && s.tick_phase == 1 {
+        s.on_ground = false;
+    }
+    s.tick_phase = 0;
+    s.y_hold = None;
+    s.slime_hold = None;
+    s.slime_damping = None;
+}
+
+/// How far the server lets a box reach into a block. java: `NetHandlerPlayServer.processPlayer`
+/// shrinks the box by `0.0625F` on every side before it looks for blocks in the way.
+const SERVER_OVERLAP: f64 = 0.0625;
+
+/// Takes a box that reaches into blocks by no more than [`SERVER_OVERLAP`] out of them, and
+/// returns whether it did. Up onto a block's top where that is near enough, the shortest way out
+/// otherwise. A box that is deeper inside, or that has no room there, stays where it is.
+///
+/// The server refuses a move into a block and sets the player back to where the packet before it
+/// put them. The first tick of a fall is 0.078 blocks, so vanilla's first packet inside a block is
+/// refused and the set-back is the top of it. The sub-ticks of that fall are 0.018, 0.026 and
+/// 0.035: the server accepts two of them, and sets the player back to a point 0.044 below the top.
+/// A box that overlaps a block isn't stopped by it, so the player falls into it again, never on
+/// the ground, and the set-backs don't end. Walking into a block is the same, sideways.
+///
+/// It only gives up ground the server already granted, so it is a move of at most 1/16 out of a
+/// block, which the server accepts from any client.
+pub(crate) fn leave_overlap(w: &World, s: &mut PhysicsState) -> bool {
+    if s.no_clip || s.riding {
+        return false;
+    }
+    let mut bb = s.aabb();
+    let mut boxes = Vec::new();
+    // At most one way out per axis.
+    for ways_out in 0..=3 {
+        boxes.clear();
+        collision_boxes_in(w, &bb, &mut boxes);
+        if boxes.is_empty() {
+            if ways_out == 0 {
+                return false;
+            }
+            // Ends the plan of the tick in progress, as every placement does.
+            s.set_position(s.pos);
+            s.set_from_aabb(&bb);
+            return true;
+        }
+        match way_out(&bb, &boxes) {
+            Some(out) => bb = out,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// `bb` moved out of one of the `boxes` it overlaps, its side exactly on the block's: onto the
+/// highest top within [`SERVER_OVERLAP`], otherwise the shortest way within it.
+fn way_out(bb: &Aabb, boxes: &[Aabb]) -> Option<Aabb> {
+    let near = |distance: f64| distance <= SERVER_OVERLAP + 1e-9;
+    let top = boxes
+        .iter()
+        .map(|b| b.max.y)
+        .filter(|top| near(top - bb.min.y))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut out = *bb;
+    if top.is_finite() {
+        out.min.y = top;
+        out.max.y = top + (bb.max.y - bb.min.y);
+        return Some(out);
+    }
+    let b = boxes.first()?;
+    let ways = [
+        bb.max.x - b.min.x,
+        b.max.x - bb.min.x,
+        bb.max.z - b.min.z,
+        b.max.z - bb.min.z,
+        bb.max.y - b.min.y,
+    ];
+    let shortest = (0..ways.len()).min_by(|&i, &j| ways[i].total_cmp(&ways[j]))?;
+    if !near(ways[shortest]) {
+        return None;
+    }
+    match shortest {
+        0 => (out.min.x, out.max.x) = (b.min.x - (bb.max.x - bb.min.x), b.min.x),
+        1 => (out.min.x, out.max.x) = (b.max.x, b.max.x + (bb.max.x - bb.min.x)),
+        2 => (out.min.z, out.max.z) = (b.min.z - (bb.max.z - bb.min.z), b.min.z),
+        3 => (out.min.z, out.max.z) = (b.max.z, b.max.z + (bb.max.z - bb.min.z)),
+        _ => (out.min.y, out.max.y) = (b.min.y - (bb.max.y - bb.min.y), b.min.y),
+    }
+    Some(out)
 }
 
 /// The vertical velocity and displacement of a sub-step whose vertical motion was assigned for

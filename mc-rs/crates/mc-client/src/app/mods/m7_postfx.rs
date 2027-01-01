@@ -15,7 +15,7 @@
 //! keeps its direct frame path byte for byte and no texture of the phase exists.
 
 use mc_render::post::motion_grade::{CdlParams, MotionGradePhase};
-use mc_render::{Gpu, PhaseList, PhaseOrder};
+use mc_render::{PhaseList, PhaseOrder};
 
 use super::super::{Client, Shared, Ui};
 
@@ -36,8 +36,8 @@ impl Client {
     /// Register the motion-blur and colour-grading phase. Runs from `Client::install`, so also
     /// after a resource-pack reload, which rebuilds every phase; the new phase is synced on the
     /// next frame.
-    pub(crate) fn install_m7_postfx(&mut self, gpu: &Gpu, phases: &mut PhaseList) {
-        let phase = Shared::new(MotionGradePhase::new(gpu));
+    pub(crate) fn install_m7_postfx(&mut self, phase: MotionGradePhase, phases: &mut PhaseList) {
+        let phase = Shared::new(phase);
         // `PhaseList::insert` is stable: this lands after every POST phase the render stack
         // registered (overlays, then vanilla's post chain) and before the UI.
         phases.insert(PhaseOrder::POST, Box::new(phase.clone()));
@@ -127,6 +127,7 @@ mod tests {
     use crate::app::config::{ClientConfig, LoginMode};
     use crate::net::{ToGame, ToNet};
     use crate::session::{JoinSettings, Session};
+    use mc_render::Gpu;
     use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
     /// A client on the real assets, or `None` (skip) without the vanilla jar. The `TempDir` is
@@ -207,7 +208,7 @@ mod tests {
             Err(error) => panic!("headless context: {error}"),
         };
         let mut phases = PhaseList::new();
-        client.install_m7_postfx(&gpu, &mut phases);
+        client.install_m7_postfx(MotionGradePhase::new(&gpu), &mut phases);
         assert!(phases.names().any(|name| name == MotionGradePhase::NAME));
 
         // Defaults: both mods off. Nothing runs.

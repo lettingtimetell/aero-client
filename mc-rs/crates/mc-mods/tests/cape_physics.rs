@@ -26,7 +26,7 @@ fn legacy_numeric_cape_choices_keep_enable_state_and_use_new_slider_defaults() {
     let settings = ModSettings::new();
     assert!(!settings.enabled(ID));
     assert_eq!(settings.choice_label(ID, "motion"), "Wavy");
-    assert_eq!(catalog::find(ID).unwrap().category, Category::Players);
+    assert_eq!(catalog::find(ID).unwrap().category, Category::Visuals);
 }
 
 #[test]

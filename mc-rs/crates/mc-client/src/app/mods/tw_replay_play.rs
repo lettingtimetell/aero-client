@@ -1390,6 +1390,8 @@ impl Client {
             camera.pitch = playback.free.pitch;
             camera.fov_modifier = 1.0;
             camera.update();
+            // Nobody's `prevPos` is behind this camera.
+            self.view_lead = DVec3::ZERO;
         }
         playback.last_camera = Some(ReplayCameraPose {
             pos: camera.pos,

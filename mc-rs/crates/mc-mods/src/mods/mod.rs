@@ -50,8 +50,6 @@ pub mod scoreboard;
 pub mod spotify;
 pub mod tall_grass;
 pub mod time_changer;
-// A key that hides or shows the chat.
-pub mod toggle_chat;
 pub mod toggle_sprint;
 // The 60 TPS PvP mode's switch.
 pub mod tps60_pvp;
@@ -69,12 +67,14 @@ pub mod anisotropic_filtering;
 pub mod anti_aliasing;
 pub mod cape_physics;
 pub mod chat_macros;
+pub mod entity_distance;
 pub mod hitboxes;
 pub mod hitfix;
 pub mod markers;
 pub mod menu_blur;
 pub mod modern_keybinds;
 pub mod nametags;
+pub mod render_scale;
 pub mod scrollable_tooltips;
 pub mod skins_3d;
 pub mod sky;

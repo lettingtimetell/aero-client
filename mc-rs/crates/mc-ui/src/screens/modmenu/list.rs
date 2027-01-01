@@ -5,17 +5,18 @@
 //! right click pins or unpins it. While searching, window 2 lists the results: MODS, then
 //! SETTINGS (one row per mod, with the settings that matched).
 
-use mc_mods::menu_layout::{self, CATEGORIES};
+use mc_mods::groups;
+use mc_mods::menu_layout::{self, ALSO_HERE, CATEGORIES};
 use mc_mods::menu_search::{Hit, HitTarget, SearchResults};
 use mc_mods::{DynamicRows, ModDescriptor, ModSettings};
 
 use super::layout::{draw_title, Area};
-use super::paint::{black, white, Fill, Painter, Rect};
+use super::paint::{white, Painter, Rect};
 use super::search::MenuSearch;
 use super::state::{NavRow, Pane, Target, View};
 use super::text::{TextStyle, Weight};
 use super::widgets::{
-    draw_focus_ring, draw_pin, draw_switch, draw_wrapped, fit_ellipsis, shadowed,
+    draw_focus_ring, draw_pin, draw_switch, draw_wrapped, fit_ellipsis, section_style, shadowed,
 };
 use super::{MenuEnv, ModMenuScreen};
 
@@ -23,21 +24,24 @@ pub(super) const SECTION_H: f32 = 24.0;
 pub(super) const SECTION_GAP: f32 = 10.0;
 pub(super) const ROW_H: f32 = 44.0;
 pub(super) const ROW_GAP: f32 = 3.0;
-pub(super) const ROW_RADIUS: f32 = 13.0;
+pub(super) const ROW_RADIUS: f32 = 15.0;
 /// [`MenuOrder::home`] of a mod the layout does not place.
 pub(super) const NO_HOME: u8 = u8::MAX;
 /// The longest summary line, in characters.
 const SUMMARY_MAX: usize = 40;
 
-/// Every catalog mod once, in menu order (window-1 order, then section order), with its home
-/// category: the first category of [`CATEGORIES`] that lists it.
+/// Every mod of the menu once, in menu order (window-1 order, then section order), with its home
+/// category: the first category of [`CATEGORIES`] that lists it outside an [`ALSO_HERE`] section.
+/// The parts of a mod and what is always on ([`mc_mods::groups`]) are no mods of the menu.
 #[derive(Debug, Clone, Default)]
 pub(super) struct MenuOrder {
     /// `(catalog index, home category)`, in menu order. A mod the layout does not place comes
     /// last with [`NO_HOME`] (the completeness test keeps that empty).
     pub(super) mods: Vec<(usize, u8)>,
-    /// The home category per catalog index.
+    /// The home category per catalog index (a part's: its mod's).
     pub(super) home: Vec<u8>,
+    /// The mod the menu lists each catalog entry under: for a part the mod it is in, else itself.
+    host: Vec<usize>,
     /// Catalog indices sorted by name (All mods).
     pub(super) by_name: Vec<usize>,
 }
@@ -48,7 +52,8 @@ impl MenuOrder {
         let mut mods = Vec::with_capacity(catalog.len());
         for (c, category) in CATEGORIES.iter().enumerate() {
             let c = u8::try_from(c).unwrap_or(NO_HOME);
-            for section in category.sections {
+            let at_home = category.sections.iter().filter(|s| s.title != ALSO_HERE);
+            for section in at_home {
                 for id in section.mods {
                     if let Some(m) = catalog.iter().position(|d| d.id == *id) {
                         if home[m] == NO_HOME {
@@ -59,18 +64,34 @@ impl MenuOrder {
                 }
             }
         }
-        for (m, &h) in home.iter().enumerate() {
-            if h == NO_HOME {
+        let host: Vec<usize> = catalog
+            .iter()
+            .enumerate()
+            .map(|(m, descriptor)| {
+                let id = groups::home_id(descriptor.id);
+                catalog.iter().position(|d| d.id == id).unwrap_or(m)
+            })
+            .collect();
+        for (m, descriptor) in catalog.iter().enumerate() {
+            if host[m] != m {
+                home[m] = home[host[m]];
+            } else if home[m] == NO_HOME && groups::is_listed(descriptor.id) {
                 mods.push((m, NO_HOME));
             }
         }
-        let mut by_name: Vec<usize> = (0..catalog.len()).collect();
+        let mut by_name: Vec<usize> = mods.iter().map(|&(m, _)| m).collect();
         by_name.sort_by_cached_key(|&m| catalog[m].name.to_ascii_lowercase());
         MenuOrder {
             mods,
             home,
+            host,
             by_name,
         }
+    }
+
+    /// The mod the menu lists catalog entry `m` under.
+    pub(super) fn host_of(&self, m: usize) -> usize {
+        self.host.get(m).copied().unwrap_or(m)
     }
 
     /// The title of mod `m`'s home category ("" for a mod the layout does not place).
@@ -117,41 +138,18 @@ impl Found {
             .is_some_and(|results| results.option_hit(m, o))
     }
 
-    /// The settings of mod `m` that matched, best first.
-    pub(super) fn options_of(&self, m: usize) -> Vec<usize> {
+    /// The settings of mod `m` that matched, best first, as (mod, option).
+    pub(super) fn options_of(&self, m: usize) -> Vec<(usize, usize)> {
         self.results().map_or_else(Vec::new, |results| {
             results
                 .settings_of(m)
                 .filter_map(|hit| match hit.target {
-                    HitTarget::Option(o) => Some(o),
+                    HitTarget::Option(o) => Some((m, o)),
                     HitTarget::Row(_) => None,
                 })
                 .collect()
         })
     }
-
-    /// Every mod with a result, once each: the mods that matched first (best first), then the
-    /// mods found through their settings.
-    fn each_mod(&self) -> impl Iterator<Item = usize> + '_ {
-        let results = self.results();
-        let mods = results
-            .into_iter()
-            .flat_map(|results| results.mods.iter().map(|hit| hit.mod_index));
-        let through_settings = results.into_iter().flat_map(|results| {
-            results
-                .setting_mods()
-                .filter(move |&m| !results.is_mod_hit(m))
-        });
-        mods.chain(through_settings)
-    }
-}
-
-/// Whether mod `m` differs from a fresh install: its switch, or any of its settings (not where
-/// its HUD elements sit).
-pub(super) fn mod_changed(settings: &ModSettings, m: usize) -> bool {
-    settings.catalog().get(m).is_some_and(|descriptor| {
-        settings.enabled_at(m) != descriptor.default_enabled || !settings.options_are_default_at(m)
-    })
 }
 
 /// The line under a mod's name: its summary from `menu_layout::MOD_META`, else the start of
@@ -183,7 +181,7 @@ pub(super) fn summary(descriptor: &ModDescriptor) -> &'static str {
     first[..end].trim_end_matches([',', ' '])
 }
 
-/// A section title: 10 px, bold, spaced capitals, 72% white (the design's `.section-title`).
+/// A section title.
 fn draw_section_title(
     painter: &mut Painter<'_>,
     env: &mut MenuEnv<'_>,
@@ -196,9 +194,9 @@ fn draw_section_title(
         painter,
         env,
         title,
-        area.x + 11.0 * s,
+        area.x,
         y + 5.0 * s,
-        TextStyle::new(10.0 * s).weight(Weight::Bold).caps(0.16),
+        section_style(s),
         white(0.72),
         s,
     );
@@ -216,7 +214,7 @@ impl ModMenuScreen {
         self.changed_gen = generation;
         self.changed.clear();
         self.changed
-            .extend((0..count).map(|m| mod_changed(settings, m)));
+            .extend((0..count).map(|m| settings.changed_at(m)));
     }
 
     /// Whether mod `m` is in My setup: changed from a fresh install, or pinned.
@@ -226,9 +224,12 @@ impl ModMenuScreen {
 
     /// How many mods My setup lists.
     pub(super) fn my_setup_len(&self, settings: &ModSettings) -> usize {
-        (0..settings.catalog().len())
-            .filter(|&m| self.in_my_setup(settings, m))
-            .count()
+        self.count_mods(|m| self.in_my_setup(settings, m))
+    }
+
+    /// How many mods of the menu are `so`.
+    pub(super) fn count_mods(&self, so: impl Fn(usize) -> bool) -> usize {
+        self.order.mods.iter().filter(|&&(m, _)| so(m)).count()
     }
 
     /// Whether window 2 lists mod `m` in `view` (search narrowing and window-1 counts).
@@ -267,10 +268,12 @@ impl ModMenuScreen {
 
     /// How many mods with a search result `view` lists (window 1's counts while searching).
     pub(super) fn found_count_in(&self, settings: &ModSettings, view: View) -> usize {
-        self.found
-            .each_mod()
-            .filter(|&m| self.view_lists(settings, view, m))
-            .count()
+        self.found.results().map_or(0, |results| {
+            let listed = results.found_mods();
+            listed
+                .filter(|&m| self.view_lists(settings, view, m))
+                .count()
+        })
     }
 
     /// How many mods have a search result.
@@ -293,7 +296,7 @@ impl ModMenuScreen {
     pub(super) fn best_target(&self) -> Option<Target> {
         let best = self.found.results().and_then(SearchResults::best)?;
         Some(match best {
-            Hit::Mod(hit) => Target::ModRow(hit.mod_index),
+            Hit::Mod(hit) => Target::ModRow(hit.part.unwrap_or(hit.mod_index)),
             Hit::Setting(hit) => Target::Found(hit.mod_index),
         })
     }
@@ -343,9 +346,8 @@ impl ModMenuScreen {
         s: f32,
     ) {
         let settings = env.settings;
-        let count = settings.catalog().len();
-        let changed = (0..count).filter(|&m| self.is_changed(m)).count();
-        let pinned = (0..count).filter(|&m| settings.pinned_at(m)).count();
+        let changed = self.count_mods(|m| self.is_changed(m));
+        let pinned = self.count_mods(|m| settings.pinned_at(m));
         let subtitle = match (changed, pinned) {
             (0, 0) => "Nothing changed yet".to_owned(),
             (c, 0) => format!("{c} changed from a fresh install"),
@@ -365,11 +367,11 @@ impl ModMenuScreen {
             painter,
             env,
             blurb,
-            area.x + 4.0 * s,
+            area.x,
             area.y,
-            area.w - 8.0 * s,
+            area.w,
             TextStyle::new(11.5 * s),
-            white(0.62),
+            white(0.76),
             s,
         ) + 8.0 * s;
         let mut reveal = None;
@@ -434,11 +436,11 @@ impl ModMenuScreen {
             painter,
             env,
             category.description,
-            area.x + 4.0 * s,
+            area.x,
             area.y,
-            area.w - 8.0 * s,
+            area.w,
             TextStyle::new(11.5 * s),
-            white(0.64),
+            white(0.74),
             s,
         ) + 6.0 * s;
         let mut reveal = None;
@@ -472,8 +474,7 @@ impl ModMenuScreen {
         rect: Rect,
         s: f32,
     ) {
-        let count = env.settings.catalog().len();
-        let subtitle = format!("{count} mods, A to Z");
+        let subtitle = format!("{} mods, A to Z", self.order.by_name.len());
         draw_title(painter, env, rect, "All mods", &subtitle, 0.0, s);
         let area = self.begin_body(painter, rect, Pane::List, s);
         let mut y = area.y;
@@ -502,6 +503,7 @@ impl ModMenuScreen {
         let settings = env.settings;
         let narrow = self.narrow.filter(|view| *view != View::AllMods);
         let shows = |screen: &ModMenuScreen, m: usize| {
+            let m = screen.order.host_of(m);
             narrow.is_none_or(|view| screen.view_lists(settings, view, m))
         };
         let (mods, groups): (Vec<usize>, Vec<usize>) = match self.found.results() {
@@ -509,7 +511,7 @@ impl ModMenuScreen {
                 results
                     .mods
                     .iter()
-                    .map(|hit| hit.mod_index)
+                    .map(|hit| hit.part.unwrap_or(hit.mod_index))
                     .filter(|&m| shows(self, m))
                     .collect(),
                 results.setting_mods().filter(|&m| shows(self, m)).collect(),
@@ -540,25 +542,41 @@ impl ModMenuScreen {
                 painter,
                 env,
                 &text,
-                area.x + 4.0 * s,
+                area.x,
                 y,
-                area.w - 8.0 * s,
+                area.w,
                 note_style,
-                white(0.62),
+                white(0.76),
                 s,
             ) + 6.0 * s;
         }
-        if total == 0 {
+        // What is always on has no row, but whoever looks for it should not think it is missing.
+        let built_in = self.found.results().and_then(|r| r.built_in.first());
+        let built_in = built_in.map(|hit| settings.catalog()[hit.mod_index].name);
+        if let Some(name) = built_in {
+            let text = format!("{name} is always on in Aero, so there is nothing to set.");
+            y = draw_wrapped(
+                painter,
+                env,
+                &text,
+                area.x,
+                y,
+                area.w,
+                note_style,
+                white(0.76),
+                s,
+            ) + 6.0 * s;
+        } else if total == 0 {
             y = draw_wrapped(
                 painter,
                 env,
                 "Nothing matches. Try fewer words, or another word for it. Esc clears the \
                  search.",
-                area.x + 4.0 * s,
+                area.x,
                 y,
-                area.w - 8.0 * s,
+                area.w,
                 note_style,
-                white(0.62),
+                white(0.76),
                 s,
             );
         }
@@ -566,8 +584,13 @@ impl ModMenuScreen {
         if !mods.is_empty() {
             y = draw_section_title(painter, env, &area, y, "Mods");
             for m in mods {
-                let line = self.order.category_title(m);
-                y = self.draw_mod_row(painter, env, m, &area, y, line, &mut reveal);
+                let mut line = self.order.category_title(m).to_owned();
+                let host = self.order.host_of(m);
+                if host != m {
+                    line.push_str(" \u{203a} ");
+                    line.push_str(settings.catalog()[host].name);
+                }
+                y = self.draw_mod_row(painter, env, m, &area, y, &line, &mut reveal);
             }
         }
         if !groups.is_empty() {
@@ -618,7 +641,11 @@ impl ModMenuScreen {
         let settings = env.settings;
         let descriptor = settings.catalog()[m];
         let enabled = settings.enabled_at(m);
-        let selected = self.selected == Some(m);
+        let selected = if self.order.host_of(m) == m {
+            self.selected == Some(m)
+        } else {
+            self.shown_part == Some(m)
+        };
         let row = Rect::new(area.x, y, area.w, ROW_H * s);
         let hit = area.hit(painter, row);
         let hover =
@@ -627,27 +654,9 @@ impl ModMenuScreen {
         let index = self.nav[list].len();
         let focused = self.keyboard && self.pane == Pane::List && self.cursors[list] == Some(index);
         let radius = ROW_RADIUS * s;
-        if selected {
-            // .nav-item.active: the white outline pill.
-            painter.round_rect_shadow(row, radius, [10.0 * s; 4], white(0.06));
-            painter.round_rect(
-                row,
-                radius,
-                Fill::css_angle(row, 90.0, white(0.26), black(0.12)),
-            );
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.54));
-            // inset 3px 0 0 rgba(255,255,255,.9): the bright left edge.
-            painter.round_rect(
-                Rect::new(row.x + 1.5 * s, row.y + 11.0 * s, 3.0 * s, row.h - 22.0 * s),
-                1.5 * s,
-                Fill::Solid(white(0.9)),
-            );
-        } else if hover {
-            // .nav-item:hover
-            painter.round_rect(row, radius, Fill::Solid(white(0.09)));
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.13));
-        }
-        self.draw_row_marks(painter, row, radius, s, focused, Target::ModRow(m));
+        let target = Target::ModRow(m);
+        self.draw_row_glass(painter, area, row, target, (selected, hover));
+        self.draw_row_marks(painter, row, radius, s, focused, target);
         // The dot: changed from a fresh install (it no longer repeats the switch).
         if self.is_changed(m) {
             let (dx, dy) = (row.x + 13.0 * s, row.y + 15.0 * s);
@@ -655,10 +664,10 @@ impl ModMenuScreen {
             painter.circle(dx, dy, 3.0 * s, white(0.95));
         }
         let sw = Rect::new(
-            row.right() - 46.0 * s,
-            row.y + (row.h - 18.0 * s) * 0.5,
-            34.0 * s,
-            18.0 * s,
+            row.right() - 50.0 * s,
+            row.y + (row.h - 20.0 * s) * 0.5,
+            38.0 * s,
+            20.0 * s,
         );
         // A mod the player cannot switch off (`mc_mods::settings::ALWAYS_ON`) has no switch: its
         // text runs to where the switch would end.
@@ -718,7 +727,7 @@ impl ModMenuScreen {
             name_x,
             row.y + 25.0 * s,
             second_style,
-            white(if enabled || selected { 0.68 } else { 0.58 }),
+            white(if enabled || selected { 0.78 } else { 0.70 }),
             s,
         );
         painter.set_clip(saved);
@@ -786,28 +795,30 @@ impl ModMenuScreen {
         let list = Pane::List.index();
         let index = self.nav[list].len();
         let focused = self.keyboard && self.pane == Pane::List && self.cursors[list] == Some(index);
-        let selected = self.selected == Some(m) && !self.flash_options.is_empty();
+        let selected = self.flash_options.iter().any(|(of, _)| *of == m);
         let radius = ROW_RADIUS * s;
-        if selected {
-            painter.round_rect(row, radius, Fill::Solid(white(0.16)));
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.42));
-        } else if hover {
-            painter.round_rect(row, radius, Fill::Solid(white(0.09)));
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.13));
-        }
-        self.draw_row_marks(painter, row, radius, s, focused, Target::Found(m));
+        let target = Target::Found(m);
+        self.draw_row_glass(painter, area, row, target, (selected, hover));
+        self.draw_row_marks(painter, row, radius, s, focused, target);
         let x = row.x + 14.0 * s;
         let room = (row.right() - 30.0 * s - x).max(1.0);
         let saved = painter.clip();
         let text_clip = Rect::new(x - 2.0 * s, row.y, room + 2.0 * s, row.h);
         painter.set_clip(Some(saved.map_or(text_clip, |c| c.intersect(&text_clip))));
+        let host = self.order.host_of(m);
+        let mut name = descriptor.name.to_owned();
+        if host != m {
+            name = format!("{} \u{203a} {name}", settings.catalog()[host].name);
+        }
+        let name_style = TextStyle::new(13.5 * s);
+        let name = fit_ellipsis(env, &name, room, name_style);
         shadowed(
             painter,
             env,
-            descriptor.name,
+            &name,
             x,
             row.y + 6.0 * s,
-            TextStyle::new(13.5 * s),
+            name_style,
             white(0.97),
             s,
         );
@@ -820,7 +831,7 @@ impl ModMenuScreen {
             x,
             row.y + 25.0 * s,
             labels_style,
-            white(0.68),
+            white(0.76),
             s,
         );
         painter.set_clip(saved);

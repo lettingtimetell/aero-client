@@ -15,6 +15,11 @@ use crate::{Record, ReplayError, ReplayMeta, ReplayTime, StreamId};
 pub const RECORDS_MEMORY_PER_FILE_BYTE: u64 = 128;
 /// [`Reader::all_records`]: the memory any file's records may take on top of that.
 pub const RECORDS_MEMORY_BASE: u64 = 256 << 20;
+/// What a file's blocks may unpack to per byte of the file, whether their records are held or left
+/// in the file, and on top of that for any file. A recording's unpack to some 15 times their size,
+/// chunks of an empty world to 200 times.
+const UNPACKED_PER_FILE_BYTE: u64 = 512;
+const UNPACKED_BASE: u64 = 1 << 30;
 /// What one held record costs besides its payload: the [`Record`] and its allocation.
 const RECORD_MEMORY_OVERHEAD: u64 = 64;
 /// The largest footer (index and final metadata) [`read_info`] reads; a larger one is treated as
@@ -167,6 +172,31 @@ impl Reader {
         self.bytes.len() as u64
     }
 
+    /// The bytes the file's blocks may unpack to: reading them all takes as long as a file of
+    /// its size is worth.
+    fn unpacked_budget(&self) -> u64 {
+        self.file_len()
+            .saturating_mul(UNPACKED_PER_FILE_BYTE)
+            .saturating_add(UNPACKED_BASE)
+    }
+
+    /// Whether every block can be read in the time a file of this size is worth.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::TooLarge`]: they unpack to far more than a recording's do.
+    pub(crate) fn check_unpacked(&self) -> Result<(), ReplayError> {
+        let raw: u64 = self.blocks.iter().map(|b| u64::from(b.raw_len)).sum();
+        if raw > self.unpacked_budget() {
+            return Err(ReplayError::TooLarge(format!(
+                "its blocks unpack to {} MiB (from a {} KiB file)",
+                raw >> 20,
+                self.file_len() >> 10
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether the file had no (good) footer and was read by scanning its blocks.
     #[must_use]
     pub fn recovered(&self) -> bool {
@@ -226,6 +256,7 @@ impl Reader {
     ///
     /// A damaged block (as [`Cursor::next`]), or the memory budget is spent.
     pub fn all_records(&self) -> Result<Vec<Record>, ReplayError> {
+        self.check_unpacked()?;
         let budget = (self.bytes.len() as u64)
             .saturating_mul(RECORDS_MEMORY_PER_FILE_BYTE)
             .saturating_add(RECORDS_MEMORY_BASE);
@@ -413,6 +444,19 @@ fn footer_from_bytes(bytes: &[u8], data_start: usize) -> Option<(Vec<IndexEntry>
     }
     let body = bytes.get(offset..bytes.len() - TAIL_LEN)?;
     format::decode_footer(body, crc)
+        .filter(|(entries, _)| in_file_order(entries, data_start as u64))
+}
+
+/// Whether an index names the blocks as they are written, one after the other from `data_start` on.
+fn in_file_order(entries: &[IndexEntry], data_start: u64) -> bool {
+    let mut free = data_start;
+    entries.iter().all(|entry| {
+        let in_order = entry.offset >= free;
+        free = entry
+            .offset
+            .saturating_add(BLOCK_HEADER_LEN as u64 + u64::from(entry.header.stored_len));
+        in_order
+    })
 }
 
 /// Walk the blocks from `data_start`, keeping every complete, checksummed one; stop at the first
@@ -484,7 +528,9 @@ pub(crate) fn read_layout(path: &Path) -> Result<Layout, ReplayError> {
                 let mut body = vec![0u8; (size - TAIL_LEN as u64 - offset) as usize];
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(&mut body)?;
-                if let Some((entries, mut meta)) = format::decode_footer(&body, crc) {
+                let footer = format::decode_footer(&body, crc)
+                    .filter(|(entries, _)| in_file_order(entries, data_start));
+                if let Some((entries, mut meta)) = footer {
                     meta.format_version = meta.format_version.max(header_meta.format_version);
                     return Ok(Layout {
                         meta,
@@ -590,15 +636,21 @@ pub(crate) fn repair(path: &Path) -> Result<bool, ReplayError> {
 /// It runs on its own when the client starts (finishing files a crash
 /// left without a footer), so a crafted file must not make it hold or scan without end: at most
 /// [`crate::MAX_META_MARKERS`] markers (what the metadata keeps), labels cut to
-/// [`crate::MAX_META_TEXT_CHARS`], and at most [`MAX_MARKER_SCAN_RECORDS`] records looked at.
+/// [`crate::MAX_META_TEXT_CHARS`], at most [`MAX_MARKER_SCAN_RECORDS`] records looked at, and no
+/// more unpacked than a file of its size is worth.
 #[must_use]
 pub fn markers_in(reader: &Reader) -> Vec<crate::Marker> {
     let mut markers = Vec::new();
     let mut examined = 0u64;
+    let mut unpacked = 0u64;
     let mut cursor = reader.cursor();
     'blocks: for (index, block) in reader.blocks().iter().enumerate() {
         if block.streams & StreamId::Marker.mask() == 0 {
             continue;
+        }
+        unpacked += u64::from(block.raw_len);
+        if unpacked > reader.unpacked_budget() {
+            break;
         }
         cursor.seek_block(index);
         for _ in 0..block.records {

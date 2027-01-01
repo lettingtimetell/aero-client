@@ -17,6 +17,7 @@ use common::{config, gpu, pump, pump_until, serve_join, CHUNK};
 use mc_client::app::Client;
 use mc_math::ChunkPos;
 use mc_physics::state::MoveInput;
+use mc_protocol::play::s2c;
 use mc_render::PhaseList;
 use mc_ui::screens::Action;
 use tokio::net::TcpListener;
@@ -52,7 +53,7 @@ fn reloads_in_a_row_keep_every_section() {
                 pump(client, gpu, phases, camera, &still);
             }
         }
-        settle(client, gpu, phases, camera);
+        settle(client, gpu, phases, camera, &still);
         assert_eq!(
             client.uploaded_section_count(),
             expected,
@@ -61,20 +62,120 @@ fn reloads_in_a_row_keep_every_section() {
     });
 }
 
+/// Packs that change beside the game: what is on screen stays until the new packs are in place,
+/// and the first picture with them has every section again, meshed with the new models. The same
+/// when a second change follows at once.
+#[test]
+fn packs_that_change_beside_the_game_keep_every_section() {
+    meshed_world(|client, gpu, phases, camera, expected| {
+        let still = MoveInput {
+            pitch: common::SPAWN_PITCH,
+            ..MoveInput::default()
+        };
+        let packs = tempfile::tempdir().expect("packs");
+        repaint_stone(packs.path(), "Magenta", [255, 0, 255]);
+        client.config.resource_pack_dir = packs.path().to_path_buf();
+        settle(client, gpu, phases, camera, &still);
+        // Some of the HUD's pixels.
+        assert!(magenta(gpu) < 1_000);
+        for (selected, again_after) in [(true, None), (false, None), (true, Some(2))] {
+            let before = magenta(gpu);
+            client.settings.resource_packs = if selected {
+                vec!["Magenta".to_owned()]
+            } else {
+                Vec::new()
+            };
+            let mut frames = 0;
+            client.schedule_pack_reload();
+            loop {
+                client.change_packs(gpu, phases);
+                pump(client, gpu, phases, camera, &still);
+                assert_eq!(client.uploaded_section_count(), expected);
+                if !client.is_changing_packs() {
+                    break;
+                }
+                assert_eq!(
+                    magenta(gpu),
+                    before,
+                    "the old packs until then (new: {selected})"
+                );
+                frames += 1;
+                if again_after == Some(frames) {
+                    client.schedule_pack_reload();
+                }
+            }
+            assert!(frames > 0, "the game went on meanwhile");
+            let first = magenta(gpu);
+            assert_eq!(first > 10_000, selected, "{first} pixels of the new stone");
+            settle(client, gpu, phases, camera, &still);
+            assert_eq!(client.uploaded_section_count(), expected);
+            assert_eq!(
+                magenta(gpu),
+                first,
+                "nothing came later (packs: {selected})"
+            );
+        }
+
+        // Leaving the world while its sections are meshed for the new packs.
+        client.settings.resource_packs.clear();
+        client.schedule_pack_reload();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !client.is_meshing_for_new_packs() {
+            client.change_packs(gpu, phases);
+            assert!(client.is_changing_packs() && Instant::now() < deadline);
+            pump(client, gpu, phases, camera, &still);
+        }
+        client.disconnect();
+        while client.is_changing_packs() {
+            assert!(Instant::now() < deadline);
+            pump(client, gpu, phases, camera, &still);
+            client.change_packs(gpu, phases);
+        }
+        pump(client, gpu, phases, camera, &still);
+        assert_eq!(client.uploaded_section_count(), 0);
+        assert_eq!(client.mesh_queue_len(), 0);
+    });
+}
+
+/// How many pixels of the last picture are magenta, in any light. The lowest rows don't count:
+/// the bar that shows the change's progress covers some of them.
+fn magenta(gpu: &mc_render::Gpu) -> usize {
+    let picture = gpu.read_pixels().expect("readback");
+    let texels = picture.chunks_exact(4);
+    texels
+        .take((WIDTH * (HEIGHT - 60)) as usize)
+        .filter(|texel| texel[0] > 40 && texel[2] > 40 && texel[1] < texel[0] / 4)
+        .count()
+}
+
+/// A folder pack whose stone is one flat colour.
+fn repaint_stone(packs: &std::path::Path, name: &str, rgb: [u8; 3]) {
+    let blocks = packs.join(name).join("assets/minecraft/textures/blocks");
+    std::fs::create_dir_all(&blocks).expect("mkdir");
+    std::fs::write(
+        packs.join(name).join("pack.mcmeta"),
+        br#"{"pack":{"pack_format":1,"description":"stone"}}"#,
+    )
+    .expect("mcmeta");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+        .save(blocks.join("stone.png"))
+        .expect("stone.png");
+}
+
 fn settle(
     client: &mut Client,
     gpu: &mut mc_render::Gpu,
     phases: &mut PhaseList,
     camera: &mut mc_render::Camera,
+    still: &MoveInput,
 ) {
-    let still = MoveInput::default();
     let deadline = Instant::now() + Duration::from_secs(60);
     while !idle(client) {
-        pump(client, gpu, phases, camera, &still);
+        pump(client, gpu, phases, camera, still);
         assert!(Instant::now() < deadline, "the mesh queue never went idle");
     }
     for _ in 0..60 {
-        pump(client, gpu, phases, camera, &still);
+        pump(client, gpu, phases, camera, still);
     }
 }
 
@@ -113,6 +214,12 @@ fn meshed_world(
         .collect();
     let server = client.runtime().handle().spawn(async move {
         let mut peer = serve_join(&listener, PLAYER, &chunks, 0b1).await;
+        // Noon, and a negative time stands still: the light and the fog stay the same.
+        peer.send(&s2c::TimeUpdate {
+            total_world_time: 6000,
+            world_time: -6000,
+        })
+        .await;
         peer.drain_until_closed().await;
     });
     client.connect("127.0.0.1", port);

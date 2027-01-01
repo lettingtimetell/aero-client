@@ -29,6 +29,9 @@ use crate::net::ToGame;
 use mc_data::{BlockId, BlockState};
 use mc_protocol::play::{s2c, S2CPlay};
 
+#[path = "tile_still_tests.rs"]
+mod tile_still_tests;
+
 /// The frames' width and height.
 const SIZE: usize = 256;
 /// `clear_color`, as the bytes the target holds.
@@ -831,9 +834,16 @@ struct Rig {
 
 impl Rig {
     fn new() -> Option<Rig> {
+        Rig::start(|_| {})
+    }
+
+    /// A client that starts in a game folder `prepare` has put files in.
+    fn start(prepare: impl FnOnce(&std::path::Path)) -> Option<Rig> {
         let dir = tempfile::tempdir().expect("tempdir");
+        prepare(dir.path());
         let config = ClientConfig {
             game_dir: dir.path().to_path_buf(),
+            resource_pack_dir: dir.path().join("resourcepacks"),
             login: crate::app::config::LoginMode::Offline("Dev".to_owned()),
             ..ClientConfig::default()
         }
@@ -868,6 +878,22 @@ impl Rig {
         ));
         let mut phases = PhaseList::new();
         client.install(&gpu, &mut phases, SIZE as u32, SIZE as u32);
+        Rig::only_tiles(&mut phases);
+        // Exactly these bytes: a half is between two of them, and GPUs round it either way.
+        let [r, g, b] = CLEAR.map(|channel| f64::from(channel) / 255.0);
+        phases.clear_color = wgpu::Color { r, g, b, a: 1.0 };
+        Some(Rig {
+            client,
+            gpu,
+            phases,
+            to_game,
+            _to_net: to_net,
+            _dir: dir,
+        })
+    }
+
+    /// Leave in the list only what draws the tile entities and the block overlay.
+    fn only_tiles(phases: &mut PhaseList) {
         let others: Vec<&'static str> = phases
             .names()
             .filter(|name| {
@@ -883,17 +909,6 @@ impl Rig {
         for name in others {
             phases.remove_named(name);
         }
-        // Exactly these bytes: a half is between two of them, and GPUs round it either way.
-        let [r, g, b] = CLEAR.map(|channel| f64::from(channel) / 255.0);
-        phases.clear_color = wgpu::Color { r, g, b, a: 1.0 };
-        Some(Rig {
-            client,
-            gpu,
-            phases,
-            to_game,
-            _to_net: to_net,
-            _dir: dir,
-        })
     }
 
     /// Replace the world by this scene's blocks.

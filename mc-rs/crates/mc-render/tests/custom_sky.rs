@@ -8,7 +8,9 @@
 //! Everything skips (printing `SKIP:`) without the vanilla jar or a GPU adapter. Point
 //! `MC_JARS_DIR` at a `jars/` directory to override the asset location.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -284,6 +286,21 @@ impl RenderPhase for LayersOnly {
     }
 }
 
+/// [`LayersOnly`], still at hand after the frame.
+struct Seen(Rc<RefCell<LayersOnly>>);
+
+impl RenderPhase for Seen {
+    fn record(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        cam: &Camera,
+    ) {
+        self.0.borrow_mut().record(gpu, enc, view, cam);
+    }
+}
+
 fn env_at(world_time: i64, rain: f32, thunder: f32) -> Environment {
     Environment {
         world_time,
@@ -512,6 +529,72 @@ fn every_blend_mode_matches_its_gl_blend_function() {
             }
         }
     }
+}
+
+/// Layers under a solid one are left out, and the picture is what it was: the last layer that
+/// lets nothing through hides those before it, whatever they are, and those after it still show.
+/// A texture with a clear texel, a layer still fading in and the adding modes hide nothing.
+#[test]
+fn layers_under_a_solid_one_are_not_drawn() {
+    let Some(mut gpu) = headless(16, 16) else {
+        return;
+    };
+    let solid = |rgb: [u8; 3]| png(3, 2, move |_, _| [rgb[0], rgb[1], rgb[2], 255]);
+    let holed = png(3, 2, |x, y| {
+        [0, 200, 0, if (x, y) == (0, 0) { 254 } else { 255 }]
+    });
+    let fade = "startFadeIn=18:00\nendFadeIn=19:00\nendFadeOut=6:00\n";
+    // Under: grey, then red added. Over: blue added.
+    let mut draw = |middle: &str, texture: &[u8], hhmm: &str| -> (usize, [u8; 3]) {
+        let text = |s: String| (s + "rotate=false\n").into_bytes();
+        let (_dir, rm) = sky_pack(&[
+            (
+                "mcpatcher/sky/world0/sky1.properties",
+                text("blend=alpha\n".into()),
+            ),
+            ("mcpatcher/sky/world0/sky1.png", solid([90, 90, 90])),
+            (
+                "mcpatcher/sky/world0/sky2.properties",
+                text("blend=add\n".into()),
+            ),
+            ("mcpatcher/sky/world0/sky2.png", solid([60, 0, 0])),
+            (
+                "mcpatcher/sky/world0/sky3.properties",
+                text(format!("blend={middle}\n{fade}")),
+            ),
+            ("mcpatcher/sky/world0/sky3.png", texture.to_vec()),
+            (
+                "mcpatcher/sky/world0/sky4.properties",
+                text("blend=add\n".into()),
+            ),
+            ("mcpatcher/sky/world0/sky4.png", solid([0, 0, 50])),
+        ]);
+        let assets = load(&gpu, &rm);
+        let mut phases = PhaseList::new();
+        let layers = Rc::new(RefCell::new(LayersOnly {
+            renderer: CustomSkyRenderer::new(&gpu, assets),
+            env: env_at(at(hhmm), 0.0, 0.0),
+        }));
+        phases.insert(PhaseOrder::SKY, Box::new(Seen(Rc::clone(&layers))));
+        let frame = gpu.acquire().expect("acquire");
+        phases.render(&gpu, frame.view(), &square_camera(180.0, 0.0), 0.0);
+        drop(frame);
+        let pixels = gpu.read_pixels().expect("readback");
+        let drawn = layers.borrow().renderer.last_draw_count();
+        (drawn, rgb(&pixels, 16, 8, 8))
+    };
+    let green = solid([0, 200, 0]);
+    assert_eq!(draw("alpha", &green, "0:00"), (2, [0, 200, 50]));
+    assert_eq!(draw("replace", &green, "0:00"), (2, [0, 200, 50]));
+    assert_eq!(draw("replace", &green, "18:30"), (2, [0, 200, 50]));
+    assert_eq!(draw("alpha", &holed, "0:00").0, 4, "a texel lets through");
+    let (drawn, seen) = draw("alpha", &green, "18:30");
+    assert_eq!(drawn, 4, "half faded in");
+    assert!(
+        seen[0].abs_diff(75) <= 1 && seen[1].abs_diff(145) <= 1,
+        "{seen:?}"
+    );
+    assert_eq!(draw("add", &green, "0:00"), (4, [150, 255, 140]));
 }
 
 /// A rotating layer turns like the sun about the default (south) axis: at noon looking west

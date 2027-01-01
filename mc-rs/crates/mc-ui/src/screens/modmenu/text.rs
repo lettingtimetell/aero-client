@@ -8,8 +8,10 @@
 //! once per process ([`prewarm`] starts that on a background thread at client start-up, so the
 //! first menu open does not pay for it).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 
@@ -20,13 +22,20 @@ use crate::widget::UiTexture;
 /// Atlas side length (RGBA8).
 pub const ATLAS_SIZE: u32 = 1024;
 
-/// The UI texture key the atlas is uploaded under.
-#[must_use]
-pub fn atlas_key() -> UiTexture {
+/// Text below this size (physical pixels) is placed to a quarter of a pixel.
+const FINE_BELOW: f32 = 26.0;
+
+static ATLAS_KEY: LazyLock<UiTexture> = LazyLock::new(|| {
     UiTexture::Resource(mc_assets::ResourceLocation::new(
         "mcrs",
         "modmenu/segoe_atlas",
     ))
+});
+
+/// The UI texture key the atlas is uploaded under.
+#[must_use]
+pub fn atlas_key() -> UiTexture {
+    ATLAS_KEY.clone()
 }
 
 /// Font weight.
@@ -173,13 +182,65 @@ pub fn prewarm() {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A quick hash for the small keys below, looked up thousands of times a frame. The keys are the
+/// menu's own, so nobody can pick ones that collide.
+#[derive(Debug, Default, Clone, Copy)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        let mixed = (self.0.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
+
+type QuickMap<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GlyphKey {
     weight: u8,
     /// Size in quarter pixels.
     size: u16,
     id: u16,
+    /// How far right of a whole pixel it starts, in quarter pixels.
+    shift: u8,
 }
+
+impl Hash for GlyphKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let [size, id] = [self.size, self.id].map(u64::from);
+        let [weight, shift] = [self.weight, self.shift].map(u64::from);
+        state.write_u64(size | id << 16 | weight << 32 | shift << 40);
+    }
+}
+
+/// A text laid out on one line.
+#[derive(Debug)]
+struct Line {
+    text: Box<str>,
+    style: TextStyle,
+    /// Its glyphs and how far along the line each starts.
+    glyphs: Vec<(GlyphId, f32)>,
+    /// The advance width.
+    width: f32,
+    /// How far the baseline lies under the line's top ([`MenuText::metrics`]).
+    ascent: f32,
+}
+
+/// Lines kept laid out. The menu shows some hundred texts, mostly the same frame after frame.
+const KEPT_LINES: usize = 2048;
 
 #[derive(Debug, Clone, Copy)]
 struct GlyphSlot {
@@ -194,8 +255,14 @@ struct GlyphSlot {
 /// Segoe UI or Minecraft-font text for the menu.
 pub struct MenuText {
     faces: Faces,
+    /// How far under a line's top its baseline lies, in ems, by weight ([`baseline_in_ems`]).
+    baselines: [f32; 3],
     pixels: Vec<u8>,
-    glyphs: HashMap<GlyphKey, GlyphSlot>,
+    glyphs: QuickMap<GlyphKey, GlyphSlot>,
+    /// The lines measured or drawn lately, by the hash of their text and style.
+    lines: RefCell<QuickMap<u64, Arc<Line>>>,
+    /// The letters of the line being drawn (kept for its memory).
+    letters: Vec<([f32; 4], [f32; 4], Rgba)>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -232,10 +299,16 @@ impl MenuText {
     }
 
     fn with_faces(faces: Faces) -> MenuText {
+        let baselines = faces.as_ref().map_or([0.0; 3], |faces| {
+            [0, 1, 2].map(|i| baseline_in_ems(&faces.fonts[i]))
+        });
         MenuText {
             faces,
+            baselines,
             pixels: Vec::new(),
-            glyphs: HashMap::new(),
+            glyphs: QuickMap::default(),
+            lines: RefCell::default(),
+            letters: Vec::new(),
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
@@ -287,14 +360,19 @@ impl MenuText {
         PxScale::from(size * font.height_unscaled() / em)
     }
 
-    /// The ascent above the baseline and the full line height, in pixels.
+    /// How far the baseline lies under the line's top, and the full line height, in pixels. The
+    /// words stand in the middle of the line, so a line centred in a button looks centred.
     #[must_use]
     pub fn metrics(&self, style: TextStyle) -> (f32, f32) {
         match &self.faces {
             Some(faces) => {
                 let font = &faces.fonts[style.weight.index()];
-                let scaled = font.as_scaled(Self::scale_for(font, style.size * faces.size_factor));
-                (scaled.ascent(), scaled.ascent() - scaled.descent())
+                let size = style.size * faces.size_factor;
+                let scaled = font.as_scaled(Self::scale_for(font, size));
+                (
+                    self.baselines[style.weight.index()] * size,
+                    scaled.ascent() - scaled.descent(),
+                )
             }
             None => {
                 let k = style.size / 8.0;
@@ -319,8 +397,26 @@ impl MenuText {
                 mc.string_width(text) as f32 * k + tracking
             };
         };
+        self.line(faces, text, style).width
+    }
+
+    /// `text` laid out on one line.
+    fn line(&self, faces: &UiFaces, text: &str, style: TextStyle) -> Arc<Line> {
+        let mut hash = Quick::default();
+        hash.write(text.as_bytes());
+        let [size, tracking] = [style.size, style.tracking].map(|v| u64::from(v.to_bits()));
+        hash.write_u64(size | tracking << 32);
+        hash.write_u64(style.weight.index() as u64 | u64::from(style.upper) << 8);
+        let key = hash.finish();
+        let mut lines = self.lines.borrow_mut();
+        if let Some(line) = lines.get(&key) {
+            if line.style == style && *line.text == *text {
+                return Arc::clone(line);
+            }
+        }
         let font = &faces.fonts[style.weight.index()];
         let scaled = font.as_scaled(Self::scale_for(font, style.size * faces.size_factor));
+        let mut glyphs = Vec::with_capacity(text.len());
         let mut width = 0.0;
         let mut previous: Option<GlyphId> = None;
         for c in text.chars() {
@@ -333,10 +429,22 @@ impl MenuText {
             if let Some(p) = previous {
                 width += scaled.kern(p, id);
             }
+            glyphs.push((id, width));
             width += scaled.h_advance(id) + style.tracking * style.size;
             previous = Some(id);
         }
-        width
+        let line = Arc::new(Line {
+            text: text.into(),
+            style,
+            glyphs,
+            width,
+            ascent: self.baselines[style.weight.index()] * style.size * faces.size_factor,
+        });
+        if lines.len() >= KEPT_LINES {
+            lines.clear();
+        }
+        lines.insert(key, Arc::clone(&line));
+        line
     }
 
     /// The longest prefix of `text` (in bytes) that fits in `max_width`, cut at a word boundary
@@ -383,17 +491,20 @@ impl MenuText {
         weight: Weight,
         size: f32,
         id: GlyphId,
+        shift: u8,
     ) -> Option<GlyphSlot> {
         let key = GlyphKey {
             weight: weight.index() as u8,
             size: (size * 4.0).round().clamp(1.0, 65_535.0) as u16,
             id: id.0,
+            shift,
         };
         if let Some(slot) = self.glyphs.get(&key) {
             return Some(*slot);
         }
         let scale = Self::scale_for(font, size);
-        let glyph = id.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+        let start = ab_glyph::point(f32::from(shift) * 0.25, 0.0);
+        let glyph = id.with_scale_and_position(scale, start);
         let Some(outlined) = font.outline_glyph(glyph) else {
             let slot = GlyphSlot {
                 uv: [0.0; 4],
@@ -471,42 +582,85 @@ impl MenuText {
         style: TextStyle,
         color: Rgba,
     ) -> f32 {
+        self.draw_layers(painter, mc, text, style, &[(x, top, color)])
+    }
+
+    /// Draw `text` once per layer (`x`, `top` and colour of each), the first one lowest: a text on
+    /// its shadows. The line is laid out once for all of them. Returns the advance width.
+    pub fn draw_layers(
+        &mut self,
+        painter: &mut Painter<'_>,
+        mc: &mut FontRenderer,
+        text: &str,
+        style: TextStyle,
+        layers: &[(f32, f32, Rgba)],
+    ) -> f32 {
         let Some(faces) = self.faces.clone() else {
-            return draw_minecraft(painter, mc, text, x, top, style, color);
+            let mut width = 0.0;
+            for &(x, top, color) in layers {
+                width = draw_minecraft(painter, mc, text, x, top, style, color);
+            }
+            return width;
         };
         let font = &faces.fonts[style.weight.index()];
-        let scaled = font.as_scaled(Self::scale_for(font, style.size * faces.size_factor));
-        let baseline = (top + scaled.ascent()).round();
-        let texture = atlas_key();
-        let mut pen = x;
-        let mut previous: Option<GlyphId> = None;
-        for c in text.chars() {
-            let c = if style.upper {
-                c.to_ascii_uppercase()
-            } else {
-                c
-            };
-            let id = scaled.glyph_id(c);
-            if let Some(p) = previous {
-                pen += scaled.kern(p, id);
+        let texture = &*ATLAS_KEY;
+        let size = style.size * faces.size_factor;
+        // Small letters start on quarter pixels: on whole ones their gaps come out uneven. In large
+        // ones that does not show, and their shapes would fill the atlas.
+        let fine = style.size < FINE_BELOW;
+        let line = self.line(&faces, text, style);
+        let mut letters = std::mem::take(&mut self.letters);
+        for &(x, top, color) in layers {
+            if color[3] * painter.alpha <= 0.0 {
+                continue;
             }
-            if let Some(slot) = self.glyph(font, style.weight, style.size * faces.size_factor, id) {
+            letters.clear();
+            let baseline = (top + line.ascent).round();
+            for &(id, along) in &line.glyphs {
+                let pen = x + along;
+                let (start, shift) = if fine {
+                    let quarters = (pen * 4.0).round();
+                    let whole = (quarters * 0.25).floor();
+                    (whole, (quarters - whole * 4.0) as u8)
+                } else {
+                    (pen.round(), 0)
+                };
+                let Some(slot) = self.glyph(font, style.weight, size, id, shift) else {
+                    continue;
+                };
                 if slot.size[0] > 0.0 {
-                    let gx = pen.round() + slot.offset[0];
+                    let gx = start + slot.offset[0];
                     let gy = baseline + slot.offset[1];
-                    painter.textured(
-                        &texture,
-                        Rect::new(gx, gy, slot.size[0], slot.size[1]),
-                        slot.uv,
-                        color,
-                    );
+                    let corners = [gx, gy, gx + slot.size[0], gy + slot.size[1]];
+                    letters.push((corners, slot.uv, color));
                 }
             }
-            pen += scaled.h_advance(id) + style.tracking * style.size;
-            previous = Some(id);
+            painter.letters(texture, &mut letters);
         }
-        pen - x
+        self.letters = letters;
+        line.width
     }
+}
+
+/// How far under the top of its line a text's baseline lies, in ems, with the words in the middle
+/// of the line. By the font's own ascent they stand lower than that: a font keeps more room above
+/// its letters (for accents) than below them.
+fn baseline_in_ems(font: &FontArc) -> f32 {
+    /// Large, so that the whole pixels of a letter's bounds don't matter.
+    const SIZE: f32 = 1000.0;
+    let scaled = font.as_scaled(MenuText::scale_for(font, SIZE));
+    ((scaled.ascent() - scaled.descent()) * 0.5 + word_middle(font, SIZE)) / SIZE
+}
+
+/// How far above its baseline a word looks centred at text size `size`: a third of the way from
+/// the middle of its capitals to the middle of its small letters.
+fn word_middle(font: &FontArc, size: f32) -> f32 {
+    let scale = MenuText::scale_for(font, size);
+    let height = |letter: char, usual: f32| {
+        font.outline_glyph(font.glyph_id(letter).with_scale(scale))
+            .map_or(size * usual, |glyph| -glyph.px_bounds().min.y)
+    };
+    height('H', 0.7) / 3.0 + height('x', 0.5) / 6.0
 }
 
 /// Minecraft-font fallback: the vanilla glyphs scaled so the cell matches the style's size.
@@ -639,5 +793,103 @@ mod tests {
         assert!((text.measure("Glass", style, &mc) - width).abs() < 0.01);
         let (ascent, line) = text.metrics(style);
         assert!(ascent > 10.0 && line > ascent);
+    }
+
+    #[test]
+    fn a_centred_line_has_its_words_in_the_middle() {
+        let mut text = MenuText::load();
+        let Some(faces) = text.faces.clone() else {
+            eprintln!("SKIP: no TrueType face is installed");
+            return;
+        };
+        let mut mc = uniform_font();
+        for weight in [Weight::Regular, Weight::Semibold, Weight::Bold] {
+            let font = &faces.fonts[weight.index()];
+            for size in [10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 18.0, 25.0] {
+                let style = TextStyle::new(size).weight(weight);
+                let middle = word_middle(font, size * faces.size_factor * 100.0) / 100.0;
+                for step in 0..10 {
+                    // A button 30 pixels high, at every tenth of a pixel.
+                    let y = 40.0 + step as f32 * 0.1;
+                    let (_, line) = text.metrics(style);
+                    let top = y + (30.0 - line) * 0.5;
+                    let mut list = DrawList::new();
+                    let mut painter = Painter::new(&mut list);
+                    text.draw(&mut painter, &mut mc, "H", 0.0, top, style, [1.0; 4]);
+                    let feet = list
+                        .vertices()
+                        .iter()
+                        .map(|v| v.pos[1])
+                        .fold(f32::MIN, f32::max);
+                    let off = feet - middle - (y + 15.0);
+                    // Letters stand on whole pixels, so half a pixel is as close as they come.
+                    assert!(off.abs() <= 0.52, "{weight:?} {size} at {y}: {off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_line_belongs_to_its_text_and_style() {
+        let mut text = MenuText::load();
+        if !text.is_segoe() {
+            eprintln!("SKIP: Segoe UI is not installed");
+            return;
+        }
+        let mc = uniform_font();
+        let style = TextStyle::new(14.0);
+        let styles = [
+            style,
+            TextStyle::new(15.0),
+            style.weight(Weight::Bold),
+            style.caps(0.0),
+            style.caps(0.1),
+        ];
+        let widths = |text: &MenuText| styles.map(|style| text.measure("Glass pane", style, &mc));
+        let first = widths(&text);
+        for (i, a) in first.iter().enumerate() {
+            assert!(first[..i].iter().all(|b| a != b), "{first:?}");
+        }
+        assert_eq!(widths(&text), first, "the kept ones");
+        assert_ne!(text.measure("Glass panel", style, &mc), first[0]);
+        // Many other lines later it is laid out anew, to the same width.
+        for i in 0..KEPT_LINES {
+            assert!(text.measure(&format!("{i}"), style, &mc) > 0.0);
+        }
+        assert!(text.lines.get_mut().len() <= KEPT_LINES);
+        assert_eq!(widths(&text), first);
+    }
+
+    #[test]
+    fn small_text_is_spaced_to_a_quarter_pixel_and_stays_sharp() {
+        let mut text = MenuText::load();
+        if !text.is_segoe() {
+            eprintln!("SKIP: Segoe UI is not installed");
+            return;
+        }
+        let mut mc = uniform_font();
+        let mut shifts = |text: &mut MenuText, size: f32| {
+            let mut list = DrawList::new();
+            let mut painter = Painter::new(&mut list);
+            text.glyphs.clear();
+            let style = TextStyle::new(size);
+            text.draw(
+                &mut painter,
+                &mut mc,
+                "nnnnnnnn",
+                10.3,
+                0.0,
+                style,
+                [1.0; 4],
+            );
+            // The shift is in the glyph's picture: the quads lie on whole pixels, so nothing blurs.
+            assert!(list.vertices().iter().all(|v| v.pos[0].fract() == 0.0));
+            let mut shifts: Vec<u8> = text.glyphs.keys().map(|key| key.shift).collect();
+            shifts.sort_unstable();
+            shifts
+        };
+        let small = shifts(&mut text, 13.0);
+        assert!(small.len() > 1 && small.iter().all(|&s| s < 4), "{small:?}");
+        assert_eq!(shifts(&mut text, 40.0), [0], "large text has one shape");
     }
 }

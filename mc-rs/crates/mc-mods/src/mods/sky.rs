@@ -1,4 +1,6 @@
-//! Sky (id `sky`): the vanilla sky, **on by default** (on is vanilla).
+//! Vanilla Sky (id `sky`), a part of the Sky group: the vanilla sky, **on by default** (on is
+//! vanilla, and what the group being off gives). Off, it no longer
+//! fights with a resource pack's own sky.
 //!
 //! * **Off** skips everything vanilla draws in the sky: the sky colour plane, the sunrise and
 //!   sunset glow, the sun, the moon, the stars, the dark horizon and void planes, and the End's
@@ -40,10 +42,10 @@ static OPTIONS: [OptionDescriptor; 2] = [
 /// The catalog entry.
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "sky",
-    name: "Sky",
+    name: "Vanilla Sky",
     category: Category::World,
     description: "The vanilla sky: sky color, sunrise glow, sun, moon and stars. Turn it off to \
-                  leave only a Custom Sky pack's sky (or the plain fog color), with no vanilla \
+                  leave only your resource pack's sky (or the plain fog color), with no vanilla \
                   sun or glow fighting it. Sun and moon and Stars hide just those.",
     default_enabled: true,
     options: &OPTIONS,

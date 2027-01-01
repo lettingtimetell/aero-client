@@ -249,7 +249,11 @@ impl ReplayClock {
             .frames
             .partition_point(|frame| frame.virtual_ticks() < ticks as f64);
         let b = self.frames.get(after)?;
-        let a = &self.frames[after - 1];
+        // Every recorded frame's partial is below 1, so the first one is always behind here; a
+        // file can say otherwise.
+        let Some(a) = after.checked_sub(1).map(|before| &self.frames[before]) else {
+            return Some(b.time);
+        };
         // Solve a.v + (b.v - a.v) * t = ticks for t, then round up to a whole microsecond so the
         // sample there has crossed the boundary.
         let span_v = b.virtual_ticks() - a.virtual_ticks();
@@ -257,11 +261,22 @@ impl ReplayClock {
             return Some(b.time);
         }
         let t = (ticks as f64 - a.virtual_ticks()) / span_v;
-        let mut time = a.time + ((b.time - a.time) as f64 * t).ceil() as u64;
-        while time < b.time && self.sample(time).is_some_and(|s| s.ticks < ticks) {
-            time += 1;
+        let mut time = a
+            .time
+            .saturating_add(((b.time - a.time) as f64 * t).ceil() as u64)
+            .min(b.time);
+        // The boundary is a rounding error away in a recording. It is searched for by halves, which
+        // takes as long wherever it is.
+        let mut end = b.time;
+        while time < end {
+            let middle = time + (end - time) / 2;
+            if self.sample(middle).is_some_and(|s| s.ticks < ticks) {
+                time = middle + 1;
+            } else {
+                end = middle;
+            }
         }
-        Some(time.min(b.time))
+        Some(time)
     }
 }
 
@@ -352,6 +367,25 @@ mod tests {
             }
         }
         assert_eq!(clock.time_of_tick(10_000), None);
+    }
+
+    /// A step by a tick is found as fast in a damaged file as in a recording, or there is none.
+    #[test]
+    fn a_step_is_found_among_frames_no_timer_had() {
+        // A day whose world partial doesn't fit its ten ticks.
+        let mut last = frame(86_400_000_000, 10, 1.0e9, 0.0);
+        last.sub_last = 1;
+        let clock = ReplayClock::new([frame(0, 0, 0.0, 0.0), last]);
+        for ticks in 1..=10 {
+            let time = clock.time_of_tick(ticks).expect("in range");
+            assert!(clock.sample(time).expect("a sample").ticks >= ticks);
+            assert!(clock.sample(time - 1).expect("a sample").ticks < ticks);
+        }
+        // The first frame is past every tick.
+        for partial in [1.0e9, f32::INFINITY, f32::NAN] {
+            let clock = ReplayClock::new([frame(5, 0, partial, 0.0), frame(9, 1, 0.0, 0.0)]);
+            assert!(clock.time_of_tick(1).is_none_or(|time| time <= 9));
+        }
     }
 
     /// A 144 fps recording that runs at 20 Hz until 1 s, at 60 Hz until 2 s and at 20 Hz again

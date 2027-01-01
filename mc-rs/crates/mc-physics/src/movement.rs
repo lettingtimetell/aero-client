@@ -374,6 +374,7 @@ pub(crate) fn y_sweep(
         return dy;
     }
     let bb = s.aabb();
+    let dy = bounded_move(&bb, DVec3::new(0.0, dy, 0.0)).y;
     let mut latch = outside_border;
     let mut context = SweepContext {
         entity_collisions,
@@ -420,6 +421,7 @@ pub(crate) fn xz_reach_sq(
     outside_border: bool,
 ) -> f64 {
     let mut bb = s.aabb();
+    let delta = bounded_move(&bb, delta);
     let mut latch = outside_border;
     let mut context = SweepContext {
         entity_collisions,
@@ -816,6 +818,37 @@ fn collision_boxes_for_move(
     }
 }
 
+/// The most cells the collision query of one move covers. Vanilla takes longer than a tick to read
+/// this many, so no game has such moves.
+const MAX_MOVE_CELLS: f64 = 2_097_152.0;
+
+/// How far a move past [`MAX_MOVE_CELLS`] goes on each axis, in blocks.
+const LONG_MOVE: f64 = 120.0;
+
+/// About how many cells the collision query of `bb` moving by `delta` covers.
+#[must_use]
+pub fn cells_moved_through(bb: &Aabb, delta: DVec3) -> f64 {
+    let cells = |min: f64, max: f64, delta: f64| (max - min).max(0.0) + delta.abs() + 2.0;
+    cells(bb.min.x, bb.max.x, delta.x)
+        * cells(bb.min.y, bb.max.y, delta.y)
+        * cells(bb.min.z, bb.max.z, delta.z)
+}
+
+/// `delta`, cut to [`LONG_MOVE`] blocks on each axis when the move would cover more than
+/// [`MAX_MOVE_CELLS`]. Every block on the way of a move is read, so a move needs an end.
+#[must_use]
+pub fn bounded_move(bb: &Aabb, delta: DVec3) -> DVec3 {
+    if cells_moved_through(bb, delta) <= MAX_MOVE_CELLS {
+        return delta;
+    }
+    // Not a number stays what it is: it covers no cell.
+    DVec3::new(
+        delta.x.clamp(-LONG_MOVE, LONG_MOVE),
+        delta.y.clamp(-LONG_MOVE, LONG_MOVE),
+        delta.z.clamp(-LONG_MOVE, LONG_MOVE),
+    )
+}
+
 /// The geometric core of `Entity.moveEntity`: the sneak probes, the Y/X/Z sweep, and the
 /// step-up retry. Takes and returns only geometry, so it can be reused for any entity.
 fn sweep_inner(
@@ -827,6 +860,7 @@ fn sweep_inner(
     was_on_ground: bool,
     context: &mut SweepContext<'_>,
 ) -> Sweep {
+    let delta = bounded_move(bb, delta);
     let mut x = delta.x;
     let mut y = delta.y;
     let mut z = delta.z;
@@ -843,7 +877,8 @@ fn sweep_inner(
         // which is what makes the horizontal-collision test below fire.
         let d6 = SNEAK_PROBE_STEP;
 
-        while x != 0.0 && {
+        // A motion that is not a number never gets to zero.
+        while x != 0.0 && !x.is_nan() && {
             scratch.clear();
             collision_boxes_for_move(w, &bb.offset(x, -1.0, 0.0), context, &mut scratch);
             scratch.is_empty()
@@ -858,7 +893,7 @@ fn sweep_inner(
             d3 = x;
         }
 
-        while z != 0.0 && {
+        while z != 0.0 && !z.is_nan() && {
             scratch.clear();
             collision_boxes_for_move(w, &bb.offset(0.0, -1.0, z), context, &mut scratch);
             scratch.is_empty()
@@ -873,7 +908,7 @@ fn sweep_inner(
             d5 = z;
         }
 
-        while x != 0.0 && z != 0.0 && {
+        while x != 0.0 && z != 0.0 && !(x + z).is_nan() && {
             scratch.clear();
             collision_boxes_for_move(w, &bb.offset(x, -1.0, z), context, &mut scratch);
             scratch.is_empty()
@@ -982,6 +1017,20 @@ fn step_up(
 
     let mut list: Vec<Aabb> = Vec::new();
     collision_boxes_for_move(w, &bb.add_coord(d3, *y, d5), context, &mut list);
+    // 60 TPS: how far above the place where the tick started the retry starts. After a step onto
+    // a block in the same tick that place is inside the block, and nothing stops a box in there:
+    // under a low ceiling it would not get out again. The retry starts on top of the block then,
+    // reaches no higher, and may come down as far.
+    let mut above = 0.0;
+    if context.step_sink > 0.0 {
+        let mut sink = -context.step_sink;
+        for b in &list {
+            sink = b.calculate_y_offset(&saved, sink);
+        }
+        *bb = saved.offset(0.0, sink, 0.0);
+        above = context.step_sink + sink;
+        *y -= above;
+    }
 
     // -- candidate A: sweep the box *widened by the horizontal request* upward first --------
     let mut aabb4 = *bb;
@@ -1026,12 +1075,12 @@ fn step_up(
     if d20 > d10 {
         *x = d15;
         *z = d16;
-        *y = -d9;
+        *y = -d9 - above;
         *bb = aabb4;
     } else {
         *x = d18;
         *z = d19;
-        *y = -d17;
+        *y = -d17 - above;
         *bb = aabb14;
     }
 
@@ -1521,5 +1570,57 @@ mod tests {
         assert_eq!(s.pos.y, 64.0);
         assert!(s.vel.y > 0.0, "bounced");
         assert_eq!(s.predicted_fall_damage, None);
+    }
+
+    /// A move ends at every speed: on the ground, in the air and at a sneaking player's edge.
+    #[test]
+    fn a_move_of_any_length_ends_quickly() {
+        let stone = mc_data::BlockState::new(mc_data::block_by_name("stone").expect("stone"), 0);
+        let w = crate::scene::flat(stone, 63, 8);
+        let started = std::time::Instant::now();
+        for speed in [
+            200.0,
+            1e6,
+            1e30,
+            f64::from(f32::MAX),
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            for delta in [
+                DVec3::new(speed, 0.0, 0.0),
+                DVec3::new(0.0, -speed, 0.0),
+                DVec3::new(-speed, speed, speed),
+                DVec3::new(f64::NAN, -0.1, -speed),
+            ] {
+                for (sneaking, on_ground) in [(false, true), (true, true), (false, false)] {
+                    let mut bb = Aabb::from_bounds(0.2, 64.0, 0.2, 0.8, 65.8, 0.8);
+                    let moved =
+                        move_entity_with(&w, &mut bb, delta, 0.6, on_ground, sneaking).applied;
+                    let far = moved.length();
+                    assert!(far.is_nan() || far <= 2e6, "{delta:?}: {moved:?}");
+                }
+            }
+        }
+        let took = started.elapsed();
+        println!("72 moves: {took:?}");
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    /// What servers use, thrown players and fast flight, moves as it is asked to.
+    #[test]
+    fn only_a_move_through_millions_of_blocks_is_cut() {
+        let bb = Aabb::from_bounds(0.2, 64.0, 0.2, 0.8, 65.8, 0.8);
+        for delta in [
+            DVec3::new(0.1, -0.08, 0.2),
+            DVec3::new(4.0, 4.0, -4.0),
+            DVec3::new(100.0, 100.0, 100.0),
+            DVec3::new(500.0, 0.0, 500.0),
+            DVec3::new(0.0, 100_000.0, 0.0),
+        ] {
+            assert_eq!(bounded_move(&bb, delta), delta);
+        }
+        let cut = bounded_move(&bb, DVec3::new(1e9, -1e9, 0.5));
+        assert_eq!(cut, DVec3::new(120.0, -120.0, 0.5));
+        assert!(cells_moved_through(&bb, DVec3::splat(120.0)) <= MAX_MOVE_CELLS);
     }
 }

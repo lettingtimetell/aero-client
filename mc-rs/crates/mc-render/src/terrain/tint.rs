@@ -243,6 +243,32 @@ pub fn reload_colormaps(rm: &ResourceManager) -> Result<u64, AssetError> {
     }
 }
 
+/// [`reload_colormaps`] in two steps: this reads and keeps the maps, and [`show_colormaps`]
+/// installs them. A map that failed keeps the installed one's pixels, and `None` comes back when
+/// both failed; the error is the first one.
+pub fn hold_colormaps(rm: &ResourceManager) -> (Option<&'static Colormaps>, Option<AssetError>) {
+    let (mut maps, mut failed) = ((None, None), None);
+    match read_colormap(rm, "textures/colormap/grass.png") {
+        Ok(grass) => maps.0 = Some(grass),
+        Err(error) => failed = Some(error),
+    }
+    match read_colormap(rm, "textures/colormap/foliage.png") {
+        Ok(foliage) => maps.1 = Some(foliage),
+        Err(error) => failed = failed.or(Some(error)),
+    }
+    let held = merge_partial_reload(colormaps(), maps.0, maps.1).map(|maps| {
+        COLORMAPS.hold_dedup(maps, |new, kept| {
+            new.grass.pixels == kept.grass.pixels && new.foliage.pixels == kept.foliage.pixels
+        })
+    });
+    (held, failed)
+}
+
+/// Install colormaps kept by [`hold_colormaps`]. Returns the new generation.
+pub fn show_colormaps(maps: &'static Colormaps) -> u64 {
+    COLORMAPS.show(maps)
+}
+
 fn merge_partial_reload(
     previous: Option<&Colormaps>,
     grass: Option<Colormap>,

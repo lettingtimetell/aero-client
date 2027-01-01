@@ -1,8 +1,8 @@
 //! The PvP mod framework's client half.
 //!
 //! This module is declared *inside* `app::driver` (`#[path = "mods/mod.rs"] mod mods;`), so the
-//! code here and in every lane file under `app/mods/` can read `Client`'s private fields and
-//! call its private methods. Lanes keep their state and logic in their own file here, as an
+//! code here and in every file under `app/mods/` can read `Client`'s private fields and
+//! call its private methods. Mods keep their state and logic in their own file here, as an
 //! `impl Client` block plus a state struct, and call one hook from `driver.rs` at their
 //! `<<MOD-Mx:...>>` marker.
 //!
@@ -19,6 +19,7 @@ use mc_mods::{DynamicRows, ModEvent, ModSettings};
 use mc_ui::modhud::{HudCtx, HudData, HudEffect, HudKeys, ModHud};
 use mc_ui::screen_stack::ScreenCtx;
 use mc_ui::screens::modmenu::glass::{GlassFrame, ModMenuPhase};
+use mc_ui::screens::modmenu::pace::Pace;
 use mc_ui::screens::modmenu::text::{self as menu_text, MenuText};
 use mc_ui::screens::modmenu::{
     KeyOutcome, MenuEnv, MenuGame, MenuInput, MenuPlace, ModMenuScreen, EDITOR_DIM_ARGB,
@@ -28,7 +29,7 @@ use winit::keyboard::KeyCode;
 
 use super::{Client, Shared, Ui};
 
-// ---- lane modules: declare yours under your marker ----------------------------------------
+// ---- the mods' modules: declare yours under your marker -----------------------------------
 // The MC|Brand value servers are told (always `Aero`).
 pub(crate) mod client_brand;
 pub(crate) mod independent_gui;
@@ -45,7 +46,7 @@ pub(crate) mod m8_ctm;
 // Item Renderer's custom item textures.
 pub(crate) mod cit;
 pub(crate) mod m9_waypoints;
-// ---- One marker per lane ----------
+// ---- One marker per module --------
 pub(crate) mod w3_sky;
 pub(crate) mod w4_fog_vignette;
 pub(crate) mod w5_grass;
@@ -60,7 +61,7 @@ pub(crate) mod discord_presence;
 pub(crate) mod aero_title;
 // The Aero Client logo in container screens (an Aero Title Screen option).
 pub(crate) mod inventory_logo;
-// ---- One marker per lane ---------
+// ---- One marker per module -------
 pub(crate) mod auto_gg;
 pub(crate) mod x2_chat;
 pub(crate) mod x2_screenshot;
@@ -74,7 +75,7 @@ pub(crate) mod x9_aa;
 pub(crate) mod x10_blur;
 pub(crate) mod x11_clouds;
 pub(crate) mod x13_markers;
-// ---- One file per lane --------------
+// ---- One file per module ------------
 pub(crate) mod tw_shaders;
 // The Ray Traced shader pack's normal and specular maps.
 mod rt_materials;
@@ -140,7 +141,9 @@ mod mhud_checks;
 // The Crosshair mod's custom images.
 pub(crate) mod w28_crosshair;
 // New in 1.2.0: four small fixes, each with its own switch, on by default.
+pub(crate) mod entity_distance;
 pub(crate) mod quick_respawn;
+pub(crate) mod render_scale;
 pub(crate) mod safe_chat_links;
 pub(crate) mod slim_arm_fix;
 pub(crate) mod xp_orb_fix;
@@ -148,7 +151,7 @@ pub(crate) mod xp_orb_fix;
 pub(crate) mod hitfix;
 // Saturation: the hunger bar's saturation, in yellow.
 pub(crate) mod saturation;
-// Toggle Chat: a key that hides or shows the chat over the game.
+// Chat: a key that hides or shows the chat over the game.
 pub(crate) mod toggle_chat;
 // Voice Chat on servers that have it.
 pub(crate) mod aero_voice;
@@ -335,10 +338,10 @@ pub struct ModRuntime {
     pub hud_data: HudData,
     snapshot: FrameworkSnapshot,
     /// This frame's menu events (button clicks, row actions, cycle clicks). Pushed while the
-    /// menu handles input, read by the lanes' `<<MOD-Mx:frame>>` hooks, cleared at the end of
+    /// menu handles input, read by the mods' `<<MOD-Mx:frame>>` hooks, cleared at the end of
     /// `Client::frame`. Use [`ModRuntime::events_for`].
     pub events: Vec<ModEvent>,
-    /// Dynamic menu rows, one list per catalog index. Filled by the lanes in
+    /// Dynamic menu rows, one list per catalog index. Filled by the mods in
     /// [`Client::fill_menu_rows`] while the menu shows that mod's section.
     pub rows: Vec<DynamicRows>,
     /// Catalog index of the mod whose section is expanded in the open menu.
@@ -350,6 +353,10 @@ pub struct ModRuntime {
     /// The phase's renderer has not seen the current glyph atlas (a phase rebuilt by a
     /// resource reload starts empty).
     menu_atlas_stale: bool,
+    /// Which frames lay the open menu out again.
+    menu_pace: Pace,
+    /// The window's size (physical pixels) the menu was laid out for.
+    menu_size: (u32, u32),
     /// A closed menu still playing its closing animation (the game already has input back).
     closing_menu: Option<Box<ModMenuScreen>>,
     /// The menu is open or animating out. While `false` every menu hook is one `bool` test.
@@ -430,6 +437,8 @@ impl ModRuntime {
             menu_phase: None,
             menu_text: None,
             menu_atlas_stale: false,
+            menu_pace: Pace::default(),
+            menu_size: (0, 0),
             closing_menu: None,
             menu_live: false,
             menu_cursor: (-1.0, -1.0),
@@ -442,7 +451,7 @@ impl ModRuntime {
         }
     }
 
-    /// The open menu's search as typed, empty when not searching. A lane whose dynamic rows
+    /// The open menu's search as typed, empty when not searching. A mod whose dynamic rows
     /// are a long list (a per-sound list) may filter them by it in its `fill_menu_rows` hook;
     /// the menu matches row labels against it either way (all space-separated terms, ASCII
     /// case-insensitive, see `mc_ui::screens::modmenu`).
@@ -453,7 +462,7 @@ impl ModRuntime {
     }
 
     /// This frame's menu events for one mod.
-    // The lane-facing API is used by the lanes' files as they land.
+    // The mods' own files use this API as they need it.
     #[allow(dead_code)]
     pub fn events_for<'a>(&'a self, mod_id: &'a str) -> impl Iterator<Item = &'a ModEvent> + 'a {
         self.events
@@ -468,13 +477,14 @@ impl ModRuntime {
         self.rows.get_mut(index)
     }
 
-    /// Whether the open menu shows this mod's expanded section right now (so its dynamic rows
-    /// are worth building).
+    /// Whether the open menu shows this mod's settings right now, on its own page or as a part of
+    /// its group's (so its dynamic rows are worth building).
     #[must_use]
     #[allow(dead_code)]
     pub fn menu_shows(&self, mod_id: &str) -> bool {
-        self.menu_expanded
-            .is_some_and(|index| self.settings.catalog()[index].id == mod_id)
+        self.menu_expanded.is_some_and(|index| {
+            self.settings.catalog()[index].id == mc_mods::groups::home_id(mod_id)
+        })
     }
 
     /// Whether the store has changes that are not on disk yet.
@@ -571,10 +581,10 @@ impl Client {
     /// closed the phase is disabled, so the frame path is exactly today's.
     pub(crate) fn install_mod_phases(
         &mut self,
-        gpu: &mc_render::Gpu,
+        menu: ModMenuPhase,
         phases: &mut mc_render::PhaseList,
     ) {
-        let phase = Shared::new(ModMenuPhase::new(gpu));
+        let phase = Shared::new(menu);
         phases.insert(
             mc_render::PhaseOrder(mc_render::PhaseOrder::UI.0 + 50),
             Box::new(phase.clone()),
@@ -587,15 +597,15 @@ impl Client {
     }
 
     /// The framework's per-frame work at the end of `Client::frame`: debounced persistence,
-    /// then this frame's menu events are dropped (the lanes' frame hooks have run).
+    /// then this frame's menu events are dropped (the mods' frame hooks have run).
     pub(crate) fn drive_mods_frame(&mut self) {
         self.mods.drive_persistence(Instant::now());
         self.mods.events.clear();
     }
 
-    /// Let the expanded mod's lane rebuild its dynamic menu rows. The menu calls this once per
-    /// frame, **only while it is open and a mod with a lane hook is expanded**, so it costs
-    /// nothing in game. Each lane: `rows.begin()`, then `rows.push(key)` per row, filling the
+    /// Let the expanded mod rebuild its dynamic menu rows. The menu calls this once per
+    /// frame, **only while it is open and a mod with a hook is expanded**, so it costs
+    /// nothing in game. Each mod: `rows.begin()`, then `rows.push(key)` per row, filling the
     /// returned row in place (no allocation once warm).
     ///
     /// While the menu's search is non-empty, every mod with a hook fills
@@ -613,7 +623,7 @@ impl Client {
         }
     }
 
-    /// One mod's dynamic rows: the lanes' hooks, by mod id (a no-op for mods without rows).
+    /// One mod's dynamic rows: the mods' hooks, by mod id (a no-op for mods without rows).
     pub(crate) fn fill_menu_rows_at(&mut self, index: usize) {
         if self.mods.settings.catalog()[index].id == "waypoints" {
             self.fill_waypoint_rows(index);
@@ -819,6 +829,7 @@ impl Client {
         };
         self.mods.closing_menu = None;
         self.mods.menu_live = true;
+        self.mods.menu_pace.wake();
         self.show_screen(Some(Ui::ModMenu(Box::new(screen))));
     }
 
@@ -885,6 +896,7 @@ impl Client {
         if press.repeat && closing_key && !screen.capturing_menu_key() {
             return true;
         }
+        self.mods.menu_pace.wake();
         let now = Instant::now();
         let mut input = Self::menu_input(&mut self.mods, now, press.mods);
         if screen.clipboard_shortcut(press.lwjgl, press.mods, &mut self.clipboard, &mut input) {
@@ -905,6 +917,7 @@ impl Client {
         let Ok(button) = u8::try_from(button) else {
             return true;
         };
+        self.mods.menu_pace.wake();
         let (x, y) = self.mods.menu_cursor;
         let keys = self.keyboard.modifiers();
         let mut input = Self::menu_input(&mut self.mods, Instant::now(), keys);
@@ -921,6 +934,7 @@ impl Client {
         let Ui::ModMenu(screen) = &mut self.ui else {
             return false;
         };
+        self.mods.menu_pace.wake();
         let (x, y) = self.mods.menu_cursor;
         let keys = self.keyboard.modifiers();
         let mut input = Self::menu_input(&mut self.mods, Instant::now(), keys);
@@ -935,14 +949,20 @@ impl Client {
         if !self.mods.menu_live {
             return;
         }
-        self.mods.menu_cursor = (cursor.0 as f32, cursor.1 as f32);
-        self.mods.menu_gui = (
+        let cursor = (cursor.0 as f32, cursor.1 as f32);
+        if std::mem::replace(&mut self.mods.menu_cursor, cursor) != cursor {
+            self.mods.menu_pace.pointer_moved();
+        }
+        let gui = (
             (
                 resolution.scaled_width() as f32,
                 resolution.scaled_height() as f32,
             ),
             resolution.pixel_scale() as f32,
         );
+        if std::mem::replace(&mut self.mods.menu_gui, gui) != gui {
+            self.mods.menu_pace.wake();
+        }
         let Ui::ModMenu(screen) = &mut self.ui else {
             return;
         };
@@ -987,7 +1007,7 @@ impl Client {
                 }
             }
         }
-        // The lanes' dynamic rows for the expanded mod: built only while it is on screen.
+        // The dynamic rows of the expanded mod: built only while it is on screen.
         self.mods.menu_expanded = expanded;
         self.fill_menu_rows();
         self.voice_menu_frame();
@@ -1032,6 +1052,16 @@ impl Client {
         Some(screen.build(&mut env, list))
     }
 
+    /// Whether this frame draws the open menu as it was laid out last: nothing in it can have
+    /// changed since that a screen would show (see [`Pace`]).
+    fn mod_menu_holds(&mut self, phase: &Shared<ModMenuPhase>, now: Instant) -> bool {
+        matches!(self.ui, Ui::ModMenu(_))
+            && self.mods.closing_menu.is_none()
+            && !self.mods.menu_atlas_stale
+            && phase.with(|phase| phase.is_active())
+            && !self.mods.menu_pace.due(now)
+    }
+
     /// Draw the menu into its render phase (end of `build_ui`). One `bool` test while the menu
     /// is closed and done animating; the frame it finishes, the phase is switched off, which
     /// returns the frame path to exactly what it is without the menu.
@@ -1048,16 +1078,23 @@ impl Client {
             }
             return;
         };
-        let mut list = phase.with(ModMenuPhase::take_spare_list);
+        let now = Instant::now();
         let size = (gpu.config.width, gpu.config.height);
-        let Some(glass) = self.layout_mod_menu(size, &mut list, Instant::now()) else {
+        if std::mem::replace(&mut self.mods.menu_size, size) != size {
+            self.mods.menu_pace.wake();
+        }
+        if self.mod_menu_holds(&phase, now) {
+            return;
+        }
+        let mut list = phase.with(ModMenuPhase::take_spare_list);
+        let Some(glass) = self.layout_mod_menu(size, &mut list, now) else {
             phase.with(ModMenuPhase::deactivate);
             self.mods.menu_live = false;
             self.mods.menu_expanded = None;
             return;
         };
         let stale = std::mem::take(&mut self.mods.menu_atlas_stale);
-        phase.with(|phase| {
+        let changed = phase.with(|phase| {
             if let Some(text) = self.mods.menu_text.as_mut() {
                 if stale {
                     text.mark_dirty();
@@ -1072,8 +1109,9 @@ impl Client {
                         .ensure_list_textures(gpu, &self.assets.resources, &list);
                 }
             }
-            phase.submit(list, glass);
+            phase.submit(list, glass)
         });
+        self.mods.menu_pace.laid_out(now, changed);
     }
 }
 
@@ -1517,6 +1555,16 @@ mod menu_tests {
         assert!(back.settings.enabled("fps"), "the file holds the click");
     }
 
+    /// The panes of the open menu: the search field, the wheel, the dock and the two windows.
+    fn menu_panes(frame: &mc_ui::screens::modmenu::glass::GlassFrame) -> Vec<[f32; 4]> {
+        frame
+            .elements
+            .iter()
+            .filter(|e| e.kind == mc_ui::screens::modmenu::lens::GlassKind::Panel)
+            .map(|e| [e.rect.x, e.rect.y, e.rect.w, e.rect.h])
+            .collect()
+    }
+
     #[test]
     fn the_windows_animate_in_and_out_on_the_real_clock() {
         let Some(mut h) = harness() else { return };
@@ -1532,18 +1580,18 @@ mod menu_tests {
             .layout_mod_menu(SIZE, &mut DrawList::new(), at(500))
             .expect("open");
         assert_eq!(
-            open.rects.len(),
-            4,
-            "three windows (Where, What, How) and the taskbar's Edit HUD pane"
+            menu_panes(&open).len(),
+            5,
+            "the search field, the wheel, the dock and the two windows"
         );
-        assert!((open.dim - 0.35).abs() < 1e-4);
+        assert!((open.dim - 0.14).abs() < 1e-4, "{}", open.dim);
 
         client.close_mod_menu(at(600));
         assert!(matches!(client.ui, Ui::InGame), "input returns at once");
         let closing = client
             .layout_mod_menu(SIZE, &mut DrawList::new(), at(640))
             .expect("still animating out");
-        assert!(closing.dim > 0.0 && closing.dim < 0.35, "{}", closing.dim);
+        assert!(closing.dim > 0.0 && closing.dim < 0.14, "{}", closing.dim);
         assert!(
             client
                 .layout_mod_menu(SIZE, &mut DrawList::new(), at(1000))
@@ -1603,9 +1651,9 @@ mod menu_tests {
             .expect("installed")
             .with(|phase| phase.glass().clone());
         assert_eq!(
-            glass.rects.len(),
-            4,
-            "three windows (Where, What, How) and the taskbar's Edit HUD pane"
+            menu_panes(&glass).len(),
+            5,
+            "the search field, the wheel, the dock and the two windows"
         );
         let target = gpu.acquire().expect("offscreen frame");
         phases.render(&gpu, target.view(), &mc_render::Camera::default(), 0.0);
@@ -1620,8 +1668,8 @@ mod menu_tests {
             )
             .expect("write the PNG");
         }
-        // The first window's title, near-white text, is in its top-left corner.
-        let [x, y, _, _] = glass.rects[0].rect;
+        // The mod window's title, near-white text, is in its top-left corner.
+        let [x, y, _, _] = menu_panes(&glass)[3];
         let mut brightest = 0u8;
         for py in (y as u32 + 8)..(y as u32 + 48) {
             for px in (x as u32 + 8)..(x as u32 + 128) {
@@ -1642,6 +1690,62 @@ mod menu_tests {
             "closed again: back on the direct path"
         );
         assert!(!client.mods.menu_live);
+    }
+
+    /// While nothing in the open menu moves, frames draw its last layout again. The wheel, the
+    /// pointer and another window size each bring a new one, and a closing menu is always laid out.
+    #[test]
+    fn a_menu_that_stands_still_is_not_laid_out_in_every_frame() {
+        let Some(mut h) = harness() else { return };
+        let options = mc_render::GpuOptions {
+            vsync: false,
+            sample_count: 1,
+            low_power: false,
+        };
+        let gpu = match mc_render::Gpu::headless(SIZE.0, SIZE.1, options) {
+            Ok(gpu) => gpu,
+            Err(mc_render::RenderError::NoAdapter) => {
+                eprintln!("SKIP: no wgpu adapter on this machine");
+                return;
+            }
+            Err(error) => panic!("headless GPU: {error}"),
+        };
+        let client = &mut h.client;
+        client.install(&gpu, &mut mc_render::PhaseList::new(), SIZE.0, SIZE.1);
+        let phase = client.mods.menu_phase.clone().expect("installed");
+        let later = Duration::from_millis(5);
+        // Frames until the menu holds its layout; the light glides to its place first.
+        let settle = |client: &mut Client| {
+            for _ in 0..2000 {
+                let start = Instant::now();
+                client.build_mod_menu(&gpu);
+                if client.mod_menu_holds(&phase, start + later) {
+                    assert!(!client.mod_menu_holds(&phase, start + Duration::from_secs(1)));
+                    return start + later;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            panic!("the menu never came to rest");
+        };
+        client.open_mod_menu(Instant::now() - Duration::from_secs(1));
+        assert!(!client.mod_menu_holds(&phase, Instant::now()), "not drawn");
+        let at = settle(client);
+        assert!(client.mod_menu_wheel(-1.0));
+        assert!(!client.mod_menu_holds(&phase, at), "the wheel turned");
+        let at = settle(client);
+        let resolution = mc_ui::widget::ScaledResolution::new(SIZE.0, SIZE.1, 0, false);
+        client.mod_menu_pointer((400.0, 300.0), resolution);
+        assert!(!client.mod_menu_holds(&phase, at), "the pointer moved");
+        let at = settle(client);
+        client.mod_menu_pointer((400.0, 300.0), resolution);
+        assert!(client.mod_menu_holds(&phase, at), "it stayed there");
+        client.mods.menu_size = (1, 1);
+        let before = client.mods.menu_pace.due(at);
+        client.build_mod_menu(&gpu);
+        assert!(!before && client.mods.menu_size == SIZE, "another size");
+        settle(client);
+        client.close_mod_menu(Instant::now());
+        assert!(!client.mod_menu_holds(&phase, at), "it closes");
     }
 
     /// Closing the menu keeps its place (list and mod) for this

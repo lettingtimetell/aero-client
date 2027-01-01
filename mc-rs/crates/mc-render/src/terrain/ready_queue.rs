@@ -63,6 +63,12 @@ impl ReadyMeshQueue {
         self.waiting.is_empty()
     }
 
+    /// Whether a task for `pos` waits.
+    #[must_use]
+    pub(super) fn contains(&self, pos: ChunkSectionPos) -> bool {
+        self.waiting.contains_key(&pos)
+    }
+
     /// Append a completed mesh, cancelling any older task for that section first. One of an older
     /// revision than the section's present task is dropped.
     pub(super) fn push_latest_revisioned(&mut self, result: MeshTaskResult) {

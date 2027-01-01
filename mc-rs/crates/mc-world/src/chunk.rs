@@ -27,6 +27,7 @@ use std::sync::Arc;
 use mc_data::BlockState;
 use mc_math::BlockPos;
 
+use crate::light::SkyBlock;
 use crate::WorldError;
 
 /// One 16x16x16 slice of a [`Chunk`]. java: `ExtendedBlockStorage`
@@ -220,6 +221,47 @@ impl ChunkSection {
     #[inline]
     pub fn set_sky_light(&mut self, x: u8, y: u8, z: u8, value: u8) {
         nibble_set(&mut self.sky_light, x, y, z, value);
+    }
+
+    /// Row `(y, z)`: its sixteen raw block values, and its sky and block light nibbles with cell
+    /// `x` in bits `4x..4x + 4`.
+    #[inline]
+    pub(crate) fn row(&self, y: u8, z: u8) -> (&[u16; 16], u64, u64) {
+        let start = local_index(0, y, z);
+        let states = self.blocks[start..start + 16]
+            .try_into()
+            .expect("a row is 16 cells");
+        (
+            states,
+            self.light_row(SkyBlock::Sky, y, z),
+            self.light_row(SkyBlock::Block, y, z),
+        )
+    }
+
+    /// One channel's nibbles of row `(y, z)`, packed as in [`Self::row`].
+    #[inline]
+    pub(crate) fn light_row(&self, kind: SkyBlock, y: u8, z: u8) -> u64 {
+        let light = match kind {
+            SkyBlock::Sky => &self.sky_light,
+            SkyBlock::Block => &self.block_light,
+        };
+        let start = local_index(0, y, z) >> 1;
+        u64::from_le_bytes(
+            light[start..start + 8]
+                .try_into()
+                .expect("a row is 8 bytes"),
+        )
+    }
+
+    /// Replaces one channel's nibbles of row `(y, z)`.
+    #[inline]
+    pub(crate) fn set_light_row(&mut self, kind: SkyBlock, y: u8, z: u8, row: u64) {
+        let light = match kind {
+            SkyBlock::Sky => &mut self.sky_light,
+            SkyBlock::Block => &mut self.block_light,
+        };
+        let start = local_index(0, y, z) >> 1;
+        light[start..start + 8].copy_from_slice(&row.to_le_bytes());
     }
 
     /// True when every block in this section is air. java: `ExtendedBlockStorage.isEmpty`
@@ -1143,6 +1185,13 @@ impl Chunk {
             neighbour_range,
             written,
         }
+    }
+
+    /// [`Chunk::relight_finish`] without its sky light: the two height writes of
+    /// `Chunk.relightBlock` (`:413`, `:487`).
+    pub(crate) fn set_height(&mut self, x: u8, z: u8, height: i32) {
+        self.height_map[((z as usize) << 4) | (x as usize)] = height;
+        self.height_map_minimum = self.height_map_minimum.min(height);
     }
 
     /// java: `Chunk.propagateSkylightOcclusion` (`:316`) — flags one column for `recheckGaps`.

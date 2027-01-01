@@ -5,7 +5,9 @@ use super::{blend_is_strip, DrawBatch, EntityVertex, Gpu};
 
 pub(super) fn logical_count(batch: &DrawBatch) -> usize {
     let stored = (batch.end - batch.start) as usize;
-    if batch.indexed {
+    if batch.limbs {
+        stored * super::limbs::BOX_INDICES as usize
+    } else if batch.indexed {
         stored / 4 * 6
     } else {
         stored
@@ -33,7 +35,7 @@ pub(super) fn compact(
 ) {
     assert_eq!(verts.len(), lights.len());
     let mut write = 0;
-    for batch in batches {
+    for batch in batches.iter_mut().filter(|batch| !batch.limbs) {
         let start = batch.start as usize;
         let end = batch.end as usize;
         let indexed = !batch.indexed
@@ -78,7 +80,9 @@ pub(super) fn compact(
     lights.truncate(write);
 }
 
-pub(super) fn ensure_indices(
+/// Makes `buffer` hold the two triangles (0-1-2, 0-2-3) of at least `quads` four-corner faces, for
+/// drawing them through `draw_indexed`. Returns the bytes uploaded, 0 while it is big enough.
+pub(crate) fn ensure_indices(
     gpu: &Gpu,
     quads: u32,
     buffer: &mut Option<wgpu::Buffer>,

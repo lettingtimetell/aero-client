@@ -116,7 +116,7 @@ pub const BACKGROUND_MAX: f32 = 25.0;
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "nametags",
     name: "Nametags",
-    category: Category::Players,
+    category: Category::Visuals,
     description: "Text shadow, your own nametag in third person, named mobs, health colors, \
                   background opacity and size.",
     default_enabled: false,

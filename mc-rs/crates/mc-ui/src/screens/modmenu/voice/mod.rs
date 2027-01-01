@@ -543,7 +543,7 @@ impl ModMenuScreen {
             && !self.shows_voice()
             && self
                 .device_list
-                .is_some_and(|(m, _)| self.selected == Some(m))
+                .is_some_and(|(m, _)| self.selected == Some(self.order.host_of(m)))
     }
 
     /// The Voice screen takes key presses for the keys to talk: nobody types or picks a key.

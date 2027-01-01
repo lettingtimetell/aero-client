@@ -12,6 +12,7 @@ use mc_math::facing::Axis;
 use mc_math::Facing;
 use serde::{de, Deserialize, Deserializer};
 
+use super::limits::{JsonBudget, MAX_MODEL_ELEMENTS};
 use crate::{AssetError, ResourceLocation, ResourceManager};
 
 /// Raw deserialised form of one `models/**/*.json` file, before parent resolution.
@@ -733,14 +734,26 @@ fn normalize_lenient_model_json(bytes: &[u8]) -> String {
 fn load_raw_model(
     rm: &ResourceManager,
     location: &ResourceLocation,
+    json: &mut JsonBudget,
 ) -> Result<RawModel, AssetError> {
-    let bytes = rm.load(location)?;
+    let bytes = json.load(rm, location)?;
+    let model = parse_raw_model(&bytes, location)?;
+    if model.elements.len() > MAX_MODEL_ELEMENTS {
+        return Err(AssetError::ModelResolve {
+            location: location.clone(),
+            reason: format!("the model has more than {MAX_MODEL_ELEMENTS} elements"),
+        });
+    }
+    Ok(model)
+}
+
+fn parse_raw_model(bytes: &[u8], location: &ResourceLocation) -> Result<RawModel, AssetError> {
     // java: `ModelBlock.deserialize`, lenient Gson: a byte order mark, comments, `=`, `;`...
-    if let Ok(model) = crate::pack_json::from_slice::<RawModel>(&bytes) {
+    if let Ok(model) = crate::pack_json::from_slice::<RawModel>(bytes) {
         return Ok(model);
     }
     // The older pass, whose error is the one reported when neither reads the file.
-    let normalized = normalize_lenient_model_json(&bytes);
+    let normalized = normalize_lenient_model_json(bytes);
     serde_json::from_str(&normalized).map_err(|error| {
         let (path, message) = model_json_error_context(&error);
         if path.is_empty() {
@@ -800,7 +813,16 @@ impl ResolvedModel {
         rm: &ResourceManager,
         loc: &ResourceLocation,
     ) -> Result<Self, ModelResolveError> {
-        Self::resolve_from(rm, loc, None)
+        Self::resolve_within(rm, loc, &mut JsonBudget::new())
+    }
+
+    /// [`ResolvedModel::resolve`], reading no more than `json` has left.
+    pub(super) fn resolve_within(
+        rm: &ResourceManager,
+        loc: &ResourceLocation,
+        json: &mut JsonBudget,
+    ) -> Result<Self, ModelResolveError> {
+        Self::resolve_from(rm, loc, None, json)
     }
 
     /// [`ResolvedModel::resolve`] for a model JSON outside `models/`: `file` is the full
@@ -810,13 +832,23 @@ impl ResolvedModel {
         rm: &ResourceManager,
         file: &ResourceLocation,
     ) -> Result<Self, ModelResolveError> {
-        Self::resolve_from(rm, file, Some(file))
+        Self::resolve_file_within(rm, file, &mut JsonBudget::new())
+    }
+
+    /// [`ResolvedModel::resolve_file`], reading no more than `json` has left.
+    pub(super) fn resolve_file_within(
+        rm: &ResourceManager,
+        file: &ResourceLocation,
+        json: &mut JsonBudget,
+    ) -> Result<Self, ModelResolveError> {
+        Self::resolve_from(rm, file, Some(file), json)
     }
 
     fn resolve_from(
         rm: &ResourceManager,
         loc: &ResourceLocation,
         leaf_file: Option<&ResourceLocation>,
+        json: &mut JsonBudget,
     ) -> Result<Self, ModelResolveError> {
         let mut chain = Vec::with_capacity(4);
         let mut cur = loc.clone();
@@ -833,7 +865,7 @@ impl ResolvedModel {
                 Some(file) if chain.is_empty() => file.clone(),
                 _ => model_json_location(&cur),
             };
-            let raw = load_raw_model(rm, &model_loc)?;
+            let raw = load_raw_model(rm, &model_loc, json)?;
             let parent = raw.parent.clone();
             chain.push(raw);
             match parent {

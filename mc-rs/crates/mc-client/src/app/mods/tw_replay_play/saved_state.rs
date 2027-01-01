@@ -45,6 +45,7 @@
 //! changes: no format version moves. A file without saved states (every one recorded before
 //! them, and every clip) seeks exactly as before.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -484,11 +485,14 @@ impl SavedStates {
         if !matches!(meta.kind, ReplayKind::Full) || meta.protocol != 47 {
             return saved;
         }
+        // Where the sub-ticks named as cuts stand, each looked for once.
+        let mut sub_ticks = HashMap::new();
         for (at, record) in records.iter().enumerate() {
             if record.stream != StreamId::Client(KIND_SAVED) {
                 continue;
             }
-            if let Some(cut) = decode_cut(record.payload).filter(|cut| cut_fits(records, at, *cut))
+            if let Some(cut) =
+                decode_cut(record.payload).filter(|cut| cut_fits(records, at, *cut, &mut sub_ticks))
             {
                 saved.entries.push(Entry {
                     record: at,
@@ -515,7 +519,12 @@ impl SavedStates {
 
 /// Whether a state's cut names a tick record before the state itself, as the file holds it (a
 /// state from another file, or a damaged one, does not).
-fn cut_fits(records: &RecordStore, state_at: usize, cut: Cut) -> bool {
+fn cut_fits(
+    records: &RecordStore,
+    state_at: usize,
+    cut: Cut,
+    sub_ticks: &mut HashMap<usize, Option<TickPos>>,
+) -> bool {
     let Ok(at) = usize::try_from(cut.record) else {
         return false;
     };
@@ -527,20 +536,41 @@ fn cut_fits(records: &RecordStore, state_at: usize, cut: Cut) -> bool {
                         .is_some_and(|tick| tick.client_tick == cut.ticks),
                     // A world tick's last sub-tick.
                     StreamId::Client(KIND_SUB_TICK) => {
-                        sub_tick::position_at(records, at) == Some(TickPos::whole(cut.ticks))
+                        let position = sub_ticks
+                            .entry(at)
+                            .or_insert_with(|| sub_tick::position_at(records, at));
+                        *position == Some(TickPos::whole(cut.ticks))
                     }
                     _ => false,
                 }
         })
 }
 
-/// A state's items, every place checked against the file: a packet record before the cut.
-/// `None` for damage.
+/// The most items a state is read with. A world at the farthest view distance with everybody in it
+/// takes some ten thousand; the rest is for block changes in columns that were never sent again.
+const MAX_ITEMS: usize = 1 << 21;
+
+/// A state's items, every place checked against the file: a packet record before the cut, each
+/// named once and in the file's order, as the recorder keeps them. So a state is never more work
+/// than playing the file up to its cut, whatever it says. `None` for damage.
 fn checked_items(records: &RecordStore, payload: &[u8], cut: Cut) -> Option<Vec<Item>> {
     let mut out = Vec::new();
+    // The last place named, and the column there (0: the whole record).
+    let mut last = None;
     for item in items(payload)? {
         let item = item.ok()?;
+        if out.len() == MAX_ITEMS {
+            return None;
+        }
         if let Item::Ref(place) | Item::Column(place, _) = item {
+            let here = match item {
+                Item::Column(_, column) => (place, u32::from(column) + 1),
+                _ => (place, 0),
+            };
+            if last.is_some_and(|last| here <= last) {
+                return None;
+            }
+            last = Some(here);
             let packet = place < cut.record
                 && usize::try_from(place)
                     .ok()
@@ -1020,5 +1050,65 @@ mod tests {
             None,
             "cut short"
         );
+    }
+
+    /// A state applies every record it names once, in the file's order: that is never more work
+    /// than playing the file up to it.
+    #[test]
+    fn a_state_names_every_record_once() {
+        let mut records: Vec<_> = (0..4)
+            .map(|time| record(time, StreamId::Packet, vec![0x01]))
+            .collect();
+        records.push(record(50_000, StreamId::Client(KIND_TICK), tick_payload(2)));
+        let store = RecordStore::from_records(records);
+        let cut = Cut {
+            record: 4,
+            ticks: 2,
+            time: 50_000,
+        };
+        let read = |items: &[Item]| checked_items(&store, &encode(cut, items), cut).is_some();
+        assert!(read(&[
+            Item::Ref(0),
+            Item::Column(1, 0),
+            Item::Packet(vec![1]),
+            Item::Column(1, 1),
+            Item::Column(1, 5),
+            Item::Ref(3),
+        ]));
+        for again in [
+            [Item::Ref(2), Item::Ref(2)],
+            [Item::Ref(2), Item::Ref(1)],
+            [Item::Ref(2), Item::Column(1, 0)],
+            [Item::Column(2, 3), Item::Column(2, 3)],
+            [Item::Column(2, 3), Item::Column(2, 1)],
+            [Item::Column(2, 3), Item::Ref(2)],
+        ] {
+            assert!(!read(&again), "{again:?}");
+        }
+        // Nor does it hold more of its own than a recording ever has.
+        assert!(!read(&vec![Item::Packet(Vec::new()); 2_100_000]));
+    }
+
+    /// Where a sub-tick stands is read from the records before it. Any number of states can name
+    /// the same one: it is looked for once.
+    #[test]
+    fn many_states_of_one_sub_tick_open_at_once() {
+        let mut records = vec![record(0, StreamId::Packet, vec![0x01]); 30_000];
+        // The record of a sub-tick that is written against the one before it, and there is none.
+        let sub_tick = records.len() as u64;
+        records.push(record(9, StreamId::Client(KIND_SUB_TICK), vec![1, 0, 0]));
+        let cut = Cut {
+            record: sub_tick,
+            ticks: 1,
+            time: 9,
+        };
+        let state = record(9, StreamId::Client(KIND_SAVED), encode(cut, &[]));
+        records.extend(vec![state; 30_000]);
+        let store = RecordStore::from_records(records);
+        let begun = Instant::now();
+        let saved = SavedStates::index(&ReplayMeta::default(), &store);
+        assert!(saved.entries.is_empty());
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 }

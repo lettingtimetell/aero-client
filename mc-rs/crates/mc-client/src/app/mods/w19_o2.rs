@@ -37,6 +37,15 @@ fn gui_prewarm_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("MC_W19_O2_GUI_PREWARM").map_or(true, |v| v != "0"))
 }
 
+/// [`PREWARMED_GUI_TEXTURES`], or none of them with the prewarm switched off.
+pub(crate) fn prewarmed_gui_textures() -> &'static [&'static str] {
+    if gui_prewarm_enabled() {
+        &PREWARMED_GUI_TEXTURES
+    } else {
+        &[]
+    }
+}
+
 /// Load [`PREWARMED_GUI_TEXTURES`] into the GUI renderer. A sheet the packs lack is remembered as
 /// missing, exactly as at its first draw; a resource-pack reload clears the renderer's textures
 /// and the driver calls this again right after.
@@ -45,10 +54,7 @@ pub(crate) fn prewarm_gui_textures(
     gpu: &Gpu,
     resources: &mc_assets::ResourceManager,
 ) {
-    if !gui_prewarm_enabled() {
-        return;
-    }
-    for path in PREWARMED_GUI_TEXTURES {
+    for path in prewarmed_gui_textures() {
         let _ = renderer.ensure_texture(gpu, resources, &UiTexture::gui(path));
     }
 }

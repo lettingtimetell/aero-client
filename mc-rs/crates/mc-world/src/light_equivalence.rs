@@ -18,7 +18,7 @@ use crate::{Chunk, SkyBlock, World};
 
 /// Every branch the light code distinguishes: air, opacity 255 / 3 / 1 / 0 solids, the
 /// neighbour-brightness slab, transparent and opaque emitters, and a dim emitter.
-fn palette(i: u8) -> BlockState {
+pub(crate) fn palette(i: u8) -> BlockState {
     let (id, meta) = match i % 12 {
         0 => (0, 0),   // air
         1 => (1, 0),   // stone: opacity 255
@@ -36,25 +36,25 @@ fn palette(i: u8) -> BlockState {
     BlockState::new(BlockId(id), meta)
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self((seed ^ 0x9e37_79b9_7f4a_7c15) | 1)
     }
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn range(&mut self, lo: i32, hi_exclusive: i32) -> i32 {
+    pub(crate) fn range(&mut self, lo: i32, hi_exclusive: i32) -> i32 {
         lo + (self.next() % (hi_exclusive - lo) as u64) as i32
     }
 }
 
 /// `(2r+1)²` resident, section-less columns around chunk (0, 0): a void map.
-fn void_world(r: i32) -> World {
+pub(crate) fn void_world(r: i32) -> World {
     let mut w = World::new();
     for cx in -r..=r {
         for cz in -r..=r {
@@ -73,7 +73,7 @@ fn fork(base: &World) -> (World, World) {
     (reference, fast)
 }
 
-fn first_difference(a: &World, b: &World) -> String {
+pub(crate) fn first_difference(a: &World, b: &World) -> String {
     for (pos, ca) in &a.chunks {
         let Some(cb) = b.chunks.get(pos) else {
             return format!("column {pos:?} resident in only one world");
@@ -251,7 +251,7 @@ fn apply(w: &mut World, edit: &Edit) {
 }
 
 /// A void map with a few random islands (built once, then forked to both engines).
-fn island_world(seed: u64, islands: u8) -> World {
+pub(crate) fn island_world(seed: u64, islands: u8) -> World {
     let mut w = void_world(3);
     let mut rng = Rng::new(seed);
     for _ in 0..islands {

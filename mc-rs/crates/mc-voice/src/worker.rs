@@ -398,7 +398,8 @@ impl Worker {
         let joined = running != config.session.as_ref().map(|start| start.number);
         if joined {
             self.mixer.clear();
-            self.finder = Finder::default();
+            // What it looks up now goes on: there is no second thread before the first one is done.
+            self.finder.forget();
             // The respawns before it have nothing to do with this session.
             self.asked = self.wanted.respawns;
             self.session = config.session.as_ref().map(|start| {
@@ -867,6 +868,70 @@ impl Playing {
                 break;
             }
             let _ = self.device.samples.push_entire_slice(&[*left, *right]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::booth::Booth;
+
+    /// However often the server starts a session with a host's name, one lookup runs at a time.
+    #[test]
+    fn new_sessions_wait_for_the_lookup_that_runs() {
+        let backend: Arc<dyn Backend> = Booth::new(0);
+        let (_to_voice, from_game) = std::sync::mpsc::sync_channel(1);
+        let (to_game, _from_voice) = std::sync::mpsc::sync_channel(1);
+        let now = Instant::now();
+        let mut worker = Worker::new(Arc::default(), &backend, from_game, to_game, now)
+            .expect("the settings are fine");
+        let session = |number| Start {
+            number,
+            welcome: Welcome {
+                protocol: 1,
+                session: 1,
+                key_up: [1; 16],
+                key_down: [2; 16],
+                udp_port: 9,
+                udp_host: "localhost".to_owned(),
+                transport: 1,
+                own_id: 1,
+                rules: Rules::default(),
+            },
+            game: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        };
+        for number in 1..=20 {
+            // The server ends every other one first.
+            for start in [Some(session(number)), None]
+                .into_iter()
+                .take(1 + number as usize % 2)
+            {
+                let config = Config {
+                    session: start.map(Arc::new),
+                    ..Config::default()
+                };
+                let wanted = Wanted {
+                    config: Arc::new(config),
+                    ..Wanted::default()
+                };
+                worker.want(wanted, now);
+                // Nobody has taken its answer yet.
+                assert_eq!(worker.finder.looks_for(), Some(1), "session {number}");
+            }
+        }
+        let start = Instant::now();
+        while worker
+            .session
+            .as_ref()
+            .is_none_or(|session| session.udp.is_none())
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the newest is answered"
+            );
+            worker.receive(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

@@ -18,6 +18,7 @@
 //! | [`skin`] | `ImageBufferDownload`, `DefaultPlayerSkin`, `SkinManager` — async, never blocking |
 //! | [`nameplate`] | `Render.renderLivingLabel` — the two-pass depth behaviour |
 //! | [`item`] | `RenderEntityItem` — dropped items, 2D and 3D |
+//! | [`item_shape`] | none — item shapes kept on the graphics card |
 //! | [`tile`] | `renderer/tileentity/**` — chest, sign, banner, skull, beacon, ender chest |
 //! | [`interp`] | `EntityLivingBase`'s server-position lerp (`setPositionAndRotation2`) |
 //! | [`render`] | the outer entity transform and the [`EntityPhase`] render phase |
@@ -63,7 +64,9 @@ pub mod dragon;
 // The Hitboxes mod's wide-line renderer.
 pub mod hitbox;
 pub mod item;
+pub mod item_shape;
 pub mod layers;
+pub mod limb;
 pub mod manager;
 // One atlas for every framed map's image.
 pub mod map_atlas;
@@ -74,6 +77,7 @@ pub mod objects;
 pub mod render;
 pub mod skin;
 pub mod skin3d;
+pub mod still;
 pub mod tile;
 pub mod tilepass;
 

@@ -420,8 +420,9 @@ pub fn inline_wgsl<'a>(source: &'a str, name: &str) -> &'a str {
 }
 
 /// How many times each Rust file under `dir` creates a shader module from WGSL (counts
-/// `ShaderSource::Wgsl(`), by path relative to `dir` with `/` separators. Files without any are
-/// left out, and so is this checker's own file.
+/// `ShaderSource::Wgsl(` and [`PipelineMaker::shader`](crate::shared_parts::PipelineMaker::shader)
+/// calls), by path relative to `dir` with `/` separators. Files without any are left out, and so
+/// are this checker's own file and `shared_parts.rs`, which makes what the others hand it.
 ///
 /// # Panics
 /// When `dir` cannot be read.
@@ -440,10 +441,11 @@ pub fn wgsl_sites(dir: &std::path::Path) -> std::collections::BTreeMap<String, u
             } else if path.extension().is_some_and(|ext| ext == "rs")
                 && path
                     .file_name()
-                    .is_some_and(|name| name != "shader_check.rs")
+                    .is_some_and(|name| name != "shader_check.rs" && name != "shared_parts.rs")
             {
                 let text = std::fs::read_to_string(&path).expect("readable source");
-                let count = text.matches("ShaderSource::Wgsl(").count();
+                let count = text.matches("ShaderSource::Wgsl(").count()
+                    + text.matches("maker.shader(").count();
                 if count > 0 {
                     let relative = path.strip_prefix(root).expect("under the root");
                     let key = relative.to_string_lossy().replace('\\', "/");
@@ -471,25 +473,33 @@ mod tests {
         wgsl: String,
     }
 
-    /// Every file that creates shader modules from WGSL, with how many `ShaderSource::Wgsl(`
-    /// it holds (tests included). A file that gains one fails `the_list_knows_every_shader`
+    /// Every file that creates shader modules from WGSL, with how many times [`wgsl_sites`] finds
+    /// it doing so (tests included). A file that gains one fails `the_list_knows_every_shader`
     /// until the new shader is added to [`corpus`] and its count here is updated.
-    const SITES: [(&str, usize); 50] = [
+    const SITES: [(&str, usize); 57] = [
         ("entity/hitbox.rs", 1),
         ("entity/nameplate.rs", 3),
         ("entity/render.rs", 3),
+        // Both shaders of the file go through one closure.
+        ("entity/render/limbs.rs", 1),
         ("entity/render/pack_shadow.rs", 1),
         ("entity/tile.rs", 1),
         ("entity/tilepass.rs", 2),
         ("export/capture.rs", 1),
         ("export/preview.rs", 1),
         ("loading_scene/curtain.rs", 1),
+        ("loading_scene/expo.rs", 1),
         ("loading_scene/glass.rs", 1),
+        ("loading_scene/lounge.rs", 1),
+        ("loading_scene/rain.rs", 1),
         ("loading_scene/shore.rs", 1),
+        ("loading_scene/sky_train/gpu.rs", 1),
         ("menu_scene/render.rs", 1),
         ("particle/phase.rs", 1),
         ("pipeline.rs", 3),
+        ("pipeline/hand_shape.rs", 1),
         ("pipeline/panorama_blur.rs", 2),
+        ("pipeline/world_scale.rs", 1),
         ("post/ao.rs", 1),
         ("post/ascii.rs", 1),
         ("post/blur.rs", 1),
@@ -533,6 +543,7 @@ mod tests {
 
     /// [`SITES`] for `mc-ui`, whose GUI shaders run on the same device (relative to its `src/`).
     const UI_SITES: [(&str, usize); 3] = [
+        // The first makes two: the glass and its smaller copies.
         ("screens/modmenu/glass.rs", 2),
         ("widget/fractional/draw.rs", 1),
         ("widget/gpu.rs", 1),
@@ -552,11 +563,13 @@ mod tests {
         let hitbox = include_str!("entity/hitbox.rs");
         let nameplate = include_str!("entity/nameplate.rs");
         let entity = include_str!("entity/render.rs");
+        let item_shape = include_str!("entity/item_shape.rs");
         let pack_shadow = include_str!("entity/render/pack_shadow.rs");
         let tile = include_str!("entity/tile.rs");
         let tilepass = include_str!("entity/tilepass.rs");
         let particle = include_str!("particle/phase.rs");
         let pipeline = include_str!("pipeline.rs");
+        let hand_shape = include_str!("pipeline/hand_shape.rs");
         let panorama = include_str!("pipeline/panorama_blur.rs");
         let overlay = include_str!("post/overlay.rs");
         let post_chain = include_str!("post/pipeline.rs");
@@ -565,6 +578,7 @@ mod tests {
         let directions = include_str!("world_directions.rs");
         let volumetric = include_str!("sky/volumetric.wgsl");
         let ui_glass = include_str!("../../mc-ui/src/screens/modmenu/glass.rs");
+        let ui_lens = include_str!("../../mc-ui/src/screens/modmenu/lens.rs");
         let ui_widgets = include_str!("../../mc-ui/src/widget/gpu.rs");
         let fog = include_str!("sky/fog.wgsl");
         let mut list = vec![
@@ -597,6 +611,20 @@ mod tests {
                 "entity/render.rs",
                 "spectator outline composite",
                 inline_wgsl(entity, "OUTLINE_COMPOSITE_WGSL").to_owned(),
+            ),
+            (
+                "entity/render/limbs.rs",
+                "players and armour as boxes",
+                [
+                    inline_wgsl(entity, "ENTITY_WGSL"),
+                    crate::entity::limb::LIMB_WGSL,
+                ]
+                .concat(),
+            ),
+            (
+                "entity/render/limbs.rs",
+                "players and armour as boxes, shared sheets",
+                crate::entity::limb::sheet_wgsl(inline_wgsl(entity, "ENTITY_WGSL")),
             ),
             (
                 "entity/render/pack_shadow.rs",
@@ -638,14 +666,43 @@ mod tests {
                 include_str!("loading_scene/curtain.wgsl").to_owned(),
             ),
             (
+                "loading_scene/expo.rs",
+                "expo hall",
+                include_str!("loading_scene/expo.wgsl").to_owned(),
+            ),
+            (
                 "loading_scene/glass.rs",
                 "loading glass",
                 include_str!("loading_scene/glass.wgsl").to_owned(),
             ),
             (
+                "loading_scene/lounge.rs",
+                "loading lounge",
+                include_str!("loading_scene/lounge.wgsl").to_owned(),
+            ),
+            (
+                "loading_scene/lounge.rs",
+                "loading lounge, lighter",
+                crate::loading_scene::lounge::shader_text(
+                    include_str!("loading_scene/lounge.wgsl"),
+                    true,
+                )
+                .into_owned(),
+            ),
+            (
+                "loading_scene/rain.rs",
+                "loading rain garden",
+                include_str!("loading_scene/rain.wgsl").to_owned(),
+            ),
+            (
                 "loading_scene/shore.rs",
                 "loading shore",
                 include_str!("loading_scene/shore.wgsl").to_owned(),
+            ),
+            (
+                "loading_scene/sky_train/gpu.rs",
+                "sky train",
+                include_str!("loading_scene/sky_train.wgsl").to_owned(),
             ),
             (
                 "menu_scene/render.rs",
@@ -668,6 +725,16 @@ mod tests {
                 inline_wgsl(pipeline, "FIRST_PERSON_MAP_WGSL").to_owned(),
             ),
             (
+                "pipeline/hand_shape.rs",
+                "first-person item from its kept shape",
+                [
+                    inline_wgsl(pipeline, "FIRST_PERSON_WGSL"),
+                    inline_wgsl(item_shape, "SHAPE_WGSL"),
+                    inline_wgsl(hand_shape, "HAND_SHAPE_WGSL"),
+                ]
+                .concat(),
+            ),
+            (
                 "pipeline.rs",
                 "scene blit",
                 inline_wgsl(pipeline, "SCENE_BLIT_WGSL").to_owned(),
@@ -681,6 +748,11 @@ mod tests {
                 "pipeline/panorama_blur.rs",
                 "panorama composite",
                 inline_wgsl(panorama, "COMPOSITE_SHADER").to_owned(),
+            ),
+            (
+                "pipeline/world_scale.rs",
+                "world stretch",
+                include_str!("pipeline/world_scale.wgsl").to_owned(),
             ),
             (
                 "post/ao.rs",
@@ -959,6 +1031,11 @@ mod tests {
                 inline_wgsl(ui_glass, "MIP_WGSL").to_owned(),
             ),
             (
+                "mc-ui:screens/modmenu/glass.rs",
+                "mod menu lens",
+                inline_wgsl(ui_lens, "LENS_WGSL").to_owned(),
+            ),
+            (
                 "mc-ui:widget/fractional/draw.rs",
                 "fractional GUI",
                 include_str!("../../mc-ui/src/widget/fractional/shader.wgsl").to_owned(),
@@ -1047,6 +1124,98 @@ mod tests {
             return;
         }
         assert!(report.is_empty(), "shaders that did not compile:\n{report}");
+    }
+
+    /// The functions of `module` that read the fourth part of a fragment's `@builtin(position)`,
+    /// given to them directly or in the struct of the stage's inputs.
+    fn readers_of_position_w(module: &naga::Module) -> Vec<String> {
+        let is_position = |binding: Option<&naga::Binding>| {
+            matches!(
+                binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { .. }))
+            )
+        };
+        let fragments = module
+            .entry_points
+            .iter()
+            .filter(|entry| entry.stage == naga::ShaderStage::Fragment)
+            .map(|entry| (entry.name.clone(), &entry.function));
+        let helpers = module
+            .functions
+            .iter()
+            .map(|(_, function)| (function.name.clone().unwrap_or_default(), function));
+        let mut readers = Vec::new();
+        for (name, function) in fragments.chain(helpers) {
+            let whole_position = |handle| match function.expressions[handle] {
+                naga::Expression::FunctionArgument(argument) => {
+                    is_position(function.arguments[argument as usize].binding.as_ref())
+                }
+                naga::Expression::AccessIndex { base, index } => {
+                    let naga::Expression::FunctionArgument(argument) = function.expressions[base]
+                    else {
+                        return false;
+                    };
+                    let ty = function.arguments[argument as usize].ty;
+                    let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner else {
+                        return false;
+                    };
+                    members
+                        .get(index as usize)
+                        .is_some_and(|member| is_position(member.binding.as_ref()))
+                }
+                _ => false,
+            };
+            let reads_w = function
+                .expressions
+                .iter()
+                .any(|(_, expression)| match expression {
+                    naga::Expression::AccessIndex { base, index: 3 } => whole_position(*base),
+                    naga::Expression::Swizzle {
+                        size,
+                        vector,
+                        pattern,
+                    } => {
+                        pattern[..*size as usize].contains(&naga::SwizzleComponent::W)
+                            && whole_position(*vector)
+                    }
+                    _ => false,
+                });
+            if reads_w {
+                readers.push(name);
+            }
+        }
+        readers
+    }
+
+    /// The fourth part of a fragment's position is w on DirectX 12 and 1 / w on Vulkan, so a
+    /// shader that reads it draws two different pictures. The depth (`position.z`) or a varying
+    /// of its own gives the distance on both.
+    #[test]
+    fn no_fragment_reads_the_w_of_its_position() {
+        let wrong = "struct In { @location(0) uv: vec2<f32>, @builtin(position) at: vec4<f32> };
+            fn far(in: In) -> f32 { return in.at.w; }
+            @fragment fn through_a_helper(in: In) -> @location(0) vec4<f32> {
+                return vec4<f32>(far(in));
+            }
+            @fragment fn itself(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+                return at.xyzw;
+            }
+            @fragment fn right(in: In) -> @location(0) vec4<f32> {
+                return vec4<f32>(in.at.xyz, 1.0);
+            }";
+        let module = naga::front::wgsl::parse_str(wrong).expect("the example parses");
+        assert_eq!(readers_of_position_w(&module), ["itself", "far"]);
+
+        let mut report = String::new();
+        for source in corpus() {
+            let Ok(module) = naga::front::wgsl::parse_str(&source.wgsl) else {
+                continue; // `every_shader_compiles_on_directx_12` reports it.
+            };
+            for name in readers_of_position_w(&module) {
+                let _ = writeln!(report, "{} ({}): `{name}`", source.name, source.file);
+            }
+        }
+        assert!(report.is_empty(), "these read position.w:\n{report}");
     }
 
     /// The stand-in vertex stage repeats a fragment stage's interpolation exactly, and the

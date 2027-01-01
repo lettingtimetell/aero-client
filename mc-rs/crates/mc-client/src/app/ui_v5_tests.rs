@@ -111,10 +111,13 @@ fn ctx() -> ScreenCtx {
 /// Open the chat over one line, `<a> ` then a `/spawn` RUN_COMMAND name, pointer on the name.
 fn chat_over_command(client: &mut Client) {
     let name = ChatComponent::text("Steve").with_style(ChatStyle {
-        click_event: Some(ClickEvent {
-            action: ClickAction::RunCommand,
-            value: "/spawn".to_owned(),
-        }),
+        click_event: Some(
+            ClickEvent {
+                action: ClickAction::RunCommand,
+                value: "/spawn".to_owned(),
+            }
+            .into(),
+        ),
         ..ChatStyle::default()
     });
     let layout = ChatLayout::from_settings(&client.settings);

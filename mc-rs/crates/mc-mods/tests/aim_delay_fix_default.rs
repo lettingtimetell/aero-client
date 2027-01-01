@@ -1,7 +1,6 @@
-//! Aim Delay Fix (`aim_delay_fix`) starts on, an exception to the rule that a mod starts off.
-//! A fresh setup, a first start (no settings file) and a file an
-//! earlier build saved, which has no entry for the mod, all have it on. A saved switch is kept:
-//! every save writes every mod's switch, so a player who turned it off keeps it off.
+//! Aim Delay Fix (`aim_delay_fix`) is always on: in a fresh setup, on a first start (no settings
+//! file), in a file from before it existed, and in a file that says it is off (a build where it
+//! was a mod with a switch wrote that).
 
 use mc_mods::ModSettings;
 use serde_json::Value;
@@ -73,24 +72,25 @@ fn a_file_an_earlier_build_saved_has_it_on() {
 }
 
 #[test]
-fn a_saved_switch_is_kept() {
-    for saved in [false, true] {
-        let folder = TempFolder::new(&format!("aim-delay-saved-{saved}"));
-        let mut settings = ModSettings::new();
-        settings.set_enabled(ID, saved);
-        settings.save(&folder.settings_file()).expect("save");
-        let text = std::fs::read_to_string(folder.settings_file()).expect("read back");
-        let json: Value = serde_json::from_str(&text).expect("the file is JSON");
-        assert_eq!(
-            json["mods"][ID]["enabled"],
-            Value::Bool(saved),
-            "the file holds the switch"
-        );
-        let (loaded, report) = ModSettings::load(&folder.settings_file());
-        assert!(
-            !report.file_missing && report.warnings.is_empty(),
-            "{report:?}"
-        );
-        assert_eq!(loaded.enabled(ID), saved, "saved {saved}");
-    }
+fn a_file_with_it_off_has_it_on() {
+    let text = r#"{"format":1,"mods":{"aim_delay_fix":{"enabled":false}}}"#;
+    let (mut settings, report) = ModSettings::from_json_str(text);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert!(settings.enabled(ID));
+    assert!(!settings.set_enabled(ID, false), "no switch turns it off");
+    assert!(settings.enabled(ID));
+    // The next save says on.
+    assert_eq!(settings.to_json()["mods"][ID]["enabled"], Value::Bool(true));
+}
+
+/// The tests that compare the client with the unmodified game switch it off; that is not kept.
+#[test]
+fn a_test_can_switch_it_off_for_itself() {
+    let mut settings = ModSettings::new();
+    settings.set_built_in(ID, false);
+    assert!(!settings.enabled(ID));
+    let (again, _) = ModSettings::from_json_str(&settings.to_json_string());
+    assert!(again.enabled(ID));
+    settings.set_built_in("zoom", true);
+    assert!(!settings.enabled("zoom"), "only what is built in");
 }

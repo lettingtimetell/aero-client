@@ -20,9 +20,10 @@
 //! * A buffer must not be written by both paths in one frame: a `write_buffer` always lands
 //!   before every staged copy, whatever the call order.
 //! * A staged buffer must only be read by the frame encoder. A path that submits its own
-//!   command buffer (`PanoramaBlur::read_rgba`, the screenshot readback, the atlas flush,
-//!   standalone harnesses) must call
-//!   [`Gpu::flush_staged_uploads`](crate::Gpu::flush_staged_uploads) first if it reads one.
+//!   command buffer (`PanoramaBlur::read_rgba`, the screenshot readback, standalone harnesses) must
+//!   call [`Gpu::flush_staged_uploads`](crate::Gpu::flush_staged_uploads) first if it reads one.
+//! * The same holds for the block atlas's textures: the copies of its animated sprites are staged
+//!   too ([`AtlasTransferBatch::finish_with_frame`](crate::atlas_transfer::AtlasTransferBatch)).
 //!
 //! `MC_UPLOAD_RING=0` restores plain `write_buffer` for every staged call (A/B and rollback).
 
@@ -161,6 +162,19 @@ impl UploadRing {
             .get_or_insert_with(|| wgpu::util::StagingBelt::new(device.clone(), Self::CHUNK_BYTES));
         let mut view = belt.write_buffer(encoder, target, offset, size);
         fill(view.slice(..));
+    }
+
+    /// Let `record` add commands to this frame's staged copies, in call order with them.
+    pub fn record(
+        &mut self,
+        device: &wgpu::Device,
+        record: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) {
+        record(self.encoder.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mc-render staged uploads"),
+            })
+        }));
     }
 
     /// Close this frame's staging and return its copies, or `None` if nothing was staged. The

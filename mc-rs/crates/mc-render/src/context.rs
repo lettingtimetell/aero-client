@@ -1195,14 +1195,16 @@ pub struct Gpu {
     multi_draw_indirect: bool,
     timestamp_period_ns: f32,
     /// R1-8: staged per-frame uploads, submitted with the frame. See [`crate::upload`].
-    uploads: std::sync::Mutex<crate::upload::UploadRing>,
+    uploads: Arc<std::sync::Mutex<crate::upload::UploadRing>>,
     /// Whether [`Gpu::write_buffer_staged`] uses the ring (`MC_UPLOAD_RING`, default on).
     upload_ring: bool,
     /// The parts of the frame being recorded that [`Gpu::split_frame`] has closed, oldest first:
     /// submissions of their own ahead of the rest of the frame. Empty unless a pass asked for it.
-    frame_parts: std::sync::Mutex<Vec<wgpu::CommandEncoder>>,
+    frame_parts: Arc<std::sync::Mutex<Vec<wgpu::CommandEncoder>>>,
     /// The parts of offscreen frames, which go to the GPU while the rest is recorded.
-    sent_parts: std::sync::Mutex<SentParts>,
+    sent_parts: Arc<std::sync::Mutex<SentParts>>,
+    /// What several renderers of one kind draw with ([`Gpu::pipeline_maker`]).
+    pub(crate) shared: Arc<crate::shared_parts::SharedParts>,
     sample_count: u32,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
@@ -1234,7 +1236,7 @@ pub struct Gpu {
     /// The last offscreen frames' submissions, oldest first (see
     /// [`Gpu::pace_offscreen`]). At most [`OFFSCREEN_FRAMES_IN_FLIGHT`] long; empty until a video
     /// export first renders offscreen. Locked only while an export renders.
-    offscreen_marks: std::sync::Mutex<std::collections::VecDeque<wgpu::SubmissionIndex>>,
+    offscreen_marks: Arc<std::sync::Mutex<std::collections::VecDeque<wgpu::SubmissionIndex>>>,
     /// The part of the frame's clear that `PhaseList` handed to the first pass
     /// touching each attachment (see [`Gpu::arm_frame_clear`]); empty outside a frame.
     frame_clear: std::sync::Mutex<FrameClear>,
@@ -1824,10 +1826,11 @@ impl Gpu {
             gpu_timing,
             multi_draw_indirect,
             timestamp_period_ns,
-            uploads: std::sync::Mutex::new(crate::upload::UploadRing::new()),
+            uploads: Arc::new(std::sync::Mutex::new(crate::upload::UploadRing::new())),
             upload_ring: crate::upload::upload_ring_enabled_from_env(),
-            frame_parts: std::sync::Mutex::new(Vec::new()),
-            sent_parts: std::sync::Mutex::default(),
+            frame_parts: Arc::default(),
+            sent_parts: Arc::default(),
+            shared: Arc::default(),
             sample_count,
             depth_texture,
             depth_view,
@@ -1839,11 +1842,56 @@ impl Gpu {
             zero_area: false,
             reconfigure_backoff_until: None,
             swap_chain_outdated: (0, None),
-            offscreen_marks: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            offscreen_marks: Arc::default(),
             frame_clear: std::sync::Mutex::new(FrameClear::default()),
             frame_clear_armed: std::sync::atomic::AtomicBool::new(false),
             graphics_api: GraphicsApiReport::default(),
             ray_tracing_asked: false,
+        }
+    }
+
+    /// A context for drawing part of this one's frame at another size: the same device, queue,
+    /// camera uniform and staged uploads, with a single-sampled depth buffer of `width` by
+    /// `height` and a [`Gpu::config`] that says so. It has no window to acquire from or present to.
+    pub(crate) fn at_size(&self, width: u32, height: u32) -> Self {
+        let mut config = self.config.clone();
+        config.width = width.max(1);
+        config.height = height.max(1);
+        let (depth_texture, depth_view) = create_depth(&self.device, &config, 1);
+        Self {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            surface: None,
+            window_size: (config.width, config.height),
+            config,
+            adapter: self.adapter.clone(),
+            present: self.present,
+            gpu_timing: self.gpu_timing,
+            multi_draw_indirect: self.multi_draw_indirect,
+            timestamp_period_ns: self.timestamp_period_ns,
+            uploads: Arc::clone(&self.uploads),
+            upload_ring: self.upload_ring,
+            frame_parts: Arc::clone(&self.frame_parts),
+            sent_parts: Arc::clone(&self.sent_parts),
+            shared: Arc::clone(&self.shared),
+            sample_count: 1,
+            depth_texture,
+            depth_view,
+            msaa_view: None,
+            offscreen: None,
+            camera_buffer: self.camera_buffer.clone(),
+            camera_layout: self.camera_layout.clone(),
+            camera_bind_group: self.camera_bind_group.clone(),
+            zero_area: false,
+            reconfigure_backoff_until: None,
+            swap_chain_outdated: (0, None),
+            render_override: None,
+            health: Arc::clone(&self.health),
+            offscreen_marks: Arc::clone(&self.offscreen_marks),
+            frame_clear: std::sync::Mutex::new(FrameClear::default()),
+            frame_clear_armed: std::sync::atomic::AtomicBool::new(false),
+            graphics_api: self.graphics_api,
+            ray_tracing_asked: self.ray_tracing_asked,
         }
     }
 
@@ -2074,6 +2122,19 @@ impl Gpu {
         } else if let Some(mut view) = self.queue.write_buffer_with(buffer, offset, size) {
             fill(view.slice(..));
         }
+    }
+
+    /// Whether staged writes wait for the frame ([`Self::write_buffer_staged`]) instead of going to
+    /// the queue at once.
+    pub(crate) fn stages_uploads(&self) -> bool {
+        self.upload_ring
+    }
+
+    /// Record `copies` among this frame's staged uploads. The ordering contract in
+    /// [`crate::upload`] then holds for what they write as well. Only with
+    /// [`Self::stages_uploads`].
+    pub(crate) fn stage_copies(&self, copies: impl FnOnce(&mut wgpu::CommandEncoder)) {
+        self.lock_upload_ring().record(&self.device, copies);
     }
 
     fn lock_frame_parts(&self) -> std::sync::MutexGuard<'_, Vec<wgpu::CommandEncoder>> {
@@ -2422,6 +2483,7 @@ impl Gpu {
             return;
         }
         self.sample_count = samples;
+        self.shared.frame_samples_changed(samples);
         self.config.present_mode = mode;
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.surface_config());
@@ -3157,9 +3219,13 @@ pub fn rgba8_for_png(
 ///
 /// Kept as a pure helper so the startup handoff can be tested without requiring a window or a
 /// GPU adapter.  [`Gpu::atlas_max_dimension`] is the normal production entry point.
+///
+/// java: `Minecraft.getGLMaximumTextureSize` asks the driver from 16384 down, so vanilla never
+/// stitches a larger atlas, also where the device could hold one (some report 32768): a pack that
+/// needs more is refused, not given the 4 GiB such an atlas takes.
 #[must_use]
 pub fn atlas_max_dimension(limits: &wgpu::Limits) -> u32 {
-    limits.max_texture_dimension_2d
+    limits.max_texture_dimension_2d.min(16_384)
 }
 
 /// Whether [`Gpu::acquire`] may reconfigure an outdated or lost surface right now.
@@ -3820,6 +3886,12 @@ mod tests {
 
         assert_eq!(atlas_max_dimension(&small_device), 1_024);
         assert_eq!(atlas_max_dimension(&modern_device), 16_384);
+        // java: `getGLMaximumTextureSize` never answers more than 16384.
+        let large_device = wgpu::Limits {
+            max_texture_dimension_2d: 32_768,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(atlas_max_dimension(&large_device), 16_384);
         assert_ne!(atlas_max_dimension(&modern_device), 2_048);
     }
 

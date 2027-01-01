@@ -151,6 +151,7 @@ impl Client {
     /// ordinary view distances.
     pub(crate) fn tick_client_light(&mut self) -> usize {
         mc_core::profile_scope!("client.tick_client_light");
+        let _light = mc_core::frame_parts::within(mc_core::frame_parts::FramePart::Light);
         let Some(session) = self.session.as_ref() else {
             return 0;
         };

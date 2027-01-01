@@ -1,0 +1,268 @@
+# The lounge. How to read this file: `layout.rs`.
+# x runs to the right, y up, the counter runs along -z. One block is one metre.
+
+# --- textures: name, path in the jar, average colour (also the stand-in), options
+tex obsidian textures/blocks/obsidian.png 25 21 36
+tex lapis textures/blocks/lapis_block.png 40 69 139
+tex ice_glass textures/blocks/glass_light_blue.png 102 153 216
+tex lantern textures/blocks/sea_lantern.png 184 205 197
+tex dark_prismarine textures/blocks/prismarine_dark.png 62 90 78
+tex prismarine textures/blocks/prismarine_rough.png 112 172 154
+tex prismarine_bricks textures/blocks/prismarine_bricks.png 104 163 146
+tex black_clay textures/blocks/hardened_clay_stained_black.png 37 23 16
+tex dark_oak textures/blocks/planks_big_oak.png 63 40 19
+tex dark_log textures/blocks/log_big_oak.png 55 43 25
+tex books textures/blocks/bookshelf.png 123 102 75
+tex jukebox textures/blocks/jukebox_side.png 109 72 53
+tex jukebox_top textures/blocks/jukebox_top.png 118 78 58
+tex glowstone textures/blocks/glowstone.png 160 133 93
+tex blue_wool textures/blocks/wool_colored_blue.png 46 57 142
+tex iron textures/blocks/iron_block.png 220 220 220
+tex stand textures/blocks/brewing_stand.png 143 123 98
+tex stand_base textures/blocks/brewing_stand_base.png 109 109 109
+tex frame textures/blocks/itemframe_background.png 126 70 45
+tex birch textures/blocks/planks_birch.png 196 179 123
+tex gravel textures/blocks/gravel.png 127 125 124
+# potions: the liquid is poured under the bottle
+tex p_amber textures/items/potion_bottle_drinkable.png 200 130 60 over=textures/items/potion_overlay.png,1.0,0.52,0.12
+tex p_gold textures/items/potion_bottle_drinkable.png 200 170 60 over=textures/items/potion_overlay.png,1.0,0.78,0.22
+tex p_red textures/items/potion_bottle_drinkable.png 200 60 60 over=textures/items/potion_overlay.png,0.95,0.16,0.16
+tex p_pink textures/items/potion_bottle_drinkable.png 200 90 170 over=textures/items/potion_overlay.png,0.92,0.36,0.72
+tex p_violet textures/items/potion_bottle_drinkable.png 120 60 200 over=textures/items/potion_overlay.png,0.52,0.26,0.95
+tex p_blue textures/items/potion_bottle_drinkable.png 50 80 200 over=textures/items/potion_overlay.png,0.18,0.36,1.0
+tex p_ice textures/items/potion_bottle_drinkable.png 124 175 198 over=textures/items/potion_overlay.png,0.55,0.85,1.0
+tex p_green textures/items/potion_bottle_drinkable.png 80 180 90 over=textures/items/potion_overlay.png,0.30,0.90,0.45
+tex p_empty textures/items/potion_bottle_empty.png 160 180 190
+tex disc_cat textures/items/record_cat.png 60 120 60
+tex disc_far textures/items/record_far.png 120 160 60
+tex disc_mall textures/items/record_mall.png 110 80 160
+tex disc_wait textures/items/record_wait.png 80 140 170
+tex enderman textures/entity/enderman/enderman.png 12 12 14 ent
+tex ender_eyes textures/entity/enderman/enderman_eyes.png 204 80 250 ent
+tex squid textures/entity/squid.png 40 60 80 ent
+tex particles textures/particle/particles.png 255 255 255 ent crop=0,32,64,64
+
+# --- camera and pictures
+cam 0.30 2.05 0.80 11.0 -8.5 50
+drift 0.16 0.07 0.34 0.9 0.5
+engine 0.75 1920 1080 0.6
+thrift 0.6 960 540 0.5
+probe 1.0 1.45 -2.2
+
+# --- the shader's numbers
+# 0-3: the light groups' colours and strengths (blue niches, tank, glass, lamps)
+set 0 0.075 0.25 1.00 1.15
+set 1 0.05 0.40 1.00 1.0
+set 2 0.66 1.00 0.80 1.0
+set 3 1.00 0.50 0.19 2.4
+# 4: exposure, contrast, saturation, black level
+set 4 3.4 1.0 1.0 0.0
+# 5: bloom, halation, streak, grain
+set 5 0.10 0.05 0.10 0.035
+# 6: focus point x, y, z; blur strength
+set 6 1.1 1.2 -1.30 0.28
+# 7: haze density, haze colour
+set 7 0.010 0.004 0.014 0.050
+# 8: room box min (the glass's surroundings), 9: max
+set 8 -8 0 -21.5 0
+set 9 5 4 4 0
+# 10: caustics: strength on the ceiling, tile size, speed, sharpness
+set 10 4.2 3.4 0.36 1.0
+# 11: glass: panel light, edge frost, absorption, detail
+set 11 1.0 0.66 1.0 2.4
+# 12: counter: reflectance, polish blur, texture light, smudges
+set 12 0.13 1.0 0.40 1.0
+# 13: the counter's rectangle: x0, x1, z0, z1
+set 13 -0.0625 2.0625 -19.5 4.0
+# 14: note source, 15: enderman's place
+set 14 4.1 1.75 -5.5 0
+set 15 3.05 0 -5.7 0
+# 16: the tank: x0, x1, z of its front, z of its back
+set 16 -4 3 -21.5 -25
+# 17: plates: thickness in pixels, glow at the bottom, glow further up, how fast it fades
+set 17 0.94 0.46 0.03 11.0
+# 18: the dark half of the picture, in shares of its width from the left: black up to here, fully
+# lit from here on, how steep
+set 18 0.00 0.44 0.8 0
+# 19: the same in the room: x where the light ends, x where it is full, what is left
+set 19 -10 1.0 0.03 0
+# 20: the light in the tank: x where it ends, x where it is full, how bright
+set 20 -6.5 2.5 0.60 0
+
+# --- floor, ceiling, walls
+box -8 -1 -22 6 0 5 dark_oak mat=9 lm=3 hide=xXyzZ
+box -8 4 -22 6 5 5 lapis mat=5 tint=0.55,0.55,0.62 lm=4 hide=xXYzZ
+# beams across the ceiling, in step with the pillars
+rep 5 0 0 -5
+box -8 3+12p -2 4 4 -1 obsidian lm=3 hide=xXY
+end
+box -8 3+12p 3 4 4 4 obsidian lm=3 hide=xXY
+# the long wall of the booths
+box -9 0 -22 -8 4 5 dark_oak lm=3 hide=xyYzZ
+rep 5 0 0 -5
+box -8 0 -2 -7+8p 3+12p -1 dark_log lm=3 hide=xyY
+box -8 1+8p -5 -8+4p 2+8p -2 books lm=6 hide=xzZ
+end
+# the wall behind the camera: a dim blue light box the glass and the counter can mirror
+box -8 0 5 6 4 6 dark_oak lm=2 hide=xXyYZ
+box -4 1+8p 5-2p 3 3 5 ice_glass mat=14 glow=0.35 emit=0,0.35,z
+
+# --- the back bar
+# wall behind the niches, cabinets, the bulkhead with its lip
+box 5 1 -22 6 3 5 lapis lm=8 hide=XyYzZ
+box 4 3 -22 6 4 5 obsidian lm=4 hide=XYzZ
+box 4+0.5p 2+12p -22 4+2p 3 5 dark_prismarine tint=0.45,0.55,0.8 lm=4 hide=YzZ
+box 4 0 -22 6 14p 5 dark_oak lm=4 hide=XyYzZ
+box 4-1p 14p -22 6 1 5 obsidian mat=9 lm=8 hide=XyzZ
+# blue light under the lip of the cabinets
+box 4-0.8p 13p -22 4 14p 5 lantern mat=1 glow=0.03 emit=0,6,xy hide=XYzZ
+# pillars
+rep 5 0 0 -5
+box 4 1 -2 5 3 -1 obsidian lm=8 hide=XyY
+box 4-1p 0 -2 4 14p -1 dark_log lm=4 hide=XyY
+end
+box 4 1 3 5 3 4 obsidian lm=8 hide=XyY
+# the lights: strips of sea lantern behind the lip
+# (dimmer near the camera, where the counter would mirror them behind the menu's small text)
+box 4+9p 3-1p -6 4+13p 3 -4-12p lantern mat=1 glow=2.5 emit=0,16,y hide=Yz
+box 4+9p 3-1p -4-12p 4+13p 3 -4 lantern mat=1 glow=0.6 emit=0,16,y hide=YzZ
+box 4+9p 3-1p -4 4+13p 3 -2 lantern mat=1 glow=0.12 emit=0,16,y hide=YZ
+rep 3 0 0 -5
+box 4+9p 3-1p -11 4+13p 3 -7 lantern mat=1 glow=4.0 emit=0,16,y hide=Y
+end
+box 4+9p 3-1p -1 4+13p 3 3 lantern mat=1 glow=0.08 emit=0,16,y hide=Y
+# glass shelves with a lit front edge
+rep 4 0 0 -5
+box 4+5p 1+15p -6 5 2 -2 ice_glass mat=10 lm=6 hide=XzZ ghost
+box 4+4p 1+15p -6 4+5p 2 -2 lantern mat=1 glow=0.9 hide=XzZ emit=0,24,y
+end
+box 4+5p 1+15p -1 5 2 3 ice_glass mat=10 lm=6 hide=XzZ ghost
+box 4+4p 1+15p -1 4+5p 2 3 lantern mat=1 glow=0.9 hide=XzZ emit=0,24,y
+
+# --- what stands in the niches
+# first niche, z -6 to -2: bottles, a brewing stand, the jukebox under the shelf
+rep 2 0 0 -0.60
+sprite 4.62 1 -2.36~0.03 0.80 {82|97} {p_amber|p_gold} mat=4
+end
+sprite 4.50 1 -3.72 0.92 86 stand
+box 4+3p 1 -3.72-7p 4+9p 1+2p -3.72-1p stand_base lm=8 uv=9,5
+box 4+3p 1 -3.72+1p 4+9p 1+2p -3.72+7p stand_base lm=8 uv=2,1
+rep 2 0 0 -0.52
+sprite 4.62 1 -4.36~0.03 0.80 {88|94} {p_red|p_amber} mat=4
+end
+box 4+1p 1 -6+0.5p 5-1p 1+14p -5-1.5p jukebox_top/jukebox lm=8 uv=1,1
+rep 7 0 0 -0.54
+sprite 4.66 2 -2.36~0.03 0.72 {92|84|95|88|98|86|91} {p_violet|p_blue|p_ice|p_empty|p_pink|p_violet|p_blue} mat=4
+end
+# second niche, z -11 to -7
+rep 4 0 0 -0.62
+sprite 4.62 1 -8.6~0.04 0.80 {82|97|88|94} {p_green|p_ice|p_empty|p_green} mat=4
+end
+rep 7 0 0 -0.54
+sprite 4.66 2 -7.36~0.03 0.72 {92|84|95|88|98|86|91} {p_ice|p_ice|p_empty|p_amber|p_empty|p_ice|p_green} mat=4
+end
+# the rest, seen small
+rep 2 0 0 -5
+rep 6 0 0 -0.62
+sprite 4.62 1 -12.42~0.04 0.80 {82|97|88|94|80|92} {p_red|p_amber|p_pink|p_gold|p_empty|p_amber} mat=4
+end
+rep 7 0 0 -0.54
+sprite 4.66 2 -12.36~0.03 0.72 {92|84|95|88|98|86|91} {p_blue|p_ice|p_green|p_violet|p_empty|p_blue|p_pink} mat=4
+end
+end
+# framed records on the pillars
+rep 4 0 0 -5
+box 4-1p 1+10p -1-14p 4 2+6p -1-2p birch lm=8 hide=X uv=2,2
+box 4-1.5p 1+12p -1-12p 4-1p 2+4p -1-4p frame lm=8 hide=X uv=4,4
+sprite 4-2p 1+14p -1.5 0.50 90 {disc_far|disc_mall|disc_cat|disc_wait}
+end
+
+# --- the counter
+box 1p 0 -19+7p 2-1p 14p 4 dark_oak/obsidian lm=4 hide=yYZ
+box -1p 14p -19.5 2+1p 1 4 obsidian mat=2 lm=8 hide=yZ
+# a little blue light under its edge on the guests' side, a foot rail
+box -0.5p 13p -19 1p 14p 4 lantern mat=1 glow=0.5 emit=0,2.4,xy hide=YXZ
+box -3p 3p -19 -2p 4p 4 iron lm=2 ghost
+rep 9 0 0 -2.5
+box -2.8p 3.2p 1p 1p 3.8p 2p iron lm=2 ghost
+end
+
+# --- bar stools: a fence post and a cushion
+rep 9 0 0 -2
+box -0.95 0 -1.62 -0.70 10p -1.37 dark_oak lm=8 uv=6,4 hide=y
+box -0.95-3p 0 -1.62-3p -0.70+3p 1p -1.37+3p iron lm=8 uv=3,3 hide=y tint=0.5,0.5,0.55
+box -0.95-4p 10p -1.62-4p -0.70+4p 13p -1.37+4p blue_wool lm=8 uv=2,2
+end
+
+# --- the booths along the left wall
+rep 4 0 0 -5
+box -7.5 0 -5 -6.5 8p -2 blue_wool lm=4 hide=y
+box -8 8p -5 -7 1+4p -2 blue_wool lm=4 hide=y
+box -7+8p 0 -2 -5 1+4p -1 dark_oak lm=6 hide=y
+box -5.15 0 -3.75 -4.85 12p -3.45 dark_oak lm=6 uv=6,4 hide=y
+box -5.65 12p -4.25 -4.35 14p -2.95 black_clay lm=6 uv=0,0
+end
+
+# --- small square lights in the ceiling: warm ones over the bar, dim blue ones over the stools
+rep 8 0 0 -2.5
+box -1.5-1.5p 4-0.5p 0.75-1.5p -1.5+1.5p 4 0.75+1.5p lantern mat=1 glow=0.22 emit=0,26,y hide=Y uv=5,5
+box 3-1.5p 4-0.5p 0.75-1.5p 3+1.5p 4 0.75+1.5p glowstone mat=13 glow=1.5 emit=3,24,y hide=Y uv=5,5
+end
+
+# --- the end wall and its tank
+box -8 0 -22 -4 4 -21.5 obsidian lm=4 hide=xyYz
+box 3 0 -22 6 4 -21.5 obsidian lm=4 hide=Xyz
+box -4 0 -22 3 12p -21.5 dark_prismarine lm=4 hide=xXyz
+box -4 3+10p -22 3 4 -21.5 dark_prismarine lm=4 hide=xXYz
+box -4 12p -26 3 3+10p -25 prismarine mat=6 glow=0.9 hide=xXyYz emit=1,1.0,Z
+box -5 12p -25 -4 3+10p -22 prismarine_bricks mat=6 glow=0.7 hide=xyYzZ
+box 3 12p -25 4 3+10p -22 prismarine_bricks mat=6 glow=0.7 hide=XyYzZ
+box -4 8p -25 3 12p -22 gravel mat=6 glow=0.8 hide=xXyzZ
+box -4 3+10p -25 3 3+14p -22 lantern mat=6 glow=2.0 hide=xXYzZ emit=1,2.0,y
+# its panes' frames
+rep 8 1 0 0
+box -4-0.5p 12p -21.5 -4+0.5p 3+10p -21.5+1p dark_prismarine lm=4 hide=z ghost
+end
+rep 2 0 1+7p 0
+box -4 2-0.5p -21.5 3 2+0.5p -21.5+0.7p dark_prismarine lm=4 hide=z ghost
+end
+
+# --- the barman
+part 1 enderman 32 16 8 12 4 -4 26 -2 at=3.05,1.9,-5.4 mat=7
+part 1 enderman 56 0 2 30 2 -6 8 -1 at=3.05,1.4,-5.4 mat=7
+part 1 enderman 56 0 2 30 2 4 8 -1 at=3.05,1.4,-5.4 mat=7
+part 1 enderman 56 0 2 29 2 -3 0 -1 at=3.05,0.9,-5.4 mat=7
+part 1 enderman 56 0 2 29 2 1 0 -1 at=3.05,0.9,-5.4 mat=7
+part 2 enderman 0 0 8 8 8 -4 0 -4 at=3.05,2.6,-5.4 mat=7
+part 2 ender_eyes 0 0 8 8 8 -4 0 -3.9 at=3.05,2.6,-5.4 mat=8 glow=6 hide=xXyYz
+
+# --- the squids in the tank
+rep 3 0 0 0
+part {3|4|5} squid 0 0 12 16 12 -6 -8 -6 mat=11 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 4 -26 -1 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 -6 -26 -1 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 -1 -26 4 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 -1 -26 -6 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 2.5 -26 2.5 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 -4.5 -26 2.5 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 2.5 -26 -4.5 mat=12 glow=0.6
+part {3|4|5} squid 48 0 2 18 2 -4.5 -26 -4.5 mat=12 glow=0.6
+end
+
+# --- the glass: x, z, width and depth in pixels, plates, turn, light
+# the one in focus
+stack 1.17 -1.45 9 9 7 -17 1.0
+# close by, with bare counter between them
+stack 1.68 -0.95 6 6 3 -20 0.78
+stack 0.40 -2.75 6 5 2 -12 0.95
+stack 1.70 -3.00 6 7 3 -14 0.95
+stack 0.92 -4.05 6 6 3 34 0.95
+stack 0.30 -5.60 5 5 2 28 0.9
+stack 1.62 -5.35 5 6 2 -25 0.9
+stack 1.10 -7.10 5 6 3 14 0.85
+# and away into the depth
+rep 5 0 0 -2.2
+stack {0.45|1.50|0.80|1.35|0.55}~0.15 -8.6~0.3 5~1 5~1 2~0.7 0~40 0.55~0.1
+end
+# an amber drink beside the glass
+sprite 0.60 1 -1.35 0.52 14 p_amber mat=4

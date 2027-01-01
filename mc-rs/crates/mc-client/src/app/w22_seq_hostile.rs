@@ -2204,6 +2204,12 @@ impl Screen {
         let start = Instant::now();
         <Client as mc_render::ShellApp>::before_ticks(&mut rig.client, &mut self.camera);
         rig.client.tick(&MoveInput::default());
+        self.draw(rig);
+        start.elapsed()
+    }
+
+    /// The frame half of [`Self::frame`]: build the frame and present it.
+    fn draw(&mut self, rig: &mut Rig) {
         let built = Instant::now();
         <Client as mc_render::ShellApp>::frame(
             &mut rig.client,
@@ -2225,7 +2231,6 @@ impl Screen {
             .render(&self.gpu, frame.view(), &self.camera, 0.5);
         frame.present(&self.gpu.queue);
         self.render_time += rendered.elapsed();
-        start.elapsed()
     }
 }
 
@@ -2745,6 +2750,148 @@ fn extreme_stack(index: usize) -> mc_protocol::ItemStack {
     }
 }
 
+/// java: `TileEntityBannerRenderer.DESIGNS` never holds more than 256 designs. The designs of
+/// banner items, held, worn and in a window, have a limit too: what stays resident is bounded.
+#[test]
+fn banner_items_of_ever_new_designs_keep_a_bounded_number_of_textures() {
+    use mc_nbt::{Nbt, NbtCompound};
+    let Some(mut rig) = Rig::joined() else {
+        return;
+    };
+    let Some(mut screen) = Screen::install(&mut rig) else {
+        return;
+    };
+    let _watchdog = Watchdog::arm("banner designs", Duration::from_secs(600));
+    let mut next = 0;
+    let mut banner = || {
+        next += 1;
+        let mut pattern = NbtCompound::new();
+        pattern.insert("Pattern", Nbt::String("mc".into()));
+        pattern.insert("Color", Nbt::Int(next));
+        let mut tile = NbtCompound::new();
+        tile.insert("Base", Nbt::Int(next % 16));
+        tile.insert("Patterns", Nbt::list(vec![Nbt::Compound(pattern)]));
+        let mut tag = NbtCompound::new();
+        tag.insert("BlockEntityTag", Nbt::Compound(tile));
+        Some(mc_protocol::ItemStack {
+            item_id: 425,
+            count: 1,
+            damage: 0,
+            nbt: Some(tag),
+        })
+    };
+    const WEARERS: i32 = 45;
+    for index in 0..WEARERS {
+        let (x, z) = (index % 9, index / 9);
+        rig.queue(zombie(70_000 + index, (4 + x) * 32, (10 + z) * 32));
+    }
+    rig.apply([S2CPlay::OpenWindow(s2c::OpenWindow {
+        window_id: 7,
+        inventory_type: "minecraft:chest".into(),
+        window_title: r#""Banners""#.into(),
+        slot_count: 54,
+        entity_id: None,
+    })]);
+    let resident = |rig: &Rig| {
+        let render = rig.client.render.as_ref().expect("installed render");
+        let mut counts = [0; 2];
+        render
+            .entities
+            .with(|phase| counts[0] = phase.texture_count());
+        render
+            .ui
+            .with(|phase| counts[1] = phase.renderer.texture_count());
+        counts
+    };
+    let mut first = None;
+    let mut slowest = Duration::ZERO;
+    for _ in 0..26 {
+        for index in 0..WEARERS {
+            for slot in [0, 4] {
+                rig.queue(S2CPlay::EntityEquipment(s2c::EntityEquipment {
+                    entity_id: 70_000 + index,
+                    equipment_slot: slot,
+                    item: banner(),
+                }));
+            }
+        }
+        rig.queue(S2CPlay::WindowItems(s2c::WindowItems {
+            window_id: 7,
+            items: (0..54).map(|_| banner()).collect(),
+        }));
+        slowest = slowest.max(screen.frame(&mut rig));
+        first.get_or_insert_with(|| resident(&rig));
+    }
+    let after = resident(&rig);
+    println!(
+        "resident textures (entities, screens): {first:?}, then {after:?}; slowest {slowest:?}"
+    );
+    let first = first.expect("a frame");
+    assert!(
+        first[0] > WEARERS as usize,
+        "the worn banners are drawn: {first:?}"
+    );
+    assert!(first[1] > 54, "the window's banners are drawn: {first:?}");
+    assert!(
+        after.iter().all(|&count| count < 1_024 + 200),
+        "{after:?} textures stay resident"
+    );
+}
+
+/// What no screen shows of a tooltip's lines costs no vertices, so the frame stays bounded.
+#[test]
+fn a_tooltip_of_any_length_makes_a_bounded_number_of_vertices() {
+    use mc_nbt::{Nbt, NbtCompound};
+    let Some(mut rig) = Rig::joined() else {
+        return;
+    };
+    let Some(mut screen) = Screen::install(&mut rig) else {
+        return;
+    };
+    let _watchdog = Watchdog::arm("long tooltip", Duration::from_secs(600));
+    let mut most = Vec::new();
+    for letters in [0, 50_000] {
+        let mut display = NbtCompound::new();
+        display.insert("Lore", Nbt::list(vec![Nbt::String("a".repeat(letters)); 4]));
+        let mut tag = NbtCompound::new();
+        tag.insert("display", Nbt::Compound(display));
+        let item = Some(mc_protocol::ItemStack {
+            item_id: 1,
+            count: 1,
+            damage: 0,
+            nbt: Some(tag),
+        });
+        rig.apply([
+            S2CPlay::OpenWindow(s2c::OpenWindow {
+                window_id: 9,
+                inventory_type: "minecraft:chest".into(),
+                window_title: r#""Items""#.into(),
+                slot_count: 54,
+                entity_id: None,
+            }),
+            S2CPlay::WindowItems(s2c::WindowItems {
+                window_id: 9,
+                items: vec![item; 90],
+            }),
+        ]);
+        let mut largest = 0;
+        for step in 0..4 {
+            screen
+                .input
+                .on_cursor_moved(380.0 + f64::from(step) * 20.0, 180.0);
+            screen.frame(&mut rig);
+            let render = rig.client.render.as_ref().expect("installed render");
+            render
+                .ui
+                .with(|phase| largest = largest.max(phase.list().vertices().len()));
+        }
+        most.push(largest);
+    }
+    println!("most vertices of a frame, short and long tooltips: {most:?}");
+    assert!(most[1] > most[0] + 1_000, "the tooltip is drawn: {most:?}");
+    assert!(most[1] < most[0] + 200_000, "{most:?}");
+}
+
 /// Every server-opened container type drawn in real frames with every slot holding an extreme
 /// stack, every window property at the limits of a short, and the cursor swept across the GUI
 /// so that tooltips, enchantment and beacon buttons and slot highlights are drawn too. Integer
@@ -3138,3 +3285,7 @@ fn extreme_hud_and_world_values_survive_ticking() {
     ]);
     rig.ticks(3);
 }
+
+// Random packets with the mods on, drawn: in a child so that it can use this module's harness.
+#[path = "hostile_frames_tests.rs"]
+mod hostile_frames_tests;

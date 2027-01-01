@@ -1219,3 +1219,164 @@ fn a_pause_leaves_the_session_where_an_exit_leaves_it() {
     assert_eq!(exited.0, TickRate::Vanilla);
     assert_eq!(after(false), exited);
 }
+
+fn feet(session: &Session) -> f64 {
+    session.predictor().expect("a player").state.pos.y
+}
+
+fn block_change(position: mc_math::BlockPos, state: mc_data::BlockState) -> S2CPlay {
+    S2CPlay::BlockChange(s2c::BlockChange {
+        position,
+        block_state_id: i32::from(state.id),
+    })
+}
+
+/// The server's move check lets a box reach 1/16 of a block into a block, and a sub-tick of a fall
+/// is shorter than that, so a set-back can point inside a block. The client stands on it.
+#[test]
+fn a_set_back_into_a_block_stands_on_it_at_sixty_hertz() {
+    let sunk = 65.0 - 0.043_703;
+    let mut rig = fast(3);
+    feed(&mut rig, stone_column(0, 0));
+    feed(&mut rig, teleport(8.5, sunk, 8.5));
+    assert_eq!(feet(&rig.0), 65.0);
+    drain(&mut rig);
+    for index in 0..3 {
+        let packet = sub_tick(&mut rig.0, SubTick { index, of: 3 });
+        if index == 0 {
+            let Some(C2SPlay::PlayerPositionAndLook(confirm)) = packet else {
+                panic!("the sub-tick packet must be the C06: {packet:?}");
+            };
+            assert!((confirm.y - 65.0).abs() < 0.01, "{confirm:?}");
+        }
+    }
+    for _ in 0..2 {
+        world_tick(&mut rig.0);
+    }
+    assert_eq!(feet(&rig.0), 65.0);
+    assert!(rig.0.predictor().expect("a player").state.on_ground);
+
+    // Deeper than the server lets a box is the server's own choice (a plugin's teleport).
+    feed(&mut rig, teleport(8.5, 64.9, 8.5));
+    assert_eq!(feet(&rig.0), 64.9);
+
+    // At 20 Hz a set-back stays what the server sent, as in vanilla.
+    let mut rig = playing(true);
+    feed(&mut rig, stone_column(0, 0));
+    drain(&mut rig);
+    feed(&mut rig, teleport(8.5, sunk, 8.5));
+    assert_eq!(feet(&rig.0), sunk);
+    let sent = drain(&mut rig);
+    let [Out::Move(C2SPlay::PlayerPositionAndLook(confirm))] = &sent[..] else {
+        panic!("vanilla's immediate C06: {sent:?}");
+    };
+    assert_eq!(confirm.y, sunk);
+    world_tick(&mut rig.0);
+    world_tick(&mut rig.0);
+    assert!(feet(&rig.0) < sunk, "vanilla sinks on");
+}
+
+/// The block under the player goes at once when they break it; the server that refuses the break
+/// sends it back a sub-tick or two later, around their feet.
+#[test]
+fn a_refused_break_puts_the_player_back_on_the_block_at_sixty_hertz() {
+    let below = mc_math::BlockPos::new(8, 64, 8);
+    for (rig, on_top) in [(fast(3), true), (playing(true), false)] {
+        let mut rig = rig;
+        feed(&mut rig, stone_column(0, 0));
+        feed(&mut rig, teleport(8.5, 65.0, 8.5));
+        for _ in 0..3 {
+            world_tick(&mut rig.0);
+        }
+        assert_eq!(feet(&rig.0), 65.0);
+        let stone = rig.0.state().world.block_at(below);
+        assert_ne!(stone, mc_data::BlockState::AIR);
+        rig.0
+            .state_mut()
+            .world
+            .set_block(below, mc_data::BlockState::AIR);
+        let of = rig.0.tps().mode().sub_ticks();
+        for index in 0..of.min(2) {
+            sub_tick(&mut rig.0, SubTick { index, of });
+        }
+        let sunk = feet(&rig.0);
+        assert!(sunk < 65.0, "{sunk}");
+        // The server's answer to a refused break: the air, then the block.
+        feed(&mut rig, block_change(below, mc_data::BlockState::AIR));
+        assert_eq!(feet(&rig.0), sunk);
+        feed(&mut rig, block_change(below, stone));
+        if on_top {
+            assert_eq!(feet(&rig.0), 65.0);
+            sub_tick(&mut rig.0, SubTick { index: 2, of });
+            world_tick(&mut rig.0);
+            assert_eq!(feet(&rig.0), 65.0);
+            assert!(rig.0.predictor().expect("a player").state.on_ground);
+        } else {
+            assert_eq!(
+                feet(&rig.0),
+                sunk,
+                "vanilla leaves the player where they are"
+            );
+        }
+    }
+}
+
+/// A hit that arrives a sub-tick or two after the player has landed keeps the ground's friction
+/// for a whole tick, as vanilla's does: it carries them as far at 60 Hz as at 20 Hz.
+#[test]
+fn a_hit_right_after_a_landing_carries_as_far_at_both_rates() {
+    let hit = S2CPlay::EntityVelocity(s2c::EntityVelocity {
+        entity_id: 3,
+        motion_x: 0,
+        motion_y: 2891,
+        motion_z: 1600,
+    });
+    let on_ground = |rig: &Rig| rig.0.predictor().expect("a player").state.on_ground;
+    let z = |rig: &Rig| rig.0.predictor().expect("a player").state.pos.z;
+    let mut carried = Vec::new();
+    for (fast_rate, phase, wait) in [
+        (false, 0, 0),
+        (true, 0, 0),
+        (true, 1, 0),
+        (true, 2, 0),
+        (true, 0, 1),
+        (true, 1, 1),
+        (true, 2, 1),
+    ] {
+        let mut rig = if fast_rate { fast(3) } else { playing(true) };
+        feed(&mut rig, stone_column(0, 0));
+        feed(&mut rig, teleport(8.5, 65.0, 8.5));
+        let of = rig.0.tps().mode().sub_ticks();
+        let mut index = 0;
+        let mut step = |rig: &mut Rig| {
+            if index == 0 {
+                rig.0.tps_world_tick_boundary();
+            }
+            sub_tick(&mut rig.0, SubTick { index, of });
+            index = (index + 1) % of;
+        };
+        for _ in 0..9 + phase {
+            step(&mut rig);
+        }
+        assert!(on_ground(&rig));
+        feed(&mut rig, hit.clone());
+        step(&mut rig);
+        assert!(!on_ground(&rig));
+        while !on_ground(&rig) {
+            step(&mut rig);
+        }
+        for _ in 0..wait {
+            step(&mut rig);
+        }
+        let from = z(&rig);
+        feed(&mut rig, hit.clone());
+        for _ in 0..5 * of {
+            step(&mut rig);
+        }
+        carried.push(z(&rig) - from);
+    }
+    assert!(carried[0] > 0.5, "{carried:?}");
+    for way in &carried {
+        assert!((way - carried[0]).abs() < 1.0e-6, "{carried:?}");
+    }
+}

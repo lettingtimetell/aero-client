@@ -221,7 +221,7 @@ impl Client {
                     if let Err(error) = std::fs::create_dir_all(&folder) {
                         tracing::warn!(%error, "the crosshairs folder could not be created");
                     }
-                    if let Err(error) = super::super::open_external_target(&folder) {
+                    if let Err(error) = super::super::open_external_folder(&folder) {
                         tracing::warn!(%error, "the crosshairs folder could not be opened");
                     }
                     // The player is about to add files: list the folder again.

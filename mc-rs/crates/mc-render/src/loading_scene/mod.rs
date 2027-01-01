@@ -29,11 +29,14 @@ use std::rc::Rc;
 
 use crate::pipeline::{PhaseOrder, RenderPhase};
 use crate::Gpu;
+use build::Card;
 
+mod build;
 mod curtain;
 mod glass;
 mod jar;
 
+pub use build::SceneBuild;
 pub use glass::GlassLook;
 pub use jar::{JarImage, JarPrefetch, JarTextures};
 
@@ -49,12 +52,17 @@ pub fn glass_scene(
     Box::new(glass::GlassScene::with_shader(
         gpu,
         init,
-        wgsl.unwrap_or(include_str!("glass.wgsl")),
+        wgsl.unwrap_or(glass::SHADER),
         look,
     ))
 }
 
 pub mod shore;
+
+pub mod expo;
+pub mod lounge;
+pub mod rain;
+pub mod sky_train;
 
 /// Where the curtain goes: above everything else in the frame (the UI, the title screen's
 /// layers at `UI + 40..=UI + 90`, the mod menu at `UI + 50`).
@@ -111,6 +119,9 @@ impl Default for SceneFrame {
     }
 }
 
+/// Why a scene that is built here and now is always there.
+const NOT_STOPPED: &str = "only a `SceneBuild` stops the making of a scene";
+
 /// The largest step of [`SceneFrame::time_s`] per frame, seconds.
 pub const MAX_STEP_S: f32 = 1.0 / 20.0;
 
@@ -126,10 +137,11 @@ pub struct SceneInit<'a> {
 
 /// A scene: an animated, full-screen picture (a title-screen background; a loading screen).
 ///
-/// Built when the title screen first shows it ([`SceneKind::create`]) and kept while the title
-/// screen comes and goes; dropping it must free all of its GPU resources (own them; nothing
-/// global). Main thread only.
-pub trait Scene {
+/// Built on a thread of its own ([`SceneBuild`]) and kept while the title screen comes and goes;
+/// dropping it must free all of its GPU resources (own them; nothing global). It is drawn on the
+/// main thread, so whatever takes long (pipelines, textures) belongs into its making and not into
+/// its first frame.
+pub trait Scene: Send {
     /// A short stable name for logs and tests (`"glass"`, `"shore"`).
     fn name(&self) -> &'static str;
 
@@ -165,18 +177,33 @@ pub struct BackdropStyle {
     pub scrim: f32,
 }
 
-/// The scenes of this module (the "Menu scene" option's Glass and Shore).
+/// The scenes of this module (the "Menu scene" option's choices except the greenhouse).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SceneKind {
     /// A Minecraft plant swaying behind wired, frosted, hammered glass.
     Glass,
     /// Neon-crested waves breaking on a Minecraft beach at night.
     Shore,
+    /// A trade show hall at night: curved, lit fabric sails over block booths.
+    Expo,
+    /// A stairway garden of blocks in the evening rain.
+    Rain,
+    /// A dark blue bar whose counter carries stacks of glowing glass.
+    Lounge,
+    /// The view from a train seat over a bright glass city between clouds.
+    SkyTrain,
 }
 
 impl SceneKind {
     /// Every scene, in option order.
-    pub const ALL: [SceneKind; 2] = [SceneKind::Glass, SceneKind::Shore];
+    pub const ALL: [SceneKind; 6] = [
+        SceneKind::Glass,
+        SceneKind::Shore,
+        SceneKind::Expo,
+        SceneKind::Rain,
+        SceneKind::Lounge,
+        SceneKind::SkyTrain,
+    ];
 
     /// The scene's name (the same as [`Scene::name`]).
     #[must_use]
@@ -184,6 +211,10 @@ impl SceneKind {
         match self {
             SceneKind::Glass => "glass",
             SceneKind::Shore => "shore",
+            SceneKind::Expo => "expo",
+            SceneKind::Rain => "rain",
+            SceneKind::Lounge => "lounge",
+            SceneKind::SkyTrain => "sky_train",
         }
     }
 
@@ -195,16 +226,54 @@ impl SceneKind {
         match self {
             SceneKind::Glass => glass::JAR_TEXTURES,
             SceneKind::Shore => shore::JAR_TEXTURES,
+            SceneKind::Expo => expo::JAR_TEXTURES,
+            SceneKind::Rain => rain::JAR_TEXTURES,
+            SceneKind::Lounge => lounge::JAR_TEXTURES,
+            SceneKind::SkyTrain => sky_train::JAR_TEXTURES,
         }
     }
 
-    /// Build the scene's GPU side.
+    /// Build the scene's GPU side here and now. It can take seconds: the game uses
+    /// [`SceneBuild`].
     #[must_use]
     pub fn create(self, gpu: &Gpu, init: &SceneInit<'_>) -> Box<dyn Scene> {
-        match self {
-            SceneKind::Glass => Box::new(glass::GlassScene::new(gpu, init)),
-            SceneKind::Shore => Box::new(shore::ShoreScene::new(gpu, init)),
-        }
+        self.build(&Card::of(gpu), init, GlassLook::default())
+            .expect(NOT_STOPPED)
+    }
+
+    /// Build the scene's GPU side on whichever thread this is. `None` once `card` is told to stop.
+    fn build(self, card: &Card, init: &SceneInit<'_>, look: GlassLook) -> Option<Box<dyn Scene>> {
+        Some(match self {
+            SceneKind::Glass => {
+                Box::new(glass::GlassScene::build(card, init, glass::SHADER, look)?)
+            }
+            SceneKind::Shore => {
+                let textures = shore::ShoreTextures::from_jar_textures(init.textures);
+                Box::new(shore::ShoreScene::build(card, &textures, init.seed)?)
+            }
+            SceneKind::Expo => Box::new(expo::ExpoScene::build(
+                card,
+                init,
+                expo::SHADER,
+                expo::DATA,
+            )?),
+            SceneKind::Rain => Box::new(rain::RainScene::build(
+                card,
+                init,
+                &rain::RainAssets::default(),
+            )?),
+            SceneKind::Lounge => Box::new(lounge::LoungeScene::build(
+                card,
+                init.textures,
+                &lounge::LoungeSources::shipped(),
+            )?),
+            SceneKind::SkyTrain => Box::new(sky_train::SkyTrainScene::build(
+                card,
+                sky_train::Files::built_in(),
+                init,
+                true,
+            )?),
+        })
     }
 
     /// Pick one at random from `seed` (the "Random" choice).
@@ -248,7 +317,7 @@ impl LoadingCurtain {
     /// The curtain around a scene built elsewhere (render harnesses).
     #[must_use]
     pub fn with_scene(gpu: &Gpu, scene: Box<dyn Scene>, seed: u32) -> LoadingCurtain {
-        let mut curtain = curtain::Curtain::new(gpu, scene);
+        let mut curtain = curtain::Curtain::new(&gpu.device, scene);
         curtain.frame.seed = seed;
         LoadingCurtain {
             shared: Rc::new(RefCell::new(curtain)),

@@ -1,6 +1,6 @@
-//! The switches new in 1.2.0 start on, an exception to the rule that a mod starts off: 60 TPS
-//! PvP Mode (`tps60_pvp`), Slim Arm Fix (`slim_arm_fix`), Quick Respawn (`quick_respawn`), XP Orb
-//! Fix (`xp_orb_fix`) and Safe Chat Links (`safe_chat_links`).
+//! The switches 1.2.0 added that start on, an exception to the rule that a mod starts off: 60 TPS
+//! PvP Mode (`tps60_pvp`) and Quick Respawn (`quick_respawn`). The other three it added (Slim Arm
+//! Fix, XP Orb Fix and Safe Chat Links) are always on now and have no switch.
 //!
 //! A fresh setup, a first start (no settings file) and a file an earlier build saved, which has
 //! no entry for them (every 1.1.4 file), all have them on. A saved switch is kept: every save
@@ -10,13 +10,10 @@ use mc_mods::ModSettings;
 use serde_json::Value;
 
 /// The switches 1.2.0 added, all on by default.
-const NEW_IN_1_2_0: [&str; 5] = [
-    "tps60_pvp",
-    "slim_arm_fix",
-    "quick_respawn",
-    "xp_orb_fix",
-    "safe_chat_links",
-];
+const NEW_IN_1_2_0: [&str; 2] = ["tps60_pvp", "quick_respawn"];
+
+/// What it added that is always on now.
+const BUILT_IN: [&str; 3] = ["slim_arm_fix", "xp_orb_fix", "safe_chat_links"];
 
 /// A fresh folder in the temp directory, removed when dropped.
 struct TempFolder(std::path::PathBuf);
@@ -98,7 +95,7 @@ fn a_file_1_1_4_saved_has_them_on() {
         serde_json::json!({ "enabled": true }),
     );
     mods.insert(
-        "aim_delay_fix".to_owned(),
+        "vignette".to_owned(),
         serde_json::json!({ "enabled": false }),
     );
     let (settings, report) = ModSettings::from_json_str(&old.to_string());
@@ -108,7 +105,7 @@ fn a_file_1_1_4_saved_has_them_on() {
         "the file's own switches load"
     );
     assert!(
-        !settings.enabled("aim_delay_fix"),
+        !settings.enabled("vignette"),
         "a saved off of an older switch is kept"
     );
     for id in NEW_IN_1_2_0 {
@@ -154,6 +151,18 @@ fn a_saved_switch_is_kept() {
     }
 }
 
+/// A file where a player had switched one of the three off has it on, and says so when saved.
+#[test]
+fn what_is_always_on_now_ignores_a_saved_off() {
+    for id in BUILT_IN {
+        let text = format!(r#"{{"format":1,"mods":{{"{id}":{{"enabled":false}}}}}}"#);
+        let (settings, report) = ModSettings::from_json_str(&text);
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert!(settings.enabled(id), "{id}");
+        assert_eq!(settings.to_json()["mods"][id]["enabled"], Value::Bool(true));
+    }
+}
+
 /// Where the menu lists each one: with the settings a player would look through for it.
 #[test]
 fn each_new_switch_sits_where_a_player_looks_for_it() {
@@ -164,18 +173,13 @@ fn each_new_switch_sits_where_a_player_looks_for_it() {
         (home.id, section.title)
     };
     assert_eq!(section("tps60_pvp"), ("pvp", "Feel"));
-    assert_eq!(section("xp_orb_fix"), ("pvp", "Clarity"));
-    assert_eq!(section("safe_chat_links"), ("chat_menus", "Chat"));
-    assert_eq!(
-        section("quick_respawn"),
-        ("chat_menus", "Inventory & menus")
-    );
-    assert_eq!(section("slim_arm_fix"), ("players_places", "Players"));
-    // Safe Chat Links follows Chat itself, Quick Respawn follows Confirm Disconnect.
-    let chat = category("chat_menus").expect("Chat & Menus");
-    let chat_section = chat.section_of("chat").expect("Chat");
-    assert_eq!(chat_section.mods[..2], ["chat", "safe_chat_links"]);
-    let menus = chat
+    assert_eq!(section("quick_respawn"), ("interface", "Inventory & menus"));
+    for id in BUILT_IN {
+        assert!(home_category(id).is_none(), "{id} is not in the menu");
+    }
+    // Quick Respawn follows Confirm Disconnect.
+    let menus = category("interface")
+        .expect("Interface")
         .section_of("smart_disconnect")
         .expect("Inventory & menus");
     let at = menus

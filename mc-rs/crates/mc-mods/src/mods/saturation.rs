@@ -53,7 +53,7 @@ const DESCRIPTION: &str = "Shows your saturation in yellow on the hunger bar: th
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "saturation",
     name: "Saturation",
-    category: Category::Hud,
+    category: Category::Interface,
     description: DESCRIPTION,
     default_enabled: false,
     options: &OPTIONS,

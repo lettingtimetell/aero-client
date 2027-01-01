@@ -71,7 +71,7 @@ static ELEMENTS: [HudElementDescriptor; 1] = [HudElementDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "titles",
     name: "Titles",
-    category: Category::Hud,
+    category: Category::Interface,
     description: "Resize or hide the big title and subtitle, or drag them in Edit HUD.",
     default_enabled: false,
     options: &OPTIONS,

@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::blockmodel::ResolvedModel;
 use super::item::{item_model_key, registrations_for, texture_location};
+use super::limits::JsonBudget;
 use super::{BakedModel, ItemCameraTransforms};
 use crate::cit::{CitKind, CitRule, CitRules};
 use crate::sprite::{Sprite, UvRect};
@@ -216,12 +217,16 @@ struct CustomModel {
     dir: String,
 }
 
-fn load_custom_model(rm: &ResourceManager, location: &ResourceLocation) -> Option<CustomModel> {
+fn load_custom_model(
+    rm: &ResourceManager,
+    location: &ResourceLocation,
+    json: &mut JsonBudget,
+) -> Option<CustomModel> {
     let file = ResourceLocation::new(
         location.namespace.clone(),
         format!("{}.json", location.path),
     );
-    match ResolvedModel::resolve_file(rm, &file) {
+    match ResolvedModel::resolve_file_within(rm, &file, json) {
         Ok(resolved) => Some(CustomModel {
             resolved,
             dir: location
@@ -285,6 +290,7 @@ pub(super) fn atlas_textures(rm: &ResourceManager, rules: &CitRules) -> Vec<Reso
     let mut out = rules.atlas_textures();
     let mut seen: std::collections::HashSet<ResourceLocation> = out.iter().cloned().collect();
     let mut models_seen = std::collections::HashSet::new();
+    let mut json = JsonBudget::new();
     for rule in rules
         .rules()
         .iter()
@@ -298,7 +304,7 @@ pub(super) fn atlas_textures(rm: &ResourceManager, rules: &CitRules) -> Vec<Reso
             if !models_seen.insert(location.clone()) {
                 continue;
             }
-            let Some(model) = load_custom_model(rm, location) else {
+            let Some(model) = load_custom_model(rm, location, &mut json) else {
                 continue;
             };
             for value in model_texture_values(&model.resolved) {
@@ -448,6 +454,7 @@ fn build_within(
         .collect();
     let mut models = Models::new(limits);
     let mut vanilla: HashMap<String, Option<ResolvedModel>> = HashMap::new();
+    let mut json = JsonBudget::new();
     let has = |location: &ResourceLocation| sprites.contains_key(location);
     // Best rules first, so the limits leave out the ones that would rarely be drawn.
     let mut order: Vec<u32> = (0..rules.rules().len() as u32)
@@ -471,7 +478,7 @@ fn build_within(
             }
             let made = if let Some(location) = rule.model_for(&variant) {
                 models.get_or_bake(ModelSource::Custom(location.clone()), |_| {
-                    bake_custom(rm, location, sprites, missing_uv)
+                    bake_custom(rm, location, &mut json, sprites, missing_uv)
                 })
             } else {
                 let Some(resolved) = vanilla
@@ -541,10 +548,11 @@ fn build_within(
 fn bake_custom(
     rm: &ResourceManager,
     location: &ResourceLocation,
+    json: &mut JsonBudget,
     sprites: &HashMap<ResourceLocation, Sprite>,
     missing_uv: UvRect,
 ) -> Option<BakedModel> {
-    let model = load_custom_model(rm, location)?;
+    let model = load_custom_model(rm, location, json)?;
     let resolved: RefCell<HashMap<String, Option<ResourceLocation>>> = RefCell::default();
     let face = |value: &str| {
         if let Some(found) = resolved.borrow().get(value) {

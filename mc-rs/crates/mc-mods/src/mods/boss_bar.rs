@@ -57,7 +57,7 @@ static ELEMENTS: [HudElementDescriptor; 1] = [HudElementDescriptor {
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "boss_bar",
     name: "Boss Bar",
-    category: Category::Hud,
+    category: Category::Interface,
     description: "Hide the boss bar, or drag and scale it in Edit HUD.",
     default_enabled: false,
     options: &OPTIONS,

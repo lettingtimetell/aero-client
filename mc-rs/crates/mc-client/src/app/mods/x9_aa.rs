@@ -12,8 +12,9 @@
 //! * re-reads both mods when the settings generation moved;
 //! * puts TAA's sub-pixel jitter on the camera (`Camera::jitter`), or zero;
 //! * tells the phases whether a world is on screen, and resets TAA's history and the motion
-//!   target's previous frame on a teleport (a new `Predictor::corrections`), and with a ray traced
-//!   pack where a replay jumps or a video begins ([`Client::picture_cut`]);
+//!   target's previous frame on a teleport (a new `Predictor::corrections`, unless it only
+//!   shifted the player: [`Client::x9_note_correction`]), and with a ray traced pack where a
+//!   replay jumps or a video begins ([`Client::picture_cut`]);
 //! * hands the motion target the moving entities' boxes (TAA, and Camera + objects), plus one
 //!   box per drawn label, measured by the nameplate pass ([`X9State::note_label`]): the label's text width, score line and the Nametags scale, your own F5 label too.
 //!
@@ -145,6 +146,22 @@ pub(crate) struct X9Phases {
     blur: Shared<VelocityBlurPhase>,
 }
 
+impl X9Phases {
+    pub(crate) fn new(gpu: &Gpu) -> Self {
+        let velocity = VelocityPhase::new(gpu);
+        let output = velocity.output();
+        let mut aa = AntiAliasPhase::new(gpu);
+        aa.set_velocity(output.clone());
+        let mut blur = VelocityBlurPhase::new(gpu);
+        blur.set_velocity(output);
+        X9Phases {
+            velocity: Shared::new(velocity),
+            aa: Shared::new(aa),
+            blur: Shared::new(blur),
+        }
+    }
+}
+
 /// What the client last pushed into the phases.
 #[derive(Default)]
 pub(crate) struct X9State {
@@ -157,7 +174,8 @@ pub(crate) struct X9State {
     active: bool,
     /// What the phases were last told about a world being on screen.
     in_world: bool,
-    /// `Predictor::corrections` last frame: a change is a teleport.
+    /// `Predictor::corrections` last frame, and the shifts noted since
+    /// ([`Client::x9_note_correction`]): a difference is a teleport.
     corrections: u64,
     /// [`Client::picture_cut`] of the last frame that a ray traced pack drew.
     cut: u32,
@@ -217,16 +235,8 @@ impl X9State {
 impl Client {
     /// Register the three phases. Runs from `Client::install`, so also after a resource-pack
     /// reload, which rebuilds every phase; the new phases are synced on the next frame.
-    pub(crate) fn install_x9_phases(&mut self, gpu: &Gpu, phases: &mut PhaseList) {
-        let velocity = VelocityPhase::new(gpu);
-        let output = velocity.output();
-        let mut aa = AntiAliasPhase::new(gpu);
-        aa.set_velocity(output.clone());
-        let mut blur = VelocityBlurPhase::new(gpu);
-        blur.set_velocity(output);
-        let velocity = Shared::new(velocity);
-        let aa = Shared::new(aa);
-        let blur = Shared::new(blur);
+    pub(crate) fn install_x9_phases(&mut self, built: X9Phases, phases: &mut PhaseList) {
+        let X9Phases { velocity, aa, blur } = built;
         // Stable insertion: the motion target records before the resolve that reads it.
         phases.insert(PhaseOrder::TEMPORAL_AA, Box::new(velocity.clone()));
         phases.insert(PhaseOrder::TEMPORAL_AA, Box::new(aa.clone()));
@@ -266,8 +276,12 @@ impl Client {
         }
         let corrections = self.corrections();
         if corrections != self.x9.corrections {
-            // An S08 teleport (or a world's first position): nothing on screen continues.
-            self.x9.corrections = corrections;
+            // An S08 teleport (or a world's first position): nothing on screen continues. The
+            // view glides through it until the next tick, as vanilla's does: every frame on the
+            // way starts over, and the first one after.
+            if self.camera_prev_pos.is_none() || self.camera_prev_corrections == corrections {
+                self.x9.corrections = corrections;
+            }
             self.x9.positions.clear();
             phases.velocity.with(VelocityPhase::reset_history);
             phases.aa.with(AntiAliasPhase::reset_history);
@@ -283,13 +297,14 @@ impl Client {
                 phases.aa.with(AntiAliasPhase::start_over);
             }
         }
-        let (width, height) = (gpu.config.width, gpu.config.height);
+        let (width, height) = (self.render_scale).world_size(gpu.config.width, gpu.config.height);
         camera.jitter = phases.aa.with(|p| p.next_jitter(width, height));
         self.x9.jittering = camera.jitter != Default::default();
 
         let wants_objects = in_world && (self.x9.aa_mode == AaMode::Taa || self.x9.blur_objects);
-        // The next frame's nameplate pass measures its labels.
-        self.x9.wants_labels = wants_objects;
+        // The next frame's nameplate pass measures its labels. Not those
+        // drawn after the anti-aliasing.
+        self.x9.wants_labels = wants_objects && !self.render_scale.sharp_labels();
         let velocity = phases.velocity.clone();
         if wants_objects {
             let mut objects = std::mem::take(&mut self.x9.objects);
@@ -317,6 +332,19 @@ impl Client {
             self.x9.positions.clear();
             self.x9.labels.clear();
             velocity.with(|p| p.set_objects(&[]));
+        }
+    }
+
+    /// An S08 was applied. The view glides through its shift ([`Client::camera_prev_pos`]), so a
+    /// small one (ground the server moves sends one a tick) is camera motion like any other and
+    /// keeps the history: count it as seen. A teleport is left for [`Client::x9_frame`] to find.
+    pub(crate) fn x9_note_correction(&mut self) {
+        let predictor = self.session.as_ref().and_then(|s| s.predictor());
+        let shift = predictor
+            .zip(self.camera_prev_pos)
+            .map(|(predictor, prev)| (predictor.state.pos - prev).length());
+        if shift.is_some_and(|shift| shift < ENTITY_JUMP) {
+            self.x9.corrections = self.x9.corrections.wrapping_add(1);
         }
     }
 
@@ -463,11 +491,8 @@ impl Client {
         }
         if self.third_person_view != 0 && session.render_view_is_local() {
             if let Some(predictor) = session.predictor() {
-                let prev = self
-                    .camera_prev_pos
-                    .filter(|_| self.camera_prev_corrections == predictor.corrections);
                 let pos = predictor.state.pos;
-                let start = prev.unwrap_or(pos);
+                let start = self.camera_prev_pos.unwrap_or(pos);
                 let body_partial = self.tps_partial(partial_ticks);
                 // The 60 TPS mode draws a step-up over a world tick (`app/tps60.rs`): the body's
                 // point and its rate of change.
@@ -585,7 +610,7 @@ pub(crate) mod tests {
             Err(error) => panic!("headless context: {error}"),
         };
         let mut list = PhaseList::new();
-        client.install_x9_phases(&gpu, &mut list);
+        client.install_x9_phases(X9Phases::new(&gpu), &mut list);
         let names: Vec<&str> = list.names().collect();
         assert_eq!(
             names,
@@ -670,6 +695,53 @@ pub(crate) mod tests {
         assert_eq!(camera.jitter, zero);
         assert!(!list.scene_mode());
         assert!(!phases(&client).aa.with(|p| p.history_allocated()));
+    }
+
+    /// An S08 that only shifts the player (ground the server moves sends one a tick) keeps the
+    /// history: java draws the world from `lastTickPos` (`RenderGlobal.setupTerrain`), which an
+    /// S08 leaves, so the view glides through it like any motion. A teleport starts over in every
+    /// frame of its glide, and in the first one after.
+    #[test]
+    fn a_shift_keeps_the_history_and_a_teleport_starts_over_until_the_next_tick() {
+        let Some((mut client, _dir)) = offline_client() else {
+            return;
+        };
+        let gpu = match Gpu::headless(64, 64, mc_render::GpuOptions::default()) {
+            Ok(gpu) => gpu,
+            Err(mc_render::RenderError::NoAdapter) => {
+                eprintln!("SKIP: no wgpu adapter");
+                return;
+            }
+            Err(error) => panic!("headless context: {error}"),
+        };
+        let mut list = PhaseList::new();
+        client.install_x9_phases(X9Phases::new(&gpu), &mut list);
+        client.mods.settings.set_enabled("anti_aliasing", true);
+        let (to_game, _to_net) = join_world(&mut client);
+        let mut camera = Camera::default();
+        // The frame starts over where the count differs from the one it saw last.
+        let starts_over = |client: &Client| client.x9.corrections != client.corrections();
+        client.snapshot_prev_pos();
+        client.x9_frame(&gpu, &mut camera, 0.0);
+        assert!(!starts_over(&client));
+
+        for x in [8.8, 9.1] {
+            teleport(&to_game, x);
+            client.poll();
+            assert!(!starts_over(&client), "a shift of 0.3 blocks");
+            client.x9_frame(&gpu, &mut camera, 0.5);
+        }
+
+        teleport(&to_game, 40.5);
+        client.poll();
+        for partial in [0.5, 0.75] {
+            assert!(starts_over(&client), "the view is on its way");
+            client.x9_frame(&gpu, &mut camera, partial);
+        }
+        client.snapshot_prev_pos();
+        assert!(starts_over(&client), "the first frame there");
+        client.x9_frame(&gpu, &mut camera, 0.0);
+        assert!(!starts_over(&client));
     }
 
     /// X15 (review M1): every corner of a label, as `submit_cached` places it (backdrop plus the

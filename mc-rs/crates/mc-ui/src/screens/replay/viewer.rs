@@ -1125,6 +1125,7 @@ impl ReplayViewerOverlay {
             // Frostier than the menu: the game moves behind these panes.
             frost: 3.2,
             rects: Vec::with_capacity(4),
+            ..GlassFrame::default()
         };
 
         // Visibility: hidden by H, while the export window is up (its panel takes the bar's

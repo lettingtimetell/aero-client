@@ -79,14 +79,14 @@ mod tests {
         };
         assert!(!aims_at_body(&client), "a new tracker starts vanilla");
         client.xp_orb_fix_tick();
-        assert!(aims_at_body(&client), "on by default");
+        assert!(aims_at_body(&client), "always on");
 
-        client.mods.settings.set_enabled(DESCRIPTOR.id, false);
+        client.mods.settings.set_built_in(DESCRIPTOR.id, false);
         client.xp_orb_fix_tick();
         assert!(!aims_at_body(&client));
 
         // A new connection's tracker gets the switch on the next tick.
-        client.mods.settings.set_enabled(DESCRIPTOR.id, true);
+        client.mods.settings.set_built_in(DESCRIPTOR.id, true);
         let (handle, _to_game, _to_net) = NetHandle::new_pair();
         client.session = Some(Session::new(handle, JoinSettings::default()));
         client.xp_orb_fix_tick();

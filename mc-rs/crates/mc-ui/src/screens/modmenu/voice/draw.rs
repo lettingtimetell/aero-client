@@ -2,13 +2,14 @@
 //! and fields. They look like the menu's own and record their hit regions the same way.
 
 use super::super::layout::{draw_title, Area};
-use super::super::paint::{black, css, white, Fill, Painter, Rect, Rgba};
+use super::super::paint::{css, white, Fill, Painter, Rect, Rgba};
 use super::super::sidebar::NavBadge;
 use super::super::state::{NavRow, Pane, Target, View};
 use super::super::text::{TextStyle, Weight};
 use super::super::widgets::{
-    draw_badge, draw_focus_ring, draw_slider_track, draw_switch, draw_wrapped, fit_ellipsis,
-    ms_since, shadowed, still_armed,
+    draw_badge, draw_chip, draw_focus_ring, draw_row_pill, draw_slider_track, draw_switch,
+    draw_well, draw_wrapped, fit_ellipsis, ms_since, section_style, shadowed, still_armed, RowLook,
+    CHIP_TINT, LIT_TINT,
 };
 use super::super::{MenuEnv, ModMenuScreen};
 use super::{VoiceField, VoicePage, VoicePlace, VoiceSlider, VoiceTarget, VoiceView, MOST_VOLUME};
@@ -16,7 +17,7 @@ use super::{VoiceField, VoicePage, VoicePlace, VoiceSlider, VoiceTarget, VoiceVi
 /// The height of a row with two lines, and the gap under it (the mod rows' own).
 pub(super) const ROW_H: f32 = 44.0;
 const ROW_GAP: f32 = 3.0;
-const ROW_RADIUS: f32 = 13.0;
+const ROW_RADIUS: f32 = 15.0;
 /// A line with a label and a switch, a field or a small button.
 const LINE_H: f32 = 32.0;
 pub(super) const BUTTON_H: f32 = 26.0;
@@ -95,8 +96,8 @@ impl Body<'_, '_, '_> {
     /// A section's title, as the lists have them. Returns the y below it.
     pub(super) fn section(&mut self, title: &str, y: f32) -> f32 {
         let Area { x, s, .. } = self.area;
-        let style = TextStyle::new(10.0 * s).weight(Weight::Bold).caps(0.16);
-        self.text(title, (x + 4.0 * s, y + 5.0 * s), style, white(0.72));
+        let style = section_style(s);
+        self.text(title, (x, y + 5.0 * s), style, white(0.72));
         y + 24.0 * s
     }
 }
@@ -272,18 +273,9 @@ impl ModMenuScreen {
         let radius = ROW_RADIUS * s;
         let painter = &mut *body.painter;
         if picked {
-            painter.round_rect_shadow(row, radius, [10.0 * s; 4], white(0.06));
-            let fill = Fill::css_angle(row, 90.0, white(0.26), black(0.12));
-            painter.round_rect(row, radius, fill);
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.54));
-            painter.round_rect(
-                Rect::new(row.x + 1.5 * s, row.y + 11.0 * s, 3.0 * s, row.h - 22.0 * s),
-                1.5 * s,
-                Fill::Solid(white(0.9)),
-            );
+            draw_row_pill(painter, row, radius, RowLook::Selected, s);
         } else if self.hovers(hit) {
-            painter.round_rect(row, radius, Fill::Solid(white(0.09)));
-            painter.round_rect_stroke(row, radius, 1.0, 0.5, white(0.13));
+            draw_row_pill(painter, row, radius, RowLook::Hover, s);
         }
         if self.is_focused(area.pane) {
             draw_focus_ring(painter, row, radius, s);
@@ -347,7 +339,7 @@ impl ModMenuScreen {
             white(0.34),
         );
         let t = percent.min(MOST_VOLUME) as f32 / MOST_VOLUME as f32;
-        draw_slider_track(body.painter, track, t, Fill::Solid(white(0.78)), s);
+        draw_slider_track(body.painter, track, t, None, s);
     }
 
     fn push_slider(
@@ -410,7 +402,7 @@ impl ModMenuScreen {
         let s = body.area.s;
         let style = TextStyle::new(12.5 * s);
         let (_, h) = body.env.text.metrics(style);
-        let at = (body.area.x + 4.0 * s, y + (LINE_H * s - h) * 0.5);
+        let at = (body.area.x, y + (LINE_H * s - h) * 0.5);
         body.text(label, at, style, white(if bright { 0.86 } else { 0.45 }));
     }
 
@@ -539,16 +531,8 @@ impl ModMenuScreen {
         let r = Rect::new(center.0 - 12.0 * s, center.1 - 12.0 * s, 24.0 * s, 24.0 * s);
         let hit = area.hit(body.painter, r);
         let hover = self.hovers(hit);
-        let fill = match (lit, hover) {
-            (true, true) => 0.34,
-            (true, false) => 0.26,
-            (false, true) => 0.18,
-            (false, false) => 0.07,
-        };
-        let painter = &mut *body.painter;
-        painter.round_rect(r, 8.0 * s, Fill::Solid(white(fill)));
-        let border = white(if lit { 0.62 } else { 0.26 });
-        painter.round_rect_stroke(r, 8.0 * s, 1.0, 0.5, border);
+        let tint = if lit { LIT_TINT } else { CHIP_TINT };
+        draw_chip(body.painter, r, r.h * 0.5, tint, hover, s);
         if let Some(hit) = hit {
             self.hits.push((hit, target.into()));
         }
@@ -578,15 +562,8 @@ impl ModMenuScreen {
             .and_then(|(focused, since)| (focused == field).then_some(since));
         let hit = area.hit(body.painter, r);
         let hover = self.hovers(hit);
-        let (fill, border) = match (since.is_some(), hover) {
-            (true, _) => (0.30, 0.70),
-            (false, true) => (0.30, 0.40),
-            (false, false) => (0.22, 0.24),
-        };
         let radius = 10.0 * s;
-        body.painter.round_rect(r, radius, Fill::Solid(black(fill)));
-        body.painter
-            .round_rect_stroke(r, radius, 1.0, 0.5, white(border));
+        draw_well(body.painter, r, radius, since.is_some() || hover, s);
         if self.is_focused(area.pane) {
             draw_focus_ring(body.painter, r, radius, s);
         }

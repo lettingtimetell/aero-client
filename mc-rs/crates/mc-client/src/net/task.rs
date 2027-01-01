@@ -20,7 +20,8 @@
 //! Everything else is decoded here and applied by [`crate::sync`] on the game thread. If its
 //! bounded channel fills, this task preserves overflow in an ordered FIFO while continuing to
 //! read the socket, matching vanilla's unbounded scheduled-task queue without making frame work
-//! unbounded.
+//! unbounded. Only what waits is bounded, by the memory it holds: at the limit the task stops
+//! reading until the game has caught up ([`crate::net::backlog`]).
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -39,6 +40,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::error::ClientError;
+use crate::net::backlog::Backlog;
 use crate::net::capture::CaptureSink;
 use crate::net::channel::{DisconnectOrigin, DisconnectReason, ToGame, ToNet};
 
@@ -116,6 +118,9 @@ pub struct ConnectOptions {
     /// Whether the replay recorder's tap ([`super::NetHandle::set_raw_tap`]) is on when the task
     /// starts, so that no packet is decoded before it is. Off from both constructors.
     pub(crate) raw_tap: bool,
+    /// What waits for the game, counted by the task and its handle: [`super::NetRuntime::connect`]
+    /// puts its handle's own here.
+    pub(crate) backlog: std::sync::Arc<Backlog>,
 }
 
 impl ConnectOptions {
@@ -135,6 +140,7 @@ impl ConnectOptions {
             version: GameVersion::V1_8_9,
             server_ip: super::channel::ServerIp::default(),
             raw_tap: false,
+            backlog: std::sync::Arc::default(),
         }
     }
 
@@ -152,6 +158,7 @@ impl ConnectOptions {
             version: GameVersion::V1_8_9,
             server_ip: super::channel::ServerIp::default(),
             raw_tap: false,
+            backlog: std::sync::Arc::default(),
         }
     }
 
@@ -253,7 +260,8 @@ pub(crate) async fn run(
     // java: GuiConnecting.connect logs "Connecting to <ip>, <port>" at INFO. Without it, a
     // failed login in a player's log had nothing to say which server it was.
     tracing::info!(host = %opts.host, port = opts.port, "connecting");
-    let (reason, origin) = match connect_and_login(&opts, &to_game, &mut capture).await {
+    let login = connect_and_login(&opts, &to_game, &mut capture);
+    let (reason, origin) = match unless_left(&to_game, login).await {
         Ok((conn, inbound_activity)) => {
             // The one place the client transitions state itself: `login` has just returned, so
             // the connection is in `Play` and every frame from here on is a Play frame.
@@ -267,6 +275,7 @@ pub(crate) async fn run(
                 from_game,
                 inbound_activity,
                 READ_TIMEOUT,
+                &opts.backlog,
                 &mut capture,
             )
             .await;
@@ -279,6 +288,48 @@ pub(crate) async fn run(
     let _ = to_game
         .send(ToGame::Disconnected(reason.with_origin(origin)))
         .await;
+}
+
+/// `work`, given up as soon as the player has left: the session, and with it the game loop's end of
+/// the connection, is gone. java: `GuiConnecting`'s Cancel closes the channel, whatever the login
+/// is waiting for.
+async fn unless_left<T>(
+    to_game: &Sender<ToGame>,
+    work: impl std::future::Future<Output = Result<T, DisconnectReason>>,
+) -> Result<T, DisconnectReason> {
+    tokio::select! {
+        biased;
+        done = work => done,
+        () = to_game.closed() => Err(DisconnectReason::ClosedByClient),
+    }
+}
+
+/// One packet's write in Play. It normally finishes at once: the system takes the bytes. One that
+/// doesn't ends when the player leaves, and after `budget` it counts as a server that sends
+/// nothing.
+async fn write_out(
+    version: GameVersion,
+    to_game: &Sender<ToGame>,
+    budget: Duration,
+    write: impl std::future::Future<Output = Result<(), ClientError>>,
+) -> Result<(), DisconnectReason> {
+    const PLAY: mc_protocol::State = mc_protocol::State::Play;
+    let write = async {
+        match tokio::time::timeout(budget, write).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(failed(version, PLAY, &error)),
+            Err(_) => {
+                tracing::info!(
+                    version = %version,
+                    state = ?PLAY,
+                    waited = ?budget,
+                    "the server stopped reading; the connection timed out"
+                );
+                Err(timeout_reason())
+            }
+        }
+    };
+    unless_left(to_game, write).await
 }
 
 /// TCP connect → `ToGame::SocketConnected` → handshake(next=Login) → login →
@@ -1293,6 +1344,7 @@ pub(crate) async fn play_loop<R, W>(
     from_game: UnboundedReceiver<ToNet>,
     inbound_activity: tokio::sync::mpsc::UnboundedReceiver<ActivityInstant>,
     timeout_budget: Duration,
+    backlog: &Backlog,
     capture: &mut CaptureSink,
 ) -> DisconnectReason
 where
@@ -1308,6 +1360,7 @@ where
         from_game,
         inbound_activity,
         timeout_budget,
+        backlog,
         capture,
         &mut pending_to_game,
     )
@@ -1340,6 +1393,7 @@ async fn pump_play<R, W>(
     mut from_game: UnboundedReceiver<ToNet>,
     mut inbound_activity: tokio::sync::mpsc::UnboundedReceiver<ActivityInstant>,
     timeout_budget: Duration,
+    backlog: &Backlog,
     capture: &mut CaptureSink,
     pending_to_game: &mut VecDeque<ToGame>,
 ) -> DisconnectReason
@@ -1358,6 +1412,9 @@ where
     let mut chunk_sky = true;
 
     loop {
+        // As much waits for the game as may: nothing is read until it has caught up, and the
+        // server's silence is counted from then on.
+        let full = backlog.is_full();
         tokio::select! {
             biased;
 
@@ -1374,7 +1431,7 @@ where
                 read_deadline = deadline_after_activity(latest_activity, timeout_budget);
             }
 
-            () = tokio::time::sleep_until(read_deadline) => {
+            () = tokio::time::sleep_until(read_deadline), if !full => {
                 // java: NetworkManager installs `new ReadTimeoutHandler(30)`, whose exception
                 // path kicks with `disconnect.timeout`.
                 return timed_out(VERSION, PLAY, timeout_budget);
@@ -1384,8 +1441,9 @@ where
             // are cadence-sensitive (hazard H11) and must not be starved by a chunk burst.
             command = from_game.recv() => match command {
                 Some(ToNet::Send(packet)) => {
-                    if let Err(err) = send(&mut writer, &packet, capture).await {
-                        return failed(VERSION, PLAY, &err);
+                    let write = send(&mut writer, &packet, capture);
+                    if let Err(reason) = write_out(VERSION, to_game, timeout_budget, write).await {
+                        return reason;
                     }
                 }
                 // A protocol-5 packet never belongs on a 1.8.9 connection: dropped, never sent.
@@ -1407,7 +1465,11 @@ where
                 Err(_) => return DisconnectReason::ClosedByClient,
             },
 
-            read = reader.read_payload() => {
+            () = backlog.room(), if full => {
+                read_deadline = deadline_after_activity(ActivityInstant::now(), timeout_budget);
+            }
+
+            read = reader.read_payload(), if !full => {
                 let mut payload = match read {
                     Ok(payload) => payload,
                     Err(err) => return failed(VERSION, PLAY, &ClientError::from(err)),
@@ -1440,8 +1502,11 @@ where
                     S2CPlay::KeepAlive(keep_alive) => {
                         // java: NetHandlerPlayClient.handleKeepAlive — echo the id straight back.
                         let echo = C2SPlay::KeepAlive(c2s::KeepAlive { key: keep_alive.id });
-                        if let Err(err) = send(&mut writer, &echo, capture).await {
-                            return failed(VERSION, PLAY, &err);
+                        let write = send(&mut writer, &echo, capture);
+                        if let Err(reason) =
+                            write_out(VERSION, to_game, timeout_budget, write).await
+                        {
+                            return reason;
                         }
                     }
                     S2CPlay::SetCompression(set) => {
@@ -1497,10 +1562,9 @@ where
                                 return null_pointer_reason();
                             }
                         }
-                        if immediate_to_game
-                            .send(ToGame::Packet(direct).with_raw(raw))
-                            .is_err()
-                        {
+                        let message = ToGame::Packet(direct).with_raw(raw);
+                        backlog.add(&message);
+                        if immediate_to_game.send(message).is_err() {
                             return DisconnectReason::ClosedByClient;
                         }
                     }
@@ -1531,6 +1595,7 @@ where
                                 Err(other) => ToGame::Packet(other),
                             }
                             .with_raw(raw);
+                        backlog.add(&message);
                         if enqueue_scheduled(to_game, pending_to_game, message).is_err() {
                             return DisconnectReason::ClosedByClient;
                         }
@@ -1670,6 +1735,7 @@ mod tests {
                 from_game,
                 activity_rx,
                 READ_TIMEOUT,
+                &Backlog::default(),
                 &mut CaptureSink::disabled(),
             )
             .await
@@ -1933,6 +1999,7 @@ mod tests {
                 from_game,
                 activity_rx,
                 Duration::from_secs(5),
+                &Backlog::default(),
                 &mut CaptureSink::disabled(),
             ),
         )
@@ -2491,6 +2558,80 @@ mod tests {
         assert_eq!(seen.lock().expect("requests").len(), 2);
     }
 
+    /// Leaving while a connection is still being made ends it at once: the server finds the
+    /// connection closed, and no session join is made any more.
+    #[tokio::test]
+    async fn leaving_during_the_login_ends_it_without_a_session_join() {
+        for version in [GameVersion::V1_8_9, GameVersion::V1_7_10] {
+            let (url, joins) = fake_session_server(vec![(204, "")]).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fake game server");
+            let port = listener.local_addr().expect("address").port();
+            let (waiting_tx, waiting) = tokio::sync::oneshot::channel();
+            let (left_tx, left) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept");
+                let mut conn = Connection::new(socket);
+                conn.read_packet().await.expect("handshake");
+                conn.set_state(mc_protocol::State::Login)
+                    .expect("login state");
+                conn.read_packet().await.expect("login start");
+                waiting_tx.send(()).expect("the test waits");
+                left.await.expect("the player leaves");
+                let (server_id, public_key_der) = (String::new(), test_server_key_der());
+                let verify_token = vec![1, 2, 3, 4];
+                // Whether it still goes out is up to the system: the client is gone.
+                let _ = if version.is_1_7_10() {
+                    conn.send(&mc_protocol::v5::login::EncryptionRequest {
+                        server_id,
+                        public_key_der,
+                        verify_token,
+                    })
+                    .await
+                } else {
+                    conn.send(&mc_protocol::login::EncryptionRequest {
+                        server_id,
+                        public_key_der,
+                        verify_token,
+                    })
+                    .await
+                };
+                conn.read_packet().await.ok().map(|(id, _)| id)
+            });
+            let token = fake_jwt(&serde_json::json!({ "exp": mc_auth::unix_now() + 7200 }));
+            let session = mc_auth::Session::new(uuid::Uuid::from_u128(0x2a), "Steve", token);
+            let opts = ConnectOptions::online("127.0.0.1", port, session)
+                .with_session_join_url(url)
+                .with_version(version);
+            let (handle, to_game, immediate_to_game, from_game) = NetHandle::new_live_pair();
+            let raw_tap = handle.raw_tap_flag();
+            let hitfix = handle.hitfix_link();
+            let mut client = tokio::spawn(run(
+                opts,
+                to_game,
+                immediate_to_game,
+                from_game,
+                raw_tap,
+                hitfix,
+            ));
+            waiting.await.expect("the server has the login start");
+            // What leaving does: the session asks for the close, then it is dropped.
+            handle.disconnect().expect("queued");
+            drop(handle);
+            let ended = tokio::time::timeout(Duration::from_secs(1), &mut client).await;
+            left_tx.send(()).expect("the server waits");
+            let answer = server.await.expect("server");
+            let joins = joins.lock().expect("requests").len();
+            assert!(
+                ended.is_ok() && joins == 0 && answer.is_none(),
+                "{version}: ended at once: {}; session joins afterwards: {joins}; the server's \
+                 next packet: {answer:?}",
+                ended.is_ok()
+            );
+        }
+    }
+
     #[test]
     fn server_disconnect_components_validate_at_the_network_boundary() {
         // Gson is lenient here. Validation must not normalize or reserialize a valid server reason.
@@ -2918,6 +3059,7 @@ mod tests {
                 from_game,
                 activity_rx,
                 Duration::from_millis(200),
+                &Backlog::default(),
                 &mut CaptureSink::disabled(),
             )
             .await
@@ -3360,6 +3502,7 @@ mod tests {
                 from_game,
                 activity_rx,
                 READ_TIMEOUT,
+                &Backlog::default(),
                 &mut capture,
             )
             .await
@@ -3564,6 +3707,7 @@ mod tests {
                     from_game,
                     activity_rx,
                     v5::READ_TIMEOUT_V5,
+                    &Backlog::default(),
                     &mut CaptureSink::disabled(),
                     &hitfix,
                 )
@@ -3795,6 +3939,7 @@ mod tests {
             from_game,
             activity_rx,
             Duration::from_millis(20),
+            &Backlog::default(),
             &mut CaptureSink::disabled(),
         )
         .await;

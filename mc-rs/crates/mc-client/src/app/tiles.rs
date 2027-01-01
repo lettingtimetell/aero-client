@@ -34,8 +34,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mc_data::block::ActualBlockState;
 use mc_data::{BlockId, BlockState};
 use mc_math::{BlockPos, ChunkPos, DVec3, Facing, Vec3};
+use mc_render::entity::still::StillPose;
 use mc_render::entity::tile::{
-    self, enchant_book_matrix, enchant_page_flips, sign_text_matrix, spawner_matrix, BeaconPhase,
+    self, enchant_book_matrix, enchant_page_flips, spawner_matrix, BeaconPhase,
 };
 use mc_render::entity::tilepass::{
     builtin_tile_item_kind, builtin_tile_item_kind_for_model, emit_baked_block_model_lit,
@@ -52,6 +53,7 @@ use mc_world::tileent::{
 };
 use mc_world::World;
 
+use super::assets::GameAssets;
 use super::driver::{Client, DamagedBlock, Ui};
 
 /// How many not-yet-indexed columns [`TileIndex::refresh`] scans per tick.
@@ -470,6 +472,10 @@ fn banner_item_state(stack: &mc_protocol::ItemStack) -> mc_world::BannerState {
             state
                 .patterns
                 .push((id.to_owned(), pattern.get_i32("Color").unwrap_or(0)));
+            // Read for every frame the item is drawn in, and no more than these are drawn.
+            if state.patterns.len() == mc_render::entity::tilepass::BANNER_MAX_PATTERNS {
+                break;
+            }
         }
     }
     state
@@ -978,8 +984,6 @@ struct TileDraw {
     lid: (f32, f32),
     /// java: the `-X`/`-Z` neighbours' interpolated lids, whose larger value wins.
     neighbour_lids: Vec<f32>,
-    /// java: `TileEntitySign.signText` plus `lineBeingEdited`.
-    sign: Option<([String; 4], i32)>,
     /// java: `(getSkullType(), getSkullRotation(), getPlayerProfile())`; the owner descriptor is
     /// prepared while the immutable world snapshot is live so the skin request is non-blocking.
     skull: (u8, u8, Option<BuiltinSkullOwner>),
@@ -1079,7 +1083,6 @@ impl Default for TileDraw {
             double_offset: Vec3::ZERO,
             lid: (0.0, 0.0),
             neighbour_lids: Vec::new(),
-            sign: None,
             skull: (0, 0, None),
             banner: None,
             enchant: mc_world::EnchantState::default(),
@@ -1092,6 +1095,162 @@ impl Default for TileDraw {
             cracks: Vec::new(),
         }
     }
+}
+
+/// A tile entity that stands still: a closed chest, a sign's board or a head.
+///
+/// Its model is drawn from a kept shape ([`mc_render::entity::still`]) to the same picture as the
+/// pose loop's, and this is all a frame works out for it. One that is being mined goes through the
+/// pose loop, which has the geometry its cracks need.
+#[derive(Debug)]
+struct StillTile {
+    kind: TileKind,
+    pos: BlockPos,
+    pose: StillPose,
+    sheet: StillSheet,
+    rel: Vec3,
+    light: f32,
+}
+
+/// The texture of a [`StillTile`].
+#[derive(Debug)]
+enum StillSheet {
+    File(&'static str),
+    /// A head's skull type and owner, for [`skull_sheet`].
+    Skull(u8, BuiltinSkullOwner),
+}
+
+/// What the snapshot loop does with a tile entity.
+enum StillState {
+    Still(StillPose, StillSheet),
+    /// It has no kept shape, or it is moving.
+    Moves,
+    /// The far half of a double chest, which the other half draws.
+    DrawnByOther,
+}
+
+impl StillState {
+    /// Whether the tile entity stands still in this frame, and how.
+    fn of(
+        world: &World,
+        kind: TileKind,
+        pos: BlockPos,
+        metadata: u8,
+        stored: Option<&mc_world::TileEntity>,
+        christmas: bool,
+    ) -> Self {
+        // java: `TileEntityChestRenderer` turns the lid by both ticks' angles.
+        let closed = |chest: Option<&mc_world::TileEntity>| {
+            chest
+                .and_then(mc_world::TileEntity::chest)
+                .is_none_or(|chest| chest.prev_lid_angle == 0.0 && chest.lid_angle == 0.0)
+        };
+        let still = match kind {
+            TileKind::Chest | TileKind::TrappedChest => {
+                let adj = world.chest_neighbours(pos);
+                if !adj.draws() {
+                    return Self::DrawnByOther;
+                }
+                // The lids a chest follows besides its own are its `-X`/`-Z` neighbours', and one
+                // that draws has none.
+                if !closed(world.tile_entity(pos)) {
+                    return Self::Moves;
+                }
+                let double = adj.is_double();
+                let offset = double.then(|| chest_double_offset(metadata, adj));
+                let sheet = tile::chest_texture(
+                    tile::TileKind::chest(kind == TileKind::TrappedChest, double),
+                    christmas,
+                );
+                StillPose::chest(metadata, offset).map(|pose| (pose, StillSheet::File(sheet)))
+            }
+            TileKind::EnderChest if closed(stored) => StillPose::chest(metadata, None)
+                .zip(tile::TileKind::EnderChest.texture().map(StillSheet::File)),
+            TileKind::StandingSign | TileKind::WallSign => {
+                StillPose::sign(kind == TileKind::StandingSign, metadata)
+                    .zip(tile::TileKind::Sign.texture().map(StillSheet::File))
+            }
+            TileKind::Skull => {
+                let (skull_type, rotation, owner) = skull_parts(stored);
+                StillPose::skull(metadata, skull_type, rotation).map(|pose| {
+                    let sheet = match owner {
+                        Some(owner) => StillSheet::Skull(skull_type, owner),
+                        None => StillSheet::File(
+                            tile::SkullVariant::from_id(skull_type)
+                                .texture()
+                                .unwrap_or("textures/entity/steve.png"),
+                        ),
+                    };
+                    (pose, sheet)
+                })
+            }
+            _ => None,
+        };
+        still.map_or(Self::Moves, |(pose, sheet)| Self::Still(pose, sheet))
+    }
+}
+
+impl StillTile {
+    /// The place in the draw list, as [`tile_draw_order_key`]'s but for heads and chests, whose
+    /// shape comes before the position: they never touch each other, and neighbours in the list
+    /// with one shape and one sheet are one draw.
+    fn order_key(&self) -> (u8, u8, i32, i32, i32) {
+        let (rank, variant) = match self.kind {
+            TileKind::Chest => (1, self.pose.shape()),
+            TileKind::TrappedChest => (2, self.pose.shape()),
+            TileKind::EnderChest => (3, self.pose.shape()),
+            TileKind::Skull => (5, self.pose.shape()),
+            _ => (4, 0),
+        };
+        (rank, variant, self.pos.x, self.pos.y, self.pos.z)
+    }
+}
+
+/// `MC_STILL_TILES=0` builds every tile entity and lays every sign's text out again in each frame,
+/// for comparisons. Read once per process.
+fn still_tiles() -> bool {
+    #[cfg(test)]
+    if STILL_TILES_OFF.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_STILL_TILES").is_none_or(|value| value != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`still_tiles`] for the tests that compare the two pictures.
+    pub(crate) static STILL_TILES_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The step to a large chest's middle.
+///
+/// java: `if (i == 2 && adjacentChestXPos != null) translate(1, 0, 0);` and
+/// `if (i == 5 && adjacentChestZPos != null) translate(0, 0, -1);`
+fn chest_double_offset(metadata: u8, adj: mc_world::ChestNeighbours) -> Vec3 {
+    if metadata == 2 && adj.x_pos {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if metadata == 5 && adj.z_pos {
+        Vec3::new(0.0, 0.0, -1.0)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// java: `(getSkullType(), getSkullRotation(), getPlayerProfile())`.
+fn skull_parts(stored: Option<&mc_world::TileEntity>) -> (u8, u8, Option<BuiltinSkullOwner>) {
+    stored
+        .and_then(mc_world::TileEntity::skull)
+        .map_or((0, 0, None), |skull| {
+            (
+                skull.skull_type,
+                skull.rotation,
+                skull
+                    .owner_profile
+                    .as_ref()
+                    .map(player_skull_owner_from_profile),
+            )
+        })
 }
 
 /// Texture-matrix scale used by the tile-entity destroy-stage replay.
@@ -1314,21 +1473,63 @@ impl TextSink for SignTextSink {
 /// [`SignTextSink`], so the vertices are bit-identical to drawing the row again. Rows that can
 /// reach `§k` ([`mc_ui::font::FontRenderer::may_obfuscate`]) are never cached: they are drawn
 /// every frame as before, so the shared obfuscation stream advances exactly as it did.
+///
+/// On top of the rows, each sign in view keeps its finished text ([`KeptSign`]): a sign nobody
+/// touches costs one comparison of its lines and one addition per corner.
 #[derive(Debug, Default)]
 pub(crate) struct SignTextCache {
     /// Stored line text → slot `row * 2 + selected`.
     rows: HashMap<String, [Option<(mc_ui::font::TextMesh, u64)>; 8]>,
+    /// By the position the sign is stored under.
+    signs: HashMap<BlockPos, KeptSign>,
+    /// The letters' corners in `signs`.
+    kept_corners: usize,
     generation: u64,
     frame: u64,
 }
 
+/// One sign's text as it is drawn, but for the sign's place.
+#[derive(Debug, Default)]
+struct KeptSign {
+    lines: [String; 4],
+    /// What `glyphs` and `bars` were made for; `None` when they are not to be drawn again.
+    made_for: Option<SignTextKey>,
+    /// By sheet, in the order the font emitted them.
+    glyphs: Vec<(mc_ui::font::FontTexture, Vec<NameplateGlyphVertex>)>,
+    bars: Vec<NameplateVertex>,
+    /// The frame it was last in view.
+    used: u64,
+}
+
+/// What a sign's finished text depends on besides its lines and the font: how it stands, the bits
+/// of its brightness, and the row with the edit cursor.
+type SignTextKey = (StillPose, u32, i32);
+
+/// One sign whose text this frame draws; its lines are in [`SignTextCache::signs`].
+#[derive(Debug)]
+struct SignText {
+    /// The position the sign is stored under.
+    header: BlockPos,
+    pose: StillPose,
+    rel: Vec3,
+    light: f32,
+    /// java: `lineBeingEdited`
+    editing: i32,
+}
+
 impl SignTextCache {
-    /// Frames a row may go unseen before it is dropped.
+    /// Frames a row or a sign may go unseen before it is dropped.
     const EVICT_AFTER_FRAMES: u64 = 120;
+
+    /// The most corners of letters kept, 19 MB of them: some 1,500 full signs. The text of signs
+    /// past that is laid out in each frame.
+    const MAX_KEPT_CORNERS: usize = 1 << 19;
 
     fn begin_frame(&mut self, font: &mc_ui::font::FontRenderer) {
         if self.generation != font.layout_generation() {
             self.rows.clear();
+            self.signs.clear();
+            self.kept_corners = 0;
             self.generation = font.layout_generation();
         }
         self.frame += 1;
@@ -1342,7 +1543,134 @@ impl SignTextCache {
                 }
                 slots.iter().any(Option::is_some)
             });
+            let corners = &mut self.kept_corners;
+            self.signs.retain(|_, sign| {
+                let seen = sign.used >= horizon;
+                if !seen {
+                    *corners -= sign.corners();
+                }
+                seen
+            });
         }
+    }
+
+    /// Notes that the sign stored under `header` is in view and has these lines.
+    fn see(&mut self, header: BlockPos, lines: &[String; 4]) {
+        let sign = self.signs.entry(header).or_default();
+        sign.used = self.frame;
+        if sign.lines != *lines {
+            sign.lines.clone_from(lines);
+            sign.made_for = None;
+        }
+    }
+
+    /// The text of a sign that is in view, laid out again only if something it depends on has
+    /// changed since it was. Every corner still wants [`StillPose::text_origin`] added.
+    fn text(&mut self, sign: &SignText, font: &mut mc_ui::font::FontRenderer) -> Option<&KeptSign> {
+        let key = (sign.pose, sign.light.to_bits(), sign.editing);
+        let kept = self.signs.get_mut(&sign.header)?;
+        if kept.made_for != Some(key) || !still_tiles() {
+            let turn = sign.pose.text()?;
+            let old = std::mem::take(kept);
+            self.kept_corners -= old.corners();
+            let mut sink = SignTextSink {
+                matrix: turn.turn,
+                shade: sign_text_shade(turn.board, sign.light),
+                batches: Vec::new(),
+                bars: Vec::new(),
+            };
+            let lasting = self.lay_out(&old.lines, sign.editing, font, &mut sink);
+            let mut new = KeptSign {
+                lines: old.lines,
+                made_for: None,
+                glyphs: sink.batches,
+                bars: sink.bars,
+                used: old.used,
+            };
+            let kept_corners = self.kept_corners + new.corners();
+            if lasting && kept_corners <= Self::MAX_KEPT_CORNERS {
+                new.made_for = Some(key);
+            }
+            self.kept_corners = kept_corners;
+            self.signs.insert(sign.header, new);
+        }
+        self.signs.get(&sign.header)
+    }
+
+    /// Drops the letters of a sign that lays them out again in the next frame anyway.
+    fn forget_unkept(&mut self, sign: &SignText) {
+        if let Some(kept) = self.signs.get_mut(&sign.header) {
+            if kept.made_for.is_none() {
+                self.kept_corners -= kept.corners();
+                kept.glyphs = Vec::new();
+                kept.bars = Vec::new();
+            }
+        }
+    }
+
+    /// java: `TileEntitySignRenderer.java:104-133` — the four lines, each wrapped to 90 px with
+    /// only the first wrapped line kept, centred. `false` if they look different in every frame.
+    fn lay_out(
+        &mut self,
+        lines: &[String; 4],
+        editing: i32,
+        font: &mut mc_ui::font::FontRenderer,
+        sink: &mut SignTextSink,
+    ) -> bool {
+        let mut lasting = true;
+        for (index, line) in lines.iter().enumerate() {
+            let selected = editing == index as i32;
+            if !should_render_sign_line(line, selected) {
+                continue;
+            }
+            if let Some(mesh) = self.get(line, index, selected) {
+                // The row's font output is unchanged since it was recorded; replaying it
+                // through the same sink is the same as drawing it again.
+                for quad in &mesh.glyphs {
+                    sink.glyph(*quad);
+                }
+                for rect in &mesh.bars {
+                    sink.bar(*rect);
+                }
+                continue;
+            }
+            // java: `GuiUtilRenderComponents.splitText(component, 90, fontrenderer,
+            // false, true)` and then `list.get(0)` — only the *first* wrapped line is
+            // drawn, which is why a long sign line is silently truncated rather than
+            // overflowing.
+            let wrapped = font.wrap_to_lines(line, 90);
+            let mut text = wrapped.first().cloned().unwrap_or_default();
+            // java: `if (j == te.lineBeingEdited) s = "> " + s + " <";`
+            if selected {
+                text = format!("> {text} <");
+            }
+            let width = font.string_width(&text);
+            let x = (-width / 2) as f32;
+            let y = tile::sign_line_y(index);
+            // java: `drawString(s, -getStringWidth(s) / 2, j * 10 - signText.length *
+            // 5, 0)` — colour `0`, i.e. black, and no drop shadow.
+            if font.may_obfuscate(&text) {
+                // `§k` re-rolls every draw from the shared stream: never cached.
+                font.draw_string(sink, &text, x, y, 0, false);
+                lasting = false;
+            } else {
+                let mut mesh = mc_ui::font::TextMesh::new();
+                font.draw_string(&mut mesh, &text, x, y, 0, false);
+                for quad in &mesh.glyphs {
+                    sink.glyph(*quad);
+                }
+                for rect in &mesh.bars {
+                    sink.bar(*rect);
+                }
+                self.insert(line, index, selected, mesh);
+            }
+        }
+        lasting
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_signs(&self) -> usize {
+        self.signs.len()
     }
 
     fn slot(index: usize, selected: bool) -> usize {
@@ -1361,6 +1689,12 @@ impl SignTextCache {
         let frame = self.frame;
         self.rows.entry(line.to_owned()).or_default()[Self::slot(index, selected)] =
             Some((mesh, frame));
+    }
+}
+
+impl KeptSign {
+    fn corners(&self) -> usize {
+        self.glyphs.iter().map(|(_, verts)| verts.len()).sum()
     }
 }
 
@@ -2124,8 +2458,15 @@ impl Client {
             ..mc_render::terrain::MeshSettings::default()
         };
         let anaglyph = self.settings.anaglyph;
+        let still_on = still_tiles();
+        let mut stills: Vec<StillTile> = Vec::new();
+        let christmas = self.tile_models.christmas;
+        let mut sign_text: Vec<SignText> = Vec::new();
+        let mut sign_lines = std::mem::take(&mut self.sign_text_cache);
+        sign_lines.begin_frame(&self.font);
         {
             let Some(session) = self.session_mut() else {
+                self.sign_text_cache = sign_lines;
                 tiles.with(|phase| phase.finish(gpu));
                 beacons.with(|phase| phase.finish(gpu));
                 return;
@@ -2174,18 +2515,56 @@ impl Client {
                     world.advance_beacon_render_frame(header_pos, world_time);
                 }
                 let stored = world.tile_entity(header_pos);
+                let rel = camera.relative(pos.to_vec3());
+                let metadata = world.block_at(pos).meta();
+                // java: `world.getCombinedLight(pos, 0)` — the per-TE lightmap coordinate.
+                let light = if fullbright {
+                    1.0
+                } else {
+                    light_brightness(world.light_at(pos))
+                };
+                // java: `RenderGlobal.renderEntities:692-705` draws every tile entity with
+                // `destroyStage = -1` first, so the sign's text loop always runs. Only the
+                // separate damaged-block replay (`:709-735`) passes a stage, and that call
+                // skips the text; here it is the crack pass below, which replays geometry.
+                if reached && matches!(kind, TileKind::StandingSign | TileKind::WallSign) {
+                    let pose = StillPose::sign(kind == TileKind::StandingSign, metadata);
+                    let sign = stored.and_then(mc_world::TileEntity::sign);
+                    if let (Some(pose), Some(sign)) = (pose, sign) {
+                        sign_lines.see(header_pos, &sign.lines);
+                        sign_text.push(SignText {
+                            header: header_pos,
+                            pose,
+                            rel,
+                            light,
+                            editing: sign.line_being_edited,
+                        });
+                    }
+                }
+                if still_on && !damaged {
+                    match StillState::of(world, kind, pos, metadata, stored, christmas) {
+                        StillState::Still(pose, sheet) => {
+                            stills.push(StillTile {
+                                kind,
+                                pos,
+                                pose,
+                                sheet,
+                                rel,
+                                light,
+                            });
+                            continue;
+                        }
+                        StillState::DrawnByOther => continue,
+                        StillState::Moves => {}
+                    }
+                }
                 let mut draw = TileDraw {
                     pos,
                     kind,
                     spawner_appearance,
-                    rel: camera.relative(pos.to_vec3()),
-                    metadata: world.block_at(pos).meta(),
-                    // java: `world.getCombinedLight(pos, 0)` — the per-TE lightmap coordinate.
-                    light: if fullbright {
-                        1.0
-                    } else {
-                        light_brightness(world.light_at(pos))
-                    },
+                    rel,
+                    metadata,
+                    light,
                     reached,
                     cracks: damaged_tiles.get(&pos).cloned().unwrap_or_default(),
                     ..TileDraw::default()
@@ -2203,15 +2582,7 @@ impl Client {
                             mc_world::chest_lid_inputs(world, pos, partial_ticks);
                         draw.lid = (prev, lid);
                         draw.neighbour_lids = neighbours;
-                        // java: `if (i == 2 && adjacentChestXPos != null) translate(1, 0, 0);`
-                        // and `if (i == 5 && adjacentChestZPos != null) translate(0, 0, -1);`
-                        draw.double_offset = if draw.metadata == 2 && adj.x_pos {
-                            Vec3::new(1.0, 0.0, 0.0)
-                        } else if draw.metadata == 5 && adj.z_pos {
-                            Vec3::new(0.0, 0.0, -1.0)
-                        } else {
-                            Vec3::ZERO
-                        };
+                        draw.double_offset = chest_double_offset(metadata, adj);
                         // Vanilla draws one large chest from its `-X`/`-Z` half. Damage packets
                         // may name the other half, so anchor those stages to the same model.
                         for (chest, other) in [(adj.x_pos, pos.east()), (adj.z_pos, pos.south())] {
@@ -2227,11 +2598,6 @@ impl Client {
                             draw.lid = (chest.prev_lid_angle, chest.lid_angle);
                         }
                     }
-                    TileKind::StandingSign | TileKind::WallSign => {
-                        draw.sign = stored
-                            .and_then(mc_world::TileEntity::sign)
-                            .map(|s| (s.lines.clone(), s.line_being_edited));
-                    }
                     TileKind::StandingBanner | TileKind::WallBanner => {
                         // java: `TileEntityBannerRenderer.func_178463_a` returns null until
                         // `readFromNBT`/`setItemValues` has set `field_175119_g`; a lazily created
@@ -2239,16 +2605,7 @@ impl Client {
                         draw.banner = banner_state_for_render(stored);
                     }
                     TileKind::Skull => {
-                        if let Some(skull) = stored.and_then(mc_world::TileEntity::skull) {
-                            draw.skull = (
-                                skull.skull_type,
-                                skull.rotation,
-                                skull
-                                    .owner_profile
-                                    .as_ref()
-                                    .map(player_skull_owner_from_profile),
-                            );
-                        }
+                        draw.skull = skull_parts(stored);
                     }
                     TileKind::EnchantmentTable => {
                         draw.enchant = stored
@@ -2298,8 +2655,9 @@ impl Client {
             }
         }
 
+        self.sign_text_cache = sign_lines;
+
         let mut verts: Vec<EntityVertex> = Vec::new();
-        let mut sign_text: Vec<(mc_render::entity::Mat4, [String; 4], i32, f32)> = Vec::new();
         // Snapshot the cache before borrowing `tile_models` mutably.  The body/layer pass below
         // is intentionally a pure consumer of this vector, just like the entity phase's
         // render-state snapshot.
@@ -2327,6 +2685,8 @@ impl Client {
         // draw after every tile entity. The spawner snapshot above is taken before sorting, so
         // miniature mobs keep their previous order.
         draws.sort_by_key(tile_draw_order_key);
+        stills.sort_unstable_by_key(StillTile::order_key);
+        sign_text.sort_unstable_by_key(|sign| (sign.header.x, sign.header.y, sign.header.z));
         let mut lit_scratch: Vec<TileVertex> = Vec::new();
         // The cracks' geometry, and each draw's `(order, stage, faces, level, range)` in it.
         let mut crack_verts: Vec<TileVertex> = Vec::new();
@@ -2370,20 +2730,8 @@ impl Client {
                 ),
                 TileKind::StandingSign | TileKind::WallSign => {
                     let standing = draw.kind == TileKind::StandingSign;
-                    let (texture, board) =
+                    let (texture, _) =
                         models.emit_sign(draw.rel, standing, draw.metadata, &mut verts);
-                    // java: `RenderGlobal.renderEntities:692-705` draws every tile entity with
-                    // `destroyStage = -1` first, so the sign's text loop always runs. Only the
-                    // separate damaged-block replay (`:709-735`) passes a stage, and that call
-                    // skips the text; here it is the crack pass below, which replays geometry.
-                    if let Some((lines, editing)) = draw.sign.as_ref().filter(|_| draw.reached) {
-                        sign_text.push((
-                            sign_text_matrix(board),
-                            lines.clone(),
-                            *editing,
-                            sign_text_shade(board, draw.light),
-                        ));
-                    }
                     Some(texture.to_owned())
                 }
                 TileKind::StandingBanner | TileKind::WallBanner => {
@@ -2407,51 +2755,14 @@ impl Client {
                 }
                 TileKind::Skull => {
                     let owner = draw.skull.2.as_ref();
-                    let texture = models.emit_skull_with_owner(
+                    models.emit_skull(
                         draw.rel,
                         draw.metadata,
                         draw.skull.0,
                         draw.skull.1,
-                        owner,
                         &mut verts,
                     );
-                    if let Some(owner) = owner {
-                        // `SkinCache` publishes normalized pixels through the shared handoff.
-                        // Uploading into the tile phase here keeps the normal render loop
-                        // non-blocking: before the download arrives, bind the Java Steve/Alex
-                        // fallback; on the next frame, bind the profile skin under its stable key.
-                        let fallback = owner.fallback_model.default_texture();
-                        if texture != fallback {
-                            let ready = tiles.with(|phase| {
-                                if phase.has_texture(&texture) {
-                                    return true;
-                                }
-                                let Some(skin) = mc_render::entity::skin::shared_skin(&texture)
-                                else {
-                                    return false;
-                                };
-                                phase.upload_texture(
-                                    gpu,
-                                    &texture,
-                                    &skin.rgba,
-                                    mc_render::entity::SkinTexture::WIDTH,
-                                    mc_render::entity::SkinTexture::HEIGHT,
-                                );
-                                true
-                            });
-                            if ready {
-                                Some(texture)
-                            } else {
-                                Some(fallback.to_owned())
-                            }
-                        } else {
-                            Some(texture)
-                        }
-                    } else {
-                        // Non-player skull types keep their fixed texture. Type 3 without an
-                        // owner follows Java's legacy Steve fallback through the render helper.
-                        Some(texture)
-                    }
+                    Some(tiles.with(|phase| skull_sheet(phase, gpu, draw.skull.0, owner)))
                 }
                 TileKind::EnchantmentTable => {
                     let e = draw.enchant;
@@ -2605,6 +2916,34 @@ impl Client {
 
         cracks.sort_by_key(|&(order, ..)| order);
         tiles.with(|phase| {
+            // The sheet of the tile before, and what it is drawn with.
+            let mut file: Option<(&'static str, &'static str)> = None;
+            for tile in &stills {
+                let head;
+                let sheet = match &tile.sheet {
+                    StillSheet::File(path) => match file {
+                        Some((last, key)) if last == *path => key,
+                        _ => {
+                            let key = if phase.load_texture(gpu, resources, path) {
+                                path
+                            } else {
+                                TilePhase::FALLBACK_TEXTURE
+                            };
+                            file = Some((path, key));
+                            key
+                        }
+                    },
+                    StillSheet::Skull(skull_type, owner) => {
+                        head = skull_sheet(phase, gpu, *skull_type, Some(owner));
+                        if phase.load_texture(gpu, resources, &head) {
+                            head.as_str()
+                        } else {
+                            TilePhase::FALLBACK_TEXTURE
+                        }
+                    }
+                };
+                phase.push_still(sheet, tile.pose, tile.rel, tile.light);
+            }
             for (_, stage, faces, level, range) in cracks {
                 phase.load_crack_texture(gpu, resources, stage);
                 phase.push_crack(stage, faces, level, &crack_verts[range]);
@@ -2900,149 +3239,120 @@ impl Client {
         // Client::frame finalizes the shared entity phase after all producers.
     }
 
-    /// java: `TileEntitySignRenderer.java:104-133` — the four lines, each wrapped to 90 px with
-    /// only the first wrapped line kept, centred, under `depthMask(false)`.
-    fn upload_sign_text(
-        &mut self,
-        gpu: &Gpu,
-        signs: &[(mc_render::entity::Mat4, [String; 4], i32, f32)],
-    ) {
+    /// java: `TileEntitySignRenderer.java:104-133` — the four lines, under `depthMask(false)`.
+    fn upload_sign_text(&mut self, gpu: &Gpu, signs: &[SignText]) {
         if signs.is_empty() {
             return;
         }
         let Some(render) = self.render.as_ref() else {
             return;
         };
-        let mut pending: Vec<(
-            mc_ui::font::FontTexture,
-            Vec<NameplateGlyphVertex>,
-            Vec<NameplateVertex>,
-        )> = Vec::new();
-        self.sign_text_cache.begin_frame(&self.font);
-        for (matrix, lines, editing, shade) in signs {
-            for (index, line) in lines.iter().enumerate() {
-                let selected = *editing == index as i32;
-                if !should_render_sign_line(line, selected) {
-                    continue;
-                }
-                let mut sink = SignTextSink {
-                    matrix: *matrix,
-                    shade: *shade,
-                    batches: Vec::new(),
-                    bars: Vec::new(),
-                };
-                if let Some(mesh) = self.sign_text_cache.get(line, index, selected) {
-                    // The row's font output is unchanged since it was recorded; replaying it
-                    // through the same sink is the same as drawing it again.
-                    for quad in &mesh.glyphs {
-                        sink.glyph(*quad);
-                    }
-                    for rect in &mesh.bars {
-                        sink.bar(*rect);
-                    }
-                } else {
-                    // java: `GuiUtilRenderComponents.splitText(component, 90, fontrenderer,
-                    // false, true)` and then `list.get(0)` — only the *first* wrapped line is
-                    // drawn, which is why a long sign line is silently truncated rather than
-                    // overflowing.
-                    let wrapped = self.font.wrap_to_lines(line, 90);
-                    let mut text = wrapped.first().cloned().unwrap_or_default();
-                    // java: `if (j == te.lineBeingEdited) s = "> " + s + " <";`
-                    if selected {
-                        text = format!("> {text} <");
-                    }
-                    let width = self.font.string_width(&text);
-                    let x = (-width / 2) as f32;
-                    let y = tile::sign_line_y(index);
-                    // java: `drawString(s, -getStringWidth(s) / 2, j * 10 - signText.length *
-                    // 5, 0)` — colour `0`, i.e. black, and no drop shadow.
-                    if self.font.may_obfuscate(&text) {
-                        // `§k` re-rolls every draw from the shared stream: never cached.
-                        self.font.draw_string(&mut sink, &text, x, y, 0, false);
-                    } else {
-                        let mut mesh = mc_ui::font::TextMesh::new();
-                        self.font.draw_string(&mut mesh, &text, x, y, 0, false);
-                        for quad in &mesh.glyphs {
-                            sink.glyph(*quad);
-                        }
-                        for rect in &mesh.bars {
-                            sink.bar(*rect);
-                        }
-                        self.sign_text_cache.insert(line, index, selected, mesh);
-                    }
-                }
-                for (texture, verts) in sink.batches.drain(..) {
-                    pending.push((texture, verts, Vec::new()));
-                }
-                if let Some((_, _, bars)) = pending.last_mut() {
-                    bars.append(&mut sink.bars);
-                }
-            }
-        }
-        if pending.is_empty() {
-            return;
-        }
-        // The ascii sheet is uploaded at install; a unicode page is not, so ask for whatever
-        // this frame's glyphs need before pushing them. A page that will not load is not fatal —
-        // `NameplatePhase` falls back to a 1x1 white texel, so the line draws as boxes rather
-        // than vanishing, which is S12's stated policy for a texture that is not resident.
         render.nameplates.with(|phase| {
-            for (texture, _, _) in &pending {
-                let key = mc_ui::nameplate::font_texture_key(*texture);
-                if phase.has_font_texture(&key) {
+            let mut pushed = false;
+            let mut resident: Option<mc_ui::font::FontTexture> = None;
+            for sign in signs {
+                let at = sign.pose.text_origin(sign.rel);
+                let Some(text) = self.sign_text_cache.text(sign, &mut self.font) else {
                     continue;
-                }
-                match texture {
-                    mc_ui::font::FontTexture::Ascii => {
-                        mc_ui::nameplate::upload_ascii_font(phase, gpu, &self.assets.font);
-                    }
-                    mc_ui::font::FontTexture::StandardGalactic => {
-                        let _ = mc_ui::nameplate::upload_standard_galactic(
-                            phase,
-                            gpu,
-                            &self.assets.resources,
-                        );
-                    }
-                    mc_ui::font::FontTexture::UnicodePage(page) => {
-                        let _ = mc_ui::nameplate::upload_unicode_page(
-                            phase,
-                            gpu,
-                            &self.assets.resources,
-                            *page,
-                        );
-                    }
-                    // A glyph the pack's page leaves blank.
-                    mc_ui::font::FontTexture::DefaultUnicodePage(page) => {
-                        let _ = mc_ui::nameplate::upload_default_unicode_page(
-                            phase,
-                            gpu,
-                            &self.assets.resources,
-                            *page,
-                        );
-                    }
-                }
-            }
-            for (texture, verts, bars) in &pending {
-                if !bars.is_empty() {
+                };
+                if !text.bars.is_empty() {
                     // `NameplatePass::SignText` uses the same Less/depth-write-off state for
                     // solid decorations as for textured glyphs.
-                    phase.push(NameplatePass::SignText, bars);
+                    phase.push_at(NameplatePass::SignText, &text.bars, at);
+                    pushed = true;
                 }
-                // java: `TileEntitySignRenderer:110` — `depthMask(false)` with the depth *test*
-                // left on. The dedicated `SignText` pass is depth-tested without writing depth;
-                // the generic `InFront` pass remains reserved for entity nameplates.
-                // This matches vanilla's `depthMask(false)` exactly.
-                // The same key, without a `String` per sign line.
-                phase.push_glyphs(
-                    NameplatePass::SignText,
-                    mc_ui::nameplate::font_texture_key_str(*texture),
-                    verts,
-                );
+                for (texture, verts) in &text.glyphs {
+                    if resident != Some(*texture) {
+                        ensure_sign_font(phase, gpu, &self.assets, *texture);
+                        resident = Some(*texture);
+                    }
+                    // java: `TileEntitySignRenderer:110` — `depthMask(false)` with the depth *test*
+                    // left on. The dedicated `SignText` pass is depth-tested without writing depth;
+                    // the generic `InFront` pass remains reserved for entity nameplates.
+                    // This matches vanilla's `depthMask(false)` exactly.
+                    // The same key, without a `String` per sign line.
+                    phase.push_glyphs_at(
+                        NameplatePass::SignText,
+                        mc_ui::nameplate::font_texture_key_str(*texture),
+                        verts,
+                        at,
+                    );
+                    pushed = true;
+                }
+                self.sign_text_cache.forget_unkept(sign);
             }
-            // `upload_entities` already called `finish` this frame; re-running it re-uploads
-            // the buffer with the glyphs just appended.
-            phase.finish(gpu);
+            if pushed {
+                // `upload_entities` already called `finish` this frame; re-running it re-uploads
+                // the buffer with the glyphs just appended.
+                phase.finish(gpu);
+            }
         });
+    }
+}
+
+/// The texture a head binds in this frame.
+fn skull_sheet(
+    phase: &mut TilePhase,
+    gpu: &Gpu,
+    skull_type: u8,
+    owner: Option<&BuiltinSkullOwner>,
+) -> String {
+    let texture = TileModels::skull_texture_key(skull_type, owner);
+    let Some(owner) = owner else {
+        // Non-player skull types keep their fixed texture. Type 3 without an
+        // owner follows Java's legacy Steve fallback through the render helper.
+        return texture;
+    };
+    // `SkinCache` publishes normalized pixels through the shared handoff.
+    // Uploading into the tile phase here keeps the normal render loop
+    // non-blocking: before the download arrives, bind the Java Steve/Alex
+    // fallback; on the next frame, bind the profile skin under its stable key.
+    let fallback = owner.fallback_model.default_texture();
+    if texture == fallback || phase.has_texture(&texture) {
+        return texture;
+    }
+    let Some(skin) = mc_render::entity::skin::shared_skin(&texture) else {
+        return fallback.to_owned();
+    };
+    phase.upload_texture(
+        gpu,
+        &texture,
+        &skin.rgba,
+        mc_render::entity::SkinTexture::WIDTH,
+        mc_render::entity::SkinTexture::HEIGHT,
+    );
+    texture
+}
+
+/// Uploads a font sheet for the sign text if it is not resident yet.
+///
+/// The ascii sheet is uploaded at install; a unicode page is not. A page that will not load is not
+/// fatal — `NameplatePhase` falls back to a 1x1 white texel, so the line draws as boxes rather
+/// than vanishing, as with every texture that is not resident.
+fn ensure_sign_font(
+    phase: &mut mc_render::entity::nameplate::NameplatePhase,
+    gpu: &Gpu,
+    assets: &GameAssets,
+    texture: mc_ui::font::FontTexture,
+) {
+    if phase.has_font_texture(mc_ui::nameplate::font_texture_key_str(texture)) {
+        return;
+    }
+    match texture {
+        mc_ui::font::FontTexture::Ascii => {
+            mc_ui::nameplate::upload_ascii_font(phase, gpu, &assets.font);
+        }
+        mc_ui::font::FontTexture::StandardGalactic => {
+            let _ = mc_ui::nameplate::upload_standard_galactic(phase, gpu, &assets.resources);
+        }
+        mc_ui::font::FontTexture::UnicodePage(page) => {
+            let _ = mc_ui::nameplate::upload_unicode_page(phase, gpu, &assets.resources, page);
+        }
+        // A glyph the pack's page leaves blank.
+        mc_ui::font::FontTexture::DefaultUnicodePage(page) => {
+            let _ =
+                mc_ui::nameplate::upload_default_unicode_page(phase, gpu, &assets.resources, page);
+        }
     }
 }
 
@@ -3731,17 +4041,7 @@ fn push_spawner_item_geometry(
         }
         SpawnerItemTexture::Resource => phase.load_texture(gpu, resources, texture),
         SpawnerItemTexture::Banner(state) => {
-            if phase.has_texture(texture) {
-                true
-            } else {
-                mc_render::entity::tilepass::banner_texture_pixels(resources, &state)
-                    .filter(|(key, _, _, _)| key == texture)
-                    .map(|(_, pixels, width, height)| {
-                        phase.upload_texture(gpu, texture, &pixels, width, height);
-                        true
-                    })
-                    .unwrap_or(false)
-            }
+            phase.load_banner_texture(gpu, resources, texture, &state)
         }
         SpawnerItemTexture::Skin(owner) => {
             if phase.has_texture(texture) {
@@ -5621,10 +5921,10 @@ mod tests {
 
         let source = include_str!("tiles.rs");
         let upload = source
-            .split("fn upload_sign_text")
+            .split("fn lay_out(")
             .nth(1)
-            .and_then(|tail| tail.split("/// java: `TileEntityBeaconRenderer").next())
-            .expect("bounded upload_sign_text source");
+            .and_then(|tail| tail.split("\n    }\n").next())
+            .expect("bounded lay_out source");
         assert!(upload.contains("should_render_sign_line(line, selected)"));
         assert!(
             !upload.contains("if line.is_empty()"),

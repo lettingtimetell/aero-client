@@ -380,6 +380,9 @@ pub struct DrawList {
     /// frame turns it on. Configuration, not content: [`Self::clear`] keeps it and equality
     /// ignores it.
     cull_item_slivers: bool,
+    /// The screen that text is drawn for ([`Self::set_text_screen`]). Configuration, not content:
+    /// [`Self::clear`] keeps it and equality ignores it.
+    text_screen: Option<[f32; 2]>,
 }
 
 impl PartialEq for DrawList {
@@ -436,32 +439,33 @@ impl DrawList {
         self.merge_solid
     }
 
-    /// Leave out the quads of flat (non-GUI-3D) item models that the GUI camera
-    /// sees exactly edge-on along a pixel boundary. Pixel-identical; it only drops geometry that
-    /// cannot cover a pixel centre.
+    /// Leave out the quads of flat (non-GUI-3D) item models that the GUI camera sees exactly
+    /// edge-on and that are certain to cover no pixel, so the picture stays the same.
     ///
     /// A generated item model is a front card, a back card and one thin side quad per run of edge
-    /// texels (`ItemModelGenerator`'s spans: 40-60 per item, 3x that with the enchantment glint).
-    /// Vanilla and the port submit them all, but the GUI transform looks straight down the
-    /// model's Z axis, so every side quad projects to a line: its screen extent across the line
-    /// is ~1e-7 GUI pixels (only `sin(180 deg)` in `f32` keeps it from being exactly 0), and the
-    /// line is a texel boundary, i.e. a whole GUI pixel. A quad is skipped only when **all** of
-    /// these hold, which together confine it to within ~0.006 physical pixels of a pixel
-    /// boundary, while every sample point (a pixel centre) is 0.5 px from one:
+    /// texels (`ItemModelGenerator`'s spans): 40-60 per item for a 16x16 icon, about 400 for a
+    /// 128x128 one, and 3x that with the enchantment glint. Vanilla submits them all, but the GUI
+    /// transform looks straight down the model's Z axis, so every side quad projects to a line:
+    /// its screen extent across the line is ~1e-7 GUI pixels (only `sin(180 deg)` in `f32` keeps
+    /// it from being exactly 0). Such a quad is left out if either of these holds:
     ///
-    /// * its projected extent is at most [`GUI_ITEM_SLIVER_EXTENT`] GUI pixels on one axis, and
-    ///   on that axis it lies within that distance of a whole GUI pixel (checked per model, at
-    ///   slot origin; slot positions are whole GUI pixels);
-    /// * the list's transform is the identity or a whole-pixel translation at scale 1
-    ///   ([`Self::whole_pixel_placement`]): a scaled or animated icon (the hotbar's pick-up pop,
-    ///   a HUD element at 70%, independent GUI scales) keeps every quad;
-    /// * the GUI projection maps a GUI pixel to exactly `factor` physical pixels (the `exact_ortho`, on unless `MC_NW_TEXT_ORTHO=0`).
+    /// * **All its corners are stored at the same place** across the line. At most places that is
+    ///   what adding the slot's position to them leaves of 1e-7 pixels. The same number in is the
+    ///   same number out of the projection, so its triangles have no area and no graphics card
+    ///   draws them, wherever the line lies between the pixels. This is independent of the icon's
+    ///   size, the interface scale, the window and any upright transform (a HUD element at 70%,
+    ///   the hotbar's pick-up pop); a turned or slanted one keeps the quads.
+    /// * **It lies on a whole GUI pixel**, within [`GUI_ITEM_SLIVER_EXTENT`], and the list's
+    ///   transform and the GUI projection (`exact_ortho`) keep whole pixels whole
+    ///   ([`Self::whole_pixel_placement`]). That is within ~0.006 physical pixels of a pixel
+    ///   boundary, and every sample point (a pixel centre) is 0.5 from one. Near the screen's
+    ///   left and top edge, where numbers are small enough to keep 1e-7 apart, this is what
+    ///   leaves the quads of 16x16 icons out.
     ///
-    /// Without the last two conditions a sliver can land within 1e-7 px of a pixel centre; a
-    /// SkyWars frame with the hotbar's pop animation showed one blend 3 pixels by one level.
+    /// Any other quad stays: 1e-7 pixels can be on both sides of a pixel centre.
     /// Fronts, backs (left to the GPU's back-face cull, as before) and every GUI-3D face are
-    /// untouched. `tests/nw_f3_item_slivers.rs` renders every item model both ways and compares
-    /// the frames byte for byte.
+    /// untouched. `tests/nw_f3_item_slivers.rs` renders item icons both ways and compares the
+    /// frames byte for byte.
     ///
     /// Call it on an empty list (the live frame does so right after taking its list); it stays on
     /// across [`Self::clear`].
@@ -473,6 +477,35 @@ impl DrawList {
     #[must_use]
     pub fn item_sliver_culling(&self) -> bool {
         self.cull_item_slivers
+    }
+
+    /// Leaves out text that is more than a whole screen away from a screen of `width` x `height`
+    /// GUI pixels, on any side.
+    ///
+    /// Letters that no screen shows would be vertices too. The screen's distance is there for
+    /// whoever moves what is drawn a little afterwards; nothing that is visible goes.
+    pub fn set_text_screen(&mut self, width: i32, height: i32) {
+        self.text_screen = Some([width as f32, height as f32]);
+    }
+
+    /// Whether [`Self::set_text_screen`] leaves out text at these corners.
+    fn text_is_far_away(&self, corners: [[f32; 2]; 4]) -> bool {
+        let Some(screen) = self.text_screen else {
+            return false;
+        };
+        let transform = self.transforms.last().copied();
+        let mut sides = [true; 4];
+        for corner in corners {
+            let pos = transform.map_or(corner, |t| t.apply(corner));
+            for axis in [0, 1] {
+                sides[axis] &= pos[axis] < -screen[axis];
+                sides[axis + 2] &= pos[axis] > 2.0 * screen[axis];
+            }
+            if sides == [false; 4] {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether geometry emitted now lands on the GUI pixel grid it is given in:
@@ -751,19 +784,13 @@ impl DrawList {
     /// (staging memory of exactly `vertices().len() * UiVertex::SIZE` bytes), one vertex at a
     /// time and in order, as the upload ring wants them.
     pub fn fill_vertex_bytes(&self, out: wgpu::WriteOnly<'_, [u8]>) {
-        let (chunks, _) = out.into_chunks::<{ UiVertex::SIZE }>();
-        for (chunk, v) in chunks.into_iter().zip(&self.vertices) {
-            chunk.write(v.to_le_bytes());
-        }
+        fill_vertex_bytes(&self.vertices, out);
     }
 
     /// The bytes of [`Self::write_depth_bytes`], written straight into `out`
     /// (exactly `depths().len() * 4` bytes).
     pub fn fill_depth_bytes(&self, out: wgpu::WriteOnly<'_, [u8]>) {
-        let (chunks, _) = out.into_chunks::<4>();
-        for (chunk, depth) in chunks.into_iter().zip(&self.depths) {
-            chunk.write(depth.to_le_bytes());
-        }
+        fill_depth_bytes(&self.depths, out);
     }
 
     /// Run `f` under one vanilla UI depth/cull state window, then restore the previous state.
@@ -944,6 +971,62 @@ impl DrawList {
         color: [[f32; 4]; 4],
     ) {
         self.quad_with_blend(texture, UiBlend::Alpha, pos, uv, color);
+    }
+
+    /// Whether this list draws exactly what `other` does: the same vertices, bit for bit, in the same
+    /// batches. Quicker than `==` on a list of a full screen.
+    #[must_use]
+    pub fn draws_like(&self, other: &DrawList) -> bool {
+        // A stretch at a time, without a test at each vertex.
+        fn same<T>(a: &[T], b: &[T], differ: impl Fn(&T, &T) -> u32) -> bool {
+            a.len() == b.len()
+                && a.chunks(64)
+                    .zip(b.chunks(64))
+                    .all(|(a, b)| a.iter().zip(b).fold(0, |bits, (a, b)| bits | differ(a, b)) == 0)
+        }
+        let bits = |a: f32, b: f32| a.to_bits() ^ b.to_bits();
+        self.batches == other.batches
+            && same(&self.vertices, &other.vertices, |a, b| {
+                let [r, g, blue, alpha] = [0, 1, 2, 3].map(|i| bits(a.color[i], b.color[i]));
+                bits(a.pos[0], b.pos[0])
+                    | bits(a.pos[1], b.pos[1])
+                    | bits(a.uv[0], b.uv[0])
+                    | bits(a.uv[1], b.uv[1])
+                    | r
+                    | g
+                    | blue
+                    | alpha
+            })
+            && same(&self.depths, &other.depths, |&a, &b| bits(a, b))
+            && self.builtin_tile_items == other.builtin_tile_items
+    }
+
+    /// [`Self::quad`] for upright rectangles of one texture in a row, a line of letters: each is its
+    /// corners `[x0, y0, x1, y1]`, its texture coordinates in the same order and its colour. The
+    /// same vertices, with the batch looked up once.
+    pub fn quad_run(&mut self, texture: &UiTexture, quads: &[([f32; 4], [f32; 4], [f32; 4])]) {
+        let corners = |[x0, y0, x1, y1]: [f32; 4]| [[x0, y0], [x0, y1], [x1, y0], [x1, y1]];
+        if !self.transforms.is_empty() || !self.clips.is_empty() || *texture == UiTexture::Solid {
+            for &(at, uv, color) in quads {
+                self.quad(texture, corners(at), corners(uv), [color; 4]);
+            }
+            return;
+        }
+        if quads.is_empty() {
+            return;
+        }
+        self.extend_or_open_batch(texture, UiBlend::Alpha, quads.len() * 6);
+        let depth = self.default_depth_value();
+        self.vertices
+            .extend(quads.iter().flat_map(|&(at, uv, color)| {
+                let (at, uv) = (corners(at), corners(uv));
+                [0, 1, 2, 1, 3, 2].map(|i| UiVertex {
+                    pos: at[i],
+                    uv: uv[i],
+                    color,
+                })
+            }));
+        self.depths.resize(self.vertices.len(), depth);
     }
 
     /// [`Self::quad`] with an explicit fixed-function blend state.
@@ -1403,7 +1486,12 @@ impl DrawList {
         let fv = 1.0 / tex_height;
         self.quad_rect(
             texture,
-            (x as f32, y as f32, (x + width) as f32, (y + height) as f32),
+            (
+                x as f32,
+                y as f32,
+                x.wrapping_add(width) as f32,
+                y.wrapping_add(height) as f32,
+            ),
             (
                 u * fu,
                 v * fv,
@@ -1603,13 +1691,97 @@ impl Border {
     }
 }
 
+/// The bytes of `vertices`, written straight into `out` (exactly [`UiVertex::SIZE`] for each).
+pub(crate) fn fill_vertex_bytes(vertices: &[UiVertex], out: wgpu::WriteOnly<'_, [u8]>) {
+    let (chunks, _) = out.into_chunks::<{ UiVertex::SIZE }>();
+    for (chunk, v) in chunks.into_iter().zip(vertices) {
+        chunk.write(v.to_le_bytes());
+    }
+}
+
+/// The bytes of `depths`, written straight into `out` (exactly four for each).
+pub(crate) fn fill_depth_bytes(depths: &[f32], out: wgpu::WriteOnly<'_, [u8]>) {
+    let (chunks, _) = out.into_chunks::<4>();
+    for (chunk, depth) in chunks.into_iter().zip(depths) {
+        chunk.write(depth.to_le_bytes());
+    }
+}
+
+/// Whether any of `a` differs from the one of `b` in its place, bit for bit.
+pub(crate) fn vertices_differ(a: &[UiVertex], b: &[UiVertex]) -> bool {
+    // Every bit of a stretch is gathered without a test in between, which the compiler turns
+    // into a few wide instructions a vertex.
+    let floats = |v: &UiVertex| {
+        let ([x, y], [u, v_], [r, g, b, a]) = (v.pos, v.uv, v.color);
+        [x, y, u, v_, r, g, b, a]
+    };
+    let mut differing = [0_u32; 8];
+    for (a, b) in a.iter().zip(b) {
+        for ((bits, a), b) in differing.iter_mut().zip(floats(a)).zip(floats(b)) {
+            *bits |= a.to_bits() ^ b.to_bits();
+        }
+    }
+    differing != [0; 8]
+}
+
+/// [`vertices_differ`] for depths.
+pub(crate) fn depths_differ(a: &[f32], b: &[f32]) -> bool {
+    a.iter()
+        .zip(b)
+        .fold(0, |bits, (a, b)| bits | (a.to_bits() ^ b.to_bits()))
+        != 0
+}
+
+/// Where `now` differs from `held`, what a buffer holds, as one stretch from the first difference
+/// to the last (empty without any); `held` is brought up to date with it. What `held` has beyond
+/// the end of `now` stays, as it does in the buffer.
+pub(crate) fn bring_up_to_date<T: Copy>(
+    held: &mut Vec<T>,
+    now: &[T],
+    differ: impl Fn(&[T], &[T]) -> bool,
+) -> Range<usize> {
+    const STRETCH: usize = 64;
+    let common = held.len().min(now.len());
+    let part = |at: usize| at..(at + STRETCH).min(common);
+    let changed = |&at: &usize| differ(&held[part(at)], &now[part(at)]);
+    let mut stretches = (0..common).step_by(STRETCH);
+    let start = stretches.find(changed).unwrap_or(common);
+    let end = if now.len() > common {
+        now.len()
+    } else {
+        // The rest of the stretches, from the back.
+        stretches
+            .rev()
+            .find(changed)
+            .map_or(part(start).end, |at| part(at).end)
+    };
+    if end > held.len() {
+        held.truncate(start);
+        held.extend_from_slice(&now[start..end]);
+    } else {
+        held[start..end].copy_from_slice(&now[start..end]);
+    }
+    start..end
+}
+
+/// The corners of a text bar.
+fn bar_corners(r: &SolidRect) -> [[f32; 2]; 4] {
+    [[r.x0, r.y0], [r.x0, r.y1], [r.x1, r.y0], [r.x1, r.y1]]
+}
+
 impl TextSink for DrawList {
     fn glyph(&mut self, q: GlyphQuad) {
+        if self.text_is_far_away(q.pos) {
+            return;
+        }
         let c = unpack_argb(q.color);
         self.quad(&UiTexture::Font(q.texture), q.pos, q.uv, [c; 4]);
     }
 
     fn bar(&mut self, r: SolidRect) {
+        if self.text_is_far_away(bar_corners(&r)) {
+            return;
+        }
         self.quad_rect(
             &UiTexture::Solid,
             (r.x0, r.y0, r.x1, r.y1),
@@ -1630,6 +1802,9 @@ pub struct UnblendedText<'a>(pub &'a mut DrawList);
 
 impl TextSink for UnblendedText<'_> {
     fn glyph(&mut self, q: GlyphQuad) {
+        if self.0.text_is_far_away(q.pos) {
+            return;
+        }
         let c = unpack_argb(q.color);
         self.0.with_alpha_test(|d| {
             d.quad_with_blend(
@@ -1643,6 +1818,9 @@ impl TextSink for UnblendedText<'_> {
     }
 
     fn bar(&mut self, r: SolidRect) {
+        if self.0.text_is_far_away(bar_corners(&r)) {
+            return;
+        }
         self.0.with_alpha_test(|d| {
             d.quad_rect_with_blend(
                 &UiTexture::Solid,
@@ -1659,6 +1837,140 @@ impl TextSink for UnblendedText<'_> {
 mod tests {
     use super::*;
     use crate::widget::test_support::{fnv1a, uniform_font};
+
+    /// What is on the screen is drawn as ever; text of any length makes a bounded number of
+    /// vertices.
+    #[test]
+    fn text_far_outside_the_screen_makes_no_vertices() {
+        let (width, height) = (427, 240);
+        let line = "\u{a7}nlong \u{a7}mline\u{a7}r ".repeat(9_000);
+        let draw = |screen: bool, unblended: bool, transform: Option<Transform>| {
+            let mut font = uniform_font();
+            let mut d = DrawList::new();
+            if screen {
+                d.set_text_screen(width, height);
+            }
+            if let Some(transform) = transform {
+                d.push_transform(transform);
+            }
+            for (x, y) in [
+                (0.0, 5.0),
+                (-300.0, 50.0),
+                (300.0, 239.0),
+                (0.0, 9_000.0),
+                (0.0, -9_000.0),
+                (-1.0e6, 80.0),
+            ] {
+                if unblended {
+                    font.draw_string(&mut UnblendedText(&mut d), &line, x, y, -1, true);
+                } else {
+                    font.draw_string(&mut d, &line, x, y, -1, true);
+                }
+            }
+            if transform.is_some() {
+                d.pop_transform();
+            }
+            d
+        };
+        // The quads with a corner on the screen.
+        let shown = |d: &DrawList| -> Vec<UiVertex> {
+            let on = |v: &UiVertex| {
+                (0.0..=width as f32).contains(&v.pos[0])
+                    && (0.0..=height as f32).contains(&v.pos[1])
+            };
+            d.vertices()
+                .chunks(6)
+                .filter(|quad| quad.iter().any(on))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let moved = Transform::translate(-200.0, 20.0);
+        for transform in [None, Some(moved)] {
+            for unblended in [false, true] {
+                let all = draw(false, unblended, transform);
+                let cut = draw(true, unblended, transform);
+                assert!(
+                    all.vertices().len() > 4_000_000 / 6,
+                    "{}",
+                    all.vertices().len()
+                );
+                assert!(cut.vertices().len() < 40_000, "{}", cut.vertices().len());
+                assert!(!shown(&cut).is_empty());
+                assert_eq!(shown(&cut), shown(&all));
+            }
+        }
+    }
+
+    /// A buffer that is sent [`bring_up_to_date`]'s stretch each time holds every list in turn,
+    /// longer or shorter than the one before, and is sent nothing for the same list again.
+    #[test]
+    fn a_buffer_brought_up_to_date_holds_the_newest_list() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = move |bound: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 8) as usize % bound
+        };
+        let differ = |a: &[u32], b: &[u32]| a != b;
+        let (mut held, mut buffer) = (Vec::new(), vec![u32::MAX; 4096]);
+        let mut now: Vec<u32> = Vec::new();
+        let (mut sent, mut whole) = (0, 0);
+        for step in 0..4000 {
+            match next(6) {
+                0 => now = (0..next(1000)).map(|_| next(9) as u32).collect(),
+                1 => now.truncate(next(1000)),
+                2 => now.extend((0..next(200)).map(|_| 7)),
+                _ => {
+                    for _ in 0..next(3) {
+                        if let Some(value) = (!now.is_empty()).then(|| next(now.len())) {
+                            now[value] = now[value].wrapping_add(next(2) as u32);
+                        }
+                    }
+                }
+            }
+            let part = bring_up_to_date(&mut held, &now, differ);
+            assert!(part.end <= now.len(), "step {step}");
+            buffer[part.clone()].copy_from_slice(&now[part.clone()]);
+            assert_eq!(buffer[..now.len()], now, "step {step}");
+            assert_eq!(buffer[..held.len()], held, "step {step}");
+            sent += part.len();
+            whole += now.len();
+            assert!(bring_up_to_date(&mut held, &now, differ).is_empty());
+        }
+        assert!(sent * 2 < whole, "{sent} of {whole}");
+    }
+
+    /// Every part of a vertex counts, down to the bits that are equal as numbers.
+    #[test]
+    fn vertices_and_depths_differ_in_any_bit() {
+        let vertex = UiVertex {
+            pos: [0.0, 1.0],
+            uv: [0.25, 0.5],
+            color: [1.0, 0.5, 0.0, 1.0],
+        };
+        let list = vec![vertex; 67];
+        assert!(!vertices_differ(&list, &list.clone()));
+        for at in [0, 33, 66] {
+            for float in 0..8 {
+                let mut other = list.clone();
+                let changed = match float {
+                    0 | 1 => &mut other[at].pos[float],
+                    2 | 3 => &mut other[at].uv[float - 2],
+                    _ => &mut other[at].color[float - 4],
+                };
+                *changed = f32::from_bits(changed.to_bits() ^ 0x8000_0000);
+                assert!(
+                    vertices_differ(&list, &other),
+                    "vertex {at}, number {float}"
+                );
+            }
+            let depths = vec![0.0; 67];
+            let mut other = depths.clone();
+            assert!(!depths_differ(&depths, &other));
+            other[at] = -0.0;
+            assert!(depths_differ(&depths, &other));
+        }
+    }
 
     #[test]
     fn opacity_scope_preserves_previous_vertices_and_multiplies_nested_scopes() {
@@ -2340,6 +2652,75 @@ mod tests {
         let mut b = DrawList::new();
         b.rect(0, 5, 10, 20, 0xFFFF_FFFF);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_run_of_quads_is_each_quad_on_its_own() {
+        let letters = [
+            (
+                [1.0, 2.0, 5.0, 9.0],
+                [0.0, 0.1, 0.2, 0.3],
+                [1.0, 0.5, 0.2, 0.8],
+            ),
+            (
+                [6.0, 2.0, 9.0, 12.0],
+                [0.4, 0.1, 0.6, 0.3],
+                [0.0, 0.5, 1.0, 1.0],
+            ),
+        ];
+        let corners = |[x0, y0, x1, y1]: [f32; 4]| [[x0, y0], [x0, y1], [x1, y0], [x1, y1]];
+        let sheet = UiTexture::icons();
+        // Alone, after a batch of the same texture, and under a clip band.
+        for case in 0..3 {
+            let mut lists = [DrawList::new(), DrawList::new()];
+            for (list, run) in lists.iter_mut().zip([true, false]) {
+                if case == 1 {
+                    list.quad(sheet, corners([0.0; 4]), corners([0.0; 4]), [[1.0; 4]; 4]);
+                }
+                if case == 2 {
+                    list.push_clip_y(3.0, 10.0);
+                }
+                if run {
+                    list.quad_run(sheet, &letters);
+                    list.quad_run(sheet, &[]);
+                } else {
+                    for (at, uv, color) in letters {
+                        list.quad(sheet, corners(at), corners(uv), [color; 4]);
+                    }
+                }
+            }
+            assert_eq!(lists[0], lists[1], "case {case}");
+            assert!(lists[0].draws_like(&lists[1]));
+            assert_eq!(lists[0].batches().len(), 1);
+        }
+        let mut empty = DrawList::new();
+        empty.quad_run(sheet, &[]);
+        assert!(empty.is_empty() && empty.batches().is_empty());
+    }
+
+    #[test]
+    fn lists_draw_alike_only_when_every_vertex_and_batch_is_the_same() {
+        let list = |shift: f32, sheet: &UiTexture| {
+            let mut list = DrawList::new();
+            for i in 0..100 {
+                let x = i as f32 + if i == 70 { shift } else { 0.0 };
+                list.quad(
+                    sheet,
+                    [[x, 0.0], [x, 1.0], [x + 1.0, 0.0], [x + 1.0, 1.0]],
+                    [[0.0; 2]; 4],
+                    [[1.0; 4]; 4],
+                );
+            }
+            list
+        };
+        let one = list(0.0, UiTexture::icons());
+        assert!(one.draws_like(&list(0.0, UiTexture::icons())));
+        assert!(!one.draws_like(&list(0.001, UiTexture::icons())), "moved");
+        assert!(
+            !one.draws_like(&list(0.0, UiTexture::widgets())),
+            "another sheet"
+        );
+        assert!(!one.draws_like(&DrawList::new()));
     }
 
     #[test]

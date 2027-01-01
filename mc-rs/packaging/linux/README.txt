@@ -56,7 +56,7 @@ one.
 @TEST@     the releases page: see "Updates" below):
 @TEST@       - Particle settings: Options > Video Settings > "Particle Settings..." (or the mod
 @TEST@         menu's Particles) switches off, turns down or turns up 21 groups of particles.
-@TEST@       - Aim Delay Fix (mod menu > Controls > Mouse & window, on by default): in 1.8.9
+@TEST@       - Aim Delay Fix (always on): in 1.8.9
 @TEST@         mode, clicks and the block outline go exactly where the crosshair points, even in
 @TEST@         a fast turn, instead of where you looked at the end of the last game tick.
 @TEST@       - With 1.7 Animations' "Using items stops mining" on, eating, drinking or drawing a
@@ -66,8 +66,7 @@ one.
 @TEST@       - 1.7.10 mode sends packets at once, as 1.8.9 mode does, and its block outline no
 @TEST@         longer trails a fast turn.
 @TEST@       - The sign editor shows the whole sign again.
-@TEST@     Tell us: whether aiming and clicking in fast turns feel right, with Aim Delay Fix on
-@TEST@     and off; whether looking around feels like it does in other games on this computer;
+@TEST@     Tell us: whether aiming and clicking in fast turns feel right; whether looking around feels like it does in other games on this computer;
 @TEST@     and whether Particle Settings opens and its changes show in game.
 @TEST@  6. From test 3, if you didn't get to them: does looking around work with Raw Mouse Input
 @TEST@     off and on, did a replay export finish and play, and does "Record desktop audio"
@@ -164,8 +163,9 @@ GOOD TO KNOW
   - Accounts: your saved sign-in is kept for your Linux user in ~/.config/mc-rs (readable only
     by you), outside the Aero Client folder, so a copy of the folder never contains it. The game
     files folder you chose is remembered in ~/.config/aero-client.
-  - Discord Rich Presence (off by default; Mods > Chat & Menus) works with the Discord desktop
-    app, including its Flatpak and Snap packages.
+  - Discord Rich Presence shows that you are playing Aero Client. To hide it, turn off sharing
+    your activity in that app's own settings. It works with the desktop app, including its
+    Flatpak and Snap packages.
   - The "Now Playing" mod shows the song from Spotify or, with its Source set to "Any player",
     from any player your desktop's media controls show (players that support MPRIS: browsers
     and most music and video players). A cover that the player keeps on your computer is read

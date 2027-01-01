@@ -22,11 +22,14 @@ use mc_mods::{ModSettings, OptionKind, OptionValue};
 use mc_render::input::KeyBindings;
 
 use super::layout::{draw_title, Area};
-use super::paint::{css, white, Fill, Painter, Rect, Rgba};
+use super::paint::{css, white, Painter, Rect, Rgba};
 use super::sidebar::NavBadge;
 use super::state::{NavRow, Pane, Target};
-use super::text::{TextStyle, Weight};
-use super::widgets::{draw_badge, draw_focus_ring, draw_wrapped, shadowed};
+use super::text::TextStyle;
+use super::widgets::{
+    draw_badge, draw_focus_ring, draw_note, draw_row_pill, draw_wrapped, section_style, shadowed,
+    RowLook,
+};
 use super::{MenuEnv, MenuInput, ModMenuScreen};
 
 /// A key code as the menu shows it: LWJGL's names (as vanilla's Controls screen), with the
@@ -237,9 +240,9 @@ fn draw_section(
         painter,
         env,
         title,
-        area.x + 11.0 * s,
+        area.x,
         y + 5.0 * s,
-        TextStyle::new(10.0 * s).weight(Weight::Bold).caps(0.16),
+        section_style(s),
         white(if lit { 0.72 } else { 0.46 }),
         s,
     );
@@ -344,9 +347,9 @@ impl ModMenuScreen {
             env,
             "Click a key, then press the new one: Esc cancels, Backspace unbinds. Right-click \
              puts the default back. Keys of mods that are off are dimmed.",
-            area.x + 4.0 * s,
+            area.x,
             area.y,
-            area.w - 8.0 * s,
+            area.w,
             TextStyle::new(11.5 * s),
             white(0.62),
             s,
@@ -363,7 +366,13 @@ impl ModMenuScreen {
             default_name: key_name(mc_mods::DEFAULT_MENU_KEY),
         };
         y = self.draw_key_row(painter, env, &area, y, &row);
-        let order: Vec<usize> = self.order.mods.iter().map(|&(m, _)| m).collect();
+        // A mod made of parts has its keys in them.
+        let order: Vec<usize> = self
+            .order
+            .mods
+            .iter()
+            .flat_map(|&(m, _)| std::iter::once(m).chain(settings.parts_at(m)))
+            .collect();
         for m in order {
             let keys: Vec<ModKey> = all
                 .iter()
@@ -443,18 +452,17 @@ impl ModMenuScreen {
         let focused = self.keyboard && self.pane == Pane::List && self.cursors[list] == Some(index);
         let radius = 11.0 * s;
         if row.note.as_ref().is_some_and(|(_, hot)| *hot) {
-            painter.round_rect(rect, radius, Fill::Solid(css(255, 196, 82, 0.07)));
+            draw_note(painter, rect, radius, css(255, 196, 82, 0.12), s);
         }
         if hover || row.capturing {
-            painter.round_rect(rect, radius, Fill::Solid(white(0.08)));
-            painter.round_rect_stroke(rect, radius, 1.0, 0.5, white(0.13));
+            draw_row_pill(painter, rect, radius, RowLook::Hover, s);
         }
         if focused {
             draw_focus_ring(painter, rect, radius, s);
         }
         let saved_alpha = painter.alpha;
         if !row.key.active {
-            painter.alpha *= 0.5;
+            painter.alpha *= 0.62;
         }
         // The badge first: the label gets the room left of it.
         let text = if row.capturing {
@@ -474,7 +482,7 @@ impl ModMenuScreen {
             false,
         );
         if row.capturing {
-            painter.round_rect_stroke(badge, 8.0 * s, 1.0, 0.5, white(0.85));
+            painter.round_rect_stroke(badge, badge.h * 0.5, 1.0, 0.5, white(0.85));
         }
         let style = TextStyle::new(12.5 * s);
         let (_, lh) = env.text.metrics(style);
@@ -589,9 +597,9 @@ impl ModMenuScreen {
                 painter,
                 env,
                 "Minecraft's own controls show here, so you can see which keys are free.",
-                area.x + 4.0 * s,
+                area.x,
                 area.y,
-                area.w - 8.0 * s,
+                area.w,
                 TextStyle::new(11.5 * s),
                 white(0.62),
                 s,
@@ -605,9 +613,9 @@ impl ModMenuScreen {
             env,
             "Your controls from options.txt. A key a mod also uses is marked: pick another key \
              for the mod, or change the control in Options \u{203a} Controls.",
-            area.x + 4.0 * s,
+            area.x,
             area.y,
-            area.w - 8.0 * s,
+            area.w,
             TextStyle::new(11.5 * s),
             white(0.62),
             s,
@@ -667,12 +675,12 @@ impl ModMenuScreen {
         let h = if users.is_empty() { line } else { 44.0 * s };
         let rect = Rect::new(area.x, y, area.w, h);
         if !users.is_empty() {
-            let fill = if hot {
-                css(255, 196, 82, 0.08)
+            let tint = if hot {
+                css(255, 196, 82, 0.12)
             } else {
-                white(0.04)
+                white(0.02)
             };
-            painter.round_rect(rect, 10.0 * s, Fill::Solid(fill));
+            draw_note(painter, rect, 10.0 * s, tint, s);
         }
         let badge = draw_badge(
             painter,

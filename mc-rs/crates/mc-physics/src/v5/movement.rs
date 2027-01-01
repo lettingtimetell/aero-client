@@ -21,7 +21,7 @@ use mc_world::World;
 use super::collision::{collision_boxes, collision_boxes_for_boat, is_any_liquid};
 use super::{PlayerV5, STEP_GATE_Y_SIZE};
 use crate::collision::EntityCollisionCandidate;
-use crate::movement::{do_block_collisions, update_fall_state};
+use crate::movement::{bounded_move, do_block_collisions, update_fall_state};
 use crate::state::{GroundContact, PhysicsState, StepSound};
 
 /// java17: `var21`, the step of `moveEntity`'s sneak edge loops.
@@ -261,6 +261,7 @@ fn sweep(
     } else {
         collision_boxes
     };
+    let delta = bounded_move(bb, delta);
     let mut x = delta.x;
     let mut y = delta.y;
     let mut z = delta.z;
@@ -273,7 +274,8 @@ fn sweep(
 
     if sneak_guard {
         let d = SNEAK_PROBE_STEP;
-        while x != 0.0 && {
+        // A motion that is not a number never gets to zero.
+        while x != 0.0 && !x.is_nan() && {
             scratch.clear();
             collision_boxes(w, &bb.offset_as_given(x, -1.0, 0.0), entities, &mut scratch);
             scratch.is_empty()
@@ -281,7 +283,7 @@ fn sweep(
             x = probe_step(x, d);
             var13 = x;
         }
-        while z != 0.0 && {
+        while z != 0.0 && !z.is_nan() && {
             scratch.clear();
             collision_boxes(w, &bb.offset_as_given(0.0, -1.0, z), entities, &mut scratch);
             scratch.is_empty()
@@ -289,7 +291,7 @@ fn sweep(
             z = probe_step(z, d);
             var17 = z;
         }
-        while x != 0.0 && z != 0.0 && {
+        while x != 0.0 && z != 0.0 && !(x + z).is_nan() && {
             scratch.clear();
             collision_boxes(w, &bb.offset_as_given(x, -1.0, z), entities, &mut scratch);
             scratch.is_empty()
@@ -609,5 +611,38 @@ mod tests {
         let mut sorted = Aabb::new(inside_out.min, inside_out.max);
         let moved = move_entity_box(&w, &mut sorted, delta, 0.0, true, &[]);
         assert_ne!(moved.applied, delta, "the re-ordered box meets the floor");
+    }
+
+    /// A move ends at every speed, sneaking or not.
+    #[test]
+    fn a_move_of_any_length_ends_quickly() {
+        let w = floor_world();
+        let started = std::time::Instant::now();
+        for speed in [
+            200.0,
+            1e6,
+            1e30,
+            f64::from(f32::MAX),
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            for delta in [
+                DVec3::new(speed, 0.0, 0.0),
+                DVec3::new(0.0, -speed, 0.0),
+                DVec3::new(-speed, speed, speed),
+                DVec3::new(f64::NAN, -0.1, -speed),
+            ] {
+                for sneaking in [false, true] {
+                    let (mut s, mut v5) = player(DVec3::new(0.5, 64.0, 0.5));
+                    s.sneaking = sneaking;
+                    let moved = move_entity(&w, &mut s, &mut v5, delta, &[]);
+                    let far = moved.length();
+                    assert!(far.is_nan() || far <= 2e6, "{delta:?}: {moved:?}");
+                }
+            }
+        }
+        let took = started.elapsed();
+        println!("48 moves: {took:?}");
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 }

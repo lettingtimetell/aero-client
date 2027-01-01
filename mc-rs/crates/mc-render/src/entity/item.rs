@@ -123,6 +123,11 @@ impl ItemGlintUv {
         }
     }
 
+    /// The sine, the cosine and the shift, for a shader that does [`Self::apply`] itself.
+    pub(crate) fn matrix(self) -> [f32; 3] {
+        [self.sin, self.cos, self.translation]
+    }
+
     /// `scale(8) * translate(±f) * rotate(angle)` applied to one model UV.
     #[inline]
     #[must_use]
@@ -195,6 +200,11 @@ impl ArmorGlintUv {
             cos: mc_math::cos(angle),
             translation_y: state.translation_y,
         }
+    }
+
+    /// Scale, sine, cosine and shift, for a shader that does what [`Self::apply`] does.
+    pub(crate) const fn parts(self) -> [f32; 4] {
+        [self.scale, self.sin, self.cos, self.translation_y]
     }
 
     /// `scale * rotate * translate` applied to one armour-model UV.
@@ -511,6 +521,30 @@ pub fn emit_baked_model_tinted(
     });
 }
 
+/// [`emit_baked_model_tinted`] with the four corners of every quad once each, for an indexed draw
+/// in the order [`QUAD_TRIANGLES`]: the same corners, two thirds of the vertices.
+pub fn emit_baked_model_corners(
+    model: &BakedModel,
+    transform: Mat4,
+    out: &mut Vec<EntityVertex>,
+    mut tint: impl FnMut(u8) -> u32,
+) {
+    let m = transform * Mat4::from_translation(Vec3::new(-0.5, -0.5, -0.5));
+    emit_model_quads_reusing_normals(
+        model,
+        m,
+        out,
+        |quad| {
+            quad.tint_index
+                .map_or(EntityVertex::WHITE, |index| rgb_to_color(tint(index)))
+        },
+        |uv| uv,
+        None,
+        crate::w14_cpu::item_normals_enabled(),
+        QUAD_CORNERS,
+    );
+}
+
 /// [`emit_baked_model_tinted`] with the renderer's back-face cull state applied on the CPU.
 ///
 /// Most item callers intentionally replay every quad: dropped items are free-standing and the
@@ -680,7 +714,7 @@ pub fn emit_block_model_brightness(
     });
 }
 
-fn rgb_to_color(rgb: u32) -> [f32; 4] {
+pub(crate) fn rgb_to_color(rgb: u32) -> [f32; 4] {
     [
         ((rgb >> 16) & 255) as f32 / 255.0,
         ((rgb >> 8) & 255) as f32 / 255.0,
@@ -735,8 +769,15 @@ fn emit_model_quads_with_uv_and_cull(
         uv_for,
         cull_view,
         crate::w14_cpu::item_normals_enabled(),
+        QUAD_TRIANGLES,
     );
 }
+
+/// `GL_QUADS` as two triangles: the same 0-1-2 / 0-2-3 fan `model::Model::emit_part` uses.
+pub const QUAD_TRIANGLES: [usize; 6] = [0, 1, 2, 0, 2, 3];
+
+/// A quad's corners once each, for an indexed draw.
+const QUAD_CORNERS: [usize; 4] = [0, 1, 2, 3];
 
 /// [`emit_model_quads_with_uv_and_cull`], computing the transformed normal of every quad with a
 /// baked facing once per facing when `reuse_face_normals` is set, instead of once per quad.
@@ -746,7 +787,10 @@ fn emit_model_quads_with_uv_and_cull(
 /// and reusing it is bit-identical. It matters because a generated item model (a sword, an arrow)
 /// is a front, a back and dozens of one-pixel edge quads, all in six facings, and the normalise
 /// (a square root and a division) was most of the cost of emitting one.
-fn emit_model_quads_reusing_normals(
+///
+/// `order` is the corners each quad is written as: [`QUAD_TRIANGLES`] or [`QUAD_CORNERS`].
+#[allow(clippy::too_many_arguments)]
+fn emit_model_quads_reusing_normals<const N: usize>(
     model: &BakedModel,
     m: Mat4,
     out: &mut Vec<EntityVertex>,
@@ -754,6 +798,7 @@ fn emit_model_quads_reusing_normals(
     mut uv_for: impl FnMut([f32; 2]) -> [f32; 2],
     cull_view: Option<Mat4>,
     reuse_face_normals: bool,
+    order: [usize; N],
 ) {
     let cull_matrix = cull_view.map(|view| view * m);
     let mut face_normals: [Option<Vec3>; 6] = [None; 6];
@@ -779,8 +824,7 @@ fn emit_model_quads_reusing_normals(
             m.transform_point3(Vec3::new(v[0], v[1], v[2]))
         });
         let color = color_for(quad);
-        // GL_QUADS -> two triangles, the same 0-1-2 / 0-2-3 fan `model::Model::emit_part` uses.
-        for &i in &[0usize, 1, 2, 0, 2, 3] {
+        for i in order {
             out.push(EntityVertex {
                 pos: p[i].into(),
                 uv: uv_for(quad.verts[i].uv),
@@ -2043,6 +2087,7 @@ mod tests {
                         |uv| [uv[1], uv[0]],
                         cull_view,
                         reuse_face_normals,
+                        QUAD_TRIANGLES,
                     );
                     out
                 };

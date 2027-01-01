@@ -290,3 +290,158 @@ async fn mojangs_403_for_an_unapproved_app_is_recognised() {
     assert!(error.is_unapproved_app(), "{error}");
     assert!(!error.needs_new_sign_in());
 }
+
+/// An account removed while its refresh is on the way stays removed: the tokens the refresh
+/// brings are not stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_removed_during_its_refresh_does_not_come_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = AccountStore::at(dir.path());
+    add_account(&store, 60).await;
+
+    let server = MockServer::start().await;
+    // The profile is the refresh's last step: hold it, so the removal lands before the end.
+    Mock::given(method("GET"))
+        .and(path("/minecraft/profile"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": PROFILE_ID, "name": "MockPlayer", "skins": [] }))
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_chain(
+        &server,
+        "fake-mc-access-second-0123456789",
+        "fake-refresh-rotated-0123456789",
+        86_400,
+    )
+    .await;
+
+    let refresh = {
+        let (store, client) = (store.clone(), client(&server));
+        tokio::spawn(async move { store.session_for_join(&client, profile_uuid()).await })
+    };
+    // Until the refresh waits for the profile.
+    for _ in 0..200 {
+        let asked = server.received_requests().await.expect("recorded");
+        if asked
+            .iter()
+            .any(|request| request.url.path() == "/minecraft/profile")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!refresh.is_finished(), "removed while the refresh runs");
+    assert!(store.remove(profile_uuid()).expect("remove"));
+
+    let error = refresh
+        .await
+        .expect("task")
+        .expect_err("the account is gone");
+    assert!(matches!(error, AuthError::TokenRejected), "{error:?}");
+    assert!(store.load().expect("load").accounts.is_empty());
+    let raw = std::fs::read_to_string(store.file_path()).expect("read");
+    assert!(!raw.contains(&profile_uuid().to_string()), "{raw}");
+}
+
+/// Removing an account deletes its sealed sign-in from the copies beside the list too: a list
+/// kept aside as unreadable and the leftover of a save that never finished. Copies without the
+/// account, and a save another client may be in the middle of, stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_an_account_deletes_the_copies_that_hold_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = AccountStore::at(dir.path());
+    add_account(&store, 86_400).await;
+    let list = std::fs::read(store.file_path()).expect("read");
+    let mut damaged = list.clone();
+    damaged.truncate(list.len() - 4);
+
+    let kept_aside = dir.path().join("accounts.json.unreadable-1700000000");
+    let of_another = dir.path().join("accounts.json.unreadable-1700000001");
+    let old_save = dir.path().join(".accounts.json.4242-0.tmp");
+    let running_save = dir.path().join(".accounts.json.4243-0.tmp");
+    let unrelated = dir.path().join("notes.txt");
+    for path in [&kept_aside, &old_save, &running_save, &unrelated] {
+        std::fs::write(path, &damaged).expect("write");
+    }
+    std::fs::write(&of_another, b"{ this is not json").expect("write");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old_save)
+        .and_then(|file| file.set_modified(long_ago))
+        .expect("age");
+
+    assert!(store.remove(profile_uuid()).expect("remove"));
+    assert!(!kept_aside.exists(), "the unreadable copy held the account");
+    assert!(!old_save.exists(), "the unfinished save held the account");
+    assert!(of_another.exists());
+    assert!(running_save.exists());
+    assert!(unrelated.exists());
+}
+
+/// No request of the sign-in or the server join follows a redirect to another server: its body
+/// carries the player's tokens. Within the service a redirect is followed as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_never_carries_a_token_to_another_server() {
+    let service = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&elsewhere)
+        .await;
+    for (from, status) in [
+        ("/session/minecraft/join", 307),
+        ("/oauth2/v2.0/token", 308),
+        ("/minecraft/profile", 302),
+    ] {
+        Mock::given(path(from))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{}/taken", elsewhere.uri()).as_str()),
+            )
+            .mount(&service)
+            .await;
+    }
+    let client = client(&service);
+    let session = mc_auth::Session::new(profile_uuid(), "MockPlayer", "fake-mc-access-0123456789");
+    let joined = client.join_server(&session, "server-hash").await;
+    assert!(
+        matches!(joined, Err(AuthError::Network { .. })),
+        "{joined:?}"
+    );
+    let refreshed = client.refresh("fake-refresh-0123456789").await;
+    assert!(
+        matches!(refreshed, Err(AuthError::Network { .. })),
+        "{refreshed:?}"
+    );
+    let profile = client.profile("fake-mc-access-0123456789").await;
+    assert!(
+        matches!(profile, Err(AuthError::Network { .. })),
+        "{profile:?}"
+    );
+    let taken = elsewhere.received_requests().await.expect("recorded");
+    assert!(taken.is_empty(), "{} requests went elsewhere", taken.len());
+
+    // The same service at another path.
+    let service = MockServer::start().await;
+    Mock::given(path("/session/minecraft/join"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/v2/join"))
+        .mount(&service)
+        .await;
+    Mock::given(path("/v2/join"))
+        .and(body_string_contains("fake-mc-access-0123456789"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&service)
+        .await;
+    let client = self::client(&service);
+    client
+        .join_server(&session, "server-hash")
+        .await
+        .expect("followed within the service");
+}

@@ -1295,22 +1295,32 @@ impl AuxTexture {
     }
 }
 
+/// What a chain's static aux textures may take together, decoded. The shipped one
+/// (`dither.png`) is a few hundred bytes.
+const MAX_AUX_TEXTURE_BYTES: usize = 256 << 20;
+
 /// Loads `textures/effect/<id>.png` for an `auxtargets[]` entry whose `id` names no allocated
 /// framebuffer target — the file-fallback half of java's `ShaderGroup.parseGroup` aux
 /// resolution. It uses the resource manager's direct PNG decoder so Java's static texture path
 /// does not accidentally inherit animated-sprite frame semantics.
 ///
 /// Returns `None` — never panics — when `rm` has no such resource (missing pack, corrupt PNG,
-/// zero-sized image). Graph validation reports that condition explicitly; the infallible builder
-/// keeps using its white compatibility placeholder after retaining the error.
+/// zero-sized image), or when it is larger than `most` bytes decoded. Graph validation reports
+/// that condition explicitly; the infallible builder keeps using its white compatibility
+/// placeholder after retaining the error.
 fn load_aux_texture(
     gpu: &Gpu,
     rm: &ResourceManager,
     id: &str,
     anaglyph: bool,
+    most: usize,
 ) -> Option<AuxTexture> {
     let loc = ResourceLocation::parse(&format!("textures/effect/{id}.png")).ok()?;
     let (rgba, width, height, _) = rm.load_png_rgba(&loc).ok()?;
+    if rgba.len() > most {
+        tracing::warn!(%loc, "post chain: the effect textures are too large together");
+        return None;
+    }
     Some(AuxTexture::new(gpu, rgba, width, height, anaglyph))
 }
 
@@ -2024,6 +2034,7 @@ impl PostChain {
         // `textures/effect/<id>.png`. Resolved once here, not lazily in `run`, so a broken or
         // missing resource is not re-attempted every frame.
         let mut aux_textures: HashMap<String, AuxTexture> = HashMap::new();
+        let mut aux_left = MAX_AUX_TEXTURE_BYTES;
         for p in &spec.passes {
             for a in &p.auxtargets {
                 if targets.contains_key(&a.id) || a.id == MAIN_TARGET {
@@ -2032,7 +2043,8 @@ impl PostChain {
                 if aux_textures.contains_key(&a.id) {
                     continue;
                 }
-                if let Some(texture) = load_aux_texture(gpu, rm, &a.id, false) {
+                if let Some(texture) = load_aux_texture(gpu, rm, &a.id, false, aux_left) {
+                    aux_left -= texture.source_rgba.len();
                     aux_textures.insert(a.id.clone(), texture);
                 }
             }

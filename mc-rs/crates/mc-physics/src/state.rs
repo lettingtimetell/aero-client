@@ -472,8 +472,8 @@ pub struct PhysicsState {
     /// 60 TPS: the slipperiness (`f4`) of the block under the player when the ground window was
     /// last opened.
     pub ground_window_slipperiness: f32,
-    /// 60 TPS: this sub-tick's place in its tick (`0..3`), counted from the last take-off or
-    /// landing. Vanilla's tick-start work (the `0.005` motion cut-off) runs at `0`.
+    /// 60 TPS: this sub-tick's place in its tick (`0..3`), counted from the last take-off,
+    /// landing or knockback. Vanilla's tick-start work (the `0.005` motion cut-off) runs at `0`.
     pub tick_phase: u8,
     /// 60 TPS: the vertical motion was assigned for a whole tick (a ladder's climb, the jump out
     /// of a liquid), so the next sub-tick moves a third of it.
@@ -732,6 +732,14 @@ impl PhysicsState {
         // `f64::clamp` preserves Java's NaN result while making the closed range explicit.
         v = v.clamp(0.0, 1024.0);
         v as f32
+    }
+
+    /// Assigns the motion, as the server does for a knockback. java: `Entity.setVelocity`.
+    pub fn set_velocity(&mut self, velocity: DVec3) {
+        self.vel = velocity;
+        if self.tick_rate == TickRate::Fast60 {
+            crate::fast60::start_tick(self);
+        }
     }
 
     /// java: `EntityPlayerSP.setSprinting` (`client/entity/EntityPlayerSP.java:516`) →

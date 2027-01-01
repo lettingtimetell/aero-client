@@ -72,8 +72,8 @@ pub mod stitcher;
 pub mod texture_size;
 
 pub use atlas::{
-    coalesce_animation_uploads, Atlas, AtlasAnimationContext, AtlasAnimationUpload, AtlasAnimator,
-    AtlasClockInput, AtlasCompassInput,
+    coalesce_animation_uploads, shares_animation_pixels, Atlas, AtlasAnimationContext,
+    AtlasAnimationUpload, AtlasAnimator, AtlasClockInput, AtlasCompassInput, RawAtlasLevels,
 };
 pub use error::AssetError;
 pub use index::{AssetIndex, AssetObject};
@@ -94,4 +94,7 @@ pub use pack::{
     ZipResourcePack, MAX_MCMETA_BYTES, PACK_FORMAT_1_8_9,
 };
 pub use sprite::{parse_texture_metadata, Sprite, TextureMetadata};
-pub use texture_size::{decode_texture_png, limit_texture_side, texture_side_limit};
+pub use texture_size::{
+    decode_texture_ahead, decode_texture_png, forget_large_textures, forget_textures_ahead,
+    limit_texture_side, texture_side_limit,
+};

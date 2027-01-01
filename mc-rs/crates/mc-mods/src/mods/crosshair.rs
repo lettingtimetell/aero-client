@@ -150,7 +150,7 @@ static OPTIONS: [OptionDescriptor; 10] = [
 pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "crosshair",
     name: "Crosshair",
-    category: Category::Hud,
+    category: Category::Interface,
     description: "Changes the crosshair's shape, size and color, or draws a star or your own \
                   image.",
     default_enabled: false,

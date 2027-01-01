@@ -467,6 +467,9 @@ pub struct World {
     /// `:158`) — the flood fill's scratch queue, a field rather than a local so a light update
     /// costs no allocation. [`World::check_light_for`] takes it out and puts it back.
     pub(crate) light_update_block_list: Vec<i32>,
+    /// The unpacked light around animated blocks ([`crate::light_grid`]); empty until a server
+    /// sends enough of them. Never part of a copy of this world.
+    pub(crate) light_grid: crate::light_grid::LightGridSlot,
     /// The round-robin cursor for [`World::tick_chunk_light`], as a stack of columns still owed
     /// a visit this cycle. Refilled (sorted, so a replay is deterministic) when it empties.
     /// java: `WorldClient.previousActiveChunkSet`, which serves the same "everyone gets a turn
@@ -531,6 +534,7 @@ impl World {
             overworld_biome_provider: OverworldBiomeProvider::new(0),
             tile_entities: mc_core::FastMap::default(),
             light_update_block_list: Vec::new(),
+            light_grid: crate::light_grid::LightGridSlot::default(),
             light_tick_queue: Vec::new(),
             previous_active_light_chunks: Vec::new(),
             active_light_chunks: crate::light::ActiveLightChunks::default(),
@@ -1128,12 +1132,10 @@ impl World {
         // [`World::apply_block_changes`] reorders that light work (all writes first, one relight
         // per column, `checkLight` sorted by position), and the result is not always the same:
         // over stale stored light 1 of 40 random craters ended with a different block-light
-        // nibble (09-relight findings). Client light gates C08 (mushroom placement), so S22 takes
-        // vanilla's per-entry path. It was faster than the batch on a measured 257-block crater;
-        // it does give up per-column coalescing for packets that stack many entries in a column.
-        for &(crammed, state) in changes {
-            self.set_block(multi_block_change_pos(chunk_pos, crammed), state);
-        }
+        // nibble (09-relight findings). Client light gates C08 (mushroom placement), so S22 keeps
+        // vanilla's order of light work, entry by entry. Where that is a lot of work, the same
+        // steps run on the light grid ([`crate::light_grid`]) and end in the same bits.
+        self.set_blocks_in_order(chunk_pos, changes);
     }
 
     /// Applies decoded block states as one client-side update batch.

@@ -16,6 +16,10 @@ pub const DEFAULT_LANGUAGE: &str = "en_US";
 /// The largest pack language file merged: vanilla's `en_US.lang` is 122 KB.
 pub const MAX_LANG_BYTES: usize = 8 << 20;
 
+/// All language files of one load together. Vanilla's are 100 KB, and a pack that replaces every
+/// text about as much again.
+const MAX_LANG_TOTAL_BYTES: usize = 16 << 20;
+
 /// A loaded translation table.
 ///
 /// Vanilla splits this across two classes: `Locale` holds the `key -> value` map and
@@ -91,22 +95,24 @@ impl Language {
             merge_lang_str_into(&mut out.fallback_entries, &text);
         }
 
+        let mut left = MAX_LANG_TOTAL_BYTES;
         for code in codes {
             let path = format!("lang/{code}.lang");
             for namespace in manager.namespaces() {
                 let loc = ResourceLocation::new(namespace, path.clone());
-                for resource in manager.all_resources(&loc) {
-                    // The table stays in memory, at ten or more times the
-                    // text for short lines: a pack's file past the cap is skipped.
-                    if resource.data.len() > MAX_LANG_BYTES {
+                // The table stays in memory: a pack's file past the cap, or
+                // past what is left of the total, is skipped.
+                for resource in manager.all_resources_within(&loc, MAX_LANG_BYTES as u64) {
+                    if resource.data.len() > left {
                         tracing::warn!(
                             pack = %resource.pack_name,
                             location = %loc,
                             bytes = resource.data.len(),
-                            "language file larger than any real one; skipped"
+                            "the packs' language files are too large together; skipped"
                         );
                         continue;
                     }
+                    left -= resource.data.len();
                     out.merge_lang_bytes(&resource.data);
                 }
             }
@@ -702,7 +708,11 @@ mod tests {
         }
 
         fn namespaces(&self) -> Vec<String> {
-            vec!["minecraft".to_owned()]
+            let of_files = self.files.keys().filter_map(|path| path.split_once(':'));
+            std::iter::once("minecraft")
+                .chain(of_files.map(|(namespace, _)| namespace))
+                .map(str::to_owned)
+                .collect()
         }
 
         fn language_descriptors(&self) -> &[LanguageInfo] {
@@ -809,6 +819,33 @@ mod tests {
         );
         assert_eq!(language.tr("other"), "Small");
         assert_eq!(language.tr("k1"), "k1");
+    }
+
+    /// Files under the cap in one namespace after another are merged up to
+    /// [`MAX_LANG_TOTAL_BYTES`] together.
+    #[test]
+    fn language_files_in_many_namespaces_share_one_total() {
+        let padding = "x".repeat(5 << 20);
+        let mut manager = ResourceManager::new();
+        manager.push_pack(TestLangPack::boxed(
+            "jar",
+            &[("minecraft:lang/en_US.lang", "probe=Built in\n")],
+        ));
+        for namespace in ["a", "b", "c", "d", "e"] {
+            manager.push_pack(TestLangPack::boxed(
+                "pack",
+                &[(
+                    &format!("{namespace}:lang/en_US.lang"),
+                    &format!("#{padding}\nkey.{namespace}=yes\n"),
+                )],
+            ));
+        }
+        let language = Language::load(&manager, &[DEFAULT_LANGUAGE]);
+        assert_eq!(language.tr("key.a"), "yes");
+        assert_eq!(language.tr("key.c"), "yes");
+        assert_eq!(language.tr("key.d"), "key.d", "past the total");
+        assert_eq!(language.tr("key.e"), "key.e");
+        assert_eq!(language.tr("probe"), "Built in", "a small file still fits");
     }
 
     #[test]

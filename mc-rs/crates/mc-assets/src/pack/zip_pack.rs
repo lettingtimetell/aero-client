@@ -196,8 +196,15 @@ impl ZipResourcePack {
         if !self.entries.contains(name) {
             return Err(AssetError::NotFound(ResourceLocation::minecraft(name)));
         }
+        let limits = self.entry_limits(name);
+        let mut archive = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
+        read_entry(&mut archive, name, &limits, &self.path)
+    }
+
+    /// The limits `name` is read with.
+    fn entry_limits(&self, name: &str) -> ZipLimits {
         // Metadata is limited to what metadata can need.
-        let limits = if name.ends_with(".mcmeta") {
+        if name.ends_with(".mcmeta") {
             ZipLimits {
                 max_entry_size: self
                     .limits
@@ -207,9 +214,7 @@ impl ZipResourcePack {
             }
         } else {
             self.limits
-        };
-        let mut archive = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
-        read_entry(&mut archive, name, &limits, &self.path)
+        }
     }
 }
 
@@ -229,21 +234,16 @@ impl ResourcePack for ZipResourcePack {
     }
 
     /// Decompresses at most `limit` bytes of the entry and one more, so a caller that reads no
-    /// more than that never makes a large entry decompress whole. A `limit` as large as a cap
-    /// `open` keeps to (an entry's, or the smaller one for metadata) opens as `open` does, so no
-    /// entry is read past its cap.
+    /// more than that never makes a large entry decompress whole. A `limit` as large as the cap
+    /// `open` keeps this entry to opens as `open` does, so no entry is read past its cap.
     fn open_within(&self, l: &ResourceLocation, limit: u64) -> Option<Box<dyn Read>> {
-        let smallest_cap = self
-            .limits
-            .max_entry_size
-            .min(crate::pack::MAX_MCMETA_BYTES);
-        if limit >= smallest_cap {
+        let name = l.pack_entry_name();
+        if limit >= self.entry_limits(&name).max_entry_size {
             return self.open(l);
         }
         if !self.contains(l) {
             return None;
         }
-        let name = l.pack_entry_name();
         let mut archive = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
         let read = archive
             .by_name(&name)

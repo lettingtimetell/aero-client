@@ -38,9 +38,10 @@ pub const MAX_MCMETA_BYTES: u64 = 1 << 20;
 /// A source of assets, addressed by [`ResourceLocation`].
 ///
 /// Implementors are expected to be cheap to query: [`contains`](ResourcePack::contains) is
-/// called once per pack per lookup while the manager walks the stack.
+/// called once per pack per lookup while the manager walks the stack. A stack can be opened and
+/// read on one thread and used on another.
 // java: IResourcePack.java
-pub trait ResourcePack {
+pub trait ResourcePack: Send {
     /// Opens a reader for this resource, or `None` if this pack does not provide it.
     ///
     /// Returns `None` rather than an error when the underlying store fails, mirroring the
@@ -77,16 +78,15 @@ pub trait ResourcePack {
 
     /// The plain file on disk this pack would read `l` from, worked out without touching
     /// storage (so it may not exist); `None` (the default) when the pack does not keep resources
-    /// as plain files, as a zip does. Packs are not `Send`; a path lets another thread do the
-    /// read. Added for the sound prewarm
-    /// ([`ResourceManager::file_path`](crate::ResourceManager::file_path)).
+    /// as plain files, as a zip does. A path lets another thread do the read, as for the sounds
+    /// that are read ahead ([`ResourceManager::file_path`](crate::ResourceManager::file_path)).
     fn file_path(&self, l: &ResourceLocation) -> Option<PathBuf> {
         let _ = l;
         None
     }
 
-    /// Where this pack reads from, for a thread that opens it again ([`PackSource::open`]): packs
-    /// are not `Send`. `None` (the default) for one that cannot be opened again.
+    /// Where this pack reads from, for a thread that opens it again ([`PackSource::open`]) while
+    /// this one stays in use. `None` (the default) for one that cannot be opened again.
     fn source(&self) -> Option<PackSource> {
         None
     }

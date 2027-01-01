@@ -51,6 +51,9 @@ mod genlayer;
 pub mod light;
 #[cfg(test)]
 mod light_equivalence;
+mod light_grid;
+#[cfg(test)]
+mod light_grid_tests;
 pub mod map;
 pub mod tileent;
 pub mod v5;

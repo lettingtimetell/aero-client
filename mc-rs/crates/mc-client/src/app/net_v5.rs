@@ -120,7 +120,13 @@ impl Client {
         if !self.session.as_ref().is_some_and(Session::pulls_v5_in_tick) {
             return;
         }
+        if let Some(session) = &mut self.session {
+            session.begin_pull();
+        }
         loop {
+            if self.session.as_ref().is_some_and(Session::drain_is_over) {
+                break;
+            }
             let first = events.len();
             let more = match &mut self.session {
                 Some(session) => session.poll_next(events),

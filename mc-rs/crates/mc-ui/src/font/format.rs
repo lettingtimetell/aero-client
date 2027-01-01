@@ -315,6 +315,22 @@ pub fn format_from_string(text: &str) -> String {
     String::from_utf16_lossy(&s)
 }
 
+/// The codes of `prefix`, [`format_from_string`]'s result, that have an effect: those after the
+/// last reset, each once.
+pub(crate) fn effective_codes(prefix: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for pair in prefix.chunks_exact(2) {
+        let code = u8::try_from(pair[1]).map_or(pair[1], |c| u16::from(c.to_ascii_lowercase()));
+        if code == u16::from(b'r') {
+            out.clear();
+        }
+        if !out.chunks_exact(2).any(|kept| kept[1] == code) {
+            out.extend([pair[0], code]);
+        }
+    }
+    out
+}
+
 /// Vanilla's 32-entry colour table: 16 chat colours followed by 16 darkened drop-shadow copies.
 ///
 /// Each entry is `0x00RRGGBB`. The values are derived, not tabulated — bit 3 of the index is a
@@ -477,6 +493,19 @@ mod tests {
             "§",
             "the second § is consumed with its c"
         );
+    }
+
+    #[test]
+    fn effective_codes_keep_what_a_line_looks_like() {
+        let effective = |text: &str| {
+            let prefix: Vec<u16> = format_from_string(text).encode_utf16().collect();
+            String::from_utf16_lossy(&effective_codes(&prefix))
+        };
+        assert_eq!(effective("§c§l§o"), "§c§l§o");
+        assert_eq!(effective("§c§l§L§l§o§o§l"), "§c§l§o");
+        assert_eq!(effective("§c§l§r§n§r§o§R§k"), "§r§k");
+        assert_eq!(effective(&"§a§l§m§n§o§k".repeat(50)), "§a§l§m§n§o§k");
+        assert_eq!(effective("plain"), "");
     }
 
     /// Golden values from the Python transcription of `getFormatFromString`.

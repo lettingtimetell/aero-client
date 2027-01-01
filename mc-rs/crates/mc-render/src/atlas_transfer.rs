@@ -15,11 +15,13 @@
 //! shadows, so what they sample is unchanged. `MC_SHARED_ATLAS=0` restores private copies.
 
 use crate::Gpu;
-use mc_assets::AtlasAnimationUpload;
+use mc_assets::{AtlasAnimationUpload, RawAtlasLevels};
 use std::cell::RefCell;
 
-// Experimental safety ceilings, not observed workload maxima or tuning results.
-const MAX_PACKED_BYTES: u64 = 8 * 1024 * 1024;
+// Safety ceilings, not observed workload maxima. A flush above one of them is written once for
+// every owner, which stages the same bytes several times over, so the ceiling lies above every
+// animated sprite of a 512x pack changing at once (about 23 MiB).
+const MAX_PACKED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 8192;
 
 /// Every record starts at a multiple of this many bytes: D3D12's texture data placement
@@ -94,7 +96,12 @@ fn plan(
     if uploads.len() > MAX_RECORDS {
         return Err(BatchFallback::Limit);
     }
-    let cap = MAX_PACKED_BYTES.min(device_max_buffer_size);
+    let most = if mc_assets::shares_animation_pixels() {
+        MAX_PACKED_BYTES
+    } else {
+        8 * 1024 * 1024
+    };
+    let cap = most.min(device_max_buffer_size);
     let mut layouts = Vec::new();
     layouts
         .try_reserve_exact(uploads.len())
@@ -200,7 +207,25 @@ struct ShareState {
     adopted: u32,
     /// The raw shadow every owner of `shared` keeps (see
     /// [`share_atlas_shadow`]); made from the first such owner's levels.
-    shadow: Option<std::rc::Rc<RefCell<Vec<Vec<u8>>>>>,
+    shadow: Option<AtlasShadow>,
+    /// The atlas `shared` was filled from beforehand ([`ReadyAtlas`]): [`ready_atlas`] hands it
+    /// out for that one without looking at its pixels.
+    ready: Option<AtlasAddress>,
+}
+
+/// The raw levels of a block atlas, kept by the owners of its texture together.
+pub type AtlasShadow = std::rc::Rc<RawAtlasLevels>;
+
+/// Which atlas this is, by where its pixels are.
+type AtlasAddress = (usize, usize, u32, u32);
+
+fn address_of(atlas: &mc_assets::Atlas) -> AtlasAddress {
+    (
+        atlas.texture.as_ptr() as usize,
+        atlas.texture.len(),
+        atlas.w,
+        atlas.h,
+    )
 }
 
 impl ShareState {
@@ -278,6 +303,7 @@ impl AtlasShareScope {
                     shared: None,
                     adopted: 0,
                     shadow: None,
+                    ready: None,
                 });
             });
         }
@@ -285,6 +311,37 @@ impl AtlasShareScope {
             active,
             _thread_bound: std::marker::PhantomData,
         }
+    }
+
+    /// Share an atlas that is on the graphics card already: its owners take the texture and the
+    /// levels as they are ([`ready_atlas`]) and upload nothing. The atlas it was filled from must
+    /// stay as it was for as long as this scope lives.
+    pub fn begin_ready(ready: ReadyAtlas) -> Self {
+        PausedAtlasShare(ShareState {
+            width: ready.address.2,
+            height: ready.address.3,
+            levels: Vec::new(),
+            anaglyph: ready.anaglyph,
+            shared: Some((ready.device, ready.texture)),
+            adopted: 0,
+            shadow: Some(std::rc::Rc::new(RawAtlasLevels::new(
+                ready.levels,
+                ready.address.2,
+            ))),
+            ready: Some(ready.address),
+        })
+        .resume()
+    }
+
+    /// End the scope for now, for owners that are built over several frames. `None` when it
+    /// shares nothing.
+    #[must_use]
+    pub fn pause(self) -> Option<PausedAtlasShare> {
+        let state = self
+            .active
+            .then(|| ATLAS_SHARE.with(|share| share.borrow_mut().take()))
+            .flatten();
+        state.map(PausedAtlasShare)
     }
 
     /// Whether this scope shares at all (`false` when disabled or for an empty atlas).
@@ -309,6 +366,215 @@ impl Drop for AtlasShareScope {
             ATLAS_SHARE.with(|share| share.borrow_mut().take());
         }
     }
+}
+
+/// An [`AtlasShareScope`] between two steps of an install that takes several frames.
+pub struct PausedAtlasShare(ShareState);
+
+impl PausedAtlasShare {
+    /// Go on sharing on this thread.
+    pub fn resume(self) -> AtlasShareScope {
+        ATLAS_SHARE.with(|share| *share.borrow_mut() = Some(self.0));
+        AtlasShareScope {
+            active: true,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+impl std::fmt::Debug for PausedAtlasShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PausedAtlasShare")
+            .field("size", &(self.0.width, self.0.height))
+            .field("adopted", &self.0.adopted)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The part of [`Gpu`] that fills textures on another thread.
+///
+/// Its queue does not wait for the frames before it as [`Gpu::queue`] does
+/// ([`crate::frame_pipe`]), so it is only for textures that no recorded frame uses yet.
+#[derive(Clone, Debug)]
+pub struct AtlasFiller {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+/// A filled atlas for a renderer that draws its base level only: the GUI's and the entities'.
+#[derive(Debug)]
+pub struct FilledTexture {
+    /// Its base level holds `rgba`, seen through the anaglyph setting.
+    pub texture: wgpu::Texture,
+    /// The raw pixels, for later animation frames and anaglyph changes.
+    pub rgba: Vec<u8>,
+}
+
+/// A stitched block atlas that is on the graphics card before anything that draws with it is
+/// built ([`AtlasShareScope::begin_ready`]). A large pack's atlas is a hundred megabytes, too much
+/// for one frame.
+pub struct ReadyAtlas {
+    device: wgpu::Device,
+    texture: wgpu::Texture,
+    levels: Vec<Vec<u8>>,
+    anaglyph: bool,
+    address: AtlasAddress,
+}
+
+impl std::fmt::Debug for ReadyAtlas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyAtlas")
+            .field("size", &(self.address.2, self.address.3))
+            .field("levels", &self.levels.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadyAtlas {
+    /// The same texture for a renderer that keeps the raw pixels of its textures itself.
+    #[must_use]
+    pub fn base(&self) -> FilledTexture {
+        FilledTexture {
+            texture: self.texture.clone(),
+            rgba: self.levels[0].clone(),
+        }
+    }
+}
+
+impl AtlasFiller {
+    /// The card `gpu` draws with. `None` when owners keep copies of their own
+    /// ([`SHARED_ATLAS_ENV`]).
+    #[must_use]
+    pub fn of(gpu: &Gpu) -> Option<Self> {
+        let shares = std::env::var(SHARED_ATLAS_ENV).map_or(true, |value| value.trim() != "0")
+            && crate::w21_mr::shared_shadow_enabled();
+        shares.then(|| Self {
+            device: gpu.device.clone(),
+            queue: gpu.queue.ungated().clone(),
+        })
+    }
+
+    /// Fill the texture every full-mip owner of `atlas` shares. `None` once `go_on` says so, and
+    /// for an atlas without pixels or with levels of a wrong size, which each owner treats in its
+    /// own way.
+    #[must_use]
+    pub fn fill(
+        &self,
+        atlas: &mc_assets::Atlas,
+        anaglyph: bool,
+        go_on: &dyn Fn() -> bool,
+    ) -> Option<ReadyAtlas> {
+        let mut levels = Vec::with_capacity(1 + atlas.mipmaps.len());
+        levels.push(atlas.texture.clone());
+        levels.extend(atlas.mipmaps.iter().cloned());
+        let fits = |(level, rgba): (usize, &Vec<u8>)| {
+            rgba.len() as u64 == texture_bytes(level_size(atlas.w, atlas.h, level as u32))
+        };
+        if atlas.w == 0 || atlas.h == 0 || !levels.iter().enumerate().all(fits) {
+            return None;
+        }
+        let texture = self.texture("block atlas", atlas.w, atlas.h, levels.len() as u32);
+        for (level, rgba) in levels.iter().enumerate() {
+            let level = level as u32;
+            let size = level_size(atlas.w, atlas.h, level);
+            self.fill_level(&texture, level, rgba, size, anaglyph, go_on)?;
+        }
+        Some(ReadyAtlas {
+            device: self.device.clone(),
+            texture,
+            levels,
+            anaglyph,
+            address: address_of(atlas),
+        })
+    }
+
+    fn texture(&self, label: &str, width: u32, height: u32, levels: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHARED_ATLAS_FORMAT,
+            usage: SHARED_ATLAS_USAGE,
+            view_formats: &[],
+        })
+    }
+
+    /// In strips: the queue is locked while one is copied, and the game must not wait for a
+    /// whole atlas.
+    fn fill_level(
+        &self,
+        texture: &wgpu::Texture,
+        level: u32,
+        rgba: &[u8],
+        (width, height): (u32, u32),
+        anaglyph: bool,
+        go_on: &dyn Fn() -> bool,
+    ) -> Option<()> {
+        const STRIP_BYTES: u32 = 1 << 20;
+        let row_bytes = width * 4;
+        let rows = (STRIP_BYTES / row_bytes).max(1);
+        for (strip, pixels) in rgba.chunks((rows * row_bytes) as usize).enumerate() {
+            if !go_on() {
+                return None;
+            }
+            let y = strip as u32 * rows;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &mc_assets::sprite::anaglyph_rgba(pixels, anaglyph),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: rows.min(height - y),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Some(())
+    }
+}
+
+fn texture_bytes((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height) * 4
+}
+
+fn level_size(width: u32, height: u32, level: u32) -> (u32, u32) {
+    ((width >> level).max(1), (height >> level).max(1))
+}
+
+/// The shared texture and raw levels for an owner of `atlas`, when both are ready
+/// ([`AtlasShareScope::begin_ready`]). An owner that gets `None` makes its own as before.
+pub fn ready_atlas(
+    gpu: &Gpu,
+    atlas: &mc_assets::Atlas,
+    anaglyph: bool,
+) -> Option<(wgpu::Texture, AtlasShadow)> {
+    ATLAS_SHARE.with(|share| {
+        let mut share = share.borrow_mut();
+        let state = share.as_mut()?;
+        let same = state.ready == Some(address_of(atlas)) && state.anaglyph == anaglyph;
+        let (device, texture) = state.shared.as_ref().filter(|_| same)?;
+        if *device != gpu.device {
+            return None;
+        }
+        let shadow = std::rc::Rc::clone(state.shadow.as_ref()?);
+        state.adopted += 1;
+        Some((texture.clone(), shadow))
+    })
 }
 
 impl std::fmt::Debug for AtlasShareScope {
@@ -364,16 +630,14 @@ pub fn share_atlas_texture(
 /// Inside an [`AtlasShareScope`], every owner holding the scope's shared texture gets one
 /// handle to the same shadow, made from the first such owner's levels: their levels are
 /// byte-identical by construction ([`share_atlas_texture`] shares only an exact match), every
-/// owner applies every animation record to its shadow in the same flush (rewriting the same
-/// bytes), and the client toggles anaglyph on all of them together. Before, each kept a private
+/// owner notes every animation record in its shadow in the same flush (the same record again),
+/// and the client toggles anaglyph on all of them together. Before, each kept a private
 /// copy of the whole atlas mip chain (five in all). Anywhere else, or with
 /// `MC_W21_MR_SHARED_SHADOW=0`, the owner keeps its own levels as before.
-pub fn share_atlas_shadow(
-    texture: &wgpu::Texture,
-    levels: Vec<Vec<u8>>,
-) -> std::rc::Rc<RefCell<Vec<Vec<u8>>>> {
+pub fn share_atlas_shadow(texture: &wgpu::Texture, levels: Vec<Vec<u8>>) -> AtlasShadow {
+    let keep = |levels| std::rc::Rc::new(RawAtlasLevels::new(levels, texture.width()));
     if !crate::w21_mr::shared_shadow_enabled() {
-        return std::rc::Rc::new(RefCell::new(levels));
+        return keep(levels);
     }
     ATLAS_SHARE.with(|share| {
         let mut share = share.borrow_mut();
@@ -383,15 +647,15 @@ pub fn share_atlas_shadow(
                 .as_ref()
                 .is_some_and(|(_, shared)| shared == texture)
         }) else {
-            return std::rc::Rc::new(RefCell::new(levels));
+            return keep(levels);
         };
         match &state.shadow {
             Some(shadow) if *shadow.borrow() == levels => std::rc::Rc::clone(shadow),
             // Never true while the shadow only follows the scope's own installs (same atlas);
             // a mismatch keeps the owner's levels private rather than sharing wrong bytes.
-            Some(_) => std::rc::Rc::new(RefCell::new(levels)),
+            Some(_) => keep(levels),
             None => {
-                let shadow = std::rc::Rc::new(RefCell::new(levels));
+                let shadow = keep(levels);
                 state.shadow = Some(std::rc::Rc::clone(&shadow));
                 shadow
             }
@@ -414,32 +678,76 @@ pub struct BatchStats {
     /// Owner calls that named a texture this record had just been copied to (owners sharing one
     /// GPU atlas, see [`share_atlas_texture`]); they record nothing.
     pub deduplicated_copies: u64,
-    /// Zero when no owner accepted, otherwise one flush-local submission.
+    /// One flush-local submission; zero when no owner accepted, or when the copies went with the
+    /// frame ([`AtlasTransferBatch::finish_with_frame`]).
     pub submissions: u64,
 }
 
 /// One flush's mapped buffer, ordered copies and original borrowed upload records.
 ///
-/// Call `finish` before any subsequent writes or rendering. No buffer is reused across
-/// flushes. Standalone phase upload APIs retain their original queue-write behavior.
+/// Call `finish` before any subsequent writes or rendering, or `finish_with_frame` before any
+/// rendering. Standalone phase upload APIs retain their original queue-write behavior.
 #[must_use = "finish the batch before returning from the atlas flush"]
 pub struct AtlasTransferBatch<'a> {
-    uploads: &'a [AtlasAnimationUpload],
-    layouts: Vec<RecordLayout>,
+    copies: Copies<'a>,
     anaglyph: bool,
-    buffer: wgpu::Buffer,
-    /// Where this flush's span starts in `buffer`: zero for a fresh buffer, the belt slice's
-    /// offset for [`Self::new_with_staging`].
-    base: u64,
     /// The persistent belt this flush borrowed its span from, if any.
     staging: Option<&'a mut AtlasStaging>,
     mapped: wgpu::BufferViewMut,
-    encoder: wgpu::CommandEncoder,
     stats: BatchStats,
-    /// The record the latest `copy_to` calls named, and the textures it was copied to since that
-    /// record began (X14 dedupe).
-    recorded_index: Option<usize>,
-    recorded_textures: Vec<wgpu::Texture>,
+}
+
+/// The copies of one flush, in the order they were asked for.
+struct Copies<'a> {
+    uploads: &'a [AtlasAnimationUpload],
+    layouts: Vec<RecordLayout>,
+    buffer: wgpu::Buffer,
+    /// Where this flush's span starts in `buffer`: zero for a fresh buffer, the belt slice's
+    /// offset for [`AtlasTransferBatch::new_with_staging`].
+    base: u64,
+    /// Each copy's record and destination.
+    list: Vec<(usize, wgpu::Texture)>,
+}
+
+impl Copies<'_> {
+    fn record(&self, encoder: &mut wgpu::CommandEncoder) {
+        for (index, texture) in &self.list {
+            let upload = &self.uploads[*index];
+            let layout = &self.layouts[*index];
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: self.base + layout.offset,
+                        bytes_per_row: (upload.height > 1).then_some(layout.stride),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: upload.mip_level,
+                    origin: wgpu::Origin3d {
+                        x: upload.x,
+                        y: upload.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: upload.width,
+                    height: upload.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
+/// Whether the animated sprites' copies go with the frame. Read once; `MC_ATLAS_WITH_FRAME=0`
+/// submits them on their own at every flush. The textures hold the same either way.
+fn copies_go_with_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MC_ATLAS_WITH_FRAME").is_none_or(|value| value != "0"))
 }
 
 impl<'a> AtlasTransferBatch<'a> {
@@ -468,27 +776,22 @@ impl<'a> AtlasTransferBatch<'a> {
         };
         // Explicit initialization includes gaps and spans rejected by every owner.
         mapped.slice(..).fill(0);
-        let encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("experimental atlas transfer copies"),
-            });
         Ok(Self {
-            uploads,
-            layouts,
+            copies: Copies {
+                uploads,
+                layouts,
+                buffer,
+                base: 0,
+                list: Vec::new(),
+            },
             anaglyph,
-            buffer,
-            base: 0,
             staging: None,
             mapped,
-            encoder,
             stats: BatchStats {
                 buffer_creations: 1,
                 packed_span_bytes: total,
                 ..BatchStats::default()
             },
-            recorded_index: None,
-            recorded_textures: Vec::new(),
         })
     }
 
@@ -517,27 +820,22 @@ impl<'a> AtlasTransferBatch<'a> {
         let mapped = slice
             .get_mapped_range_mut()
             .map_err(|_| BatchFallback::Mapping)?;
-        let encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("atlas transfer copies"),
-            });
         Ok(Self {
-            uploads,
-            layouts,
+            copies: Copies {
+                uploads,
+                layouts,
+                buffer,
+                base,
+                list: Vec::new(),
+            },
             anaglyph,
-            buffer,
-            base,
             staging: Some(staging),
             mapped,
-            encoder,
             stats: BatchStats {
                 buffer_creations: 0,
                 packed_span_bytes: total,
                 ..BatchStats::default()
             },
-            recorded_index: None,
-            recorded_textures: Vec::new(),
         })
     }
 
@@ -554,48 +852,26 @@ impl<'a> AtlasTransferBatch<'a> {
     /// may overlap it.
     pub fn copy_to(&mut self, index: usize, texture: &wgpu::Texture, anaglyph: bool) {
         assert_eq!(anaglyph, self.anaglyph, "atlas batch owner state changed");
-        if self.recorded_index == Some(index) {
-            if self.recorded_textures.contains(texture) {
-                self.stats.deduplicated_copies += 1;
-                return;
-            }
-        } else {
-            self.recorded_index = Some(index);
-            self.recorded_textures.clear();
+        let copies = &mut self.copies;
+        let of_this_record = |copy: &&(usize, wgpu::Texture)| copy.0 == index;
+        if copies
+            .list
+            .iter()
+            .rev()
+            .take_while(of_this_record)
+            .any(|(_, copied)| copied == texture)
+        {
+            self.stats.deduplicated_copies += 1;
+            return;
         }
-        self.recorded_textures.push(texture.clone());
-        let upload = &self.uploads[index];
-        let layout = &mut self.layouts[index];
+        copies.list.push((index, texture.clone()));
+        let upload = &copies.uploads[index];
+        let layout = &mut copies.layouts[index];
         if !layout.staged {
             pack_record(&mut self.mapped.slice(..), upload, *layout, anaglyph);
             layout.staged = true;
             self.stats.staged_payload_bytes += upload.rgba.len() as u64;
         }
-        self.encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: self.base + layout.offset,
-                    bytes_per_row: (upload.height > 1).then_some(layout.stride),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: upload.mip_level,
-                origin: wgpu::Origin3d {
-                    x: upload.x,
-                    y: upload.y,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: upload.width,
-                height: upload.height,
-                depth_or_array_layers: 1,
-            },
-        );
         self.stats.copy_commands += 1;
     }
 
@@ -605,9 +881,8 @@ impl<'a> AtlasTransferBatch<'a> {
     /// queue writes run after them, preserving last-writer precedence per texture.
     pub fn finish(self, gpu: &Gpu) -> BatchStats {
         let Self {
-            buffer,
+            copies,
             mapped,
-            encoder,
             mut stats,
             mut staging,
             ..
@@ -616,9 +891,15 @@ impl<'a> AtlasTransferBatch<'a> {
         match staging.as_mut() {
             // The belt unmaps its own chunks; the buffer handle is a chunk, not ours to unmap.
             Some(staging) => staging.belt.finish(),
-            None => buffer.unmap(),
+            None => copies.buffer.unmap(),
         }
         if stats.copy_commands != 0 {
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("atlas transfer copies"),
+                });
+            copies.record(&mut encoder);
             let _ = gpu.queue.submit([encoder.finish()]);
             stats.submissions = 1;
         }
@@ -628,6 +909,37 @@ impl<'a> AtlasTransferBatch<'a> {
         }
         // Dropping this handle is safe: submitted commands retain their resources.
         // Explicit destroy() here would violate the submission lifetime contract.
+        stats
+    }
+
+    /// Leave the copies to the frame being prepared: they join its staged uploads
+    /// ([`crate::upload`]) and run ahead of its commands. That spares a submission of their own,
+    /// and the wait for the frames before it to be submitted that comes with one.
+    ///
+    /// Unlike after [`Self::finish`], a queue write that follows before the frame is submitted
+    /// lands ahead of these copies. Whoever has one for the same texture calls
+    /// [`Gpu::flush_staged_uploads`] first.
+    pub fn finish_with_frame(self, gpu: &Gpu) -> BatchStats {
+        if self.stats.copy_commands == 0 || !gpu.stages_uploads() || !copies_go_with_frame() {
+            return self.finish(gpu);
+        }
+        let Self {
+            copies,
+            mapped,
+            stats,
+            staging,
+            ..
+        } = self;
+        drop(mapped);
+        if staging.is_none() {
+            copies.buffer.unmap();
+        }
+        gpu.stage_copies(|encoder| {
+            copies.record(encoder);
+            if let Some(staging) = staging {
+                staging.belt.finish_and_recall_on_submit(encoder);
+            }
+        });
         stats
     }
 }
@@ -645,7 +957,8 @@ mod tests {
             height,
             rgba: (0..u64::from(width) * u64::from(height) * 4)
                 .map(|index| (index.wrapping_mul(73).wrapping_add(31) % 256) as u8)
-                .collect(),
+                .collect::<Vec<u8>>()
+                .into(),
         }
     }
 
@@ -677,7 +990,7 @@ mod tests {
         bad.x = u32::MAX;
         assert_eq!(record_layout(&bad, 0), None);
         bad = upload(1, 1);
-        bad.rgba.pop();
+        std::sync::Arc::make_mut(&mut bad.rgba).pop();
         assert_eq!(record_layout(&bad, 0), None);
         assert_eq!(record_layout(&upload(1, 1), u64::MAX - 3), None);
         assert_eq!(record_layout(&upload(1, 1), 2), None);
@@ -689,8 +1002,10 @@ mod tests {
             plan(&vec![upload(1, 1); MAX_RECORDS + 1], u64::MAX),
             Err(BatchFallback::Limit)
         );
+        // A row of one texel takes 256 bytes of staging.
+        let rows = (MAX_PACKED_BYTES / 256) as u32 + 2;
         assert_eq!(
-            plan(&[upload(1, 32770)], u64::MAX),
+            plan(&[upload(1, rows)], u64::MAX),
             Err(BatchFallback::Limit)
         );
     }
@@ -767,10 +1082,10 @@ mod tests {
     }
 
     /// Every animated sprite of the vanilla block atlas in one flush (nine 16x16, water and lava
-    /// flow at 32x32), at 4 mip levels, and the same flush in packs of up to 256x: the vanilla
+    /// flow at 32x32), at 4 mip levels, and the same flush in packs of up to 512x: the vanilla
     /// flush fits one staging chunk, and none of them reaches the packed-byte cap.
     #[test]
-    fn whole_atlas_flushes_fit_a_chunk_and_stay_under_the_cap_up_to_256x() {
+    fn whole_atlas_flushes_fit_a_chunk_and_stay_under_the_cap_up_to_512x() {
         let flush = |scale: u32| {
             let mut records = Vec::new();
             for side in [16; 9].into_iter().chain([32; 2]) {
@@ -784,7 +1099,7 @@ mod tests {
         let (_, vanilla) = plan(&flush(1), u64::MAX).unwrap();
         assert_eq!(vanilla, 105_224);
         assert!(vanilla <= AtlasStaging::CHUNK_BYTES);
-        for scale in [2, 4, 8, 16] {
+        for scale in [2, 4, 8, 16, 32] {
             let (_, total) = plan(&flush(scale), u64::MAX)
                 .unwrap_or_else(|fallback| panic!("{}x: {fallback:?}", 16 * scale));
             assert!(total < MAX_PACKED_BYTES, "{}x: {total}", 16 * scale);
@@ -832,7 +1147,8 @@ mod gpu_oracle_tests {
             height,
             rgba: (0..width * height * 4)
                 .map(|i| seed.wrapping_add((i as u8).wrapping_mul(73)))
-                .collect(),
+                .collect::<Vec<u8>>()
+                .into(),
         }
     }
 
@@ -904,7 +1220,8 @@ mod gpu_oracle_tests {
             },
             size,
         );
-        gpu.queue.submit([encoder.finish()]);
+        // As a frame does: behind whatever is staged.
+        let _ = gpu.submit_frame(encoder.finish());
         let (tx, rx) = std::sync::mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| {
             tx.send(result).expect("GPU map result receiver");
@@ -1048,16 +1365,18 @@ mod gpu_oracle_tests {
 
     // Deliberately broken test-only finish: release the mapping, retain the command buffer,
     // and delay submission across a later queue.write_texture. Never a production API.
-    fn finish_deferred(batch: AtlasTransferBatch<'_>) -> (wgpu::Buffer, wgpu::CommandBuffer) {
-        let AtlasTransferBatch {
-            buffer,
-            mapped,
-            encoder,
-            ..
-        } = batch;
+    fn finish_deferred(
+        gpu: &Gpu,
+        batch: AtlasTransferBatch<'_>,
+    ) -> (wgpu::Buffer, wgpu::CommandBuffer) {
+        let AtlasTransferBatch { copies, mapped, .. } = batch;
         drop(mapped);
-        buffer.unmap();
-        (buffer, encoder.finish())
+        copies.buffer.unmap();
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        copies.record(&mut encoder);
+        (copies.buffer, encoder.finish())
     }
 
     #[test]
@@ -1093,7 +1412,7 @@ mod gpu_oracle_tests {
             let mut broken = AtlasTransferBatch::new(&gpu, &uploads, animation_enabled)
                 .expect("deferred preflight");
             broken.copy_to(0, &deferred, animation_enabled);
-            let (retained_buffer, commands) = finish_deferred(broken);
+            let (retained_buffer, commands) = finish_deferred(&gpu, broken);
             for destination in [&legacy, &immediate, &deferred] {
                 write(&gpu, destination, &later, later_enabled);
             }
@@ -1137,7 +1456,7 @@ mod gpu_oracle_tests {
         let initial = record(0, 0, 0, WIDTH, HEIGHT, 71);
         write(&gpu, &legacy, &initial, false);
         write(&gpu, &original, &initial, false);
-        let mut expected = initial.rgba.clone();
+        let mut expected = initial.rgba.to_vec();
         // Each production finish drops its staging handle before the next allocation.
         // No explicit wait or readback occurs between these overlapping flushes.
         for seed in [17, 97, 213] {
@@ -1162,6 +1481,61 @@ mod gpu_oracle_tests {
             pollster::block_on(errors.pop()).is_none(),
             "unexpected wgpu validation error"
         );
+    }
+
+    /// Copies left to the frame are what the frame's commands read, over many frames that use the
+    /// same staging memory again, whether a frame is given up in between or not. A plain write
+    /// after them needs the staged ones sent first. Without the upload ring the copies are
+    /// submitted on their own.
+    #[test]
+    fn copies_left_to_the_frame_run_ahead_of_its_commands() {
+        for ring in [true, false] {
+            let mut gpu = Gpu::headless(4, 4, crate::GpuOptions::default())
+                .expect("this qualification requires a working GPU adapter");
+            gpu.set_upload_ring_enabled(ring);
+            let errors = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let atlas = texture(&gpu);
+            let mut staging = AtlasStaging::new(&gpu);
+            let initial = record(0, 0, 0, WIDTH, HEIGHT, 71);
+            write(&gpu, &atlas, &initial, false);
+            let mut expected = initial.rgba.to_vec();
+            for step in 0..24_u8 {
+                let records = [
+                    record(0, 3, 2, 65, 3, step.wrapping_mul(37)),
+                    record(0, 60, 3, 9, 4, step.wrapping_mul(91)),
+                ];
+                let mut batch =
+                    AtlasTransferBatch::new_with_staging(&gpu, &mut staging, &records, false)
+                        .expect("preflight");
+                for index in 0..records.len() {
+                    batch.copy_to(index, &atlas, false);
+                }
+                let stats = batch.finish_with_frame(&gpu);
+                assert_eq!(
+                    (stats.copy_commands, stats.submissions),
+                    (2, u64::from(!ring))
+                );
+                for upload in &records {
+                    apply(&mut expected, upload, false);
+                }
+                match step % 4 {
+                    // No frame this time: the copies wait for the next one.
+                    1 => continue,
+                    2 => {
+                        let later = record(0, 5, 1, 30, 6, step);
+                        gpu.flush_staged_uploads();
+                        write(&gpu, &atlas, &later, false);
+                        apply(&mut expected, &later, false);
+                    }
+                    _ => {}
+                }
+                assert_eq!(read(&gpu, &atlas, 0), expected, "step {step}, ring {ring}");
+            }
+            assert!(
+                pollster::block_on(errors.pop()).is_none(),
+                "unexpected wgpu validation error"
+            );
+        }
     }
 
     /// ATLAS-5 (U2): the persistent belt path produces exactly the fresh-buffer path's texels across
@@ -1276,8 +1650,8 @@ mod gpu_oracle_tests {
             for destination in [&shared, &private, &legacy_shared, &legacy_private] {
                 write(&gpu, destination, &initial, false);
             }
-            expected_shared.push(initial.rgba.clone());
-            expected_private.push(initial.rgba.clone());
+            expected_shared.push(initial.rgba.to_vec());
+            expected_private.push(initial.rgba.to_vec());
         }
         let records = vec![
             record(0, 2, 1, 9, 4, 11),

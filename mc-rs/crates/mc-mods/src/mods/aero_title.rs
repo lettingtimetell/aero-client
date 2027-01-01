@@ -60,13 +60,24 @@ pub const MENU_SCENE: OptionDescriptor = OptionDescriptor {
     id: "menu_scene",
     label: "Menu scene",
     kind: OptionKind::Choice {
-        choices: &["Random", "Greenhouse", "Glass", "Shore"],
+        choices: &[
+            "Random",
+            "Greenhouse",
+            "Glass",
+            "Shore",
+            "Expo Hall",
+            "Rain Garden",
+            "Blue Lounge",
+            "Sky Train",
+        ],
     },
     default: OptionValue::Choice(0),
     description: "The animated scene behind the title screen: Greenhouse (a glass greenhouse \
                   built of blocks), Glass (a plant swaying behind frosted, wired glass), Shore \
-                  (neon waves on a beach at night), or Random (one of the three, picked each \
-                  time the game starts).",
+                  (neon waves on a beach at night), Expo Hall (lit sails over a trade show at \
+                  night), Rain Garden (a stairway garden in the evening rain), Blue Lounge (a dark \
+                  bar with glowing glass), Sky Train (a train window over a bright glass city), or \
+                  Random (one of them, picked each time the game starts).",
 };
 
 /// Option ids this mod no longer has. **Never reuse one**: a settings file saved by an older
@@ -84,9 +95,8 @@ pub static DESCRIPTOR: ModDescriptor = ModDescriptor {
     id: "aero_title",
     name: "Aero Title Screen",
     category: Category::Interface,
-    description: "The Aero Client title screen: an animated scene (a greenhouse, a plant behind \
-                  glass, or a neon night shore), glass buttons and smooth animation at your \
-                  monitor's refresh rate, after a quick loading screen.",
+    description: "The Aero Client title screen: one of seven animated scenes, glass buttons and \
+                  smooth animation at your monitor's refresh rate, after a quick loading screen.",
     default_enabled: true,
     options: &[
         // (the earlier loading-screen options were here; their ids are
@@ -252,12 +262,24 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_scene_is_random_by_default_and_lists_the_three_scenes() {
+    fn the_menu_scene_is_random_by_default_and_lists_every_scene() {
         assert_eq!(MENU_SCENE.id, "menu_scene");
         assert_eq!(MENU_SCENE.default, OptionValue::Choice(0));
         match MENU_SCENE.kind {
             OptionKind::Choice { choices } => {
-                assert_eq!(choices, ["Random", "Greenhouse", "Glass", "Shore"]);
+                assert_eq!(
+                    choices,
+                    [
+                        "Random",
+                        "Greenhouse",
+                        "Glass",
+                        "Shore",
+                        "Expo Hall",
+                        "Rain Garden",
+                        "Blue Lounge",
+                        "Sky Train",
+                    ]
+                );
             }
             _ => panic!("Menu scene is a choice"),
         }
@@ -366,7 +388,9 @@ mod tests {
         assert!(!settings.set_enabled("aero_title", true), "already on");
         assert!(settings.always_on_at(index));
         for (m, descriptor) in crate::catalog::all().iter().enumerate() {
-            if descriptor.id == "aero_title" {
+            let built_in = crate::groups::is_built_in(descriptor.id);
+            if descriptor.id == "aero_title" || built_in {
+                assert!(settings.always_on_at(m), "{}", descriptor.id);
                 continue;
             }
             assert!(!settings.always_on_at(m), "{}", descriptor.id);

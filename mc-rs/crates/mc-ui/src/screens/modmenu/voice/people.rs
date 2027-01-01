@@ -1,6 +1,7 @@
 //! The People page: everybody with a volume and a mute button; window 3 shows the picked one.
 
-use super::super::paint::{css, white, Fill, Painter, Rect};
+use super::super::paint::{css, white, Painter, Rect};
+use super::super::widgets::draw_well;
 use super::super::ModMenuScreen;
 use super::draw::{draw_speaker, Body, Can, BAD, BUTTON_H, GOOD, NOTE};
 use super::{
@@ -79,7 +80,7 @@ impl ModMenuScreen {
             let text = "Voice Chat is off. With it you talk to other players on servers that have \
                         a voice chat.";
             let y = body.paragraph(text, y, 12.0, white(0.72)) + 8.0 * s;
-            let at = (body.area.x + 4.0 * s, y);
+            let at = (body.area.x, y);
             self.voice_button(body, at, "Turn on", Can::Yes, VoiceTarget::TurnOn);
             return y + (BUTTON_H + 14.0) * s;
         }
@@ -221,7 +222,7 @@ impl ModMenuScreen {
         let away = person.place == VoicePlace::Away;
         if person.muted || person.percent != 100 {
             let label = if away { "Forget them" } else { "Back to 100%" };
-            let at = (body.area.x + 4.0 * s, y + 2.0 * s);
+            let at = (body.area.x, y + 2.0 * s);
             self.voice_button(body, at, label, Can::Yes, VoiceTarget::PersonReset(account));
             y += (BUTTON_H + 12.0) * s;
         }
@@ -249,7 +250,7 @@ impl ModMenuScreen {
                 continue;
             }
             any = true;
-            let mut x = body.area.x + 4.0 * s;
+            let mut x = body.area.x;
             if inside {
                 y = body.paragraph(&format!("In {}", group.name), y, 12.0, white(0.86)) + 2.0 * s;
                 if !group.own {
@@ -292,6 +293,5 @@ impl ModMenuScreen {
 
 /// A card behind something that is no row.
 pub(super) fn draw_card(painter: &mut Painter<'_>, rect: Rect, s: f32) {
-    painter.round_rect(rect, 13.0 * s, Fill::Solid(white(0.07)));
-    painter.round_rect_stroke(rect, 13.0 * s, 1.0, 0.5, white(0.24));
+    draw_well(painter, rect, 13.0 * s, false, s);
 }

@@ -28,7 +28,7 @@ use glam::{Mat4, Vec3};
 
 use super::anim::AnimParams;
 pub use super::cape_cloth::{CapeCloth, CapeClothStyle};
-use super::model::{Model, PartId};
+use super::model::{Model, PartId, PartSink};
 use super::models::biped::{BipedModel, PlayerModel};
 use super::models::object::{ArmorStandArmorModel, ArmorStandParts};
 
@@ -865,14 +865,14 @@ pub(crate) fn emit_armor_posed(
     slot: ArmorSlot,
     p: &AnimParams,
     base: Mat4,
-    out: &mut Vec<EntityVertex>,
+    out: &mut impl PartSink,
 ) {
     let visible = slot.visible_parts();
     let parts = model.parts;
     for (part, id) in armor_part_ids(&parts) {
         model.model.get_mut(id).show_model = visible.contains(&part);
     }
-    model.draw(p, base, out);
+    model.draw_into(p, base, out);
 }
 
 /// Emits the player's cape.

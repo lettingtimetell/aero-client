@@ -10,7 +10,9 @@
 //! and needs no `COPY_SRC` (the owners' textures are `TEXTURE_BINDING | COPY_DST` only).
 
 use mc_assets::{Atlas, AtlasAnimationUpload};
-use mc_render::atlas_transfer::{AtlasShareScope, AtlasStaging, AtlasTransferBatch, BatchStats};
+use mc_render::atlas_transfer::{
+    ready_atlas, AtlasFiller, AtlasShareScope, AtlasStaging, AtlasTransferBatch, BatchStats,
+};
 use mc_render::particle::ParticlePhase;
 use mc_render::pipeline::FirstPersonPhase;
 use mc_render::post::OverlayPhase;
@@ -55,7 +57,7 @@ fn record(level: u32, x: u32, y: u32, width: u32, height: u32, seed: u32) -> Atl
         y,
         width,
         height,
-        rgba: pattern(width, height, seed),
+        rgba: pattern(width, height, seed).into(),
     }
 }
 
@@ -348,9 +350,7 @@ fn shared_block_atlas_matches_private_copies_and_copies_each_record_once() {
         .expect("this qualification requires a working GPU adapter");
     let errors = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let atlas = atlas();
-    let reader = TexelReader::new(&gpu);
-    let mut private = Owners::install(&gpu, &atlas, false);
-    let mut shared = {
+    let shared = {
         let scope = AtlasShareScope::begin_if(true, &atlas, false);
         let owners = Owners::install(&gpu, &atlas, false);
         assert_eq!(
@@ -360,11 +360,74 @@ fn shared_block_atlas_matches_private_copies_and_copies_each_record_once() {
         );
         owners
     };
+    shared_matches_private(&gpu, &atlas, shared);
+    assert!(
+        pollster::block_on(errors.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
+}
+
+/// An atlas that another thread put on the graphics card before its owners are built, over
+/// several scopes: they all take that texture, and see the same texels as with their own.
+#[test]
+fn an_atlas_filled_beforehand_matches_private_copies() {
+    let gpu = Gpu::headless(8, 8, GpuOptions::default())
+        .expect("this qualification requires a working GPU adapter");
+    let errors = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let atlas = atlas();
+    let Some(filler) = AtlasFiller::of(&gpu) else {
+        return;
+    };
+    let ready = std::thread::scope(|scope| {
+        let filled = scope.spawn(|| filler.fill(&atlas, false, &|| true));
+        filled.join().expect("the filling thread")
+    })
+    .expect("a whole atlas");
+    let base = ready.base();
+    let shared = {
+        let paused = AtlasShareScope::begin_ready(ready).pause();
+        assert!(
+            ready_atlas(&gpu, &atlas, false).is_none(),
+            "nothing is shared outside the scope"
+        );
+        let scope = paused.expect("it shares").resume();
+        let copy = atlas.clone();
+        assert!(
+            ready_atlas(&gpu, &copy, false).is_none(),
+            "another atlas, even of the same size"
+        );
+        let owners = Owners::install(&gpu, &atlas, false);
+        assert_eq!(scope.adopted(), 5, "nobody uploads it again");
+        owners
+    };
+    // What the GUI and the entities take: the same texture.
+    assert!(base.rgba == atlas.texture);
+    assert!(TexelReader::new(&gpu).read(&gpu, &base.texture, 0) == atlas.texture);
+    shared_matches_private(&gpu, &atlas, shared);
+
+    // Seen through the anaglyph setting, and a filling that is told to stop.
+    let ready = filler.fill(&atlas, true, &|| true).expect("a whole atlas");
+    let base = ready.base();
+    assert!(base.rgba == atlas.texture);
+    let want = mc_assets::sprite::anaglyph_rgba(&atlas.texture, true);
+    assert!(TexelReader::new(&gpu).read(&gpu, &base.texture, 0) == want);
+    assert!(filler.fill(&atlas, false, &|| false).is_none());
+    assert!(
+        pollster::block_on(errors.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
+}
+
+/// `shared`: owners of one texture. Private copies of `atlas` beside them see the same texels
+/// through animation and anaglyph changes.
+fn shared_matches_private(gpu: &Gpu, atlas: &Atlas, mut shared: Owners) {
+    let reader = TexelReader::new(gpu);
+    let mut private = Owners::install(gpu, atlas, false);
     let mut expected: Vec<Vec<u8>> = std::iter::once(atlas.texture.clone())
         .chain(atlas.mipmaps.iter().cloned())
         .collect();
-    let mut private_staging = AtlasStaging::new(&gpu);
-    let mut shared_staging = AtlasStaging::new(&gpu);
+    let mut private_staging = AtlasStaging::new(gpu);
+    let mut shared_staging = AtlasStaging::new(gpu);
     let mut anaglyph = false;
     let mut shared_copies = Vec::new();
     for (step, toggle) in [None, None, Some(true), None, Some(false), None]
@@ -372,14 +435,14 @@ fn shared_block_atlas_matches_private_copies_and_copies_each_record_once() {
         .enumerate()
     {
         if let Some(enabled) = toggle {
-            private.set_anaglyph(&gpu, enabled);
-            shared.set_anaglyph(&gpu, enabled);
+            private.set_anaglyph(gpu, enabled);
+            shared.set_anaglyph(gpu, enabled);
             anaglyph = enabled;
         }
         let uploads = tick_records(step as u32);
         let records = uploads.len() as u64;
-        let private_flush = private.flush(&gpu, &mut private_staging, &uploads, anaglyph);
-        let shared_flush = shared.flush(&gpu, &mut shared_staging, &uploads, anaglyph);
+        let private_flush = private.flush(gpu, &mut private_staging, &uploads, anaglyph);
+        let shared_flush = shared.flush(gpu, &mut shared_staging, &uploads, anaglyph);
         for upload in &uploads {
             apply(&mut expected, upload);
         }
@@ -418,8 +481,8 @@ fn shared_block_atlas_matches_private_copies_and_copies_each_record_once() {
         for level in 0..LEVELS {
             let want = mc_assets::sprite::anaglyph_rgba(&expected[level as usize], anaglyph);
             for owner in 0..5 {
-                let private_texels = reader.read(&gpu, &private_flush.textures[owner], level);
-                let shared_texels = reader.read(&gpu, &shared_flush.textures[owner], level);
+                let private_texels = reader.read(gpu, &private_flush.textures[owner], level);
+                let shared_texels = reader.read(gpu, &shared_flush.textures[owner], level);
                 assert!(
                     private_texels == want,
                     "step {step} owner {owner} level {level}: private copy differs from CPU"
@@ -435,10 +498,6 @@ fn shared_block_atlas_matches_private_copies_and_copies_each_record_once() {
         shared_copies,
         [7, 7, 21, 21, 21, 21],
         "copy commands per flush, shared"
-    );
-    assert!(
-        pollster::block_on(errors.pop()).is_none(),
-        "unexpected wgpu validation error"
     );
 }
 

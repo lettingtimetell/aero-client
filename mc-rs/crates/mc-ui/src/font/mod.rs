@@ -1031,40 +1031,47 @@ impl FontRenderer {
         }
     }
 
+    /// The longest run of codes a wrapped line repeats as vanilla does, in UTF-16 units: a colour
+    /// and all five styles are twelve. Past it the codes without an effect go.
+    const MAX_LINE_PREFIX_UNITS: usize = 16;
+
     /// Insert `\n` (and repeat the active formatting prefix) so `text` fits `wrap_width`.
     // java: FontRenderer.java:852 (wrapFormattedStringToWidth)
     #[must_use]
     pub fn wrap_to_width(&self, text: &str, wrap_width: i32) -> String {
-        let mut rest = utf16(text);
-        let mut out: Vec<u16> = Vec::new();
+        let mut units = utf16(text);
+        let mut out: Vec<u16> = Vec::with_capacity(units.len() + units.len() / 8);
+        // What is left to wrap starts here. The codes a line starts with are written over the
+        // end of the line before it, which has at least as many units.
+        let mut start = 0;
         loop {
-            let i = self.size_units_to_width(&rest, wrap_width);
+            let rest = &units[start..];
+            let mut i = self.size_units_to_width(rest, wrap_width);
             if rest.len() <= i {
-                out.extend_from_slice(&rest);
+                out.extend_from_slice(rest);
                 return String::from_utf16_lossy(&out);
             }
             let c0 = rest[i];
             let skip = usize::from(c0 == 32 || c0 == 10);
+            let mut prefix = utf16(&format_from_string(&String::from_utf16_lossy(&rest[..i])));
 
-            // Cutting at 0 without consuming a separator leaves the remainder unchanged, so
-            // vanilla recurses forever (a `StackOverflowError`) whenever one glyph is wider
-            // than `wrapWidth`. Server-sent chat can trigger that, so emit one unit as its own
-            // line and move on. Every non-degenerate width takes the normal path below and
-            // behaves exactly as vanilla does.
-            if i == 0 && skip == 0 {
-                out.push(rest[0]);
-                out.push(u16::from(b'\n'));
-                rest = rest[1..].to_vec();
-                continue;
+            // A line of nothing but codes that does not end at a separator leaves the remainder
+            // unchanged, and vanilla's recursion does not end there. Here the glyph goes on the
+            // line and the text moves on. Every non-degenerate width behaves exactly as vanilla
+            // does.
+            if skip == 0 && prefix.len() == i {
+                i += 1;
+            }
+            // Vanilla repeats every code there was on each line; only those with an effect are
+            // needed.
+            if prefix.len() > Self::MAX_LINE_PREFIX_UNITS {
+                prefix = format::effective_codes(&prefix);
             }
 
-            let head = &rest[..i];
-            let prefix = utf16(&format_from_string(&String::from_utf16_lossy(head)));
-            let mut next = prefix;
-            next.extend_from_slice(&rest[i + skip..]);
-            out.extend_from_slice(head);
+            out.extend_from_slice(&rest[..i]);
             out.push(u16::from(b'\n'));
-            rest = next;
+            start += i + skip - prefix.len();
+            units[start..start + prefix.len()].copy_from_slice(&prefix);
         }
     }
 

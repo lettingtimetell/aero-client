@@ -42,6 +42,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -57,6 +58,7 @@ use crate::sky::lightmap::{Lightmap, LightmapParams};
 use crate::terrain::overlay::CRACK_DEPTH_BIAS;
 
 use super::models::{passive::HorseModel, passive::HorseRenderState, tileent, ModelKind};
+use super::still::{self, StillInstance, StillPose, STILL_VERTEX_LAYOUTS};
 use super::tile::{
     banner_slate_angle, chest_lid_angle, chest_matrix, chest_texture, sign_matrix,
     sign_model_matrix, skull_rotation_degrees, skull_transform, SkullMount, SkullVariant, TileKind,
@@ -1003,6 +1005,35 @@ struct VsOut {
     @location(4) lightmap: vec2<f32>,
 };
 
+// A tile entity that stands still: its corners are kept without its place, `at` is where each of
+// its parts is, camera-relative. Everything else is what `vs` gets for an untinted model.
+@vertex
+fn vs_still(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) part: u32,
+    @location(4) at0: vec3<f32>,
+    @location(5) at1: vec3<f32>,
+    @location(6) at2: vec3<f32>,
+    @location(7) light: f32,
+) -> VsOut {
+    var at = at0;
+    if part == 1u {
+        at = at1;
+    } else if part == 2u {
+        at = at2;
+    }
+    var out: VsOut;
+    out.clip = camera.view_proj * vec4<f32>(pos + at, 1.0);
+    out.uv = uv;
+    out.normal = normal;
+    out.light = light;
+    out.color = vec4<f32>(1.0);
+    out.lightmap = vec2<f32>(-1.0, -1.0);
+    return out;
+}
+
 @vertex
 fn vs(
     @location(0) pos: vec3<f32>,
@@ -1192,7 +1223,7 @@ fn tile_upload_rgba(source_rgba: &[u8], anaglyph: bool) -> Vec<u8> {
 const BANNER_BASE_TEXTURE: &str = "textures/entity/banner_base.png";
 const BANNER_BASE_MASK: &str = "textures/entity/banner/base.png";
 /// `LayeredColorMaskTexture` applies the base mask plus at most sixteen additional patterns.
-const BANNER_MAX_PATTERNS: usize = 16;
+pub const BANNER_MAX_PATTERNS: usize = 16;
 /// Java's `TileEntityBannerRenderer.DESIGNS` keeps at most this many composites resident.
 const BANNER_CACHE_CAPACITY: usize = 256;
 /// Java's banner-design cleanup removes entries idle for more than one minute.
@@ -1214,6 +1245,10 @@ struct BannerCacheEntry {
 struct BannerTextureCache {
     entries: HashMap<String, BannerCacheEntry>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The most designs kept.
+    capacity: usize,
+    /// A full cache drops designs idle for longer than this.
+    idle_millis: i64,
 }
 
 impl BannerTextureCache {
@@ -1225,6 +1260,8 @@ impl BannerTextureCache {
         Self {
             entries: HashMap::new(),
             clock,
+            capacity: BANNER_CACHE_CAPACITY,
+            idle_millis: BANNER_CACHE_IDLE_MILLIS,
         }
     }
 
@@ -1248,27 +1285,28 @@ impl BannerTextureCache {
     /// every entry older than 60 seconds, then returns `None` if the map is still full.  The
     /// returned keys let [`TilePhase`] drop the corresponding GPU bind groups in the same pass.
     fn make_room(&mut self) -> Option<Vec<String>> {
-        if self.entries.len() < BANNER_CACHE_CAPACITY {
+        if self.entries.len() < self.capacity {
             return Some(Vec::new());
         }
 
         let now = self.now();
+        let idle_millis = self.idle_millis;
         let mut evicted = Vec::new();
         self.entries.retain(|key, entry| {
             let stale = now
                 .checked_sub(entry.last_used_millis)
-                .is_some_and(|elapsed| elapsed > BANNER_CACHE_IDLE_MILLIS);
+                .is_some_and(|elapsed| elapsed > idle_millis);
             if stale {
                 evicted.push(key.clone());
             }
             !stale
         });
 
-        (self.entries.len() < BANNER_CACHE_CAPACITY).then_some(evicted)
+        (self.entries.len() < self.capacity).then_some(evicted)
     }
 
     fn insert(&mut self, key: String) {
-        debug_assert!(self.entries.len() < BANNER_CACHE_CAPACITY);
+        debug_assert!(self.entries.len() < self.capacity);
         self.entries.insert(
             key,
             BannerCacheEntry {
@@ -1285,6 +1323,58 @@ impl BannerTextureCache {
     #[cfg(test)]
     fn contains(&self, key: &str) -> bool {
         self.entries.contains_key(key)
+    }
+}
+
+/// The banner designs whose textures a renderer keeps for banner items (dropped, worn, held and in
+/// slots).
+///
+/// A design is a dye and up to sixteen patterns out of an item's tag, and each has a texture of its
+/// own, so the textures need a limit. java: `TileEntityBannerRenderer.DESIGNS` holds placed and
+/// item banners together: 256, and no banner is drawn past that until one has been idle for a
+/// minute. Item renderers have texture tables of their own here, so each keeps its own list, and a
+/// larger one that makes room sooner: every page of a menu full of banners keeps its pictures.
+pub struct BannerItemDesigns(BannerTextureCache);
+
+impl Default for BannerItemDesigns {
+    fn default() -> Self {
+        let mut cache = BannerTextureCache::new();
+        cache.capacity = Self::CAPACITY;
+        cache.idle_millis = Self::IDLE_MILLIS;
+        Self(cache)
+    }
+}
+
+impl BannerItemDesigns {
+    /// 16 MiB of vanilla's 64x64 sheets: nineteen chests full of banners, all different.
+    const CAPACITY: usize = 1_024;
+    /// The fewest kept, however large a resource pack's banner sheet is.
+    const MIN_CAPACITY: usize = 128;
+    /// The memory a larger sheet's designs may take until [`Self::MIN_CAPACITY`] is reached.
+    const BYTES: usize = 16 << 20;
+    /// Longer than any banner in view goes undrawn.
+    const IDLE_MILLIS: i64 = 5_000;
+
+    /// Marks `key`'s design as drawn now; whether it is one of those kept.
+    pub fn touch(&mut self, key: &str) -> bool {
+        self.0.touch(key)
+    }
+
+    /// Room for one more design: the keys whose textures have to go for it, or `None` when every
+    /// one was drawn within the last seconds.
+    pub fn make_room(&mut self) -> Option<Vec<String>> {
+        self.0.make_room()
+    }
+
+    /// Keeps `key`, whose texture has `bytes` bytes. Call [`Self::make_room`] first.
+    pub fn insert(&mut self, key: String, bytes: usize) {
+        self.0.insert(key);
+        self.0.capacity = (Self::BYTES / bytes.max(1)).clamp(Self::MIN_CAPACITY, Self::CAPACITY);
+    }
+
+    /// Forgets every design, as the textures went.
+    pub fn clear(&mut self) {
+        self.0.entries.clear();
     }
 }
 
@@ -1670,6 +1760,9 @@ struct DrawBatch {
     blend: TileBlend,
     start: u32,
     end: u32,
+    /// The kept shape this run draws ([`TilePhase::push_still`]); `start..end` are then places in
+    /// [`TilePhase::still_places`].
+    shape: Option<Range<u32>>,
 }
 
 /// The TESR pass: chests, signs, banners, skulls, the enchantment-table book and end portals.
@@ -1684,6 +1777,10 @@ pub struct TilePhase {
     /// [`Self::pipeline`] with back-face culling, for [`TileBlend::OpaqueCulled`].
     culled_pipeline: wgpu::RenderPipeline,
     piston_pipeline: wgpu::RenderPipeline,
+    /// [`Self::pipeline`] for the kept shapes of [`super::still`].
+    still_pipeline: wgpu::RenderPipeline,
+    /// The kept shapes, all of them, uploaded once.
+    still_shapes: wgpu::Buffer,
     crack_pipelines: CrackPipelines,
     portal_pipeline_sky: wgpu::RenderPipeline,
     portal_pipeline_additive: wgpu::RenderPipeline,
@@ -1700,7 +1797,10 @@ pub struct TilePhase {
     batches: Vec<DrawBatch>,
     buffer: Option<wgpu::Buffer>,
     capacity: u64,
-    uploaded: u32,
+    /// Where this frame's still tile entities are.
+    still_places: Vec<StillInstance>,
+    still_buffer: Option<wgpu::Buffer>,
+    still_capacity: u64,
     crack_verts: Vec<TileVertex>,
     crack_batches: Vec<CrackBatch>,
     crack_buffer: Option<wgpu::Buffer>,
@@ -1908,6 +2008,54 @@ impl TilePhase {
                 multiview_mask: None,
                 cache: None,
             });
+        // The opaque pipeline above, with the corners of a kept shape and one place per draw.
+        let still_pipeline = gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mc-render tile pipeline (still)"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_still"),
+                    compilation_options: Default::default(),
+                    buffers: &STILL_VERTEX_LAYOUTS.map(Some),
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: gpu.sample_count(),
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: gpu.config.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        let still_shapes = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mc-render tile still shapes"),
+            size: std::mem::size_of_val(still::vertices()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&still_shapes, 0, bytemuck::cast_slice(still::vertices()));
         // Java's piston renderer enables `blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)` for
         // every carried block, including opaque states. Keep its depth writes and disabled cull
         // state, but use a separate immutable pipeline and the lighting-free piston fragment.
@@ -2083,6 +2231,8 @@ impl TilePhase {
             pipeline,
             culled_pipeline,
             piston_pipeline,
+            still_pipeline,
+            still_shapes,
             crack_pipelines,
             portal_pipeline_sky,
             portal_pipeline_additive,
@@ -2098,7 +2248,9 @@ impl TilePhase {
             batches: Vec::new(),
             buffer: None,
             capacity: 0,
-            uploaded: 0,
+            still_places: Vec::new(),
+            still_buffer: None,
+            still_capacity: 0,
             crack_verts: Vec::new(),
             crack_batches: Vec::new(),
             crack_buffer: None,
@@ -2467,6 +2619,7 @@ impl TilePhase {
     pub fn begin(&mut self) {
         self.verts.clear();
         self.batches.clear();
+        self.still_places.clear();
         self.crack_verts.clear();
         self.crack_batches.clear();
         self.portal_verts.clear();
@@ -2493,14 +2646,51 @@ impl TilePhase {
         self.verts.extend_from_slice(verts);
         let end = self.verts.len() as u32;
         match self.batches.last_mut() {
-            Some(batch) if batch.texture == key && batch.blend == blend => batch.end = end,
+            Some(batch)
+                if batch.shape.is_none() && batch.texture == key && batch.blend == blend =>
+            {
+                batch.end = end;
+            }
             _ => self.batches.push(DrawBatch {
                 texture: key.to_owned(),
                 blend,
                 start,
                 end,
+                shape: None,
             }),
         }
+    }
+
+    /// Queues one tile entity that stands still ([`super::still`]): the picture is that of
+    /// [`Self::push`] with what [`TileModels`] and [`lit`] make of it, for a fraction of the work.
+    ///
+    /// `rel` is the block's camera-relative corner and `light` its brightness. Neighbours in the
+    /// draw order with the same texture and shape are one draw.
+    pub fn push_still(&mut self, texture: &str, pose: StillPose, rel: Vec3, light: f32) {
+        let start = self.still_places.len() as u32;
+        self.still_places.push(StillInstance {
+            origins: pose.origins(rel),
+            light,
+        });
+        let shape = pose.vertices();
+        if let Some(batch) = self.batches.last_mut() {
+            if batch.shape.as_ref() == Some(&shape) && batch.texture == texture {
+                batch.end = start + 1;
+                return;
+            }
+        }
+        let key = if self.textures.contains_key(texture) {
+            texture
+        } else {
+            &self.fallback
+        };
+        self.batches.push(DrawBatch {
+            texture: key.to_owned(),
+            blend: TileBlend::Opaque,
+            start,
+            end: start + 1,
+            shape: Some(shape),
+        });
     }
 
     /// Queues one tile entity's crack: its model under the destroy stage's texture matrix
@@ -2595,7 +2785,6 @@ impl TilePhase {
 
     /// Uploads this frame's geometry. Call once after the last [`TilePhase::push`].
     pub fn finish(&mut self, gpu: &Gpu) {
-        self.uploaded = self.verts.len() as u32;
         if !self.verts.is_empty() {
             let needed = std::mem::size_of_val(&self.verts[..]) as u64;
             if self.capacity < needed || self.buffer.is_none() {
@@ -2610,6 +2799,22 @@ impl TilePhase {
             }
             if let Some(buf) = &self.buffer {
                 gpu.write_buffer_staged(buf, 0, bytemuck::cast_slice(&self.verts));
+            }
+        }
+        if !self.still_places.is_empty() {
+            let needed = std::mem::size_of_val(&self.still_places[..]) as u64;
+            if self.still_capacity < needed || self.still_buffer.is_none() {
+                let cap = needed.next_power_of_two().max(4096);
+                self.still_buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mc-render tile still places"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.still_capacity = cap;
+            }
+            if let Some(buf) = &self.still_buffer {
+                gpu.write_buffer_staged(buf, 0, bytemuck::cast_slice(&self.still_places));
             }
         }
 
@@ -2657,7 +2862,21 @@ impl TilePhase {
     /// Vertices queued this frame.
     #[must_use]
     pub fn vertex_count(&self) -> usize {
-        self.verts.len() + self.portal_verts.len()
+        let still: u32 = self
+            .batches
+            .iter()
+            .filter_map(|batch| {
+                let shape = batch.shape.as_ref()?;
+                Some((batch.end - batch.start) * (shape.end - shape.start))
+            })
+            .sum();
+        self.verts.len() + still as usize + self.portal_verts.len()
+    }
+
+    /// How many of this frame's tile entities are drawn from a kept shape ([`Self::push_still`]).
+    #[must_use]
+    pub fn still_count(&self) -> usize {
+        self.still_places.len()
     }
 
     /// Draw calls queued this frame.
@@ -2724,7 +2943,7 @@ impl RenderPhase for TilePhase {
 impl TilePhase {
     /// The phase's draws, into a pass of its own or the shared world pass.
     fn record_to(&self, gpu: &Gpu, target: PassTarget<'_>) {
-        if self.uploaded == 0 && self.portal_uploaded == 0 {
+        if self.batches.is_empty() && self.portal_uploaded == 0 {
             return;
         }
         let mut own = None;
@@ -2732,31 +2951,44 @@ impl TilePhase {
         pass.set_bind_group(0, gpu.camera_bind_group(), &[]);
         pass.set_bind_group(2, &self.lightmap_bind_group, &[]);
 
-        if self.uploaded > 0 {
-            if let Some(buf) = &self.buffer {
-                pass.set_vertex_buffer(0, buf.slice(..));
-                // 06-entity-batch U3: all three pipelines share one layout, so a binding survives
-                // `set_pipeline`; issue each state change only when it actually changes.
-                let mut bound_blend: Option<TileBlend> = None;
-                let mut bound_texture: Option<&str> = None;
-                for batch in &self.batches {
-                    let Some(tex) = self.textures.get(&batch.texture) else {
-                        continue;
-                    };
-                    if bound_blend != Some(batch.blend) {
-                        pass.set_pipeline(match batch.blend {
-                            TileBlend::Opaque => &self.pipeline,
-                            TileBlend::OpaqueCulled => &self.culled_pipeline,
-                            TileBlend::Translucent => &self.piston_pipeline,
-                        });
-                        bound_blend = Some(batch.blend);
-                    }
-                    if bound_texture != Some(batch.texture.as_str()) {
-                        pass.set_bind_group(1, &tex.bind_group, &[]);
-                        bound_texture = Some(batch.texture.as_str());
-                    }
-                    pass.draw(batch.start..batch.end, 0..1);
+        // The pipelines share one layout, so a binding survives `set_pipeline`; issue each state
+        // change only when it actually changes.
+        let mut bound_pipeline: Option<(TileBlend, bool)> = None;
+        let mut bound_texture: Option<&str> = None;
+        for batch in &self.batches {
+            let still = batch.shape.is_some();
+            let places = if still {
+                &self.still_buffer
+            } else {
+                &self.buffer
+            };
+            let (Some(tex), Some(places)) = (self.textures.get(&batch.texture), places) else {
+                continue;
+            };
+            if bound_pipeline.map(|(_, still)| still) != Some(still) {
+                if still {
+                    pass.set_vertex_buffer(0, self.still_shapes.slice(..));
+                    pass.set_vertex_buffer(1, places.slice(..));
+                } else {
+                    pass.set_vertex_buffer(0, places.slice(..));
                 }
+            }
+            if bound_pipeline != Some((batch.blend, still)) {
+                pass.set_pipeline(match batch.blend {
+                    TileBlend::Opaque if still => &self.still_pipeline,
+                    TileBlend::Opaque => &self.pipeline,
+                    TileBlend::OpaqueCulled => &self.culled_pipeline,
+                    TileBlend::Translucent => &self.piston_pipeline,
+                });
+                bound_pipeline = Some((batch.blend, still));
+            }
+            if bound_texture != Some(batch.texture.as_str()) {
+                pass.set_bind_group(1, &tex.bind_group, &[]);
+                bound_texture = Some(batch.texture.as_str());
+            }
+            match &batch.shape {
+                Some(shape) => pass.draw(shape.clone(), batch.start..batch.end),
+                None => pass.draw(batch.start..batch.end, 0..1),
             }
         }
 
@@ -4184,6 +4416,33 @@ mod tests {
             "Java returns null when all 256 designs are still fresh"
         );
         assert_eq!(cache.len(), BANNER_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn banner_items_keep_the_designs_drawn_lately_and_a_bounded_number() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let source = std::sync::Arc::clone(&clock);
+        let mut designs = BannerItemDesigns::default();
+        designs.0.clock =
+            std::sync::Arc::new(move || source.load(std::sync::atomic::Ordering::Relaxed));
+        for index in 0..1_024 {
+            assert_eq!(designs.make_room(), Some(Vec::new()), "design {index}");
+            designs.insert(format!("{index}"), 64 * 64 * 4);
+        }
+        assert_eq!(designs.make_room(), None, "all of them were just drawn");
+        clock.store(5_001, std::sync::atomic::Ordering::Relaxed);
+        assert!(designs.touch("7"));
+        let gone = designs.make_room().expect("the others have been idle");
+        assert_eq!(gone.len(), 1_023);
+        assert!(designs.touch("7") && !designs.touch("8"));
+
+        // A pack with 512x512 sheets: fewer of them.
+        designs.clear();
+        for index in 0..128 {
+            assert!(designs.make_room().is_some(), "design {index}");
+            designs.insert(format!("{index}"), 512 * 512 * 4);
+        }
+        assert_eq!(designs.make_room(), None);
     }
 
     #[test]

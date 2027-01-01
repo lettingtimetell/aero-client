@@ -6,6 +6,9 @@
 //! key and Color Grading's own saved looks are not part of it: loading a profile never moves the
 //! key that opens the menu and never deletes a saved look.
 //!
+//! Nor are the settings only the player decides ([`crate::settings::OWN_CHOICES`]): profiles are
+//! shared, and loading somebody's never opens a microphone and never costs a replay.
+//!
 //! # Files
 //!
 //! One file per profile in `<gameDir>/mc-rs-mod-profiles/` ([`PROFILES_DIR`]), in the settings

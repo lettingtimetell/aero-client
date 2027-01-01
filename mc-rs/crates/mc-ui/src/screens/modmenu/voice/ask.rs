@@ -2,9 +2,13 @@
 //! it. It comes with the first way to talk that they choose, and lies over the whole menu until
 //! they answer it. Who only listens is never asked.
 
-use super::super::paint::{black, css, white, Fill, Painter, Rect};
+use super::super::lens::{GlassElement, GlassKind};
+use super::super::paint::{black, css, white, Painter, Rect};
 use super::super::text::{TextStyle, Weight};
-use super::super::widgets::{draw_focus_ring, draw_wrapped, shadowed};
+use super::super::widgets::{
+    draw_chip, draw_focus_ring, draw_wrapped, shadowed, CHIP_TINT, LIT_TINT, PANEL_BEVEL,
+    PANEL_SHADOW,
+};
 use super::super::{MenuEnv, ModMenuScreen};
 use super::VoiceTarget;
 
@@ -65,11 +69,12 @@ impl ModMenuScreen {
         h += 8.0 * s + button_h + pad;
         let card = Rect::new((screen.w - w) * 0.5, (screen.h - h) * 0.5, w, h);
         let radius = 20.0 * s;
-        painter.round_rect_shadow(card, radius, [30.0 * s; 4], black(0.42));
-        painter.round_rect(card, radius, Fill::Solid(css(26, 40, 62, 0.97)));
-        let sheen = Fill::css_angle(card, 135.0, white(0.10), white(0.0));
-        painter.round_rect(card, radius, sheen);
-        painter.round_rect_stroke(card, radius, 1.0, 0.5, white(0.46));
+        painter.glass(
+            GlassElement::new(GlassKind::Panel, card, radius)
+                .tint(css(20, 40, 72, 0.62))
+                .bevel(PANEL_BEVEL * s)
+                .shadow(PANEL_SHADOW * s),
+        );
 
         let x = card.x + pad;
         let mut y = card.y + pad - 4.0 * s;
@@ -88,16 +93,10 @@ impl ModMenuScreen {
         ] {
             let r = Rect::new(x + at * (button_w + 10.0 * s), y, button_w, button_h);
             let hover = r.contains(self.cursor.0, self.cursor.1);
-            let fill = match (answer, hover) {
-                (true, true) => css(120, 190, 255, 0.62),
-                (true, false) => css(120, 190, 255, 0.42),
-                (false, true) => white(0.20),
-                (false, false) => white(0.10),
-            };
-            painter.round_rect(r, 10.0 * s, Fill::Solid(fill));
-            painter.round_rect_stroke(r, 10.0 * s, 1.0, 0.5, white(0.42));
+            let tint = if answer { LIT_TINT } else { CHIP_TINT };
+            draw_chip(painter, r, r.h * 0.5, tint, hover, s);
             if self.voice.answer == Some(answer) {
-                draw_focus_ring(painter, r, 10.0 * s, s);
+                draw_focus_ring(painter, r, r.h * 0.5, s);
             }
             let style = TextStyle::new(13.0 * s).weight(Weight::Semibold);
             let tw = env.text.measure(label, style, env.mc_font);

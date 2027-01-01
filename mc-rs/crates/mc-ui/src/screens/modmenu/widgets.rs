@@ -5,11 +5,101 @@ use std::time::Instant;
 
 use mc_mods::{ModSettings, OptionKind, OptionValue, RowIcon};
 
+use super::lens::{GlassElement, GlassKind};
 use super::paint::{self, black, css, white, Fill, Painter, Rect, Rgba};
 use super::text::{TextStyle, Weight};
 use super::MenuEnv;
 
 pub(super) const PILL_H: f32 = 38.0;
+
+// ---- the glass's colours and sizes (design pixels) ----------------------------------------------
+/// The menu's blue: what is on, filled or acts at once.
+pub(super) const ACCENT: Rgba = css(38, 138, 246, 1.0);
+/// The colour in a window's glass.
+pub(super) const PANEL_TINT: Rgba = css(70, 130, 190, 0.06);
+/// How far a window's rounded edge reaches in, and its shadow out.
+pub(super) const PANEL_BEVEL: f32 = 18.0;
+/// See [`PANEL_BEVEL`].
+pub(super) const PANEL_SHADOW: f32 = 46.0;
+/// The glass of what is picked, and of what the pointer is on.
+pub(super) const SELECTED_TINT: Rgba = css(62, 130, 220, 0.52);
+/// See [`SELECTED_TINT`].
+pub(super) const HOVER_TINT: Rgba = css(220, 236, 255, 0.10);
+
+/// How a row, an entry or a wheel slice stands out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowLook {
+    /// Picked: a raised drop of light blue glass.
+    Selected,
+    /// Under the pointer: the same, clear.
+    Hover,
+}
+
+impl RowLook {
+    /// The glass for it, filling `rect`.
+    pub(super) fn glass(self, rect: Rect, radius: f32, s: f32) -> GlassElement {
+        let glass = GlassElement::new(GlassKind::Raised, rect, radius).bevel(7.0 * s);
+        match self {
+            RowLook::Selected => glass.tint(SELECTED_TINT).shadow(12.0 * s).lit(0.15),
+            RowLook::Hover => glass.tint(HOVER_TINT),
+        }
+    }
+}
+
+/// The glass under a picked or hovered row.
+pub(super) fn draw_row_pill(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    radius: f32,
+    look: RowLook,
+    s: f32,
+) {
+    painter.glass(look.glass(rect, radius, s));
+}
+
+/// A field or a frame pressed into the glass; `lit`: under the pointer or typed into.
+pub(super) fn draw_well(painter: &mut Painter<'_>, rect: Rect, radius: f32, lit: bool, s: f32) {
+    painter.glass(
+        GlassElement::new(GlassKind::Well, rect, radius)
+            .bevel(5.0 * s)
+            .lit(if lit { 1.0 } else { 0.0 }),
+    );
+}
+
+/// A small raised button's glass in `tint`.
+pub(super) fn draw_chip(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    radius: f32,
+    tint: Rgba,
+    hover: bool,
+    s: f32,
+) {
+    painter.glass(
+        GlassElement::new(GlassKind::Raised, rect, radius)
+            .tint(tint)
+            .bevel(5.0 * s)
+            .shadow(4.0 * s)
+            .lit(if hover { 0.8 } else { 0.1 }),
+    );
+}
+/// A plain button's glass.
+pub(super) const CHIP_TINT: Rgba = css(214, 230, 250, 0.16);
+/// A button that is switched on (a pin, the picked tab).
+pub(super) const LIT_TINT: Rgba = [ACCENT[0], ACCENT[1], ACCENT[2], 0.62];
+/// An armed button: the next click deletes or resets something.
+pub(super) const ARMED_TINT: Rgba = css(226, 62, 54, 0.66);
+/// A button that cannot be used now.
+pub(super) const OFF_TINT: Rgba = css(214, 230, 250, 0.03);
+
+/// A frame around a note, coloured like a warning.
+pub(super) fn draw_note(painter: &mut Painter<'_>, rect: Rect, radius: f32, tint: Rgba, s: f32) {
+    painter.glass(
+        GlassElement::new(GlassKind::Well, rect, radius)
+            .tint(tint)
+            .bevel(5.0 * s),
+    );
+}
 
 /// How long an armed "Reset to defaults" or profile delete waits for its second click.
 pub(super) const ARM_MS: u128 = 3000;
@@ -23,7 +113,7 @@ pub(super) fn still_armed(at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(at).as_millis() < ARM_MS
 }
 
-// ---- The three-window menu's small pieces -----------------
+// ---- small pieces -------------------------------------------------------------------------
 
 /// The keyboard focus ring: a soft blue outline just outside `rect`.
 pub(super) fn draw_focus_ring(painter: &mut Painter<'_>, rect: Rect, radius: f32, s: f32) {
@@ -176,7 +266,15 @@ pub(super) fn set_slider_from_x(
     settings.set_value_at(m, o, OptionValue::Float(value));
 }
 
-/// Text with the design's soft dark shadow (`text-shadow: 0 1px 1px rgba(0,0,0,.38)`).
+/// A section's title inside a window: small and semibold, in the case it is written in.
+pub(super) fn section_style(s: f32) -> TextStyle {
+    TextStyle::new(12.0 * s).weight(Weight::Semibold)
+}
+
+/// Where a text's shadow is drawn (design pixels right and down) and how dark.
+const TEXT_SHADOW: [(f32, f32, f32); 3] = [(-0.9, 0.6, 0.20), (0.9, 0.6, 0.20), (0.0, 1.3, 0.26)];
+
+/// Text with a soft dark shadow around it, so it reads on glass that hardly darkens the game.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn shadowed(
     painter: &mut Painter<'_>,
@@ -188,40 +286,34 @@ pub(super) fn shadowed(
     color: Rgba,
     s: f32,
 ) -> f32 {
-    let shadow = black(0.38 * color[3]);
-    env.text.draw(
-        painter,
-        env.mc_font,
-        text,
-        x,
-        y + (1.0 * s).max(1.0),
-        style,
-        shadow,
-    );
+    let [a, b, c] = TEXT_SHADOW.map(|(dx, dy, depth)| {
+        let (x, y) = (x + dx * s, y + (dy * s).max(dy));
+        (x, y, black(depth * color[3]))
+    });
+    let layers = [a, b, c, (x, y, color)];
     env.text
-        .draw(painter, env.mc_font, text, x, y, style, color)
+        .draw_layers(painter, env.mc_font, text, style, &layers)
 }
 
-/// The Aero switch: a pill track and a round knob, `t` = 0 off .. 1 on.
+/// The switch: a groove that fills with the menu's blue, and a glass bead in it; `t` = 0 off ..
+/// 1 on.
 pub(super) fn draw_switch(painter: &mut Painter<'_>, rect: Rect, t: f32, hover: bool) {
     let r = rect.h * 0.5;
-    let off_fill = black(if hover { 0.32 } else { 0.26 });
-    let on_fill = white(0.62);
-    let fill = [
-        off_fill[0] + (on_fill[0] - off_fill[0]) * t,
-        off_fill[1] + (on_fill[1] - off_fill[1]) * t,
-        off_fill[2] + (on_fill[2] - off_fill[2]) * t,
-        off_fill[3] + (on_fill[3] - off_fill[3]) * t,
-    ];
-    if t > 0.0 {
-        painter.round_rect_shadow(rect, r, [5.0; 4], white(0.10 * t));
-    }
-    painter.round_rect(rect, r, Fill::Solid(fill));
-    painter.round_rect_stroke(rect, r, 1.0, 0.5, white(0.30 + 0.45 * t));
-    let knob_r = r - 2.5;
+    let unit = rect.h / 20.0;
+    let tint = [ACCENT[0], ACCENT[1], ACCENT[2], 0.88 * t];
+    let track = GlassElement::new(GlassKind::Well, rect, r)
+        .tint(tint)
+        .bevel(4.0 * unit)
+        .lit(if hover { 0.8 } else { 0.25 });
+    painter.glass(track);
+    let bead = r - 2.0 * unit;
     let cx = rect.x + r + (rect.w - 2.0 * r) * t;
-    painter.circle(cx, rect.y + r + 0.5, knob_r, black(0.25));
-    painter.circle(cx, rect.y + r, knob_r, white(0.78 + 0.2 * t));
+    painter.glass(
+        GlassElement::disc(GlassKind::Bead, cx, rect.y + r, bead)
+            .tint(tint)
+            .bevel(4.0 * unit)
+            .shadow(5.0 * unit),
+    );
 }
 
 /// The width a badge's arrow takes at each end, in design pixels.
@@ -259,18 +351,7 @@ pub(super) fn draw_badge(
     let w = tw + 16.0 * s + arrow_w * 2.0;
     let h = lh + 6.0 * s;
     let rect = Rect::new(right - w, y + (line_h - h) * 0.5, w, h);
-    painter.round_rect(
-        rect,
-        8.0 * s,
-        Fill::Solid(black(if hover { 0.34 } else { 0.24 })),
-    );
-    painter.round_rect_stroke(
-        rect,
-        8.0 * s,
-        1.0,
-        0.5,
-        white(if hover { 0.40 } else { 0.16 }),
-    );
+    draw_chip(painter, rect, rect.h * 0.5, CHIP_TINT, hover, s);
     if arrows {
         let cy = rect.y + rect.h * 0.5;
         let lx = rect.x + 9.0 * s;
@@ -320,21 +401,38 @@ pub(super) fn draw_badge(
     rect
 }
 
+/// A slider: a groove, filled up to `t` with `fill` (`None`: the menu's blue), and a glass bead.
 pub(super) fn draw_slider_track(
     painter: &mut Painter<'_>,
     track: Rect,
     t: f32,
-    fill: Fill,
+    fill: Option<Rgba>,
     s: f32,
 ) {
-    let r = track.h * 0.5;
-    painter.round_rect(track, r, Fill::Solid(white(0.16)));
-    let filled = Rect::new(track.x, track.y, (track.w * t).max(track.h), track.h);
-    painter.round_rect(filled, r, fill);
-    let cx = track.x + track.w * t;
+    // The bead stays over the groove at both ends.
+    let half = 10.0 * s;
+    let cx = track.x + half + (track.w - 2.0 * half) * t;
     let cy = track.y + track.h * 0.5;
-    painter.circle(cx, cy + 0.6 * s, 6.5 * s, black(0.28));
-    painter.circle(cx, cy, 6.0 * s, white(0.97));
+    let groove = Rect::new(track.x, cy - 3.5 * s, track.w, 7.0 * s);
+    let r = groove.h * 0.5;
+    painter.glass(GlassElement::new(GlassKind::Well, groove, r).bevel(3.0 * s));
+    let fill = fill.unwrap_or([ACCENT[0], ACCENT[1], ACCENT[2], 0.92]);
+    if t > 0.0 {
+        let filled = Rect::new(groove.x, groove.y, cx - groove.x, groove.h);
+        painter.glass(
+            GlassElement::new(GlassKind::Raised, filled, r)
+                .tint(fill)
+                .bevel(3.0 * s)
+                .shadow(5.0 * s),
+        );
+    }
+    let bead = Rect::new(cx - 10.0 * s, cy - 7.0 * s, 20.0 * s, 14.0 * s);
+    painter.glass(
+        GlassElement::new(GlassKind::Bead, bead, 7.0 * s)
+            .tint(fill)
+            .bevel(5.0 * s)
+            .shadow(7.0 * s),
+    );
 }
 
 pub(super) fn draw_checker(painter: &mut Painter<'_>, rect: Rect, s: f32) {
@@ -424,70 +522,8 @@ pub(super) fn draw_icon(painter: &mut Painter<'_>, icon: RowIcon, r: Rect, s: f3
     }
 }
 
-/// How a pill is lit ([`draw_pill_body`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PillState {
-    /// A button at rest.
-    Idle,
-    /// Under the pointer (or armed, or its tray open).
-    Hover,
-    /// Shown but not clickable (Edit HUD without a world).
-    Disabled,
-}
-
-/// A pill's colours: smoked Aero glass, dark enough that the white label reads over any scene
-/// and over the HUD the taskbar may sit on, with a gloss on its upper half, a bright rim and a
-/// dark line outside it that keeps the edge visible on bright scenes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct PillLook {
-    /// The tint at the top and at the bottom.
-    pub(super) fill: (Rgba, Rgba),
-    /// The gloss over the upper half, at its top and at its foot.
-    pub(super) gloss: (Rgba, Rgba),
-    /// Light rising from the bottom edge (clear but hovered).
-    pub(super) glow: Rgba,
-    /// The bright rim just inside the edge.
-    pub(super) rim: Rgba,
-    /// The dark line just outside the edge.
-    pub(super) outline: Rgba,
-    /// The label's colour.
-    pub(super) label: Rgba,
-}
-
-impl PillState {
-    /// The colours of a pill in this state.
-    pub(super) fn look(self) -> PillLook {
-        match self {
-            PillState::Idle => PillLook {
-                fill: (css(40, 56, 78, 0.74), css(12, 18, 28, 0.84)),
-                gloss: (white(0.26), white(0.05)),
-                glow: css(120, 200, 255, 0.0),
-                rim: white(0.50),
-                outline: black(0.40),
-                label: white(1.0),
-            },
-            PillState::Hover => PillLook {
-                fill: (css(40, 78, 120, 0.82), css(12, 28, 48, 0.90)),
-                gloss: (white(0.26), white(0.05)),
-                glow: css(120, 200, 255, 0.26),
-                rim: white(0.78),
-                outline: black(0.40),
-                label: white(1.0),
-            },
-            PillState::Disabled => PillLook {
-                fill: (css(40, 56, 78, 0.56), css(12, 18, 28, 0.64)),
-                gloss: (white(0.12), white(0.02)),
-                glow: css(120, 200, 255, 0.0),
-                rim: white(0.24),
-                outline: black(0.25),
-                label: white(0.66),
-            },
-        }
-    }
-}
-
-/// An Aero taskbar pill (`.task-app`): smoked glass with a gloss and a light rim, a glow from
-/// below and an inset underline when hovered.
+/// A button of the HUD editor's bar, over the game itself: a smoked drop of glass, dark enough that
+/// its white label reads over any scene.
 pub(super) fn draw_pill(
     painter: &mut Painter<'_>,
     env: &mut MenuEnv<'_>,
@@ -496,12 +532,22 @@ pub(super) fn draw_pill(
     hover: bool,
     s: f32,
 ) {
-    let state = if hover {
-        PillState::Hover
-    } else {
-        PillState::Idle
-    };
-    draw_pill_body(painter, rect, state, s);
+    let radius = rect.h * 0.5;
+    painter.glass(
+        GlassElement::new(GlassKind::Panel, rect, radius)
+            .tint(css(20, 52, 96, if hover { 0.36 } else { 0.52 }))
+            .bevel(9.0 * s)
+            .shadow(16.0 * s),
+    );
+    if hover {
+        draw_row_pill(
+            painter,
+            rect.inset(3.0 * s),
+            radius - 3.0 * s,
+            RowLook::Hover,
+            s,
+        );
+    }
     let style = TextStyle::new(12.5 * s).weight(Weight::Semibold);
     let tw = env.text.measure(label, style, env.mc_font);
     let (_, lh) = env.text.metrics(style);
@@ -512,56 +558,9 @@ pub(super) fn draw_pill(
         rect.x + (rect.w - tw) * 0.5,
         rect.y + (rect.h - lh) * 0.5,
         style,
-        state.look().label,
+        white(1.0),
         s,
     );
-}
-
-/// A pill's glass body in `state` ([`PillState::look`]): the shadow, the tint, the gloss, the
-/// rim and, hovered, a glow from below and the `.task-app` underline; no label.
-pub(super) fn draw_pill_body(painter: &mut Painter<'_>, rect: Rect, state: PillState, s: f32) {
-    let look = state.look();
-    let r = 16.0 * s;
-    painter.round_rect_shadow(
-        rect,
-        r,
-        [10.0 * s, 4.0 * s, 10.0 * s, 18.0 * s],
-        black(0.28),
-    );
-    painter.round_rect(
-        rect,
-        r,
-        Fill::css_angle(rect, 180.0, look.fill.0, look.fill.1),
-    );
-    if look.glow[3] > 0.0 {
-        let clear = [look.glow[0], look.glow[1], look.glow[2], 0.0];
-        painter.round_rect(rect, r, Fill::css_angle(rect, 180.0, clear, look.glow));
-    }
-    // The gloss: a capsule over the upper half, inset far enough to stay inside the corners.
-    let inset = 3.0 * s;
-    let gloss = Rect::new(
-        rect.x + inset,
-        rect.y + inset,
-        rect.w - 2.0 * inset,
-        rect.h * 0.46 - inset,
-    );
-    painter.round_rect(
-        gloss,
-        gloss.h * 0.5,
-        Fill::css_angle(gloss, 180.0, look.gloss.0, look.gloss.1),
-    );
-    painter.round_rect_stroke(rect, r, 1.0, -0.5, look.outline);
-    painter.round_rect_stroke(rect, r, 1.0, 0.5, look.rim);
-    if state == PillState::Hover {
-        painter.line(
-            rect.x + r,
-            rect.bottom() - 2.0,
-            rect.right() - r,
-            rect.bottom() - 2.0,
-            1.5,
-            white(0.86),
-        );
-    }
 }
 
 /// `0xAARRGGBB` to `[h, s, v, a]`, all `0..=1`.
@@ -603,90 +602,4 @@ pub fn hsva_to_argb([h, s, v, a]: [f32; 4]) -> u32 {
     };
     let byte = |f: f32| ((f + m).clamp(0.0, 1.0) * 255.0).round() as u32;
     ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::layout::{MENU_DIM, NO_WORLD_HINT_COLOR};
-    use super::*;
-
-    /// `src` over the opaque `dst`, blended as the GUI blends: in sRGB values (the surface is
-    /// not an sRGB format).
-    fn over(src: Rgba, dst: [f32; 3]) -> [f32; 3] {
-        [0, 1, 2].map(|i| src[i] * src[3] + dst[i] * (1.0 - src[3]))
-    }
-
-    /// `a` to `b` at `t`, colour and alpha, as a gradient interpolates.
-    fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
-        [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * t)
-    }
-
-    /// The WCAG relative luminance of an sRGB colour.
-    fn luminance(c: [f32; 3]) -> f32 {
-        let linear = |v: f32| {
-            if v <= 0.040_45 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
-    }
-
-    /// The WCAG contrast ratio of two colours.
-    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
-    /// The contrast of `text` drawn on a pill in `look` over a grey `backdrop`. Behind the text:
-    /// the tint at its middle, the glow half way up, and the gloss at 60% of its fade. (The
-    /// 12.5 dip label centred in the 38 dip pill has its cap tops about 15 dip down; the gloss
-    /// runs from 3 to 17.5 dip, so it is fainter than that behind every glyph.)
-    fn text_contrast(text: Rgba, look: &PillLook, backdrop: f32) -> f32 {
-        let mut behind = over(mix(look.fill.0, look.fill.1, 0.5), [backdrop; 3]);
-        let [r, g, b, a] = look.glow;
-        behind = over([r, g, b, a * 0.5], behind);
-        behind = over(mix(look.gloss.0, look.gloss.1, 0.6), behind);
-        contrast(over(text, behind), behind)
-    }
-
-    /// The taskbar pills read over any scene (a clear pill's white label vanished over bright
-    /// scenes and over the HUD the taskbar can sit on): an enabled label meets 4.5:1 (WCAG AA)
-    /// over white, over the brightest scene the menu's dim leaves, and over black; a disabled
-    /// label and its reason stay legible (3:1) over the dimmed scene and black, and look
-    /// disabled: fainter than an enabled label, with a fainter rim.
-    #[test]
-    fn pill_labels_read_over_any_scene() {
-        // The glass lights the scene by up to about 11% (caustics and edge light) before the
-        // menu's dim; Color Grading's settings lift the dim, hence white as well.
-        let dimmed = ((1.0 - MENU_DIM) * 1.11).min(1.0);
-        for state in [PillState::Idle, PillState::Hover] {
-            let look = state.look();
-            for backdrop in [1.0, dimmed, 0.0] {
-                let ratio = text_contrast(look.label, &look, backdrop);
-                assert!(ratio >= 4.5, "{state:?} over {backdrop}: {ratio:.2}:1");
-            }
-        }
-        let disabled = PillState::Disabled.look();
-        for backdrop in [dimmed, 0.0] {
-            for (what, text) in [("label", disabled.label), ("reason", NO_WORLD_HINT_COLOR)] {
-                let ratio = text_contrast(text, &disabled, backdrop);
-                assert!(
-                    ratio >= 3.0,
-                    "disabled {what} over {backdrop}: {ratio:.2}:1"
-                );
-            }
-        }
-        let (idle, hover) = (PillState::Idle.look(), PillState::Hover.look());
-        assert!(
-            disabled.label[3] < idle.label[3],
-            "a disabled label is fainter"
-        );
-        assert!(disabled.rim[3] < idle.rim[3], "and so is its rim");
-        assert!(
-            hover.rim[3] > idle.rim[3] && hover.glow[3] > 0.0,
-            "a hovered pill lights up"
-        );
-    }
 }

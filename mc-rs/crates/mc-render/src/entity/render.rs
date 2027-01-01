@@ -33,7 +33,6 @@
 //! one draw. A player is 216 vertices, so re-walking the part tree every frame is far cheaper
 //! than the per-part uniform updates a retained approach would need.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
@@ -44,9 +43,11 @@ use mc_data::EntityType;
 use crate::context::{Gpu, DEPTH_FORMAT};
 use crate::frame::Camera;
 use crate::pipeline::{PassTarget, RenderPhase};
+use crate::shared_parts::{PipelineKey, PipelineMaker};
 use crate::sky::lightmap::{Lightmap, LightmapParams};
 
 use super::layers::LayerBlend;
+use super::limb::limb_boxes_enabled;
 use super::manager::{compose_horse_texture, HorseTextureSelection};
 use super::{missing_texture_pixels, EntityVertex, MISSING_TEXTURE_SIZE};
 
@@ -910,9 +911,11 @@ struct TextureEntry {
     height: u32,
     /// Raw decoded bytes retained so a live anaglyph toggle can rebuild the GPU copy without
     /// applying the integer channel transform to already-converted pixels.
-    source_rgba: RefCell<Vec<u8>>,
+    source_rgba: mc_assets::RawAtlasLevels,
     /// Sampler metadata that accompanied the raw source.
     options: TextureMetadata,
+    /// Its copy in the texture that skins and armour sheets share.
+    sheet: std::cell::Cell<limb_sheets::Sheet>,
 }
 
 /// The storage/sampling format for ordinary entity PNGs.
@@ -955,11 +958,13 @@ impl TextureId {
 }
 
 /// Process-stable texture key table. Grows by one entry per distinct key ever pushed or
-/// uploaded (the same bound as the resident texture map itself, which never evicts either).
+/// uploaded, except those [`Self::forget`] takes back.
 #[derive(Debug, Default)]
 struct TextureInterner {
     ids: HashMap<String, TextureId>,
     keys: Vec<String>,
+    /// Ids of forgotten keys, for the next new ones.
+    free: Vec<TextureId>,
 }
 
 impl TextureInterner {
@@ -971,12 +976,25 @@ impl TextureInterner {
         if let Some(id) = self.get(key) {
             return id;
         }
+        if let Some(id) = self.free.pop() {
+            key.clone_into(&mut self.keys[id.index()]);
+            self.ids.insert(key.to_owned(), id);
+            return id;
+        }
         let id = TextureId(
             u32::try_from(self.keys.len()).expect("fewer than 2^32 distinct entity textures"),
         );
         self.keys.push(key.to_owned());
         self.ids.insert(key.to_owned(), id);
         id
+    }
+
+    /// Take `key`'s id back for another key. No batch of the current frame may still use it.
+    fn forget(&mut self, key: &str) -> Option<TextureId> {
+        let id = self.ids.remove(key)?;
+        self.keys[id.index()].clear();
+        self.free.push(id);
+        Some(id)
     }
 
     fn key(&self, id: TextureId) -> &str {
@@ -986,6 +1004,9 @@ impl TextureInterner {
 
 /// A contiguous run of vertices sharing one texture *and* one blend mode.
 mod indexed_experiment;
+pub(crate) use indexed_experiment::ensure_indices as ensure_quad_indices;
+mod limb_sheets;
+mod limbs;
 // Shader packs: entities casting sun shadows. A child module so it can read this file's private
 // batches and texture slots.
 mod pack_shadow;
@@ -1007,6 +1028,10 @@ struct DrawBatch {
     end: u32,
     /// Experimental compact quad storage; logical triangle order remains 0,1,2,0,2,3.
     indexed: bool,
+    /// `start..end` are boxes of [`limbs::LimbBatches`], not vertices.
+    limbs: bool,
+    /// Boxes whose skins are in the shared texture ([`limb_sheets`]); `texture` is one of them.
+    sheets: bool,
 }
 
 /// One 16-byte lightmap uniform record.  Dynamic uniform offsets add the device-required
@@ -1037,6 +1062,7 @@ fn batches_can_merge(
 ) -> bool {
     batch.texture == texture
         && batch.blend == blend
+        && !batch.limbs
         && (!blend_is_strip(blend) || batch.combined_light == combined_light)
         && batch.end == start
 }
@@ -1111,6 +1137,8 @@ fn append_draw(
             start,
             end,
             indexed: false,
+            limbs: false,
+            sheets: false,
         }),
     }
 }
@@ -1387,6 +1415,8 @@ fn append_draw_fused(
         start,
         end: verts.len() as u32,
         indexed,
+        limbs: false,
+        sheets: false,
     });
     *open = indexed;
 }
@@ -1401,7 +1431,7 @@ fn compact_after_fusion(
 ) {
     assert_eq!(verts.len(), lights.len());
     let mut write = 0;
-    for batch in batches {
+    for batch in batches.iter_mut().filter(|batch| !batch.limbs) {
         let start = batch.start as usize;
         let end = batch.end as usize;
         if batch.indexed {
@@ -1802,6 +1832,8 @@ pub struct EntityPhase {
     /// not once per draw. Without this every frame re-walked the pack stack (one filesystem stat
     /// per pack) for each entity using it (GPURES-11 / ENTR-8).
     missing_textures: std::collections::HashSet<String>,
+    /// The banner items' designs among the resident textures ([`Self::load_banner_texture`]).
+    banner_designs: super::tilepass::BannerItemDesigns,
     /// Java's `GameSettings.anaglyph`, applied at every texture upload boundary.
     anaglyph: bool,
     /// Key of the 1x1 white texture used when an entity's texture has not arrived yet — a
@@ -1879,6 +1911,8 @@ pub struct EntityPhase {
     /// built the first frame a pack draws entity shadows; `None` (always, with no pack) costs
     /// nothing and is never read by [`EntityPhase::record`].
     pack_shadow: Option<pack_shadow::EntityShadowGpu>,
+    /// Players and armour drawn as boxes.
+    limbs: limbs::LimbBatches,
 }
 
 struct OutlineMask {
@@ -2076,6 +2110,268 @@ fn entity_upload_rgba(source_rgba: &[u8], anaglyph: bool) -> Vec<u8> {
     mc_assets::sprite::anaglyph_rgba(source_rgba, anaglyph)
 }
 
+/// The pipeline of one [`LayerBlend`], for the vertices `vertex_entry` reads from `buffers`.
+fn make_entity_pipeline(
+    maker: &PipelineMaker,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex_entry: &str,
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    blend: LayerBlend,
+) -> wgpu::RenderPipeline {
+    let (entry, target_blend, depth_write, depth_compare) = match blend {
+        // java: the ambient state from `Minecraft.startGame` — blend off, depth writing on.
+        LayerBlend::Opaque => ("fs", None, true, ordinary_depth_compare()),
+        // java: Render.renderEntityOnFire leaves the ordinary world alpha test and
+        // depth mask alone, changing only the fixed-function lighting enable.
+        // `OpaqueUnlitCulled` is the same state with the world pass's culling kept
+        // (`entity_cull_mode`); RenderArrow's own light arrives in the vertex colour.
+        LayerBlend::OpaqueUnlit | LayerBlend::OpaqueUnlitCulled => {
+            ("fs_unlit_cutout", None, true, ordinary_depth_compare())
+        }
+        // java: `blendFunc(1, 1)` — GL_ONE/GL_ONE. `LayerCreeperCharge:40`,
+        // `LayerWitherAura:45`, `LayerEndermanEyes:27`, `LayerSpiderEyes:26`. Depth
+        // writing stays *on* for a visible entity (`depthMask(!isInvisible())`), which is
+        // why the eyes need LEQUAL below rather than a depth bias.
+        LayerBlend::Additive | LayerBlend::AdditiveNoDepthWrite => {
+            let spec = additive_pipeline_spec(blend == LayerBlend::Additive);
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        // java: `LayerEnderDragonEyes:26` adds `depthFunc(514)` to the same blend.
+        LayerBlend::DragonEyes => {
+            let spec = dragon_eyes_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        // java: `blendFunc(770, 771)` — GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA — with
+        // `depthMask(false)`: `Render.renderShadow`. `LayerSlimeGel` keeps depth writes
+        // on and uses `TranslucentDepthWrite` below. Both test the combined alpha.
+        LayerBlend::Translucent => (
+            "fs_translucent",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            ordinary_depth_compare(),
+        ),
+        // java: `RendererLivingEntity.renderModel:262`'s invisible ghost: the same state
+        // under its lowered `alphaFunc(516, 0.003921569)`.
+        LayerBlend::Ghost => (
+            "fs_ghost",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            ordinary_depth_compare(),
+        ),
+        // java: `MobAppearance.renderParticle` calls `depthMask(true)` then enables
+        // standard SRC_ALPHA blending for its elder-guardian apparition. `LayerSlimeGel`
+        // (`:25-26`) has the same state: blend on, the entity pass's depth mask left on.
+        LayerBlend::TranslucentDepthWrite => (
+            "fs_translucent",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            ordinary_depth_compare(),
+        ),
+        // java: `MapItemRenderer.renderMap` disables lighting, enables blending and
+        // chooses `tryBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE)`. Its map
+        // texture contains low-alpha black unexplored texels, so using the ordinary
+        // SRC_ALPHA pipeline would incorrectly premultiply that path.
+        LayerBlend::MapTranslucentDepthWrite => (
+            "fs_unlit",
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            true,
+            ordinary_depth_compare(),
+        ),
+        // java: `RenderItem.renderEffect` and `LayerArmorBase.renderGlint` both use
+        // `blendFunc(768, 1)` (`GL_SRC_COLOR, GL_ONE`), disable lighting, call
+        // `depthMask(false)`, and replay the model at exact depth (`depthFunc(514)`,
+        // `GL_EQUAL`).  `disableLighting()` drops the two directional lights only; the
+        // lightmap texture stage stays on, so `fs_glint` still multiplies by it.
+        LayerBlend::Glint => (
+            "fs_glint",
+            Some(glint_blend_state()),
+            false,
+            glint_depth_compare(),
+        ),
+        // java: the hurt/death combiner is part of the model's original textured draw,
+        // so preserve that draw's depth-write and blend policy instead of replaying an
+        // untextured mesh at GL_EQUAL.
+        LayerBlend::LivingHurt | LayerBlend::LivingHurtTranslucent => {
+            let spec = living_hurt_pipeline_spec(blend == LayerBlend::LivingHurtTranslucent);
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        LayerBlend::LivingHurtGhost => {
+            let spec = living_hurt_ghost_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        LayerBlend::LivingHurtGlint => {
+            let spec = living_hurt_glint_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        LayerBlend::WhiteFlash => {
+            let spec = white_flash_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        LayerBlend::TntFlash => {
+            let spec = tnt_flash_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        LayerBlend::DragonDeathBody => {
+            ("fs_dragon_death_body", None, true, ordinary_depth_compare())
+        }
+        LayerBlend::DragonDeathShards => (
+            "fs_dragon_death_shards",
+            Some(dragon_death_shards_blend_state()),
+            false,
+            ordinary_depth_compare(),
+        ),
+        // java: `RenderDragon.drawRechargeRay`: opaque, alpha-tested, unlit, lightmapped.
+        LayerBlend::DragonBeam => {
+            let spec = beam_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        // java: `RenderFish`/`RenderLiving.renderLeash` disable texture and lighting,
+        // leave ordinary LEQUAL/depth-write state intact, and supply POSITION_COLOR
+        // vertices. A dedicated fragment entry avoids alpha/cutout work entirely.
+        LayerBlend::FishingLine | LayerBlend::Leash => {
+            ("fs_untextured", None, true, ordinary_depth_compare())
+        }
+        // java: `RenderGuardian.doRender`: opaque, alpha-tested, unlit, lightmapped.
+        LayerBlend::GuardianBeam => {
+            let spec = beam_pipeline_spec();
+            (
+                spec.fragment_entry,
+                spec.blend,
+                spec.depth_write,
+                spec.depth_compare,
+            )
+        }
+        // java: `RenderEntityItem.doRender` (`:103-106`) — `enableBlend()`,
+        // `tryBlendFuncSeparate(770, 771, 1, 0)`, depth mask and 0.1 alpha test as the
+        // world pass left them; only the culling differs from `TranslucentDepthWrite`.
+        LayerBlend::DroppedItem => (
+            "fs",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            ordinary_depth_compare(),
+        ),
+        // java: `RenderItem.renderEffect`'s foil state, as `Glint`, with culling kept on.
+        LayerBlend::DroppedItemGlint => (
+            "fs_glint",
+            Some(glint_blend_state()),
+            false,
+            glint_depth_compare(),
+        ),
+    };
+    let topology = match blend {
+        LayerBlend::FishingLine => wgpu::PrimitiveTopology::LineStrip,
+        LayerBlend::Leash => wgpu::PrimitiveTopology::TriangleStrip,
+        _ => wgpu::PrimitiveTopology::TriangleList,
+    };
+    let depth_bias = if blend == LayerBlend::TntFlash {
+        tnt_flash_pipeline_spec().depth_bias
+    } else {
+        wgpu::DepthBiasState::default()
+    };
+    maker
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mc-render entity pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex_entry),
+                compilation_options: Default::default(),
+                buffers,
+            },
+            // java: RendererLivingEntity.doRender calls disableCull() — mobs are drawn
+            // two-sided, which matters for flat parts like the bat's wings and capes.
+            // A dropped item keeps the world pass's back-face culling.
+            primitive: wgpu::PrimitiveState {
+                topology,
+                cull_mode: entity_cull_mode(blend),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(depth_write),
+                // java: `Minecraft.startGame` (`:540`) — `GlStateManager.depthFunc(515)`,
+                // GL_LEQUAL, and nothing in the world pass changes it back. This was
+                // `Less`, which is a *hard* blocker on every layer whose geometry is the
+                // body redrawn under another texture: `LayerEndermanEyes` and
+                // `LayerSpiderEyes` re-render the main model at the identical depth, so
+                // under GL_LESS every one of their fragments fails the test and the layer
+                // is invisible no matter how correctly it was emitted.
+                depth_compare: Some(depth_compare),
+                stencil: wgpu::StencilState::default(),
+                bias: depth_bias,
+            }),
+            multisample: wgpu::MultisampleState {
+                count: maker.samples,
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: maker.format,
+                    blend: target_blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+}
+
 impl EntityPhase {
     /// The texture key used when an entity's real texture is not resident yet.
     pub const FALLBACK_TEXTURE: &'static str = "mc-render/entity/fallback";
@@ -2088,6 +2384,150 @@ impl EntityPhase {
         Self::new_with_anaglyph(gpu, false)
     }
 
+    /// The layout of an entity's texture and its sampler.
+    fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mc-render entity texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        })
+    }
+
+    /// The layout of a draw's light, the lightmap and its sampler.
+    fn lightmap_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mc-render entity lightmap"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    // The vertex stage selects between this per-draw coordinate and the
+                    // parallel per-vertex stream before handing a normalized UV to the
+                    // rasterizer.
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(
+                            core::mem::size_of::<LightmapUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        })
+    }
+
+    /// Make the pipelines of the entities and leave them with `maker` for the phase to come: a
+    /// start does this on a thread. `camera` is [`Gpu::camera_layout`].
+    pub fn make_pipelines(maker: &PipelineMaker, camera: &wgpu::BindGroupLayout) {
+        let (texture, lightmap) = (
+            Self::texture_layout(&maker.device),
+            Self::lightmap_layout(&maker.device),
+        );
+        let _ = Self::pipelines(maker, camera, &texture, &lightmap);
+        if limb_boxes_enabled() {
+            let _ = limbs::pipelines(maker, camera, &texture, &lightmap);
+        }
+    }
+
+    /// The pipelines in the order of [`pipeline_index`], shared by every phase.
+    fn pipelines(
+        maker: &PipelineMaker,
+        camera: &wgpu::BindGroupLayout,
+        texture_layout: &wgpu::BindGroupLayout,
+        lightmap_layout: &wgpu::BindGroupLayout,
+    ) -> [wgpu::RenderPipeline; 25] {
+        let layout = maker
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mc-render entity layout"),
+                bind_group_layouts: &[Some(camera), Some(texture_layout), Some(lightmap_layout)],
+                immediate_size: 0,
+            });
+        // `LayerBlend` was a policy function with no mechanism behind it — one opaque
+        // pipeline drew every layer, so glowing eyes and the charged-creeper aura would have come
+        // out as flat opaque quads. These are the `GlStateManager` states the layer/item
+        // renderers actually set, enumerated as pipelines.
+        let make_pipeline = |blend: LayerBlend| {
+            let key = PipelineKey {
+                label: "mc-render entity pipeline",
+                variant: blend as usize,
+                format: maker.format,
+                samples: maker.samples,
+                depth: true,
+            };
+            maker.pipeline(key, || {
+                make_entity_pipeline(
+                    maker,
+                    &layout,
+                    &maker.shader("mc-render entity", ENTITY_WGSL),
+                    "vs",
+                    &[Some(ENTITY_VERTEX_LAYOUT), Some(ENTITY_VERTEX_LIGHT_LAYOUT)],
+                    blend,
+                )
+            })
+        };
+        [
+            make_pipeline(LayerBlend::Opaque),
+            make_pipeline(LayerBlend::OpaqueUnlit),
+            make_pipeline(LayerBlend::Additive),
+            make_pipeline(LayerBlend::AdditiveNoDepthWrite),
+            make_pipeline(LayerBlend::Translucent),
+            make_pipeline(LayerBlend::TranslucentDepthWrite),
+            make_pipeline(LayerBlend::MapTranslucentDepthWrite),
+            make_pipeline(LayerBlend::Glint),
+            make_pipeline(LayerBlend::LivingHurt),
+            make_pipeline(LayerBlend::LivingHurtTranslucent),
+            make_pipeline(LayerBlend::LivingHurtGhost),
+            make_pipeline(LayerBlend::LivingHurtGlint),
+            make_pipeline(LayerBlend::WhiteFlash),
+            make_pipeline(LayerBlend::TntFlash),
+            make_pipeline(LayerBlend::DragonDeathBody),
+            make_pipeline(LayerBlend::DragonDeathShards),
+            make_pipeline(LayerBlend::DragonBeam),
+            make_pipeline(LayerBlend::FishingLine),
+            make_pipeline(LayerBlend::Leash),
+            make_pipeline(LayerBlend::GuardianBeam),
+            make_pipeline(LayerBlend::DroppedItem),
+            make_pipeline(LayerBlend::DroppedItemGlint),
+            make_pipeline(LayerBlend::OpaqueUnlitCulled),
+            make_pipeline(LayerBlend::Ghost),
+            make_pipeline(LayerBlend::DragonEyes),
+        ]
+    }
+
     /// Builds the pipeline with Java's global texture-upload anaglyph switch.
     ///
     /// The default [`Self::new`] remains off for compatibility with existing callers.  A client
@@ -2095,75 +2535,14 @@ impl EntityPhase {
     /// [`Self::set_anaglyph`] before its first resource-backed upload.
     #[must_use]
     pub fn new_with_anaglyph(gpu: &Gpu, anaglyph: bool) -> Self {
-        let shader = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("mc-render entity"),
-                source: wgpu::ShaderSource::Wgsl(ENTITY_WGSL.into()),
-            });
-        let texture_layout =
-            gpu.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("mc-render entity texture"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                });
-        let lightmap_layout =
-            gpu.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("mc-render entity lightmap"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            // The vertex stage selects between this per-draw coordinate and the
-                            // parallel per-vertex stream before handing a normalized UV to the
-                            // rasterizer.
-                            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: true,
-                                min_binding_size: NonZeroU64::new(core::mem::size_of::<
-                                    LightmapUniform,
-                                >(
-                                )
-                                    as u64),
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                });
+        let texture_layout = Self::texture_layout(&gpu.device);
+        let lightmap_layout = Self::lightmap_layout(&gpu.device);
+        let pipelines = Self::pipelines(
+            &gpu.pipeline_maker(),
+            gpu.camera_layout(),
+            &texture_layout,
+            &lightmap_layout,
+        );
         let initial_lightmap = Lightmap::generate(LightmapParams::default());
         let lightmap_source_rgba = initial_lightmap.rgba.clone();
         let lightmap_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -2193,301 +2572,6 @@ impl EntityPhase {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        let layout = gpu
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mc-render entity layout"),
-                bind_group_layouts: &[
-                    Some(gpu.camera_layout()),
-                    Some(&texture_layout),
-                    Some(&lightmap_layout),
-                ],
-                immediate_size: 0,
-            });
-        // `LayerBlend` was a policy function with no mechanism behind it — one opaque
-        // pipeline drew every layer, so glowing eyes and the charged-creeper aura would have come
-        // out as flat opaque quads. These are the `GlStateManager` states the layer/item
-        // renderers actually set, enumerated as pipelines.
-        let make_pipeline = |blend: LayerBlend| {
-            let (entry, target_blend, depth_write, depth_compare) = match blend {
-                // java: the ambient state from `Minecraft.startGame` — blend off, depth writing on.
-                LayerBlend::Opaque => ("fs", None, true, ordinary_depth_compare()),
-                // java: Render.renderEntityOnFire leaves the ordinary world alpha test and
-                // depth mask alone, changing only the fixed-function lighting enable.
-                // `OpaqueUnlitCulled` is the same state with the world pass's culling kept
-                // (`entity_cull_mode`); RenderArrow's own light arrives in the vertex colour.
-                LayerBlend::OpaqueUnlit | LayerBlend::OpaqueUnlitCulled => {
-                    ("fs_unlit_cutout", None, true, ordinary_depth_compare())
-                }
-                // java: `blendFunc(1, 1)` — GL_ONE/GL_ONE. `LayerCreeperCharge:40`,
-                // `LayerWitherAura:45`, `LayerEndermanEyes:27`, `LayerSpiderEyes:26`. Depth
-                // writing stays *on* for a visible entity (`depthMask(!isInvisible())`), which is
-                // why the eyes need LEQUAL below rather than a depth bias.
-                LayerBlend::Additive | LayerBlend::AdditiveNoDepthWrite => {
-                    let spec = additive_pipeline_spec(blend == LayerBlend::Additive);
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                // java: `LayerEnderDragonEyes:26` adds `depthFunc(514)` to the same blend.
-                LayerBlend::DragonEyes => {
-                    let spec = dragon_eyes_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                // java: `blendFunc(770, 771)` — GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA — with
-                // `depthMask(false)`: `Render.renderShadow`. `LayerSlimeGel` keeps depth writes
-                // on and uses `TranslucentDepthWrite` below. Both test the combined alpha.
-                LayerBlend::Translucent => (
-                    "fs_translucent",
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                    false,
-                    ordinary_depth_compare(),
-                ),
-                // java: `RendererLivingEntity.renderModel:262`'s invisible ghost: the same state
-                // under its lowered `alphaFunc(516, 0.003921569)`.
-                LayerBlend::Ghost => (
-                    "fs_ghost",
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                    false,
-                    ordinary_depth_compare(),
-                ),
-                // java: `MobAppearance.renderParticle` calls `depthMask(true)` then enables
-                // standard SRC_ALPHA blending for its elder-guardian apparition. `LayerSlimeGel`
-                // (`:25-26`) has the same state: blend on, the entity pass's depth mask left on.
-                LayerBlend::TranslucentDepthWrite => (
-                    "fs_translucent",
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                    true,
-                    ordinary_depth_compare(),
-                ),
-                // java: `MapItemRenderer.renderMap` disables lighting, enables blending and
-                // chooses `tryBlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE)`. Its map
-                // texture contains low-alpha black unexplored texels, so using the ordinary
-                // SRC_ALPHA pipeline would incorrectly premultiply that path.
-                LayerBlend::MapTranslucentDepthWrite => (
-                    "fs_unlit",
-                    Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    true,
-                    ordinary_depth_compare(),
-                ),
-                // java: `RenderItem.renderEffect` and `LayerArmorBase.renderGlint` both use
-                // `blendFunc(768, 1)` (`GL_SRC_COLOR, GL_ONE`), disable lighting, call
-                // `depthMask(false)`, and replay the model at exact depth (`depthFunc(514)`,
-                // `GL_EQUAL`).  `disableLighting()` drops the two directional lights only; the
-                // lightmap texture stage stays on, so `fs_glint` still multiplies by it.
-                LayerBlend::Glint => (
-                    "fs_glint",
-                    Some(glint_blend_state()),
-                    false,
-                    glint_depth_compare(),
-                ),
-                // java: the hurt/death combiner is part of the model's original textured draw,
-                // so preserve that draw's depth-write and blend policy instead of replaying an
-                // untextured mesh at GL_EQUAL.
-                LayerBlend::LivingHurt | LayerBlend::LivingHurtTranslucent => {
-                    let spec =
-                        living_hurt_pipeline_spec(blend == LayerBlend::LivingHurtTranslucent);
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                LayerBlend::LivingHurtGhost => {
-                    let spec = living_hurt_ghost_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                LayerBlend::LivingHurtGlint => {
-                    let spec = living_hurt_glint_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                LayerBlend::WhiteFlash => {
-                    let spec = white_flash_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                LayerBlend::TntFlash => {
-                    let spec = tnt_flash_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                LayerBlend::DragonDeathBody => {
-                    ("fs_dragon_death_body", None, true, ordinary_depth_compare())
-                }
-                LayerBlend::DragonDeathShards => (
-                    "fs_dragon_death_shards",
-                    Some(dragon_death_shards_blend_state()),
-                    false,
-                    ordinary_depth_compare(),
-                ),
-                // java: `RenderDragon.drawRechargeRay`: opaque, alpha-tested, unlit, lightmapped.
-                LayerBlend::DragonBeam => {
-                    let spec = beam_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                // java: `RenderFish`/`RenderLiving.renderLeash` disable texture and lighting,
-                // leave ordinary LEQUAL/depth-write state intact, and supply POSITION_COLOR
-                // vertices. A dedicated fragment entry avoids alpha/cutout work entirely.
-                LayerBlend::FishingLine | LayerBlend::Leash => {
-                    ("fs_untextured", None, true, ordinary_depth_compare())
-                }
-                // java: `RenderGuardian.doRender`: opaque, alpha-tested, unlit, lightmapped.
-                LayerBlend::GuardianBeam => {
-                    let spec = beam_pipeline_spec();
-                    (
-                        spec.fragment_entry,
-                        spec.blend,
-                        spec.depth_write,
-                        spec.depth_compare,
-                    )
-                }
-                // java: `RenderEntityItem.doRender` (`:103-106`) — `enableBlend()`,
-                // `tryBlendFuncSeparate(770, 771, 1, 0)`, depth mask and 0.1 alpha test as the
-                // world pass left them; only the culling differs from `TranslucentDepthWrite`.
-                LayerBlend::DroppedItem => (
-                    "fs",
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                    true,
-                    ordinary_depth_compare(),
-                ),
-                // java: `RenderItem.renderEffect`'s foil state, as `Glint`, with culling kept on.
-                LayerBlend::DroppedItemGlint => (
-                    "fs_glint",
-                    Some(glint_blend_state()),
-                    false,
-                    glint_depth_compare(),
-                ),
-            };
-            let topology = match blend {
-                LayerBlend::FishingLine => wgpu::PrimitiveTopology::LineStrip,
-                LayerBlend::Leash => wgpu::PrimitiveTopology::TriangleStrip,
-                _ => wgpu::PrimitiveTopology::TriangleList,
-            };
-            let depth_bias = if blend == LayerBlend::TntFlash {
-                tnt_flash_pipeline_spec().depth_bias
-            } else {
-                wgpu::DepthBiasState::default()
-            };
-            gpu.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("mc-render entity pipeline"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(ENTITY_VERTEX_LAYOUT), Some(ENTITY_VERTEX_LIGHT_LAYOUT)],
-                    },
-                    // java: RendererLivingEntity.doRender calls disableCull() — mobs are drawn
-                    // two-sided, which matters for flat parts like the bat's wings and capes.
-                    // A dropped item keeps the world pass's back-face culling.
-                    primitive: wgpu::PrimitiveState {
-                        topology,
-                        cull_mode: entity_cull_mode(blend),
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(depth_write),
-                        // java: `Minecraft.startGame` (`:540`) — `GlStateManager.depthFunc(515)`,
-                        // GL_LEQUAL, and nothing in the world pass changes it back. This was
-                        // `Less`, which is a *hard* blocker on every layer whose geometry is the
-                        // body redrawn under another texture: `LayerEndermanEyes` and
-                        // `LayerSpiderEyes` re-render the main model at the identical depth, so
-                        // under GL_LESS every one of their fragments fails the test and the layer
-                        // is invisible no matter how correctly it was emitted.
-                        depth_compare: Some(depth_compare),
-                        stencil: wgpu::StencilState::default(),
-                        bias: depth_bias,
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: gpu.sample_count(),
-                        ..Default::default()
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: gpu.config.format,
-                            blend: target_blend,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-        };
-        let pipelines = [
-            make_pipeline(LayerBlend::Opaque),
-            make_pipeline(LayerBlend::OpaqueUnlit),
-            make_pipeline(LayerBlend::Additive),
-            make_pipeline(LayerBlend::AdditiveNoDepthWrite),
-            make_pipeline(LayerBlend::Translucent),
-            make_pipeline(LayerBlend::TranslucentDepthWrite),
-            make_pipeline(LayerBlend::MapTranslucentDepthWrite),
-            make_pipeline(LayerBlend::Glint),
-            make_pipeline(LayerBlend::LivingHurt),
-            make_pipeline(LayerBlend::LivingHurtTranslucent),
-            make_pipeline(LayerBlend::LivingHurtGhost),
-            make_pipeline(LayerBlend::LivingHurtGlint),
-            make_pipeline(LayerBlend::WhiteFlash),
-            make_pipeline(LayerBlend::TntFlash),
-            make_pipeline(LayerBlend::DragonDeathBody),
-            make_pipeline(LayerBlend::DragonDeathShards),
-            make_pipeline(LayerBlend::DragonBeam),
-            make_pipeline(LayerBlend::FishingLine),
-            make_pipeline(LayerBlend::Leash),
-            make_pipeline(LayerBlend::GuardianBeam),
-            make_pipeline(LayerBlend::DroppedItem),
-            make_pipeline(LayerBlend::DroppedItemGlint),
-            make_pipeline(LayerBlend::OpaqueUnlitCulled),
-            make_pipeline(LayerBlend::Ghost),
-            make_pipeline(LayerBlend::DragonEyes),
-        ];
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("mc-render entity sampler"),
             // Vanilla entity textures are point-sampled; bilinear turns a 64x64 skin to mush.
@@ -2652,6 +2736,7 @@ impl EntityPhase {
             texture_ids: TextureInterner::default(),
             texture_slots: Vec::new(),
             missing_textures: std::collections::HashSet::new(),
+            banner_designs: super::tilepass::BannerItemDesigns::default(),
             anaglyph,
             fallback: Self::FALLBACK_TEXTURE.to_string(),
             verts: Vec::new(),
@@ -2701,6 +2786,7 @@ impl EntityPhase {
             map_atlas: Default::default(),
             deferred_maps: Vec::new(),
             pack_shadow: None,
+            limbs: limbs::LimbBatches::default(),
         };
         phase.upload_texture(
             gpu,
@@ -2810,7 +2896,44 @@ impl EntityPhase {
                 depth_or_array_layers: 1,
             },
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.insert_texture(gpu, key, texture, source_rgba, (width, height), options);
+    }
+
+    /// Take over a texture that is filled already, in the place of [`Self::upload_texture`]:
+    /// `texture` is a plain RGBA8 one whose base level holds `rgba`, converted for the current anaglyph
+    /// setting.
+    pub fn adopt_texture(&mut self, gpu: &Gpu, key: &str, texture: wgpu::Texture, rgba: Vec<u8>) {
+        let size = (texture.width(), texture.height());
+        self.insert_texture(gpu, key, texture, rgba, size, &TextureMetadata::default());
+    }
+
+    /// The keys of the resident textures.
+    pub fn resident_textures(&self) -> impl Iterator<Item = &str> + '_ {
+        self.texture_ids
+            .ids
+            .iter()
+            .filter(|(_, id)| {
+                self.texture_slots
+                    .get(id.index())
+                    .is_some_and(Option::is_some)
+            })
+            .map(|(key, _)| key.as_str())
+    }
+
+    fn insert_texture(
+        &mut self,
+        gpu: &Gpu,
+        key: &str,
+        texture: wgpu::Texture,
+        source_rgba: Vec<u8>,
+        (width, height): (u32, u32),
+        options: &TextureMetadata,
+    ) {
+        // An adopted texture may have smaller levels, which are not for this renderer.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(1),
+            ..wgpu::TextureViewDescriptor::default()
+        });
         let option_sampler = if *options == TextureMetadata::default() {
             None
         } else {
@@ -2869,8 +2992,9 @@ impl EntityPhase {
             bind_group,
             width,
             height,
-            source_rgba: RefCell::new(source_rgba),
+            source_rgba: mc_assets::RawAtlasLevels::new(vec![source_rgba], width),
             options: options.clone(),
+            sheet: std::cell::Cell::new(limb_sheets::Sheet::of(width, height, options)),
         });
     }
 
@@ -2878,6 +3002,12 @@ impl EntityPhase {
     fn texture_entry(&self, key: &str) -> Option<&TextureEntry> {
         let id = self.texture_ids.get(key)?;
         self.texture_slots.get(id.index())?.as_ref()
+    }
+
+    /// How many textures are resident.
+    #[must_use]
+    pub fn texture_count(&self) -> usize {
+        self.texture_slots.iter().flatten().count()
     }
 
     /// Whether this phase applies Java's global upload-time anaglyph transform.
@@ -2906,7 +3036,7 @@ impl EntityPhase {
             .map(|(key, entry)| {
                 (
                     key.clone(),
-                    entry.source_rgba.borrow().clone(),
+                    entry.source_rgba.borrow()[0].clone(),
                     entry.width,
                     entry.height,
                     entry.options.clone(),
@@ -3054,14 +3184,10 @@ impl EntityPhase {
         }
         // Keep the retained raw atlas current so a later live anaglyph toggle replays the latest
         // animation frame rather than reverting this key to its initial sheet frame.
-        for row in 0..upload.height {
-            let src_start = (row * upload.width * 4) as usize;
-            let dst_start = (((upload.y + row) * entry.width + upload.x) * 4) as usize;
-            let count = (upload.width * 4) as usize;
-            entry.source_rgba.borrow_mut()[dst_start..dst_start + count]
-                .copy_from_slice(&upload.rgba[src_start..src_start + count]);
-        }
+        entry.source_rgba.note(upload);
         sink(&entry.texture, self.anaglyph);
+        // A texture that changes in place stays out of the shared one.
+        entry.sheet.set(limb_sheets::Sheet::Alone);
         true
     }
 
@@ -3110,6 +3236,39 @@ impl EntityPhase {
         true
     }
 
+    /// Builds and uploads the texture of a banner item's design under `key`
+    /// ([`super::tilepass::banner_texture_key`] of `state`), unless it is resident. Returns whether
+    /// it is resident afterwards: not when a sheet cannot be read, nor when there is no room
+    /// ([`super::tilepass::BannerItemDesigns`]).
+    pub fn load_banner_texture(
+        &mut self,
+        gpu: &Gpu,
+        resources: &mc_assets::ResourceManager,
+        key: &str,
+        state: &mc_world::BannerState,
+    ) -> bool {
+        if self.banner_designs.touch(key) {
+            return true;
+        }
+        let Some(gone) = self.banner_designs.make_room() else {
+            return false;
+        };
+        // None of these was drawn in the last seconds, so no batch of this frame uses its id.
+        for old in gone {
+            if let Some(id) = self.texture_ids.forget(&old) {
+                self.texture_slots[id.index()] = None;
+            }
+        }
+        match super::tilepass::banner_texture_pixels(resources, state) {
+            Some((made, pixels, width, height)) if made == key => {
+                self.upload_texture(gpu, key, &pixels, width, height);
+                self.banner_designs.insert(made, pixels.len());
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drop every resource-backed entity texture and restore the two built-in bindings.
     ///
     /// The client phase itself survives the cheap resource-pack reload path, so generated horse
@@ -3121,6 +3280,7 @@ impl EntityPhase {
         // to the fallback until its key is re-uploaded); only residency is dropped.
         self.texture_slots.iter_mut().for_each(|slot| *slot = None);
         self.missing_textures.clear();
+        self.banner_designs.clear();
         // The pages went with the slots above; the next frame re-uploads
         // every drawn map. java: `Minecraft.refreshResources` -> `clearLoadedMaps()`.
         self.map_atlas.clear();
@@ -3291,6 +3451,7 @@ impl EntityPhase {
         self.verts.clear();
         self.vertex_lights.clear();
         self.batches.clear();
+        self.limbs.begin();
         self.fused_open = false;
         self.outline_verts.clear();
         self.debug_verts.clear();
@@ -3644,10 +3805,15 @@ impl EntityPhase {
             y,
             width: SLOT_SIDE,
             height: SLOT_SIDE,
-            rgba: self.map_atlas.take_staging(),
+            rgba: self.map_atlas.take_staging().into(),
         };
         self.upload_atlas_animation(gpu, key, &upload);
-        self.map_atlas.restore_staging(upload.rgba);
+        // Written at once, so the staging buffer comes back for the next picture.
+        if let Some(entry) = self.texture_entry(key) {
+            entry.source_rgba.settle();
+        }
+        self.map_atlas
+            .restore_staging(std::sync::Arc::try_unwrap(upload.rgba).unwrap_or_default());
         self.map_atlas.uploaded(map_id, opaque)
     }
 
@@ -3794,7 +3960,9 @@ impl EntityPhase {
             .filter(|b| b.indexed)
             .map(|b| (b.end - b.start) / 4)
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(self.limbs.most_faces());
+        self.limbs.upload(gpu);
         let index_upload_bytes = indexed_experiment::ensure_indices(
             gpu,
             max_quads,
@@ -3891,8 +4059,10 @@ impl EntityPhase {
                 .saturating_add(self.outline_capacity)
                 .saturating_add(self.debug_capacity)
                 .saturating_add(self.lightmap_capacity)
-                .saturating_add(u64::from(self.quad_index_capacity) * 6 * 4);
-            let vertex_upload_bytes = uploaded_payload_bytes(&self.verts);
+                .saturating_add(u64::from(self.quad_index_capacity) * 6 * 4)
+                .saturating_add(self.limbs.capacity_bytes());
+            let vertex_upload_bytes =
+                uploaded_payload_bytes(&self.verts) + uploaded_payload_bytes(&self.limbs.boxes);
             let light_upload_bytes = uploaded_payload_bytes(&self.vertex_lights);
             let outline_upload_bytes = uploaded_payload_bytes(&self.outline_verts);
             let debug_upload_bytes = uploaded_payload_bytes(&self.debug_verts);
@@ -3941,8 +4111,13 @@ impl EntityPhase {
     /// interpolated feet the camera orbits).
     pub fn vertex_positions(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
         self.batches.iter().flat_map(move |batch| {
-            (0..indexed_experiment::logical_count(batch))
-                .map(move |i| self.verts[indexed_experiment::vertex_index(batch, i)].pos)
+            (0..indexed_experiment::logical_count(batch)).map(move |i| {
+                if batch.limbs {
+                    self.limbs.vertex_position(batch.start, i)
+                } else {
+                    self.verts[indexed_experiment::vertex_index(batch, i)].pos
+                }
+            })
         })
     }
 
@@ -4125,58 +4300,90 @@ impl EntityPhase {
     /// The entity batches, into a pass of their own or the shared world
     /// pass.
     fn record_main(&self, gpu: &Gpu, target: PassTarget<'_>) {
-        if let (Some(buffer), Some(vertex_light_buffer), Some(lightmap_bind_group)) = (
-            &self.buffer,
-            &self.vertex_light_buffer,
-            &self.lightmap_bind_group,
-        ) {
-            if self.uploaded != 0 && self.vertex_light_uploaded == self.uploaded {
-                let mut own = None;
-                let pass = target.begin(gpu, "entity", &mut own);
-                pass.set_bind_group(0, gpu.camera_bind_group(), &[]);
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.set_vertex_buffer(1, vertex_light_buffer.slice(..));
-                if let Some(indices) = &self.quad_indices {
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                }
-                // 06-entity-batch U1: one constant lightmap record for the whole pass (light is
-                // per vertex). All 22 pipelines share one layout, so bindings survive
-                // `set_pipeline` and an unchanged texture binding is not re-issued.
-                pass.set_bind_group(2, lightmap_bind_group, &[0]);
-                let fallback = self.texture_entry(&self.fallback);
-                let mut bound: Option<usize> = None;
-                let mut bound_texture: Option<&TextureEntry> = None;
-                for batch in &self.batches {
-                    let entry = self
-                        .texture_slots
-                        .get(batch.texture.index())
-                        .and_then(Option::as_ref)
-                        .or(fallback);
-                    let Some(entry) = entry else {
-                        continue;
-                    };
-                    // Only rebind when the blend mode actually changes. Layers are
-                    // pushed immediately after their body, so an all-opaque frame still issues
-                    // exactly one `set_pipeline`.
-                    let index = pipeline_index(batch.blend);
-                    if bound != Some(index) {
-                        pass.set_pipeline(&self.pipelines[index]);
-                        bound = Some(index);
-                    }
-                    if !bound_texture.is_some_and(|previous| std::ptr::eq(previous, entry)) {
-                        pass.set_bind_group(1, &entry.bind_group, &[]);
-                        bound_texture = Some(entry);
-                    }
-                    if batch.indexed {
-                        pass.draw_indexed(
-                            0..(batch.end - batch.start) / 4 * 6,
-                            batch.start as i32,
-                            0..1,
-                        );
-                    } else {
-                        pass.draw(batch.start..batch.end, 0..1);
-                    }
-                }
+        let Some(lightmap_bind_group) = &self.lightmap_bind_group else {
+            return;
+        };
+        let vertices = match (&self.buffer, &self.vertex_light_buffer) {
+            (Some(buffer), Some(lights))
+                if self.uploaded != 0 && self.vertex_light_uploaded == self.uploaded =>
+            {
+                Some((buffer, lights))
+            }
+            _ => None,
+        };
+        let limbs = self.limbs.drawable();
+        if vertices.is_none() && limbs.is_none() {
+            return;
+        }
+        let mut own = None;
+        let pass = target.begin(gpu, "entity", &mut own);
+        pass.set_bind_group(0, gpu.camera_bind_group(), &[]);
+        if let Some((buffer, lights)) = vertices {
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.set_vertex_buffer(1, lights.slice(..));
+        }
+        if let Some((_, boxes)) = limbs {
+            // A slot of its own, so that the vertices stay bound beside it.
+            pass.set_vertex_buffer(limbs::SLOT, boxes.slice(..));
+        }
+        if let Some(indices) = &self.quad_indices {
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        }
+        // 06-entity-batch U1: one constant lightmap record for the whole pass (light is
+        // per vertex). All 22 pipelines share one layout, so bindings survive
+        // `set_pipeline` and an unchanged texture binding is not re-issued.
+        pass.set_bind_group(2, lightmap_bind_group, &[0]);
+        let fallback = self.texture_entry(&self.fallback);
+        if let Some(sheets) = limbs.and_then(|(limbs, _)| limbs.sheets()) {
+            pass.set_bind_group(limb_sheets::GROUP, sheets, &[]);
+        }
+        // The blend whose pipeline is set, and whether it is one for boxes.
+        let mut bound: Option<(usize, bool, bool)> = None;
+        let mut bound_texture: Option<&TextureEntry> = None;
+        for batch in &self.batches {
+            let entry = if batch.sheets {
+                // Its textures are bound for the whole pass; the slot only must not be empty.
+                bound_texture.or(fallback)
+            } else {
+                self.texture_slots
+                    .get(batch.texture.index())
+                    .and_then(Option::as_ref)
+                    .or(fallback)
+            };
+            let Some(entry) = entry else {
+                continue;
+            };
+            let index = pipeline_index(batch.blend);
+            let pipeline = if batch.limbs {
+                limbs.and_then(|(limbs, _)| limbs.pipeline(batch.blend, batch.sheets))
+            } else {
+                vertices.map(|_| &self.pipelines[index])
+            };
+            let Some(pipeline) = pipeline else {
+                continue;
+            };
+            // Only rebind when the blend mode actually changes. Layers are
+            // pushed immediately after their body, so an all-opaque frame still issues
+            // exactly one `set_pipeline`.
+            let wanted = Some((index, batch.limbs, batch.sheets));
+            if bound != wanted {
+                pass.set_pipeline(pipeline);
+                bound = wanted;
+            }
+            if !bound_texture.is_some_and(|previous| std::ptr::eq(previous, entry)) {
+                pass.set_bind_group(1, &entry.bind_group, &[]);
+                bound_texture = Some(entry);
+            }
+            if batch.limbs {
+                pass.draw_indexed(0..limbs::BOX_INDICES, 0, batch.start..batch.end);
+            } else if batch.indexed {
+                pass.draw_indexed(
+                    0..(batch.end - batch.start) / 4 * 6,
+                    batch.start as i32,
+                    0..1,
+                );
+            } else {
+                pass.draw(batch.start..batch.end, 0..1);
             }
         }
     }
@@ -4582,6 +4789,8 @@ mod tests {
                 start: 0,
                 end: 8,
                 indexed: false,
+                limbs: false,
+                sheets: false,
             };
             assert!(!batches_can_merge(&previous, solid, blend, 0, 8));
             assert!(batches_can_merge(&previous, solid, blend, 0x0050_0070, 8));
@@ -4969,6 +5178,8 @@ mod tests {
             start: 0,
             end: 36,
             indexed: false,
+            limbs: false,
+            sheets: false,
         };
         assert!(!batches_can_merge(
             &body,
@@ -5254,7 +5465,8 @@ mod tests {
             height,
             rgba: (0..width * height * 4)
                 .map(|i| seed.wrapping_add(i as u8))
-                .collect(),
+                .collect::<Vec<u8>>()
+                .into(),
         };
         // Accepted, a level this single-level copy lacks, out of bounds, accepted.
         let stream = [
@@ -5283,7 +5495,7 @@ mod tests {
                     let entry = captured.texture_entry(key).expect("resident key");
                     assert_eq!(texture, &entry.texture, "the sink gets this key's texture");
                     assert_eq!(on, enabled, "the sink gets the current setting");
-                    assert_eq!(*entry.source_rgba.borrow(), expected, "raw copy first");
+                    assert_eq!(entry.source_rgba.borrow()[0], expected, "raw copy first");
                     receipts.push((enabled, index));
                 });
                 assert_eq!(sunk, accepted, "sink acceptance at record {index}");
@@ -5294,7 +5506,7 @@ mod tests {
                 );
                 for phase in [&direct, &captured] {
                     let entry = phase.texture_entry(key).expect("resident key");
-                    assert_eq!(*entry.source_rgba.borrow(), expected, "record {index}");
+                    assert_eq!(entry.source_rgba.borrow()[0], expected, "record {index}");
                 }
             }
         }

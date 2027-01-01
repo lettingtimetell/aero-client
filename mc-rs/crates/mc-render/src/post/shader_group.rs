@@ -420,6 +420,9 @@ fn validate_glsl_source(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The largest shader source read. The shipped ones are a few kilobytes.
+const MAX_SHADER_SOURCE_BYTES: u64 = 1 << 20;
+
 fn resolve_shader_source(
     rm: &ResourceManager,
     program: &str,
@@ -434,14 +437,15 @@ fn resolve_shader_source(
             location,
         });
     }
-    let resource = rm
-        .resource(&location)
-        .map_err(|error| ShaderSourceError::Read {
-            program: program.to_owned(),
-            stage,
-            location: location.clone(),
-            message: error.to_string(),
-        })?;
+    // Every pack's version, the one in use last.
+    let mut versions = rm.all_resources_within(&location, MAX_SHADER_SOURCE_BYTES);
+    let is_override = versions.len() > 1;
+    let resource = versions.pop().ok_or_else(|| ShaderSourceError::Read {
+        program: program.to_owned(),
+        stage,
+        location: location.clone(),
+        message: "unreadable".to_owned(),
+    })?;
     let text = std::str::from_utf8(&resource.data).map_err(|_| ShaderSourceError::InvalidUtf8 {
         program: program.to_owned(),
         stage,
@@ -461,7 +465,6 @@ fn resolve_shader_source(
         location: location.clone(),
         reason,
     })?;
-    let is_override = rm.all_resources(&location).len() > 1;
     Ok(ShaderSourceInfo {
         stage,
         location,
@@ -993,11 +996,30 @@ pub struct ShaderGroupSpec {
     pub passes: Vec<PassSpec>,
 }
 
+/// The most targets a group may declare. Each is a texture of the frame's size. The shipped groups
+/// declare up to 4.
+const MAX_TARGETS: usize = 16;
+
+/// The most passes, and `auxtargets` of all of them together. Shipped: up to 10 passes, one
+/// `auxtargets` entry in a group.
+const MAX_PASSES: usize = 64;
+/// See [`MAX_PASSES`].
+const MAX_AUX_TARGETS: usize = 16;
+
+/// `count` of `what`, refused over `most`.
+fn check_count(what: &str, count: usize, most: usize) -> Result<(), JsonError> {
+    if count > most {
+        return Err(err(format!("{count} {what}, more than {most}")));
+    }
+    Ok(())
+}
+
 impl ShaderGroupSpec {
     /// Parse a `post/*.json` document.
     ///
     /// # Errors
-    /// [`JsonError`] if the document is not valid JSON or does not match the expected shape.
+    /// [`JsonError`] if the document is not valid JSON, does not match the expected shape, or
+    /// declares more than any real group ([`MAX_TARGETS`], [`MAX_PASSES`]).
     pub fn parse(text: &str) -> Result<Self, JsonError> {
         let root = Json::parse(text)?;
         let targets = root
@@ -1006,12 +1028,16 @@ impl ShaderGroupSpec {
             .map(|a| parse_indexed(a, "targets", TargetSpec::parse))
             .transpose()?
             .unwrap_or_default();
-        let passes = root
+        check_count("targets", targets.len(), MAX_TARGETS)?;
+        let passes: Vec<PassSpec> = root
             .get("passes")
             .and_then(Json::as_array)
             .map(|a| parse_indexed(a, "passes", PassSpec::parse))
             .transpose()?
             .unwrap_or_default();
+        check_count("passes", passes.len(), MAX_PASSES)?;
+        let aux = passes.iter().map(|pass| pass.auxtargets.len()).sum();
+        check_count("auxtargets", aux, MAX_AUX_TARGETS)?;
         Ok(Self { targets, passes })
     }
 }
@@ -2006,6 +2032,31 @@ mod tests {
             r#"{ "vertex": "blit", "fragment": "blit", "samplers": [{"name":"DiffuseSampler"}] }"#;
         let program = ProgramSpec::parse(json).unwrap();
         assert!(program.blend.is_none());
+    }
+
+    /// A group can only declare so much: every target is a texture of the frame's size.
+    #[test]
+    fn a_group_with_thousands_of_targets_or_passes_is_refused() {
+        let group = |targets: usize, passes: usize, aux: usize| {
+            let names: Vec<String> = (0..targets).map(|n| format!(r#""t{n}""#)).collect();
+            let aux: Vec<String> = (0..aux)
+                .map(|n| format!(r#"{{"name":"DitherSampler","id":"e{n}"}}"#))
+                .collect();
+            let pass = format!(
+                r#"{{"name":"blit","intarget":"minecraft:main","outtarget":"t0","auxtargets":[{}]}}"#,
+                aux.join(",")
+            );
+            ShaderGroupSpec::parse(&format!(
+                r#"{{"targets":[{}],"passes":[{}]}}"#,
+                names.join(","),
+                vec![pass; passes].join(",")
+            ))
+        };
+        assert!(group(MAX_TARGETS, MAX_PASSES, 0).is_ok());
+        assert!(group(1, 1, MAX_AUX_TARGETS).is_ok());
+        assert!(group(MAX_TARGETS + 1, 1, 0).is_err());
+        assert!(group(1, MAX_PASSES + 1, 0).is_err());
+        assert!(group(1, 2, MAX_AUX_TARGETS / 2 + 1).is_err());
     }
 
     #[test]

@@ -27,7 +27,7 @@ fn owner_textures(client: &Client) -> Vec<wgpu::Texture> {
         y: 0,
         width: 1,
         height: 1,
-        rgba: client.assets.atlas.texture[..4].to_vec(),
+        rgba: client.assets.atlas.texture[..4].to_vec().into(),
     };
     let mut textures = Vec::new();
     let mut capture = |texture: &wgpu::Texture, _: bool| textures.push(texture.clone());

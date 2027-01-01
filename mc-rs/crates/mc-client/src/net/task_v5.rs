@@ -46,10 +46,12 @@ use super::{
     await_with_read_timeout, component_reason, connect_timed_out, deadline_after_activity,
     disconnect_reason_for, enqueue_scheduled, error_chain, failed, generic_exception_reason,
     log_connect_failure, log_kick, log_login_failure, login_failure_reason,
-    malformed_component_reason, open_failure_reason, timed_out, warn_undecodable, ActivityInstant,
-    ConnectOptions, Credentials, OpenError, PayloadHead, ReadActivity, ReadTimedOut, READ_TIMEOUT,
+    malformed_component_reason, open_failure_reason, timed_out, unless_left, warn_undecodable,
+    write_out, ActivityInstant, ConnectOptions, Credentials, OpenError, PayloadHead, ReadActivity,
+    ReadTimedOut, READ_TIMEOUT,
 };
 use crate::error::ClientError;
+use crate::net::backlog::Backlog;
 use crate::net::capture::CaptureSink;
 use crate::net::channel::{DisconnectOrigin, DisconnectReason, ToGame, ToNet};
 use crate::net::hitfix::{HitFixLink, ServerMessage};
@@ -82,15 +84,14 @@ pub(super) async fn run(
     // The replay recorder's tap, as on a 1.8.9 connection.
     capture.set_raw_tap(raw_tap);
     tracing::info!(host = %opts.host, port = opts.port, version = "1.7.10", "connecting");
-    let (reason, origin) = match connect_and_login(
+    let login = connect_and_login(
         &opts,
         &to_game,
         &mut capture,
         CONNECT_TIMEOUT_V5,
         READ_TIMEOUT_V5,
-    )
-    .await
-    {
+    );
+    let (reason, origin) = match unless_left(&to_game, login).await {
         Ok((conn, inbound_activity)) => {
             capture.set_state(mc_protocol::State::Play);
             let (reader, writer) = conn.split();
@@ -101,6 +102,7 @@ pub(super) async fn run(
                 from_game,
                 inbound_activity,
                 READ_TIMEOUT_V5,
+                &opts.backlog,
                 &mut capture,
                 &hitfix,
             )
@@ -267,6 +269,7 @@ pub(super) async fn play_loop<R, W>(
     mut from_game: UnboundedReceiver<ToNet>,
     mut inbound_activity: UnboundedReceiver<ActivityInstant>,
     timeout_budget: Duration,
+    backlog: &Backlog,
     capture: &mut CaptureSink,
     hitfix: &HitFixLink,
 ) -> DisconnectReason
@@ -283,6 +286,8 @@ where
     let mut chunk_sky = true;
 
     loop {
+        // As much waits for the game as may, as in 1.8.9's pump.
+        let full = backlog.is_full();
         tokio::select! {
             biased;
 
@@ -294,20 +299,24 @@ where
                 read_deadline = deadline_after_activity(latest_activity, timeout_budget);
             }
 
-            () = tokio::time::sleep_until(read_deadline) => {
+            () = tokio::time::sleep_until(read_deadline), if !full => {
                 return timed_out(VERSION, PLAY, timeout_budget);
             }
 
             command = from_game.recv() => match command {
                 Some(ToNet::SendV5(packet)) => {
-                    if let Err(err) = send(&mut writer, &packet, capture).await {
-                        return failed(VERSION, PLAY, &err);
+                    let write = send(&mut writer, &packet, capture);
+                    if let Err(reason) = write_out(VERSION, to_game, timeout_budget, write).await {
+                        return reason;
                     }
                 }
                 Some(ToNet::Send(packet)) => match from_v47_here(&packet) {
                     Ok(packet) => {
-                        if let Err(err) = send(&mut writer, &packet, capture).await {
-                            return failed(VERSION, PLAY, &err);
+                        let write = send(&mut writer, &packet, capture);
+                        if let Err(reason) =
+                            write_out(VERSION, to_game, timeout_budget, write).await
+                        {
+                            return reason;
                         }
                     }
                     Err(refused) => {
@@ -326,7 +335,11 @@ where
                 Err(_) => return DisconnectReason::ClosedByClient,
             },
 
-            read = reader.read_payload() => {
+            () = backlog.room(), if full => {
+                read_deadline = deadline_after_activity(ActivityInstant::now(), timeout_budget);
+            }
+
+            read = reader.read_payload(), if !full => {
                 let mut payload = match read {
                     Ok(payload) => payload,
                     Err(err) => return failed(VERSION, PLAY, &ClientError::from(err)),
@@ -352,8 +365,11 @@ where
                     S2CPlay5::KeepAlive(keep_alive) => {
                         // java17: NetHandlerPlayClient.handleKeepAlive (:1368-1371).
                         let echo = C2SPlay5::KeepAlive(c2s::KeepAlive { key: keep_alive.id });
-                        if let Err(err) = send(&mut writer, &echo, capture).await {
-                            return failed(VERSION, PLAY, &err);
+                        let write = send(&mut writer, &echo, capture);
+                        if let Err(reason) =
+                            write_out(VERSION, to_game, timeout_budget, write).await
+                        {
+                            return reason;
                         }
                     }
                     S2CPlay5::Disconnect(s2c::Disconnect { reason }) => {
@@ -378,8 +394,11 @@ where
                                 if let ServerMessage::Answer(answer) =
                                     hitfix.on_server_message(&message.channel, &message.data)
                                 {
-                                    if let Err(err) = send(&mut writer, &answer, capture).await {
-                                        return failed(VERSION, PLAY, &err);
+                                    let write = send(&mut writer, &answer, capture);
+                                    if let Err(reason) =
+                                        write_out(VERSION, to_game, timeout_budget, write).await
+                                    {
+                                        return reason;
                                     }
                                 }
                             }
@@ -387,6 +406,7 @@ where
                         }
                         let message =
                             crate::net::chunk_v5::message_v5(other, chunk_sky).with_raw_v5(raw);
+                        backlog.add(&message);
                         if enqueue_scheduled(to_game, &mut pending_to_game, message).is_err() {
                             return DisconnectReason::ClosedByClient;
                         }
@@ -734,8 +754,22 @@ mod tests {
         Connection<tokio::io::DuplexStream>,
         tokio::task::JoinHandle<DisconnectReason>,
     ) {
-        let (a, b) = tokio::io::duplex(1 << 20);
-        let (handle, to_game, _immediate, from_game) = crate::net::NetHandle::new_live_pair();
+        rig_with(1 << 20, crate::net::backlog::MAX_BYTES)
+    }
+
+    /// [`rig`] over a duplex of `pipe` bytes, reading on until `limit` bytes wait for the game.
+    fn rig_with(
+        pipe: usize,
+        limit: usize,
+    ) -> (
+        crate::net::NetHandle,
+        Sender<ToGame>,
+        Connection<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<DisconnectReason>,
+    ) {
+        let (a, b) = tokio::io::duplex(pipe);
+        let (mut handle, to_game, _immediate, from_game) = crate::net::NetHandle::new_live_pair();
+        let backlog = handle.limit_backlog(limit);
         let login = to_game.clone();
         let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reader, writer) = Connection::new(ReadActivity::new(a, activity_tx)).split();
@@ -748,12 +782,62 @@ mod tests {
                 from_game,
                 activity_rx,
                 READ_TIMEOUT_V5,
+                &backlog,
                 &mut CaptureSink::disabled(),
                 &hitfix,
             )
             .await
         });
         (handle, login, Connection::new(b), task)
+    }
+
+    /// As in 1.8.9, the task stops reading while the packets waiting for the game hold as much as
+    /// they may, and goes on when it catches up.
+    #[tokio::test]
+    async fn packets_waiting_for_the_game_hold_a_bounded_amount_of_memory() {
+        const PACKETS: usize = 60;
+        const LIMIT: usize = 16 << 20;
+        let (mut handle, _login, mut server, task) = rig_with(1 << 10, LIMIT);
+        let mut nbt = mc_nbt::NbtCompound::new();
+        nbt.insert("a", mc_nbt::Nbt::list(vec![mc_nbt::Nbt::Byte(0); 50_000]));
+        let tile = S2CPlay5::UpdateTileEntity(s2c::UpdateTileEntity {
+            x: 0,
+            y: 64,
+            z: 0,
+            action: 1,
+            nbt: Some(nbt),
+        });
+        let frame = payload(&tile);
+        assert!(frame.len() < 512, "{} bytes on the wire", frame.len());
+        let sender = tokio::spawn(async move {
+            for _ in 0..PACKETS {
+                server.send_payload(&frame).await.expect("send");
+            }
+            server
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let held = handle.backlog().bytes();
+        assert!(
+            (LIMIT..LIMIT + (8 << 20)).contains(&held),
+            "{held} bytes wait for the game"
+        );
+        let mut applied = 0;
+        let started = std::time::Instant::now();
+        while applied < PACKETS && started.elapsed() < Duration::from_secs(20) {
+            match handle.try_recv() {
+                Some(ToGame::PacketV5(packet)) => {
+                    assert_eq!(*packet, tile);
+                    applied += 1;
+                }
+                Some(other) => panic!("{other:?}"),
+                None => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+        assert_eq!(applied, PACKETS, "every packet arrives, in the end");
+        assert_eq!(handle.backlog().bytes(), 0);
+        drop(sender.await.expect("sender"));
+        drop(handle);
+        let _ = task.await;
     }
 
     /// Outbound: a protocol-5 packet is written as built; a 1.8.9 packet with an exact

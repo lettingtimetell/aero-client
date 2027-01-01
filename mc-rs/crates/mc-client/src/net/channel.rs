@@ -4,12 +4,15 @@
 //! [`ToNet`] travels game → network over an **unbounded** one. See the crate-level docs for why
 //! the capacities differ.
 
+use std::time::{Duration, Instant};
+
 use mc_protocol::connection::LoginOutcome;
 use mc_protocol::play::{C2SPlay, S2CPlay};
 use mc_protocol::v5::{C2SPlay5, S2CPlay5};
 use tokio::sync::mpsc;
 
 use crate::error::ClientError;
+use crate::net::backlog::Backlog;
 
 /// How many decoded packets may sit directly in the inbound queue before the network task spills
 /// further packets into its ordered overflow FIFO.
@@ -17,7 +20,8 @@ use crate::error::ClientError;
 /// Sized generously enough that a normal join burst (`MapChunkBulk` plus a few hundred entity
 /// spawns) normally stays on the direct path. java: vanilla has no equivalent limit — the main
 /// thread's scheduled-task queue is unbounded. `play_loop` reproduces that semantic when this
-/// bounded handoff fills so Netty-thread work such as KeepAlive cannot be back-pressured.
+/// bounded handoff fills so Netty-thread work such as KeepAlive cannot be back-pressured (up to
+/// the memory bound of [`crate::net::backlog`]).
 pub const INBOUND_CAPACITY: usize = 4096;
 
 /// A message from the connection task to the game loop.
@@ -293,10 +297,36 @@ pub struct NetHandle {
     /// The address the connection went to, set by the task once the socket is open. The voice
     /// chat's UDP goes there too.
     server_ip: ServerIp,
+    /// What waits for the game, shared with the connection task.
+    backlog: std::sync::Arc<Backlog>,
+    drain: Drain,
 }
+
+/// One frame's drain of a live connection's messages. java: `Minecraft.runGameLoop` holds
+/// `scheduledTasks`' monitor while it runs the tasks, so packets that arrive meanwhile wait for
+/// the next frame, and a drain always ends. Here the task goes on queueing during a drain.
+#[derive(Debug)]
+struct Drain {
+    began: Instant,
+    /// The messages that waited when it began and have not been taken yet.
+    waiting: usize,
+}
+
+/// How long a frame's drain goes on taking messages that arrived after it began. Taking them is
+/// earlier than vanilla and normally over at once.
+const LONGEST_DRAIN: Duration = Duration::from_millis(50);
 
 /// The address a connection went to: set once, by its task.
 pub(crate) type ServerIp = std::sync::Arc<std::sync::OnceLock<std::net::IpAddr>>;
+
+impl Drain {
+    fn new() -> Drain {
+        Drain {
+            began: Instant::now(),
+            waiting: 0,
+        }
+    }
+}
 
 impl NetHandle {
     /// Pair a handle with the halves the connection task keeps.
@@ -334,6 +364,8 @@ impl NetHandle {
                 raw_tap: std::sync::Arc::default(),
                 hitfix: std::sync::Arc::default(),
                 server_ip: ServerIp::default(),
+                backlog: std::sync::Arc::default(),
+                drain: Drain::new(),
             },
             to_game_tx,
             immediate_tx,
@@ -359,6 +391,8 @@ impl NetHandle {
             raw_tap: std::sync::Arc::default(),
             hitfix: std::sync::Arc::default(),
             server_ip: ServerIp::default(),
+            backlog: std::sync::Arc::default(),
+            drain: Drain::new(),
         }
     }
 
@@ -401,6 +435,46 @@ impl NetHandle {
         std::sync::Arc::clone(&self.server_ip)
     }
 
+    /// What waits for the game, for the connection task to count.
+    pub(crate) fn backlog(&self) -> std::sync::Arc<Backlog> {
+        std::sync::Arc::clone(&self.backlog)
+    }
+
+    /// A smaller [`Self::backlog`], full at `limit` bytes; before the task gets it.
+    #[cfg(test)]
+    pub(crate) fn limit_backlog(&mut self, limit: usize) -> std::sync::Arc<Backlog> {
+        self.backlog = std::sync::Arc::new(Backlog::with_limit(limit));
+        self.backlog()
+    }
+
+    /// The game starts taking what a live connection has queued ([`Self::drain_is_over`]).
+    pub(crate) fn begin_drain(&mut self) {
+        if let Inbound::Live {
+            immediate,
+            scheduled,
+        } = &self.inbound
+        {
+            self.drain = Drain {
+                began: Instant::now(),
+                // The backlog also counts what the task still holds; the channels also hold the
+                // few messages it does not count.
+                waiting: self
+                    .backlog
+                    .messages()
+                    .max(immediate.len() + scheduled.len()),
+            };
+        }
+    }
+
+    /// Whether the drain begun last should stop although more may be waiting: every message that
+    /// waited when it began has been taken, and it has gone on for [`LONGEST_DRAIN`]. Never for a
+    /// capture or a replay, which queue nothing by themselves.
+    pub(crate) fn drain_is_over(&self) -> bool {
+        self.drain.waiting == 0
+            && matches!(self.inbound, Inbound::Live { .. })
+            && self.drain.began.elapsed() >= LONGEST_DRAIN
+    }
+
     /// The capture driving this handle, if it is a replay rather than a live connection.
     #[must_use]
     pub fn replay_source(&self) -> Option<&crate::net::replay::ReplaySource> {
@@ -426,6 +500,8 @@ impl NetHandle {
             raw_tap: std::sync::Arc::default(),
             hitfix: std::sync::Arc::default(),
             server_ip: ServerIp::default(),
+            backlog: std::sync::Arc::default(),
+            drain: Drain::new(),
         }
     }
 
@@ -478,7 +554,7 @@ impl NetHandle {
                     *dropped += 1;
                 }
             }
-            Inbound::Live { .. } => {}
+            Inbound::Live { .. } => self.begin_drain(),
         }
     }
 
@@ -496,12 +572,19 @@ impl NetHandle {
             Inbound::Live {
                 immediate,
                 scheduled,
-            } => match immediate.try_recv() {
-                Ok(message) => Ok(message),
-                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
-                    scheduled.try_recv()
+            } => {
+                let next = match immediate.try_recv() {
+                    Ok(message) => Ok(message),
+                    Err(
+                        mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected,
+                    ) => scheduled.try_recv(),
+                };
+                if let Ok(message) = &next {
+                    self.backlog.remove(message);
+                    self.drain.waiting = self.drain.waiting.saturating_sub(1);
                 }
-            },
+                next
+            }
             // A spent capture reports `Empty`, never `Disconnected`: the session stays in
             // `Playing` with its world resident so the rest of the run keeps measuring the
             // scene the file built. See `net::replay`'s module header.
@@ -580,6 +663,42 @@ impl NetHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drain goes on until every message that waited when it began is taken, however long that
+    /// takes; what arrives meanwhile is taken too, but only for [`LONGEST_DRAIN`].
+    #[test]
+    fn a_drain_takes_everything_that_waited_and_then_ends() {
+        let (mut handle, to_game, _to_net) = NetHandle::new_pair();
+        let backlog = handle.backlog();
+        let queue = |count: usize| {
+            for _ in 0..count {
+                backlog.add(&ToGame::SocketConnected);
+                to_game.try_send(ToGame::SocketConnected).expect("room");
+            }
+        };
+        queue(3);
+        handle.begin_drain();
+        queue(2);
+        std::thread::sleep(LONGEST_DRAIN);
+        for _ in 0..3 {
+            assert!(!handle.drain_is_over(), "it waited when the drain began");
+            assert!(handle.try_recv().is_some());
+        }
+        assert!(handle.drain_is_over(), "the rest is for the next frame");
+        handle.begin_drain();
+        for _ in 0..2 {
+            assert!(!handle.drain_is_over());
+            assert!(handle.try_recv().is_some());
+        }
+        assert!(!handle.drain_is_over(), "still early: more would be taken");
+        assert!(handle.try_recv().is_none());
+
+        // A watched replay's queue has no end of its own to protect a frame from.
+        let mut driven = NetHandle::driven();
+        driven.begin_drain();
+        std::thread::sleep(LONGEST_DRAIN);
+        assert!(!driven.drain_is_over());
+    }
 
     #[test]
     fn disconnect_reason_always_renders_as_component_json() {

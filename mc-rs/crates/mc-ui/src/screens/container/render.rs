@@ -41,7 +41,7 @@ use mc_world::MapData;
 use crate::font::FontRenderer;
 use crate::map::{draw_map, dynamic_texture_key, MAP_ICONS_TEXTURE};
 use crate::widget::draw::{UiBlend, UiCull, UiDepth, GUI_ITEM_SLIVER_EXTENT};
-use crate::widget::{DrawList, UiTexture};
+use crate::widget::{DrawList, Transform, UiTexture};
 
 use super::stack_ext::{self, ItemStack};
 
@@ -288,6 +288,10 @@ fn banner_item_state(stack: &ItemStack) -> mc_world::BannerState {
             state
                 .patterns
                 .push((id.to_owned(), pattern.get_i32("Color").unwrap_or(0)));
+            // Read for every frame the item is drawn in, and no more than these are drawn.
+            if state.patterns.len() == mc_render::entity::tilepass::BANNER_MAX_PATTERNS {
+                break;
+            }
         }
     }
     state
@@ -690,7 +694,7 @@ fn draw_item_glint_if_needed_at_z_level(
     model: &BakedModel,
     gui_3d: bool,
     item_render_z_level: f32,
-    slivers: Option<&[bool]>,
+    flat: Option<&FlatIcon>,
 ) {
     if has_gui_effect(stack) {
         // The `shiny_pots` mod: a potion's glint fills the whole square, as in 1.7,
@@ -709,7 +713,7 @@ fn draw_item_glint_if_needed_at_z_level(
             gui_3d,
             glint_system_time_ms(),
             item_render_z_level,
-            slivers,
+            flat,
         );
     }
 }
@@ -781,7 +785,7 @@ fn draw_glint_overlay_at_z_level(
     gui_3d: bool,
     system_time_ms: u64,
     item_render_z_level: f32,
-    slivers: Option<&[bool]>,
+    flat: Option<&FlatIcon>,
 ) {
     // C2-12: one shared key instead of two `String` allocations per enchanted item per frame.
     static GLINT_TEXTURE_KEY: std::sync::LazyLock<UiTexture> =
@@ -802,7 +806,7 @@ fn draw_glint_overlay_at_z_level(
             |uv| item_glint_uv(uv, system_time_ms, pass),
             |_| GLINT_COLOR,
             item_render_z_level,
-            slivers,
+            flat,
         );
     }
 }
@@ -1329,28 +1333,117 @@ fn draw_projected_baked_quad_with_blend(
     );
 }
 
-/// Which quads of a flat item model, in `RenderItem.renderModel` order (face
-/// buckets, then general quads), the GUI camera sees edge-on (see
-/// [`DrawList::enable_item_sliver_culling`]). Computed once per model with the exact projection
-/// [`draw_projected_baked_quad_with_blend_at_z_level`] uses, at slot origin `(0, 0)`: slot
-/// positions are whole GUI pixels and change an extent by at most an `f32` rounding step, while a
-/// sliver is ~1e-7 wide and the thinnest real face 1/16.
+/// A flat item model as the GUI camera sees it, kept per model by [`flat_icon`]: nothing here
+/// depends on where the icon is drawn.
+struct FlatIcon {
+    /// [`baked_gui_matrix`] of the model.
+    matrix: Mat4,
+    /// Every quad in `RenderItem.renderModel` order (face buckets, then general quads), with the
+    /// line it is squeezed to when the camera sees it edge-on.
+    quads: Box<[(&'static BakedQuad, Option<EdgeLine>)]>,
+    /// The quads that aren't edge-on: a front and a back card per layer.
+    cards: Box<[&'static BakedQuad]>,
+    /// The different lines among `quads`.
+    lines: Box<[EdgeLine]>,
+}
+
+/// The line an edge-on quad is squeezed to: at most [`GUI_ITEM_SLIVER_EXTENT`] GUI pixels across.
+#[derive(Clone, Copy, PartialEq)]
+struct EdgeLine {
+    /// The screen axis across the line: 0 for an upright line, 1 for a level one.
+    axis: usize,
+    /// The smallest and the largest place of the quad's corners on that axis, from the icon's
+    /// centre.
+    lo: f32,
+    hi: f32,
+    /// Whether both are within [`GUI_ITEM_SLIVER_EXTENT`] of a whole GUI pixel.
+    on_pixel_line: bool,
+}
+
+impl EdgeLine {
+    /// The line of a projected quad (relative to the icon's centre), or `None` if it isn't
+    /// edge-on. NaN corners compare false: never a line.
+    fn of(points: &[Vec3; 4]) -> Option<Self> {
+        let along = |axis: usize| {
+            let [first, rest @ ..] = points.map(|point| point[axis]);
+            let (lo, hi) = rest
+                .into_iter()
+                .fold((first, first), |(lo, hi), at| (lo.min(at), hi.max(at)));
+            let near = |at: f32| (at - at.round()).abs() <= GUI_ITEM_SLIVER_EXTENT;
+            (hi - lo <= GUI_ITEM_SLIVER_EXTENT).then(|| Self {
+                axis,
+                lo,
+                hi,
+                on_pixel_line: near(8.0 + lo) && near(8.0 + hi),
+            })
+        };
+        let lines = [along(0), along(1)];
+        lines
+            .into_iter()
+            .flatten()
+            .find(|line| line.on_pixel_line)
+            .or(lines[0])
+            .or(lines[1])
+    }
+}
+
+/// Where a flat icon is drawn, as far as its edge-on quads care.
+#[derive(Clone, Copy)]
+struct IconPlacement {
+    /// The slot's corner, as [`draw_projected_baked_quad_with_blend_at_z_level`] adds it up.
+    centre: [f32; 2],
+    transform: Transform,
+    /// [`DrawList::whole_pixel_placement`].
+    whole_pixels: bool,
+}
+
+impl IconPlacement {
+    fn new(draw: &DrawList, x: i32, y: i32) -> Self {
+        Self {
+            centre: [x as f32 + 8.0, y as f32 + 8.0],
+            transform: draw.transform(),
+            whole_pixels: draw.whole_pixel_placement(),
+        }
+    }
+
+    /// Whether a quad on `line` is certain to cover no pixel here
+    /// (see [`DrawList::enable_item_sliver_culling`]).
+    fn hides(&self, line: &EdgeLine) -> bool {
+        self.flattens(line) || (self.whole_pixels && line.on_pixel_line)
+    }
+
+    /// Whether every corner of a quad on `line` is stored at the very same place across the line:
+    /// its triangles then have no area at all. The corners' places are worked out exactly as
+    /// [`DrawList::triangle_with_blend_depth`] does it; every step keeps the order of its inputs,
+    /// so corners between the outermost two can't end up anywhere else.
+    fn flattens(&self, line: &EdgeLine) -> bool {
+        let m = &self.transform.m;
+        let (scale, across, offset) = match line.axis {
+            0 => (m[0][0], m[0][1], m[0][2]),
+            _ => (m[1][1], m[1][0], m[1][2]),
+        };
+        let stored = |at: f32| scale * (self.centre[line.axis] + at) + offset;
+        across == 0.0 && stored(line.lo) == stored(line.hi)
+    }
+}
+
+/// [`FlatIcon`] of `model`, worked out once per model.
 ///
 /// Keyed by the model's address. Only `&'static` models are accepted: installed models are never
 /// freed (`mc_assets::reinstall` leaks the previous set on purpose), so an address can never come
 /// back with other geometry.
-fn flat_item_sliver_mask(model: &'static BakedModel) -> std::rc::Rc<[bool]> {
+fn flat_icon(model: &'static BakedModel) -> std::rc::Rc<FlatIcon> {
     thread_local! {
-        static MASKS: std::cell::RefCell<mc_core::FastMap<usize, std::rc::Rc<[bool]>>> =
+        static ICONS: std::cell::RefCell<mc_core::FastMap<usize, std::rc::Rc<FlatIcon>>> =
             std::cell::RefCell::new(mc_core::FastMap::default());
     }
     let key = std::ptr::from_ref(model) as usize;
-    MASKS.with(|masks| {
-        if let Some(mask) = masks.borrow().get(&key) {
-            return mask.clone();
+    ICONS.with(|icons| {
+        if let Some(icon) = icons.borrow().get(&key) {
+            return icon.clone();
         }
         let matrix = baked_gui_matrix(model, false);
-        let mask: std::rc::Rc<[bool]> = model
+        let quads: Box<[_]> = model
             .face_quads
             .iter()
             .flatten()
@@ -1359,34 +1452,37 @@ fn flat_item_sliver_mask(model: &'static BakedModel) -> std::rc::Rc<[bool]> {
                 let projected = quad
                     .verts
                     .map(|vertex| matrix.transform_point3(Vec3::from(vertex.pos)));
-                is_gui_item_sliver(&projected.map(|point| [8.0 + point.x, 8.0 + point.y]))
+                (quad, EdgeLine::of(&projected))
             })
             .collect();
-        masks.borrow_mut().insert(key, mask.clone());
-        mask
+        let cards = quads
+            .iter()
+            .filter(|(_, line)| line.is_none())
+            .map(|&(quad, _)| quad)
+            .collect();
+        let mut lines: Vec<EdgeLine> = quads.iter().filter_map(|&(_, line)| line).collect();
+        let order = |line: &EdgeLine| (line.axis, line.lo.to_bits(), line.hi.to_bits());
+        lines.sort_unstable_by_key(order);
+        lines.dedup();
+        let icon = std::rc::Rc::new(FlatIcon {
+            matrix,
+            quads,
+            cards,
+            lines: lines.into_boxed_slice(),
+        });
+        icons.borrow_mut().insert(key, icon.clone());
+        icon
     })
 }
 
-/// Whether a projected item quad (slot origin `(0, 0)`) is seen edge-on **on a
-/// whole GUI pixel line**: at most [`GUI_ITEM_SLIVER_EXTENT`] GUI pixels across on one screen
-/// axis, and on that axis within the same distance of a whole GUI pixel (see
-/// [`DrawList::enable_item_sliver_culling`]). An edge-on quad off the pixel grid (a pack's
-/// fractional GUI display transform) is kept. NaN corners compare false: never a sliver.
-fn is_gui_item_sliver(points: &[[f32; 2]; 4]) -> bool {
-    let [mut min_x, mut min_y] = points[0];
-    let (mut max_x, mut max_y) = (min_x, min_y);
-    for &[px, py] in &points[1..] {
-        min_x = min_x.min(px);
-        max_x = max_x.max(px);
-        min_y = min_y.min(py);
-        max_y = max_y.max(py);
-    }
-    let on_pixel_line = |lo: f32, hi: f32| {
-        hi - lo <= GUI_ITEM_SLIVER_EXTENT
-            && (lo - lo.round()).abs() <= GUI_ITEM_SLIVER_EXTENT
-            && (hi - hi.round()).abs() <= GUI_ITEM_SLIVER_EXTENT
-    };
-    on_pixel_line(min_x, max_x) || on_pixel_line(min_y, max_y)
+/// [`flat_icon`] when `draw` leaves out what such a model never shows
+/// ([`DrawList::enable_item_sliver_culling`]).
+fn flat_icon_for(
+    draw: &DrawList,
+    model: &'static BakedModel,
+    gui_3d: bool,
+) -> Option<std::rc::Rc<FlatIcon>> {
+    (!gui_3d && draw.item_sliver_culling()).then(|| flat_icon(model))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1463,7 +1559,7 @@ fn draw_baked_gui_model_at_z_level(
     gui_3d: bool,
     color: impl FnMut(&BakedQuad) -> [f32; 4],
     item_render_z_level: f32,
-    slivers: Option<&[bool]>,
+    flat: Option<&FlatIcon>,
 ) {
     draw_baked_gui_model_with_blend_at_z_level(
         draw,
@@ -1476,7 +1572,7 @@ fn draw_baked_gui_model_at_z_level(
         |uv| uv,
         color,
         item_render_z_level,
-        slivers,
+        flat,
     );
 }
 
@@ -1519,11 +1615,11 @@ fn draw_baked_gui_model_with_blend_at_z_level(
     mut map_uv: impl FnMut([f32; 2]) -> [f32; 2],
     mut color: impl FnMut(&BakedQuad) -> [f32; 4],
     item_render_z_level: f32,
-    slivers: Option<&[bool]>,
+    flat: Option<&FlatIcon>,
 ) {
     // Attribution only (a no-op unless `MC_PROFILE` is set).
     mc_core::profile_scope!("ui.item_model");
-    let matrix = baked_gui_matrix(model, gui_3d);
+    let matrix = flat.map_or_else(|| baked_gui_matrix(model, gui_3d), |icon| icon.matrix);
     let depth = if blend == UiBlend::Glint {
         UiDepth::Equal
     } else {
@@ -1535,26 +1631,8 @@ fn draw_baked_gui_model_with_blend_at_z_level(
     // and a beacon's core stays visible through the clear texels of its glass shell.
     draw.with_alpha_test(|draw| {
         draw.with_render_state(depth, UiCull::Back, |draw| {
-            for (index, quad) in model
-                .face_quads
-                .iter()
-                .flatten()
-                .chain(&model.general_quads)
-                .enumerate()
-            {
-                // An edge-on side quad of a flat item covers no pixel (see
-                // `DrawList::enable_item_sliver_culling`, mask from `flat_item_sliver_mask`).
-                // `map_uv` and `color` are pure, so skipping it changes nothing for later quads.
-                if slivers.is_some_and(|mask| mask.get(index).copied().unwrap_or(false)) {
-                    continue;
-                }
-                // GUI-3D models can cheaply reject their six back-facing buckets before
-                // flattening; generated/flat cards are retained here so the GPU's inherited
-                // GL_BACK pipeline makes the same per-triangle decision as Java, including
-                // opposite front/back cards.
-                if gui_3d && !gui_3d_quad_is_front_facing(matrix, quad) {
-                    continue;
-                }
+            let placement = IconPlacement::new(draw, x, y);
+            let mut emit = |quad: &BakedQuad| {
                 draw_projected_baked_quad_with_blend_at_z_level(
                     draw,
                     texture,
@@ -1567,6 +1645,35 @@ fn draw_baked_gui_model_with_blend_at_z_level(
                     color(quad),
                     item_render_z_level,
                 );
+            };
+            // An edge-on quad that covers no pixel isn't drawn (see
+            // `DrawList::enable_item_sliver_culling`). `map_uv` and `color` are pure, so leaving
+            // it out changes nothing for later quads.
+            if let Some(icon) = flat {
+                if icon.lines.iter().all(|line| placement.hides(line)) {
+                    icon.cards.iter().for_each(|quad| emit(quad));
+                } else {
+                    icon.quads
+                        .iter()
+                        .filter(|(_, line)| !line.is_some_and(|line| placement.hides(&line)))
+                        .for_each(|(quad, _)| emit(quad));
+                }
+                return;
+            }
+            for quad in model
+                .face_quads
+                .iter()
+                .flatten()
+                .chain(&model.general_quads)
+            {
+                // GUI-3D models can cheaply reject their six back-facing buckets before
+                // flattening; generated/flat cards are retained here so the GPU's inherited
+                // GL_BACK pipeline makes the same per-triangle decision as Java, including
+                // opposite front/back cards.
+                if gui_3d && !gui_3d_quad_is_front_facing(matrix, quad) {
+                    continue;
+                }
+                emit(quad);
             }
         });
     });
@@ -1751,11 +1858,7 @@ pub fn draw_item_icon_parts_at_z_level(
                 }
             } else {
                 let gui_3d = model_uses_gui_3d(model);
-                // The edge-on side quads of a flat model, when the list culls them
-                // and the icon sits on whole pixels (no scaling or fractional transform).
-                let slivers =
-                    (!gui_3d && draw.item_sliver_culling() && draw.whole_pixel_placement())
-                        .then(|| flat_item_sliver_mask(model));
+                let flat = flat_icon_for(draw, model, gui_3d);
                 if parts != ItemIconParts::Glint {
                     if gui_3d {
                         draw_gui_item_model_tinted_at_z_level(
@@ -1780,7 +1883,7 @@ pub fn draw_item_icon_parts_at_z_level(
                                 modulate_color(base, item)
                             },
                             item_render_z_level,
-                            slivers.as_deref(),
+                            flat.as_deref(),
                         );
                     }
                 }
@@ -1793,7 +1896,7 @@ pub fn draw_item_icon_parts_at_z_level(
                         model,
                         gui_3d,
                         item_render_z_level,
-                        slivers.as_deref(),
+                        flat.as_deref(),
                     );
                 }
             }
@@ -1812,7 +1915,7 @@ fn draw_flat_icon_colored_at_z_level(
     model: &BakedModel,
     mut color: impl FnMut(Option<u8>) -> [f32; 4],
     item_render_z_level: f32,
-    slivers: Option<&[bool]>,
+    flat: Option<&FlatIcon>,
 ) {
     draw_baked_gui_model_at_z_level(
         draw,
@@ -1823,7 +1926,7 @@ fn draw_flat_icon_colored_at_z_level(
         false,
         |quad| color(quad.tint_index),
         item_render_z_level,
-        slivers,
+        flat,
     );
 }
 
@@ -2059,11 +2162,7 @@ pub fn draw_item_in_slot_with_map_data_at_z_level(
                 }
             } else {
                 let gui_3d = model_uses_gui_3d(model);
-                // The edge-on side quads of a flat model, when the list culls them
-                // and the icon sits on whole pixels (no scaling or fractional transform).
-                let slivers =
-                    (!gui_3d && draw.item_sliver_culling() && draw.whole_pixel_placement())
-                        .then(|| flat_item_sliver_mask(model));
+                let flat = flat_icon_for(draw, model, gui_3d);
                 if gui_3d {
                     draw_gui_item_model_tinted_at_z_level(
                         draw,
@@ -2084,7 +2183,7 @@ pub fn draw_item_in_slot_with_map_data_at_z_level(
                         model,
                         |tint_index| item_quad_color(stack, tint_index),
                         item_render_z_level,
-                        slivers.as_deref(),
+                        flat.as_deref(),
                     );
                 }
                 draw_item_glint_if_needed_at_z_level(
@@ -2095,7 +2194,7 @@ pub fn draw_item_in_slot_with_map_data_at_z_level(
                     model,
                     gui_3d,
                     item_render_z_level,
-                    slivers.as_deref(),
+                    flat.as_deref(),
                 );
             }
         },

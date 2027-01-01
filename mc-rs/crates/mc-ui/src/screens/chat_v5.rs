@@ -41,7 +41,7 @@ impl ChatLog {
             right += font.string_width(&span.text);
             right > x
         })?;
-        let click = span.style.click_event.as_ref()?;
+        let click = span.style.click_event.as_deref()?;
         (click.action != ClickAction::ChangePage).then_some((span.text.as_str(), click))
     }
 }

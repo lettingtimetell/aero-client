@@ -107,4 +107,47 @@ fn reloading_the_same_packs_reuses_the_published_bake() {
         growth < MAX_GROWTH_BYTES,
         "the live heap grew {growth} bytes over {RELOADS} reloads of the same packs"
     );
+
+    // The same beside the game, where a change asked for on the way drops the one before it, at
+    // whatever stage that was.
+    let live = ml_leak_support::live_bytes();
+    let mut changes = 0;
+    for wait in [0, 40, 100, 200, 400, 800] {
+        client.schedule_pack_reload();
+        client.change_packs(&gpu, &mut phases);
+        let started = std::time::Instant::now();
+        while client.is_changing_packs() && started.elapsed() < Duration::from_millis(wait) {
+            pump_no_tick(&mut client, &mut gpu, &mut phases, &mut camera);
+            client.change_packs(&gpu, &mut phases);
+        }
+        changes += u32::from(client.is_changing_packs());
+    }
+    client.schedule_pack_reload();
+    loop {
+        client.change_packs(&gpu, &mut phases);
+        if !client.is_changing_packs() {
+            break;
+        }
+        pump_no_tick(&mut client, &mut gpu, &mut phases, &mut camera);
+    }
+    for _ in 0..3 {
+        pump_no_tick(&mut client, &mut gpu, &mut phases, &mut camera);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let growth = ml_leak_support::live_bytes() - live;
+    println!(
+        "{changes} dropped changes: live heap {:+.1} KB",
+        growth as f64 / 1024.0
+    );
+    assert!(changes > 0);
+    assert_eq!(mc_assets::model::distinct_generations(), bakes);
+    assert_eq!(
+        mc_render::terrain::tint::distinct_colormap_sets(),
+        colormaps
+    );
+    assert!(
+        growth < MAX_GROWTH_BYTES,
+        "the live heap grew {growth} bytes over {changes} dropped changes"
+    );
 }

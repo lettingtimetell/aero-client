@@ -1,4 +1,4 @@
-//! Voice Chat (`aero_voice`): off until the player switches it on, in the menu under Chat & Menus,
+//! Voice Chat (`aero_voice`): off until the player switches it on, in the menu under Chat & Replay,
 //! found by the words players use for it. The devices it uses stay on this computer: they are in
 //! the settings file, but never in a profile of the whole setup and never a changed setting. An
 //! entry of the older `voice_chat` mod stays an unknown mod's beside it.
@@ -34,10 +34,13 @@ fn off_until_the_player_switches_it_on() {
 }
 
 #[test]
-fn it_is_in_chat_and_menus_and_found_by_the_words_players_use() {
+fn it_is_in_chat_and_replay_and_found_by_the_words_players_use() {
     let home = menu_layout::home_category(ID).expect("in the menu");
-    assert_eq!(home.title, "Chat & Menus");
-    assert_eq!(home.section_of(ID).expect("a section").title, "Voice");
+    assert_eq!(home.title, "Chat & Replay");
+    assert_eq!(
+        home.section_of(ID).expect("a section").title,
+        "Voice & recording"
+    );
     let index = SearchIndex::new(mc_mods::catalog::all());
     let m = mc_mods::catalog::index_of(ID).expect("in the catalog");
     for words in [

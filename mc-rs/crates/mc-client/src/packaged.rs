@@ -321,6 +321,13 @@ fn summary_line(stats: &Stats, log_size: Option<u64>, out: &Target, err: &Target
             stats.dropped
         );
     }
+    if stats.over_limit > 0 {
+        let _ = write!(
+            line,
+            "; {} left out because the file had reached its size limit",
+            stats.over_limit
+        );
+    }
     if stats.failed > 0 {
         let error = stats.first_error.as_deref().unwrap_or("no error given");
         let _ = write!(
@@ -649,13 +656,36 @@ impl StartUi for ShellUi {
     }
 
     fn open_folder(&self, folder: &Path) {
-        let Some(explorer) = explorer_path() else {
-            return;
-        };
-        if let Err(error) = Command::new(explorer).arg(folder).spawn() {
+        if let Err(error) = open_folder(folder) {
             tracing::warn!(%error, "Explorer could not be opened");
         }
     }
+}
+
+/// Show `folder` in Explorer, by Explorer's own command line. Windows' "open" is not asked, because
+/// it chooses by itself what a path stands for, and here it must be the folder and nothing else.
+///
+/// # Errors
+///
+/// Explorer isn't found or can't be started.
+#[cfg(windows)]
+pub fn open_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    let Some(explorer) = explorer_path() else {
+        return Err(std::io::ErrorKind::NotFound.into());
+    };
+    let argument = explorer_argument(folder)?;
+    Command::new(explorer).raw_arg(argument).spawn().map(|_| ())
+}
+
+/// `folder` as Explorer's command line takes it: the full path with backslashes, always in quotes
+/// (outside them a comma ends the path).
+#[cfg(windows)]
+fn explorer_argument(folder: &Path) -> std::io::Result<std::ffi::OsString> {
+    let mut argument = std::ffi::OsString::from("\"");
+    argument.push(std::path::absolute(folder)?);
+    argument.push("\"");
+    Ok(argument)
 }
 
 /// Explorer by its full path (a bare name would also be looked for in the current folder).
@@ -909,18 +939,20 @@ mod log_summary_tests {
     #[test]
     fn a_lost_log_says_how_it_was_lost() {
         let stats = Stats {
-            logged: 50,
+            logged: 57,
             written: 10,
             written_bytes: 900,
             dropped: 5,
             failed: 30,
+            over_limit: 7,
             first_error: Some("The handle is invalid. (os error 6)".to_owned()),
             to_file: true,
         };
         assert_eq!(
             summary_line(&stats, Some(0), &Target::Closed, &Target::Pipe),
-            "mc-rs log: 10 of 50 lines written to latest-launch.log (900 bytes; the file holds 0 \
-             bytes); 5 dropped because the writer could not keep up; 30 could not be written \
+            "mc-rs log: 10 of 57 lines written to latest-launch.log (900 bytes; the file holds 0 \
+             bytes); 5 dropped because the writer could not keep up; 7 left out because the file \
+             had reached its size limit; 30 could not be written \
              (The handle is invalid. (os error 6)); 5 still waiting to be written; standard \
              output: a closed handle; standard error: a pipe\n"
         );
@@ -1736,6 +1768,26 @@ mod tests {
         for bad in ["", "5x", "-1", " 5", "+5"] {
             assert_eq!(frames_from(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn explorer_gets_a_folder_as_one_quoted_full_path() {
+        let argument = |folder: &str| {
+            explorer_argument(Path::new(folder))
+                .unwrap()
+                .into_string()
+                .unwrap()
+        };
+        assert_eq!(
+            argument(r"C:\Games, old\Aero Client\game\replays"),
+            r#""C:\Games, old\Aero Client\game\replays""#
+        );
+        assert_eq!(
+            argument("C:/Games/game/resourcepacks"),
+            r#""C:\Games\game\resourcepacks""#
+        );
+        let here = std::env::current_dir().unwrap().join("replays");
+        assert_eq!(argument("replays"), format!("\"{}\"", here.display()));
     }
 }
 

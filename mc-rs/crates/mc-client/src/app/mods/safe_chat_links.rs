@@ -1,5 +1,5 @@
-//! Safe Chat Links (`mc_mods::mods::safe_chat_links`), the client half: the grey line a chat
-//! link's tooltip gets, saying exactly what a click on it does.
+//! Safe Chat Links (`mc_mods::mods::safe_chat_links`), the client half: the grey line the tooltip
+//! of a link in chat or in a book gets, saying exactly what a click on it does.
 //!
 //! The line follows the same rules as the click itself, so it never claims more than the click
 //! would do:
@@ -18,14 +18,15 @@
 //! alone when there is none. A long target wraps, the verb on its own line above it. `§` and
 //! control characters show as `?`, and in a web address every character outside plain ASCII
 //! shows %-encoded (as a browser sends it), so a look-alike letter cannot pass for another.
-//! Books draw no hover text in this client, so they are unchanged.
+//! A book's page is the same in 1.8.9, where its clicks follow chat's rules; one in 1.7.10 is plain
+//! text without links.
 
 use mc_mods::mods::safe_chat_links::DESCRIPTOR;
 use mc_protocol::play::C2SPlay;
 use mc_ui::font::component::{ClickAction, ResolvedStyle};
 use mc_ui::font::FontRenderer;
 use mc_ui::screen_stack::ScreenCtx;
-use mc_ui::screens::chat::{ChatLayout, LONG_INPUT_LENGTH};
+use mc_ui::screens::chat::{hover_content, ChatHoverContent, ChatLayout, LONG_INPUT_LENGTH};
 
 use super::super::{allowed_external_url, Client};
 
@@ -182,6 +183,20 @@ fn wrap_width(screen_width: i32) -> i32 {
     (screen_width / 2).clamp(100, WRAP_WIDTH)
 }
 
+/// The tooltip of a component: the server's own hover text, then the lines saying what a click does.
+pub(crate) fn tooltip_lines(
+    hover: Option<ChatHoverContent>,
+    click_lines: Vec<String>,
+) -> Option<Vec<String>> {
+    match hover {
+        Some(ChatHoverContent::Text(mut lines) | ChatHoverContent::Achievement(mut lines)) => {
+            lines.extend(click_lines);
+            Some(lines)
+        }
+        None => (!click_lines.is_empty()).then_some(click_lines),
+    }
+}
+
 /// The settings generation the switch was read at (`0` = never; the store starts at 1).
 #[derive(Debug, Default)]
 pub(crate) struct SafeChatLinksState {
@@ -198,12 +213,7 @@ impl Client {
         ctx: &ScreenCtx,
         layout: &ChatLayout,
     ) -> Vec<String> {
-        let generation = self.mods.settings.generation();
-        if self.safe_chat_links.seen != generation {
-            self.safe_chat_links.seen = generation;
-            self.safe_chat_links.on = self.mods.settings.enabled(DESCRIPTOR.id);
-        }
-        if !self.safe_chat_links.on {
+        if !self.safe_chat_links_on() {
             return Vec::new();
         }
         let (x, y) = self.cursor_window;
@@ -214,6 +224,47 @@ impl Client {
             return Vec::new();
         };
         self.click_lines(style, ctx.width)
+    }
+
+    /// The tooltip of the text of `style` in an open book: as vanilla draws it, with the lines
+    /// saying what a click there does.
+    pub(crate) fn book_tooltip_lines(
+        &mut self,
+        style: &ResolvedStyle,
+        screen_width: i32,
+    ) -> Option<Vec<String>> {
+        if style.hover_event.is_none() && style.click_event.is_none() {
+            return None;
+        }
+        let inventory_key_name = self
+            .settings
+            .keys
+            .get(mc_render::input::keys::INVENTORY)
+            .map(|binding| binding.binding().display_name())
+            .unwrap_or_default();
+        let hover = hover_content(
+            style,
+            self.settings.advanced_item_tooltips,
+            &inventory_key_name,
+            &self.font,
+            &self.assets.language,
+        );
+        let click_lines = if self.safe_chat_links_on() {
+            self.click_lines(style, screen_width)
+        } else {
+            Vec::new()
+        };
+        tooltip_lines(hover, click_lines)
+    }
+
+    /// Whether the switch is on.
+    fn safe_chat_links_on(&mut self) -> bool {
+        let generation = self.mods.settings.generation();
+        if self.safe_chat_links.seen != generation {
+            self.safe_chat_links.seen = generation;
+            self.safe_chat_links.on = self.mods.settings.enabled(DESCRIPTOR.id);
+        }
+        self.safe_chat_links.on
     }
 
     /// [`Self::safe_chat_links_lines`] for an already hit-tested style.
@@ -263,10 +314,13 @@ mod tests {
         };
         let layout = ChatLayout::from_settings(&client.settings);
         let link = ChatComponent::text("w".repeat(40)).with_style(ChatStyle {
-            click_event: Some(ClickEvent {
-                action: ClickAction::OpenUrl,
-                value: "https://example.invalid/".into(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action: ClickAction::OpenUrl,
+                    value: "https://example.invalid/".into(),
+                }
+                .into(),
+            ),
             ..ChatStyle::default()
         });
         client.chat.add_message(
@@ -295,8 +349,69 @@ mod tests {
         client.settings.chat_links = false;
         assert!(client.safe_chat_links_lines(&ctx, &layout).is_empty());
         client.settings.chat_links = true;
-        client.mods.settings.set_enabled(DESCRIPTOR.id, false);
+        client.mods.settings.set_built_in(DESCRIPTOR.id, false);
         assert!(client.safe_chat_links_lines(&ctx, &layout).is_empty());
+    }
+
+    /// A signed book whose page has a command under a server's own text, a link without one, and
+    /// plain words: the same tooltips as in chat, none for the plain words, and vanilla's alone with
+    /// the switch off.
+    #[test]
+    fn a_book_says_what_a_click_on_its_page_does() {
+        use mc_ui::screens::book::BookScreen;
+        use mc_ui::widget::draw::DrawList;
+
+        let Some((mut client, _dir)) = client() else {
+            return;
+        };
+        let page = r##"["",{"text":"reward\n","hoverEvent":{"action":"show_text","value":"Free!"},
+            "clickEvent":{"action":"run_command","value":"/pay Someone 1000"}},
+            {"text":"site\n","clickEvent":{"action":"open_url","value":"https://example.invalid/"}},
+            {"text":"next\n","clickEvent":{"action":"change_page","value":"2"}},"words"]"##;
+        let mut tag = mc_nbt::NbtCompound::new();
+        tag.insert("title", mc_nbt::Nbt::String("Title".into()));
+        tag.insert("author", mc_nbt::Nbt::String("Someone".into()));
+        tag.insert(
+            "pages",
+            mc_nbt::Nbt::list(vec![mc_nbt::Nbt::String(page.into())]),
+        );
+        let book = mc_protocol::ItemStack {
+            item_id: 387,
+            count: 1,
+            damage: 0,
+            nbt: Some(tag),
+        };
+        let mut screen = BookScreen::new(book, "Dev", false);
+        let ctx = ScreenCtx::new(client.resolution(854, 480), 0.0);
+        screen.init(&ctx, &client.assets.language);
+        // The page starts 36 GUI pixels into the book and 34 under the screen's top, 9 a row.
+        let left = (ctx.width - 192) / 2 + 36;
+        let mut at = |client: &mut Client, x: i32, row: i32| {
+            screen.draw(
+                &mut DrawList::new(),
+                &mut client.font,
+                &ctx,
+                (x, 34 + 9 * row + 4),
+                &client.assets.language,
+            );
+            let style = screen.hovered().cloned()?;
+            client.book_tooltip_lines(&style, ctx.width)
+        };
+        let runs = format!("{MUTED}Runs /pay Someone 1000");
+        let opens = format!("{MUTED}Opens https://example.invalid/");
+        let shown = at(&mut client, left + 2, 0).expect("the command's tooltip");
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[0].contains("Free!"), "{shown:?}");
+        assert_eq!(shown[1], runs);
+        assert_eq!(at(&mut client, left + 2, 1), Some(vec![opens]));
+        for (x, row) in [(left + 2, 2), (left + 2, 3), (left + 100, 0), (left - 9, 0)] {
+            assert_eq!(at(&mut client, x, row), None, "{x} in row {row}");
+        }
+
+        client.mods.settings.set_built_in(DESCRIPTOR.id, false);
+        let shown = at(&mut client, left + 2, 0).expect("the server's own text");
+        assert!(shown.len() == 1 && shown[0].contains("Free!"), "{shown:?}");
+        assert_eq!(at(&mut client, left + 2, 1), None);
     }
 
     /// A long target goes under its verb, wrapped; past 400 characters the rest is counted.
@@ -336,10 +451,13 @@ mod tests {
 
     fn style(action: ClickAction, value: &str) -> ResolvedStyle {
         ResolvedStyle {
-            click_event: Some(ClickEvent {
-                action,
-                value: value.to_owned(),
-            }),
+            click_event: Some(
+                ClickEvent {
+                    action,
+                    value: value.to_owned(),
+                }
+                .into(),
+            ),
             ..ResolvedStyle::default()
         }
     }
